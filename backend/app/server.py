@@ -60,19 +60,18 @@ def create_app(stt, tts, llm) -> FastAPI:
 
 def _generate_and_synthesize(llm, tts, history, result_queue: queue.Queue) -> None:
     chunker = SentenceChunker()
-    full_response = []
+    full_text = ""
     try:
         for delta in llm.generate(history):
+            full_text += delta
             for sentence in chunker.feed(delta):
                 audio_chunks = tts.synthesize_chunks(sentence)
                 result_queue.put(("sentence", sentence, audio_chunks))
-                full_response.append(sentence)
         remainder = chunker.flush()
         if remainder:
             audio_chunks = tts.synthesize_chunks(remainder)
             result_queue.put(("sentence", remainder, audio_chunks))
-            full_response.append(remainder)
-        result_queue.put(("done", " ".join(full_response), None))
+        result_queue.put(("done", full_text, None))
     except Exception as exc:
         result_queue.put(("error", str(exc), None))
 
@@ -97,17 +96,20 @@ async def _handle_utterance(
             worker.start()
 
             full_response = ""
-            while True:
-                kind, payload, audio_chunks = await asyncio.to_thread(result_queue.get)
-                if kind == "sentence":
-                    await websocket.send_text(encode(ResponseTextMessage(text=payload)))
-                    for chunk in audio_chunks:
-                        await websocket.send_bytes(chunk)
-                elif kind == "done":
-                    full_response = payload
-                    break
-                elif kind == "error":
-                    raise RuntimeError(payload)
+            try:
+                while True:
+                    kind, payload, audio_chunks = await asyncio.to_thread(result_queue.get)
+                    if kind == "sentence":
+                        await websocket.send_text(encode(ResponseTextMessage(text=payload)))
+                        for chunk in audio_chunks:
+                            await websocket.send_bytes(chunk)
+                    elif kind == "done":
+                        full_response = payload
+                        break
+                    elif kind == "error":
+                        raise RuntimeError(payload)
+            finally:
+                await asyncio.to_thread(worker.join)
 
             history.append({"role": "assistant", "content": full_response})
 
