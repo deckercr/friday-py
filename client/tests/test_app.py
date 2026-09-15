@@ -1,5 +1,4 @@
 import threading
-from unittest.mock import MagicMock
 
 import numpy as np
 
@@ -19,16 +18,19 @@ class FakeClient:
 class FailingClient:
     def send_utterance(self, audio_bytes):
         raise OSError("connection refused")
+        yield  # pragma: no cover - unreachable; makes this a generator function
 
 
 class MalformedProtocolClient:
     def send_utterance(self, audio_bytes):
         raise ValueError("Expecting value: line 1 column 1 (char 0)")
+        yield  # pragma: no cover - unreachable; makes this a generator function
 
 
 class MissingKeyProtocolClient:
     def send_utterance(self, audio_bytes):
         raise KeyError("type")
+        yield  # pragma: no cover - unreachable; makes this a generator function
 
 
 def test_on_state_change_updates_icon_color():

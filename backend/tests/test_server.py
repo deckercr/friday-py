@@ -1,4 +1,4 @@
-# backend/tests/test_server.py
+import asyncio
 import json
 import threading
 import time
@@ -6,7 +6,7 @@ import time
 from fastapi import WebSocketDisconnect
 from fastapi.testclient import TestClient
 
-from app.server import MAX_UTTERANCE_BYTES, create_app
+from app.server import MAX_HISTORY_MESSAGES, MAX_UTTERANCE_BYTES, _handle_utterance, create_app
 
 
 class FakeStt:
@@ -38,6 +38,45 @@ class FakeLlmThatFails:
     def generate(self, history):
         raise RuntimeError("model failed")
         yield  # pragma: no cover - unreachable; makes this a generator function
+
+
+class LlmThatFailsFirstCallOnly:
+    """Fails the first generate() call (e.g. a transient model error), then
+    behaves like FakeLlm on every later call. Records the history it was
+    called with on every attempt, including the failed one."""
+
+    def __init__(self, deltas):
+        self._deltas = deltas
+        self.calls = []
+        self._call_count = 0
+
+    def generate(self, history):
+        self._call_count += 1
+        self.calls.append(list(history))
+        if self._call_count == 1:
+            raise RuntimeError("model failed")
+            yield  # pragma: no cover - unreachable; makes this a generator function
+        yield from self._deltas
+
+
+class FakeWebSocketErrorSendFails:
+    """Minimal websocket double for a direct _handle_utterance() call: the
+    first send_text() (the transcript) succeeds, but every send after that
+    (i.e. the error-path send in the except block) raises, simulating an
+    already-dead socket."""
+
+    def __init__(self):
+        self.sent_texts = []
+        self._send_count = 0
+
+    async def send_text(self, data):
+        self._send_count += 1
+        self.sent_texts.append(data)
+        if self._send_count > 1:
+            raise RuntimeError("connection already closed")
+
+    async def send_bytes(self, data):
+        pass
 
 
 class LlmThatBlocksMidStreamOnFirstCall:
@@ -259,3 +298,92 @@ def test_second_session_waits_for_first_worker_to_be_joined():
     assert not first.is_alive()
     assert not second.is_alive()
     assert llm.call_count == 2
+
+
+def test_failed_turn_does_not_leave_orphaned_user_entry_in_history():
+    """A failed turn appends the user message to history before generation
+    starts, but the failure means the exchange never completed -- so the
+    next successful turn should see a clean user/assistant alternation, not
+    two consecutive user entries left over from the failed attempt."""
+    llm = LlmThatFailsFirstCallOnly(["ok."])
+    app = create_app(FakeStt(), FakeTts(), llm)
+    client = TestClient(app)
+
+    with client.websocket_connect("/ws/session") as ws:
+        ws.send_bytes(b"\x00\x00" * 100)
+        ws.send_text(json.dumps({"type": "end_utterance"}))
+        ws.receive_text()  # transcript
+        error_msg = json.loads(ws.receive_text())
+        assert error_msg["type"] == "error"
+
+        ws.send_bytes(b"\x00\x00" * 100)
+        ws.send_text(json.dumps({"type": "end_utterance"}))
+        _drain_utterance(ws)
+
+    assert llm.calls[1] == [{"role": "user", "content": "hello world"}]
+
+
+def test_history_is_trimmed_after_exceeding_cap():
+    """Drive enough successful turns through one connection that the history
+    cap must have been exceeded and trimmed at least once. Each completed
+    turn appends a user and an assistant entry, so the history sent to
+    generate() should never grow to reflect every turn ever spoken --
+    it should stay bounded to (roughly) the most recent turns."""
+    llm = FakeLlm(["ok."])
+    app = create_app(FakeStt(), FakeTts(), llm)
+    client = TestClient(app)
+
+    turn_count = 15
+    with client.websocket_connect("/ws/session") as ws:
+        for _ in range(turn_count):
+            ws.send_bytes(b"\x00\x00" * 100)
+            ws.send_text(json.dumps({"type": "end_utterance"}))
+            _drain_utterance(ws)
+
+    # If nothing were ever trimmed, the last call would have seen
+    # turn_count * 2 - 1 = 29 entries (every prior turn's user+assistant
+    # pair, plus this turn's not-yet-answered user message).
+    last_history_sent = llm.calls[-1]
+    assert len(last_history_sent) < (turn_count * 2 - 1)
+    # Trimming only ever removes whole (user, assistant) pairs from the
+    # front, so alternation is preserved: the sent history still starts
+    # with a user turn and strictly alternates, ending on the just-appended
+    # (not yet answered) user turn.
+    roles = [message["role"] for message in last_history_sent]
+    assert roles[0] == "user"
+    assert roles[-1] == "user"
+    assert all(roles[i] != roles[i + 1] for i in range(len(roles) - 1))
+    # The bound is MAX_HISTORY_MESSAGES entries after trimming, plus at most
+    # one extra for this turn's user message appended before the next trim.
+    assert len(last_history_sent) <= MAX_HISTORY_MESSAGES + 1
+
+
+def test_error_send_failure_does_not_propagate_out_of_handle_utterance():
+    """If even the best-effort error notification fails to send (e.g. the
+    socket died before the except block ran), _handle_utterance must not
+    raise out and crash the session's message loop."""
+    ws = FakeWebSocketErrorSendFails()
+    history: list = []
+    llm_lock = asyncio.Lock()
+
+    asyncio.run(
+        _handle_utterance(
+            ws,
+            b"\x00\x00" * 100,
+            FakeStt(),
+            FakeTts(),
+            FakeLlmThatFails(),
+            llm_lock,
+            history,
+        )
+    )
+
+    # asyncio.run() completing at all (rather than raising) is the main
+    # assertion here: the error-path send failure was caught and logged
+    # instead of escaping _handle_utterance. Both sends were attempted --
+    # the transcript (which succeeded) and the error message (which the
+    # fake raises from, simulating a dead socket) -- and the failed turn
+    # did not leave history dirty.
+    assert json.loads(ws.sent_texts[0])["type"] == "transcript"
+    assert len(ws.sent_texts) == 2
+    assert history == []
