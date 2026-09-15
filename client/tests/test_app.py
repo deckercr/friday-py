@@ -4,17 +4,16 @@ from unittest.mock import MagicMock
 import numpy as np
 
 from app import FridayApp, _create_icon_image, _ICON_COLORS
-from ws_client import UtteranceResult
 
 
 class FakeClient:
-    def __init__(self, result):
-        self._result = result
+    def __init__(self, events):
+        self._events = events
         self.sent_audio = None
 
     def send_utterance(self, audio_bytes):
         self.sent_audio = audio_bytes
-        return self._result
+        return iter(self._events)
 
 
 class FailingClient:
@@ -46,7 +45,14 @@ def test_send_and_report_plays_audio_and_resumes_listening(monkeypatch):
     played = []
     monkeypatch.setattr("app.play", lambda chunk: played.append(chunk))
     app = FridayApp(server_url="ws://test", wake_models=[])
-    app._client = FakeClient(UtteranceResult("hi", "You said: hi", [b"\x01", b"\x02"]))
+    app._client = FakeClient(
+        [
+            ("transcript", "hi"),
+            ("response_text", "You said: hi"),
+            ("audio", b"\x01"),
+            ("audio", b"\x02"),
+        ]
+    )
     resumed = []
     monkeypatch.setattr(app._listener, "mark_sending_finished", lambda: resumed.append(True))
 
@@ -61,7 +67,7 @@ def test_send_and_report_does_not_play_audio_on_error(monkeypatch):
     played = []
     monkeypatch.setattr("app.play", lambda chunk: played.append(chunk))
     app = FridayApp(server_url="ws://test", wake_models=[])
-    app._client = FakeClient(UtteranceResult("hi", "", [], error="boom"))
+    app._client = FakeClient([("transcript", "hi"), ("error", "boom")])
     monkeypatch.setattr(app._listener, "mark_sending_finished", lambda: None)
 
     app._send_and_report(b"\x00\x00")
@@ -103,7 +109,9 @@ def test_send_and_report_resumes_listening_when_playback_raises(monkeypatch):
 
     monkeypatch.setattr("app.play", _raising_play)
     app = FridayApp(server_url="ws://test", wake_models=[])
-    app._client = FakeClient(UtteranceResult("hi", "You said: hi", [b"\x01"]))
+    app._client = FakeClient(
+        [("transcript", "hi"), ("response_text", "You said: hi"), ("audio", b"\x01")]
+    )
     resumed = []
     monkeypatch.setattr(app._listener, "mark_sending_finished", lambda: resumed.append(True))
 

@@ -51,20 +51,25 @@ class FridayApp:
             try:
                 if self._client is None:
                     self._client = connect_to_server(self._server_url)
-                result = self._client.send_utterance(audio_bytes)
+                events = self._client.send_utterance(audio_bytes)
             except (OSError, WebSocketException, ValueError, KeyError) as exc:
                 print(f"Disconnected ({exc}); will reconnect on next utterance")
                 self._client = None
                 return
 
-            if result.error:
-                print(f"Error: {result.error}")
-                return
-
-            print(f"Transcript: {result.transcript}")
-            print(f"Response: {result.response_text}")
-            for chunk in result.audio_chunks:
-                play(chunk)
+            try:
+                for kind, payload in events:
+                    if kind == "transcript":
+                        print(f"Transcript: {payload}")
+                    elif kind == "response_text":
+                        print(f"Response: {payload}")
+                    elif kind == "audio":
+                        play(payload)
+                    elif kind == "error":
+                        print(f"Error: {payload}")
+            except (OSError, WebSocketException, ValueError, KeyError) as exc:
+                print(f"Disconnected mid-response ({exc}); will reconnect on next utterance")
+                self._client = None
         finally:
             self._listener.mark_sending_finished()
 
