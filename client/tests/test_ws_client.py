@@ -1,3 +1,4 @@
+# client/tests/test_ws_client.py
 import json
 
 import pytest
@@ -17,7 +18,7 @@ class FakeConnection:
         return self._responses.pop(0)
 
 
-def test_send_utterance_collects_transcript_response_and_audio():
+def test_send_utterance_yields_events_in_order():
     connection = FakeConnection(
         [
             json.dumps({"type": "transcript", "text": "hello"}),
@@ -29,17 +30,43 @@ def test_send_utterance_collects_transcript_response_and_audio():
     )
     client = FridayClient(connection)
 
-    result = client.send_utterance(b"\x00\x00")
+    events = list(client.send_utterance(b"\x00\x00"))
 
-    assert result.transcript == "hello"
-    assert result.response_text == "You said: hello"
-    assert result.audio_chunks == [b"\x01\x02", b"\x03\x04"]
-    assert result.error is None
+    assert events == [
+        ("transcript", "hello"),
+        ("response_text", "You said: hello"),
+        ("audio", b"\x01\x02"),
+        ("audio", b"\x03\x04"),
+    ]
     assert connection.sent[0] == b"\x00\x00"
     assert json.loads(connection.sent[1]) == {"type": "end_utterance"}
 
 
-def test_send_utterance_returns_error_message():
+def test_send_utterance_yields_multiple_response_text_events():
+    connection = FakeConnection(
+        [
+            json.dumps({"type": "transcript", "text": "hello"}),
+            json.dumps({"type": "response_text", "text": "First."}),
+            b"\x01",
+            json.dumps({"type": "response_text", "text": "Second."}),
+            b"\x02",
+            json.dumps({"type": "response_complete"}),
+        ]
+    )
+    client = FridayClient(connection)
+
+    events = list(client.send_utterance(b"\x00\x00"))
+
+    assert events == [
+        ("transcript", "hello"),
+        ("response_text", "First."),
+        ("audio", b"\x01"),
+        ("response_text", "Second."),
+        ("audio", b"\x02"),
+    ]
+
+
+def test_send_utterance_yields_error_and_stops():
     connection = FakeConnection(
         [
             json.dumps({"type": "transcript", "text": "hello"}),
@@ -48,10 +75,9 @@ def test_send_utterance_returns_error_message():
     )
     client = FridayClient(connection)
 
-    result = client.send_utterance(b"\x00\x00")
+    events = list(client.send_utterance(b"\x00\x00"))
 
-    assert result.error == "boom"
-    assert result.audio_chunks == []
+    assert events == [("transcript", "hello"), ("error", "boom")]
 
 
 class TimingOutConnection:
@@ -70,4 +96,4 @@ def test_send_utterance_propagates_recv_timeout():
     client = FridayClient(connection)
 
     with pytest.raises(TimeoutError):
-        client.send_utterance(b"\x00\x00")
+        list(client.send_utterance(b"\x00\x00"))
