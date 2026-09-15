@@ -1,9 +1,11 @@
+# backend/app/server.py
 import asyncio
+import queue
+import threading
 
 import numpy as np
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 
-from app.llm_stub import generate_response
 from app.protocol import (
     ErrorMessage,
     ResponseCompleteMessage,
@@ -12,6 +14,7 @@ from app.protocol import (
     decode,
     encode,
 )
+from app.sentence_chunker import SentenceChunker
 
 MAX_UTTERANCE_BYTES = 16_000 * 1 * 2 * 30  # 30 seconds of PCM16 mono
 
@@ -21,13 +24,15 @@ def pcm16_bytes_to_float32(raw: bytes) -> np.ndarray:
     return audio_int16.astype(np.float32) / 32768.0
 
 
-def create_app(stt, tts) -> FastAPI:
+def create_app(stt, tts, llm) -> FastAPI:
     app = FastAPI()
+    llm_lock = asyncio.Lock()
 
     @app.websocket("/ws/session")
     async def session(websocket: WebSocket):
         await websocket.accept()
         buffer = bytearray()
+        history: list[dict] = []
         try:
             while True:
                 message = await websocket.receive()
@@ -43,7 +48,9 @@ def create_app(stt, tts) -> FastAPI:
                 if message.get("text") is not None:
                     parsed = decode(message["text"])
                     if parsed.get("type") == "end_utterance":
-                        await _handle_utterance(websocket, bytes(buffer), stt, tts)
+                        await _handle_utterance(
+                            websocket, bytes(buffer), stt, tts, llm, llm_lock, history
+                        )
                         buffer = bytearray()
         except WebSocketDisconnect:
             return
@@ -51,18 +58,58 @@ def create_app(stt, tts) -> FastAPI:
     return app
 
 
-async def _handle_utterance(websocket: WebSocket, raw_audio: bytes, stt, tts) -> None:
+def _generate_and_synthesize(llm, tts, history, result_queue: queue.Queue) -> None:
+    chunker = SentenceChunker()
+    full_response = []
+    try:
+        for delta in llm.generate(history):
+            for sentence in chunker.feed(delta):
+                audio_chunks = tts.synthesize_chunks(sentence)
+                result_queue.put(("sentence", sentence, audio_chunks))
+                full_response.append(sentence)
+        remainder = chunker.flush()
+        if remainder:
+            audio_chunks = tts.synthesize_chunks(remainder)
+            result_queue.put(("sentence", remainder, audio_chunks))
+            full_response.append(remainder)
+        result_queue.put(("done", " ".join(full_response), None))
+    except Exception as exc:
+        result_queue.put(("error", str(exc), None))
+
+
+async def _handle_utterance(
+    websocket: WebSocket, raw_audio: bytes, stt, tts, llm, llm_lock: asyncio.Lock, history: list
+) -> None:
     try:
         audio = pcm16_bytes_to_float32(raw_audio)
         transcript = await asyncio.to_thread(stt.transcribe, audio)
         await websocket.send_text(encode(TranscriptMessage(text=transcript)))
 
-        response_text = generate_response(transcript)
-        await websocket.send_text(encode(ResponseTextMessage(text=response_text)))
+        history.append({"role": "user", "content": transcript})
 
-        chunks = await asyncio.to_thread(tts.synthesize_chunks, response_text)
-        for chunk in chunks:
-            await websocket.send_bytes(chunk)
+        async with llm_lock:
+            result_queue: queue.Queue = queue.Queue()
+            worker = threading.Thread(
+                target=_generate_and_synthesize,
+                args=(llm, tts, list(history), result_queue),
+                daemon=True,
+            )
+            worker.start()
+
+            full_response = ""
+            while True:
+                kind, payload, audio_chunks = await asyncio.to_thread(result_queue.get)
+                if kind == "sentence":
+                    await websocket.send_text(encode(ResponseTextMessage(text=payload)))
+                    for chunk in audio_chunks:
+                        await websocket.send_bytes(chunk)
+                elif kind == "done":
+                    full_response = payload
+                    break
+                elif kind == "error":
+                    raise RuntimeError(payload)
+
+            history.append({"role": "assistant", "content": full_response})
 
         await websocket.send_text(encode(ResponseCompleteMessage()))
     except Exception as exc:
