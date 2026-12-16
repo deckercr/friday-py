@@ -1,32 +1,84 @@
+"""Streaming chat client for the main model, served by Strata over its
+OpenAI-compatible HTTP API (CLAUDE.md: models are reached over HTTP, never
+loaded in-process)."""
+import json
 from collections.abc import Iterator
 
-from llama_cpp import Llama
+import httpx
 
-_DEFAULT_SYSTEM_PROMPT = (
-    "You are Friday, a helpful voice-based coding assistant. Keep "
-    "responses concise and suitable for being read aloud."
+DEFAULT_URL = "http://127.0.0.1:8080"
+DEFAULT_MODEL = "qwen4-35b-a3b-balanced"
+LLM_TIMEOUT_SECONDS = 60
+LLM_MAX_TOKENS = 400
+# Qwen4's recommended non-thinking sampling (the benchmarked settings).
+SAMPLING = {
+    "temperature": 0.7,
+    "top_p": 0.8,
+    "top_k": 20,
+    "presence_penalty": 1.5,
+    "chat_template_kwargs": {"enable_thinking": False},
+}
+
+SYSTEM_PROMPT = (
+    "You are Friday, a helpful voice-based coding assistant. Everything you "
+    "say is read aloud, so answer in a few short, plain spoken sentences. "
+    "Do not use markdown, headings, bullet lists, tables or code blocks. "
+    "If the answer needs code, describe it briefly in words and offer to "
+    "show it on screen instead of reading it out."
 )
 
 
-class QwenCoderLLM:
+class LlmUnavailable(Exception):
+    """The model server could not be reached, failed, or returned no text."""
+
+
+class StrataChat:
     def __init__(
         self,
-        model_path: str,
-        n_ctx: int = 8192,
-        n_gpu_layers: int = -1,
-        system_prompt: str = _DEFAULT_SYSTEM_PROMPT,
+        base_url: str = DEFAULT_URL,
+        model: str = DEFAULT_MODEL,
+        timeout_s: float = LLM_TIMEOUT_SECONDS,
+        transport: httpx.BaseTransport | None = None,
     ):
-        self._model = Llama(
-            model_path=model_path,
-            n_ctx=n_ctx,
-            n_gpu_layers=n_gpu_layers,
-            verbose=False,
-        )
-        self._system_prompt = system_prompt
+        self._base_url = base_url.rstrip("/")
+        self._model = model
+        self._timeout_s = timeout_s
+        self._transport = transport
 
     def generate(self, history: list[dict]) -> Iterator[str]:
-        messages = [{"role": "system", "content": self._system_prompt}, *history]
-        for chunk in self._model.create_chat_completion(messages=messages, stream=True):
-            delta = chunk["choices"][0]["delta"].get("content")
-            if delta:
-                yield delta
+        body = {
+            "model": self._model,
+            "messages": [{"role": "system", "content": SYSTEM_PROMPT}, *history],
+            "stream": True,
+            "max_tokens": LLM_MAX_TOKENS,
+            **SAMPLING,
+        }
+        yielded = False
+        try:
+            with httpx.Client(timeout=self._timeout_s, transport=self._transport) as client:
+                with client.stream("POST", f"{self._base_url}/v1/chat/completions", json=body) as response:
+                    if response.status_code >= 400:
+                        raise LlmUnavailable(f"model server returned HTTP {response.status_code}")
+                    for line in response.iter_lines():
+                        if not line.startswith("data:"):
+                            continue
+                        data = line[len("data:"):].strip()
+                        if data == "[DONE]":
+                            break
+                        content = _content_of(json.loads(data))
+                        if content:
+                            yielded = True
+                            yield content
+        except httpx.HTTPError as exc:
+            raise LlmUnavailable(f"model server unreachable: {exc}") from exc
+        except json.JSONDecodeError as exc:
+            raise LlmUnavailable(f"model server sent malformed data: {exc}") from exc
+        if not yielded:
+            raise LlmUnavailable("model server returned no text")
+
+
+def _content_of(chunk: dict) -> str | None:
+    choices = chunk.get("choices") or []
+    if not choices:
+        return None
+    return (choices[0].get("delta") or {}).get("content")

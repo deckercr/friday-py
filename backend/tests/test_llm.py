@@ -1,43 +1,81 @@
-from unittest.mock import MagicMock, patch
+import json
 
-from app.llm import QwenCoderLLM
+import httpx
+import pytest
 
-
-def _fake_stream_chunk(content: str | None):
-    return {"choices": [{"delta": ({"content": content} if content is not None else {})}]}
-
-
-@patch("app.llm.Llama")
-def test_generate_yields_text_deltas(mock_llama_cls):
-    mock_model = MagicMock()
-    mock_model.create_chat_completion.return_value = iter(
-        [
-            _fake_stream_chunk("Hello"),
-            _fake_stream_chunk(" world"),
-            _fake_stream_chunk(None),
-        ]
-    )
-    mock_llama_cls.return_value = mock_model
-
-    llm = QwenCoderLLM(model_path="fake.gguf", n_ctx=4096, n_gpu_layers=-1)
-    deltas = list(llm.generate([{"role": "user", "content": "hi"}]))
-
-    assert deltas == ["Hello", " world"]
-    mock_llama_cls.assert_called_once_with(
-        model_path="fake.gguf", n_ctx=4096, n_gpu_layers=-1, verbose=False
-    )
+from app.llm import SYSTEM_PROMPT, LlmUnavailable, StrataChat
 
 
-@patch("app.llm.Llama")
-def test_generate_prepends_system_prompt(mock_llama_cls):
-    mock_model = MagicMock()
-    mock_model.create_chat_completion.return_value = iter([_fake_stream_chunk("ok")])
-    mock_llama_cls.return_value = mock_model
+def _sse(*payloads) -> bytes:
+    lines = []
+    for p in payloads:
+        lines.append("data: " + (p if isinstance(p, str) else json.dumps(p)) + "\n\n")
+    return "".join(lines).encode()
 
-    llm = QwenCoderLLM(model_path="fake.gguf", system_prompt="Be terse.")
-    list(llm.generate([{"role": "user", "content": "hi"}]))
 
-    call_kwargs = mock_model.create_chat_completion.call_args.kwargs
-    assert call_kwargs["messages"][0] == {"role": "system", "content": "Be terse."}
-    assert call_kwargs["messages"][1] == {"role": "user", "content": "hi"}
-    assert call_kwargs["stream"] is True
+def _delta(content=None, reasoning=None):
+    delta = {}
+    if content is not None:
+        delta["content"] = content
+    if reasoning is not None:
+        delta["reasoning_content"] = reasoning
+    return {"choices": [{"index": 0, "delta": delta}]}
+
+
+def _chat(body: bytes, status: int = 200, seen: list | None = None) -> StrataChat:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if seen is not None:
+            seen.append(request)
+        return httpx.Response(status, content=body, headers={"content-type": "text/event-stream"})
+
+    return StrataChat(base_url="http://strata", transport=httpx.MockTransport(handler))
+
+
+def test_generate_streams_content_deltas():
+    body = _sse(_delta("Hel"), _delta("lo."), {"choices": [], "usage": {"prompt_tokens": 3}}, "[DONE]")
+    assert list(_chat(body).generate([{"role": "user", "content": "hi"}])) == ["Hel", "lo."]
+
+
+def test_generate_sends_system_prompt_history_and_sampling():
+    seen = []
+    history = [{"role": "user", "content": "hi"}]
+    list(_chat(_sse(_delta("ok"), "[DONE]"), seen=seen).generate(history))
+
+    request = seen[0]
+    assert request.url.path == "/v1/chat/completions"
+    sent = json.loads(request.content)
+    assert sent["messages"][0] == {"role": "system", "content": SYSTEM_PROMPT}
+    assert sent["messages"][1:] == history
+    assert sent["stream"] is True
+    assert sent["model"] == "qwen4-35b-a3b-balanced"
+    assert sent["temperature"] == 0.7
+    assert sent["top_p"] == 0.8
+    assert sent["top_k"] == 20
+    assert sent["presence_penalty"] == 1.5
+    assert sent["max_tokens"] == 400
+    assert sent["chat_template_kwargs"] == {"enable_thinking": False}
+
+
+def test_generate_ignores_reasoning_content():
+    body = _sse(_delta(reasoning="let me think"), _delta("Answer."), "[DONE]")
+    assert list(_chat(body).generate([{"role": "user", "content": "hi"}])) == ["Answer."]
+
+
+def test_generate_raises_unavailable_on_connect_error():
+    def handler(request):
+        raise httpx.ConnectError("refused", request=request)
+
+    chat = StrataChat(base_url="http://strata", transport=httpx.MockTransport(handler))
+    with pytest.raises(LlmUnavailable):
+        list(chat.generate([{"role": "user", "content": "hi"}]))
+
+
+def test_generate_raises_unavailable_on_http_500():
+    with pytest.raises(LlmUnavailable):
+        list(_chat(b"oops", status=500).generate([{"role": "user", "content": "hi"}]))
+
+
+def test_generate_raises_unavailable_when_stream_has_no_content():
+    body = _sse({"choices": [], "usage": {"prompt_tokens": 3}}, "[DONE]")
+    with pytest.raises(LlmUnavailable):
+        list(_chat(body).generate([{"role": "user", "content": "hi"}]))

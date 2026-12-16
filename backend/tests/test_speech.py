@@ -1,0 +1,34 @@
+from app.speech import FenceFilter, to_speech
+
+
+def _run(deltas):
+    f = FenceFilter()
+    return "".join(f.feed(d) for d in deltas) + f.flush()
+
+
+def test_fence_filter_drops_code_block():
+    out = _run(["Run this:\n```python\nprint(1)\n```\nDone."])
+    assert "print" not in out and "python" not in out
+    assert "Run this:" in out and "Done." in out
+
+
+def test_fence_filter_handles_backticks_split_across_deltas():
+    out = _run(["See ``", "`py\nx=1\n`", "``", " ok"])
+    assert "See" in out and "ok" in out
+    assert "x=1" not in out and "`" not in out
+
+
+def test_fence_filter_flush_drops_unclosed_block():
+    assert _run(["Hi ```\ncode"]) == "Hi "
+
+
+def test_fence_filter_passes_single_backticks_through():
+    assert _run(["Use `pyt", "est` now"]) == "Use `pytest` now"
+
+
+def test_to_speech_keeps_inline_code_and_link_text():
+    assert to_speech("Use `pytest`, see [the docs](http://x).") == "Use pytest, see the docs."
+
+
+def test_to_speech_strips_headings_bullets_emphasis():
+    assert to_speech("# Title\n- **one**\n- _two_") == "Title one two"
