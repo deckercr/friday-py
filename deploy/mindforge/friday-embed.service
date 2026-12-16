@@ -1,0 +1,14 @@
+[Unit]
+Description=Friday embedding server (Qwen3-Embedding-0.6B, CPU only) on 127.0.0.1:8081
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=CUDA_VISIBLE_DEVICES=
+ExecStart=%h/src/llama.cpp/build/bin/llama-server -m %h/models/qwen3-embedding/Qwen3-Embedding-0.6B-Q8_0.gguf --embedding --pooling last -ngl 0 -t 4 -c 8192 -ub 8192 --host 127.0.0.1 --port 8081
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
