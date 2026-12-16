@@ -1,0 +1,6 @@
+[Unit]
+Description=Copy Friday's database dumps from Mindforge
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/friday-pull-backups
