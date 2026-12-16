@@ -9,6 +9,7 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from app.protocol import (
     ErrorMessage,
     ResponseCompleteMessage,
+    SAMPLE_RATE,
     ResponseTextMessage,
     TranscriptMessage,
     decode,
@@ -89,9 +90,17 @@ def _generate_and_synthesize(llm, tts, history, result_queue: queue.Queue) -> No
             sentence = to_speech(raw)
             if not sentence:
                 continue
-            audio_chunks = tts.synthesize_chunks(sentence)
+            # Announce the sentence with its first piece's sample rate, then
+            # pass each piece on as soon as the voice makes it.
+            announced = False
+            for rate, pcm in tts.speak(sentence):
+                if not announced:
+                    result_queue.put(("sentence", sentence, rate))
+                    announced = True
+                result_queue.put(("audio", pcm, None))
+            if not announced:
+                result_queue.put(("sentence", sentence, SAMPLE_RATE))
             spoken.append(sentence)
-            result_queue.put(("sentence", sentence, audio_chunks))
 
     try:
         for delta in llm.generate(history):
@@ -106,10 +115,12 @@ def _generate_and_synthesize(llm, tts, history, result_queue: queue.Queue) -> No
 
 
 async def _speak_fixed(websocket: WebSocket, tts, text: str) -> None:
-    audio_chunks = await asyncio.to_thread(tts.synthesize_chunks, text)
-    await websocket.send_text(encode(ResponseTextMessage(text=text)))
-    for chunk in audio_chunks:
-        await websocket.send_bytes(chunk)
+    # Fixed replies are one short sentence: collect it whole, then send.
+    pieces = await asyncio.to_thread(lambda: list(tts.speak(text)))
+    rate = pieces[0][0] if pieces else SAMPLE_RATE
+    await websocket.send_text(encode(ResponseTextMessage(text=text, sample_rate=rate)))
+    for _, pcm in pieces:
+        await websocket.send_bytes(pcm)
     await websocket.send_text(encode(ResponseCompleteMessage()))
 
 
@@ -147,11 +158,13 @@ async def _handle_utterance(
             full_response = ""
             try:
                 while True:
-                    kind, payload, audio_chunks = await asyncio.to_thread(result_queue.get)
+                    kind, payload, rate = await asyncio.to_thread(result_queue.get)
                     if kind == "sentence":
-                        await websocket.send_text(encode(ResponseTextMessage(text=payload)))
-                        for chunk in audio_chunks:
-                            await websocket.send_bytes(chunk)
+                        await websocket.send_text(
+                            encode(ResponseTextMessage(text=payload, sample_rate=rate))
+                        )
+                    elif kind == "audio":
+                        await websocket.send_bytes(payload)
                     elif kind == "done":
                         full_response = payload
                         break

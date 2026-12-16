@@ -15,13 +15,15 @@ class FakeStt:
 
 
 class FakeTts:
-    def synthesize_chunks(self, text):
-        return [b"\x00\x01", b"\x02\x03"]
+    def speak(self, text):
+        yield (16000, b"\x00\x01")
+        yield (16000, b"\x02\x03")
 
 
 class FakeTtsThatFails:
-    def synthesize_chunks(self, text):
+    def speak(self, text):
         raise RuntimeError("synth failed")
+        yield  # pragma: no cover - unreachable; makes this a generator function
 
 
 class FakeLlm:
@@ -103,27 +105,21 @@ class LlmThatBlocksMidStreamOnFirstCall:
         yield "Second."
 
 
-class _RaisesOnIteration:
-    """An audio-chunks stand-in that raises when the caller iterates it,
-    simulating a websocket send failure (e.g. a mid-response disconnect)
-    without needing a real socket teardown."""
+def _fail_first_audio_send(monkeypatch):
+    """Make the first websocket send_bytes() raise, simulating a send failure
+    (e.g. a mid-response disconnect) without a real socket teardown."""
+    from starlette.websockets import WebSocket
 
-    def __iter__(self):
-        raise RuntimeError("send failed")
+    original = WebSocket.send_bytes
+    state = {"failed": False}
 
+    async def send_bytes(self, data):
+        if not state["failed"]:
+            state["failed"] = True
+            raise RuntimeError("send failed")
+        await original(self, data)
 
-class TtsThatFailsToSendOnce:
-    """First call to synthesize_chunks() returns chunks that blow up when
-    the caller tries to send them; every later call returns normal chunks."""
-
-    def __init__(self):
-        self._failed_once = False
-
-    def synthesize_chunks(self, text):
-        if not self._failed_once:
-            self._failed_once = True
-            return _RaisesOnIteration()
-        return [b"\x00\x01", b"\x02\x03"]
+    monkeypatch.setattr(WebSocket, "send_bytes", send_bytes)
 
 
 def _drain_utterance(ws):
@@ -238,7 +234,7 @@ def test_oversized_utterance_closes_connection():
         assert raised
 
 
-def test_second_session_waits_for_first_worker_to_be_joined():
+def test_second_session_waits_for_first_worker_to_be_joined(monkeypatch):
     """Proves llm_lock actually serializes sessions end-to-end: even when
     the first session's coroutine exits early via a send failure (its
     background worker still mid-generation at that point), the second
@@ -246,8 +242,8 @@ def test_second_session_waits_for_first_worker_to_be_joined():
     been joined -- i.e. the lock isn't released early out from under still-
     running GPU work."""
     llm = LlmThatBlocksMidStreamOnFirstCall()
-    tts = TtsThatFailsToSendOnce()
-    app = create_app(FakeStt(), tts, llm)
+    _fail_first_audio_send(monkeypatch)
+    app = create_app(FakeStt(), FakeTts(), llm)
     client = TestClient(app)
 
     def run_first_session():
@@ -276,7 +272,7 @@ def test_second_session_waits_for_first_worker_to_be_joined():
         first.start()
 
         # The first session's send of the first sentence's audio raises
-        # (TtsThatFailsToSendOnce) almost immediately, but its worker
+        # (_fail_first_audio_send) almost immediately, but its worker
         # thread is still genuinely running: it has produced "First." and
         # is now blocked before producing "Second.". Wait for that blocked
         # state to be reached.
@@ -406,9 +402,10 @@ class RecordingTts:
     def __init__(self):
         self.texts = []
 
-    def synthesize_chunks(self, text):
+    def speak(self, text):
         self.texts.append(text)
-        return [b"\x00\x01", b"\x02\x03"]
+        yield (16000, b"\x00\x01")
+        yield (16000, b"\x02\x03")
 
 
 class LlmUnavailableOnce:
@@ -536,3 +533,70 @@ def test_blank_follow_up_gets_no_spoken_reply():
 
     assert tts.texts == ["ok."]
     assert llm.calls == [[{"role": "user", "content": "hello world"}]]
+
+
+class Rate32kTts:
+    def speak(self, text):
+        yield (32000, b"\x00\x01")
+        yield (32000, b"\x02\x03")
+
+
+class SilentTts:
+    def speak(self, text):
+        return iter(())
+
+
+def test_response_text_carries_sample_rate():
+    client = TestClient(create_app(FakeStt(), Rate32kTts(), FakeLlm(["Hello."])))
+    with client.websocket_connect("/ws/session") as ws:
+        _utter(ws)
+        ws.receive_text()  # transcript
+        msg = json.loads(ws.receive_text())
+    assert msg == {"type": "response_text", "text": "Hello.", "sample_rate": 32000}
+
+
+def test_audio_is_sent_before_sentence_finishes():
+    release = threading.Event()
+    state = {"first_audio_before_release": None}
+
+    class SlowSecondPieceTts:
+        def speak(self, text):
+            yield (32000, b"\x00\x01")
+            assert release.wait(timeout=5)
+            yield (32000, b"\x02\x03")
+
+    safety = threading.Timer(3, release.set)  # never hang the suite if it doesn't stream
+    safety.start()
+    client = TestClient(create_app(FakeStt(), SlowSecondPieceTts(), FakeLlm(["Hello."])))
+    with client.websocket_connect("/ws/session") as ws:
+        _utter(ws)
+        ws.receive_text()  # transcript
+        ws.receive_text()  # response_text
+        assert ws.receive_bytes() == b"\x00\x01"
+        state["first_audio_before_release"] = not release.is_set()
+        release.set()
+        assert ws.receive_bytes() == b"\x02\x03"
+        assert json.loads(ws.receive_text())["type"] == "response_complete"
+    safety.cancel()
+    assert state["first_audio_before_release"] is True
+
+
+def test_fixed_reply_uses_speak():
+    client = TestClient(create_app(StubStt(""), Rate32kTts(), FakeLlm(["unused."])))
+    with client.websocket_connect("/ws/session") as ws:
+        _utter(ws)
+        ws.receive_text()  # transcript
+        msg = json.loads(ws.receive_text())
+        assert msg == {"type": "response_text", "text": "I didn't catch that.", "sample_rate": 32000}
+        assert ws.receive_bytes() == b"\x00\x01"
+        assert ws.receive_bytes() == b"\x02\x03"
+        assert json.loads(ws.receive_text())["type"] == "response_complete"
+
+
+def test_sentence_with_no_audio_still_sends_text():
+    client = TestClient(create_app(FakeStt(), SilentTts(), FakeLlm(["Hello."])))
+    with client.websocket_connect("/ws/session") as ws:
+        _utter(ws)
+        ws.receive_text()  # transcript
+        assert json.loads(ws.receive_text()) == {"type": "response_text", "text": "Hello.", "sample_rate": 16000}
+        assert json.loads(ws.receive_text())["type"] == "response_complete"

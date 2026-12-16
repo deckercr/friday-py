@@ -15,6 +15,7 @@ class TranscriptMessage:
 @dataclass
 class ResponseTextMessage:
     text: str
+    sample_rate: int = SAMPLE_RATE  # rate of the audio that follows, for this sentence only
     type: str = "response_text"
 
 
