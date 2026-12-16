@@ -600,3 +600,91 @@ def test_sentence_with_no_audio_still_sends_text():
         ws.receive_text()  # transcript
         assert json.loads(ws.receive_text()) == {"type": "response_text", "text": "Hello.", "sample_rate": 16000}
         assert json.loads(ws.receive_text())["type"] == "response_complete"
+
+
+class FakeArchive:
+    def __init__(self):
+        self.calls = []
+
+    def record_turn(self, session, user_text, assistant_text):
+        self.calls.append(("record", session.client, user_text, assistant_text))
+
+    def end_session(self, session):
+        self.calls.append(("end", session.client))
+
+
+class FailingArchive:
+    def record_turn(self, session, user_text, assistant_text):
+        raise RuntimeError("database down")
+
+    def end_session(self, session):
+        raise RuntimeError("database down")
+
+
+def _one_turn(ws):
+    ws.send_bytes(b"\x00\x00" * 100)
+    ws.send_text(json.dumps({"type": "end_utterance"}))
+    messages = []
+    while True:
+        message = ws.receive()
+        if message.get("bytes") is not None:
+            messages.append(("audio", message["bytes"]))
+            continue
+        parsed = json.loads(message["text"])
+        messages.append((parsed["type"], parsed))
+        if parsed["type"] in ("response_complete", "error"):
+            return messages
+
+
+def test_completed_turn_is_recorded_after_response_complete():
+    archive = FakeArchive()
+    client = TestClient(create_app(FakeStt(), FakeTts(), FakeLlm(["Hi there."]), archive))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _one_turn(ws)
+    assert ("record", "tray", "hello world", "Hi there.") in archive.calls
+
+
+def test_blank_transcript_is_not_recorded():
+    class BlankStt:
+        def transcribe(self, audio):
+            return "  "
+
+    archive = FakeArchive()
+    client = TestClient(create_app(BlankStt(), FakeTts(), FakeLlm(["x"]), archive))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _one_turn(ws)
+    assert [c for c in archive.calls if c[0] == "record"] == []
+
+
+def test_error_turn_is_not_recorded():
+    archive = FakeArchive()
+    client = TestClient(create_app(FakeStt(), FakeTts(), FakeLlmThatFails(), archive))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _one_turn(ws)
+    assert [c for c in archive.calls if c[0] == "record"] == []
+
+
+def test_disconnect_ends_session():
+    archive = FakeArchive()
+    client = TestClient(create_app(FakeStt(), FakeTts(), FakeLlm(["Hi."]), archive))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _one_turn(ws)
+    assert ("end", "tray") in archive.calls
+
+
+def test_missing_client_param_is_unknown():
+    archive = FakeArchive()
+    client = TestClient(create_app(FakeStt(), FakeTts(), FakeLlm(["Hi."]), archive))
+    with client.websocket_connect("/ws/session") as ws:
+        _one_turn(ws)
+    assert ("record", "unknown", "hello world", "Hi.") in archive.calls
+
+
+def test_archive_failure_does_not_break_reply():
+    client = TestClient(create_app(FakeStt(), FakeTts(), FakeLlm(["Hi."]), FailingArchive()))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        for _ in range(2):
+            kinds = [kind for kind, _ in _one_turn(ws)]
+            assert "response_text" in kinds
+            assert "audio" in kinds
+            assert kinds[-1] == "response_complete"

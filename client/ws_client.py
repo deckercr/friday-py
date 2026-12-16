@@ -2,7 +2,7 @@
 import json
 import socket
 from collections.abc import Iterator
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from websockets.sync.client import connect
 
@@ -69,6 +69,9 @@ def _ipv4_socket(host: str, port: int, timeout: float) -> socket.socket | None:
 
 def connect_to_server(url: str = SERVER_URL, open_ipv4=_ipv4_socket, connector=connect) -> FridayClient:
     parts = urlsplit(url)
+    if "client" not in parse_qs(parts.query):
+        # Tells the backend which kind of client this is, for the memory archive.
+        url = parts._replace(query="&".join(filter(None, [parts.query, "client=tray"]))).geturl()
     port = parts.port or (443 if parts.scheme == "wss" else 80)
     sock = open_ipv4(parts.hostname, port, CONNECT_TIMEOUT_SECONDS)
     if sock is None:

@@ -16,6 +16,7 @@ from app.protocol import (
     encode,
 )
 from app.llm import LlmUnavailable
+from app.memory.archive import Archive, SessionInfo, client_type
 from app.sentence_chunker import SentenceChunker
 from app.speech import FenceFilter, to_speech
 
@@ -33,7 +34,7 @@ def pcm16_bytes_to_float32(raw: bytes) -> np.ndarray:
     return audio_int16.astype(np.float32) / 32768.0
 
 
-def create_app(stt, tts, llm) -> FastAPI:
+def create_app(stt, tts, llm, archive: Archive | None = None) -> FastAPI:
     app = FastAPI()
     llm_lock = asyncio.Lock()
 
@@ -42,6 +43,7 @@ def create_app(stt, tts, llm) -> FastAPI:
         await websocket.accept()
         buffer = bytearray()
         history: list[dict] = []
+        info = SessionInfo(client=client_type(websocket.query_params.get("client")))
         try:
             while True:
                 message = await websocket.receive()
@@ -59,11 +61,17 @@ def create_app(stt, tts, llm) -> FastAPI:
                     if parsed.get("type") == "end_utterance":
                         await _handle_utterance(
                             websocket, bytes(buffer), stt, tts, llm, llm_lock, history,
-                            follow_up=parsed.get("follow_up") is True,
+                            follow_up=parsed.get("follow_up") is True, archive=archive, info=info,
                         )
                         buffer = bytearray()
         except WebSocketDisconnect:
             return
+        finally:
+            if archive is not None:
+                try:
+                    await asyncio.to_thread(archive.end_session, info)
+                except Exception:
+                    logger.exception("Failed to close the conversation in the archive")
 
     return app
 
@@ -126,7 +134,7 @@ async def _speak_fixed(websocket: WebSocket, tts, text: str) -> None:
 
 async def _handle_utterance(
     websocket: WebSocket, raw_audio: bytes, stt, tts, llm, llm_lock: asyncio.Lock, history: list,
-    follow_up: bool = False,
+    follow_up: bool = False, archive: Archive | None = None, info: SessionInfo | None = None,
 ) -> None:
     user_turn_appended = False
     try:
@@ -184,6 +192,11 @@ async def _handle_utterance(
             _trim_history(history)
 
         await websocket.send_text(encode(ResponseCompleteMessage()))
+        if archive is not None and info is not None:
+            try:
+                await asyncio.to_thread(archive.record_turn, info, transcript, full_response)
+            except Exception:
+                logger.exception("Failed to record the turn in the archive")
     except Exception as exc:
         logger.exception("Failed to handle utterance")
         if user_turn_appended:

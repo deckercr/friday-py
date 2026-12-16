@@ -129,7 +129,7 @@ def test_connect_uses_an_ipv4_socket_when_the_name_has_one():
     ws_client.connect_to_server("ws://mindForge.local:8000/ws/session", open_ipv4=open_ipv4, connector=connector)
 
     assert seen["target"] == ("mindforge.local", 8000)  # host names are case-insensitive
-    assert seen["url"] == "ws://mindForge.local:8000/ws/session"
+    assert seen["url"] == "ws://mindForge.local:8000/ws/session?client=tray"
     assert seen["kwargs"] == {"sock": sentinel}
 
 
@@ -239,3 +239,33 @@ def test_missing_sample_rate_means_16k():
     )
     events = list(FridayClient(connection).send_utterance(b"\x00\x00"))
     assert events == [("response_text", "Hi"), ("sample_rate", 16000)]
+
+
+def test_connect_adds_client_tray():
+    import ws_client
+
+    seen = {}
+
+    def connector(url, **kwargs):
+        seen["url"] = url
+        return FakeConnection([])
+
+    ws_client.connect_to_server("ws://h:8000/ws/session", open_ipv4=lambda h, p, t: None, connector=connector)
+
+    assert seen["url"] == "ws://h:8000/ws/session?client=tray"
+
+
+def test_connect_keeps_existing_client_param():
+    import ws_client
+
+    seen = {}
+
+    def connector(url, **kwargs):
+        seen["url"] = url
+        return FakeConnection([])
+
+    ws_client.connect_to_server(
+        "ws://h:8000/ws/session?client=x", open_ipv4=lambda h, p, t: None, connector=connector
+    )
+
+    assert seen["url"] == "ws://h:8000/ws/session?client=x"
