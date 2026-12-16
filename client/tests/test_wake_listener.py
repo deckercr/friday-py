@@ -454,3 +454,52 @@ def test_end_conversation_only_acts_in_conversation():
     listener.end_conversation()
     assert listener.state == "listening"
     assert events[-1] == "conversation mode off (ended)"
+
+
+def test_blank_follow_up_keeps_the_original_window():
+    listener, clock, _, _ = _conversation_listener()
+    clock.now += 100
+    _talk(listener, 0.8)                # a follow-up the server finds no words in
+    _talk(listener, 0.24, amplitude=0)
+    listener.mark_sending_finished(answered=False)
+    assert listener.state == "conversation"
+    clock.now += 30                     # 130 s after the answer: the window has run out
+    listener.process_chunk(_chunk(0))
+    assert listener.state == "listening"
+
+
+def test_blank_follow_up_after_the_window_ran_out_returns_to_listening():
+    listener, clock, _, _ = _conversation_listener()
+    clock.now += 100
+    _talk(listener, 0.8)
+    _talk(listener, 0.24, amplitude=0)
+    clock.now += 30                     # the window ends while the follow-up is sent
+    listener.mark_sending_finished(answered=False)
+    assert listener.state == "listening"
+
+
+def test_failed_send_returns_to_listening_without_a_window():
+    listener, _, delivered, events = _conversation_listener()
+    _talk(listener, 0.8)                # follow-up
+    _talk(listener, 0.24, amplitude=0)
+    listener.mark_sending_failed()
+    assert listener.state == "listening"
+    assert events[-1] == "conversation mode off (no answer)"
+    count = len(delivered)
+    _talk(listener, 1.0)                # speech without the wake word is ignored now
+    assert listener.state == "listening" and len(delivered) == count
+
+
+def test_failed_wake_word_turn_stays_listening():
+    delivered = []
+    listener = WakeWordListener(
+        wake_models=[FakeWakeModel(trigger_on_call=1)],
+        on_utterance_ready=lambda audio, follow_up: delivered.append(follow_up),
+        silence_hangover_seconds=0.24,
+        clock=FakeClock(),
+    )
+    listener.process_chunk(_chunk(0))   # wake word
+    _talk(listener, 0.64)
+    _talk(listener, 0.24, amplitude=0)
+    listener.mark_sending_failed()
+    assert listener.state == "listening"

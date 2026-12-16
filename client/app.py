@@ -67,6 +67,7 @@ class FridayApp:
         ).start()
 
     def _send_and_report(self, audio_bytes: bytes, follow_up: bool = False) -> None:
+        answered = failed = False
         try:
             try:
                 if self._client is None:
@@ -75,6 +76,7 @@ class FridayApp:
             except (OSError, WebSocketException, ValueError, KeyError) as exc:
                 print(f"Disconnected ({exc}); will reconnect on next utterance")
                 self._client = None
+                failed = True
                 return
 
             player = Player()
@@ -84,20 +86,25 @@ class FridayApp:
                     if kind == "transcript":
                         print(f"Transcript: {payload}")
                     elif kind == "response_text":
+                        answered = True
                         print(f"Response: {payload}")
                     elif kind == "sample_rate":
                         sample_rate = payload
                     elif kind == "audio":
+                        answered = True
                         player.write(payload, sample_rate)
                     elif kind == "error":
+                        failed = True
                         print(f"Error: {payload}")
             except (OSError, WebSocketException, ValueError, KeyError) as exc:
                 print(f"Disconnected mid-response ({exc}); will reconnect on next utterance")
+                failed = True
                 self._discard_client()
             except Exception as exc:  # noqa: BLE001 - e.g. sounddevice.PortAudioError during playback
                 # The rest of this response is still unread on the socket;
                 # reusing it would replay old audio on the next utterance.
                 print(f"Response interrupted ({exc}); will reconnect on next utterance")
+                failed = True
                 self._discard_client()
             finally:
                 try:
@@ -105,7 +112,15 @@ class FridayApp:
                 except Exception as exc:  # noqa: BLE001 - a broken device mustn't block listening
                     print(f"Speaker error ({exc})")
         finally:
-            self._listener.mark_sending_finished()
+            # Only an answer opens a conversation window; a failure before one
+            # goes back to needing the wake word, and a turn that ended with
+            # nothing to say (a blank follow-up) keeps the window it had.
+            if answered:
+                self._listener.mark_sending_finished()
+            elif failed:
+                self._listener.mark_sending_failed()
+            else:
+                self._listener.mark_sending_finished(answered=False)
 
     def _discard_client(self) -> None:
         client, self._client = self._client, None

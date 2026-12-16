@@ -93,14 +93,29 @@ class WakeWordListener:
     def state(self) -> str:
         return self._state
 
-    def mark_sending_finished(self) -> None:
-        """The answer is done: open (or restart) the conversation window."""
+    def mark_sending_finished(self, answered: bool = True) -> None:
+        """The turn is done. An answer opens (or restarts) the conversation
+        window; a turn with no answer (a blank follow-up) keeps the window it
+        had, so background noise cannot hold conversation mode open."""
         with self._lock:
             self._reset_wake_models()
-            self._conversation_deadline = self._clock() + self._conversation_window_seconds
             self._onset_seconds = 0.0
+            if not answered:
+                self._resume_window_or_listen()
+                return
+            self._conversation_deadline = self._clock() + self._conversation_window_seconds
             self._on_event(f"conversation mode on ({self._conversation_window_seconds:.0f}s)")
             self._set_state(CONVERSATION)
+
+    def mark_sending_failed(self) -> None:
+        """No answer came (server unreachable or errored): back to needing the wake word."""
+        with self._lock:
+            self._reset_wake_models()
+            self._onset_seconds = 0.0
+            if self._conversation_deadline is not None:
+                self._conversation_deadline = None
+                self._on_event("conversation mode off (no answer)")
+            self._set_state(LISTENING)
 
     def end_conversation(self) -> None:
         """Back to needing the wake word; only acts while waiting in a conversation."""
@@ -191,11 +206,7 @@ class WakeWordListener:
         if self._voiced_seconds < self._min_utterance_seconds:
             self._on_event(f"recording dropped: too little speech - {measurements}")
             self._reset_wake_models()
-            window_open = (
-                self._conversation_deadline is not None
-                and self._clock() < self._conversation_deadline
-            )
-            self._set_state(CONVERSATION if window_open else LISTENING)
+            self._resume_window_or_listen()
             return
         self._on_event(f"recording sent: {measurements}")
         self._set_state(SENDING)
@@ -211,6 +222,13 @@ class WakeWordListener:
             self._conversation_deadline = None
             self._set_state(LISTENING)
             raise
+
+    def _resume_window_or_listen(self) -> None:
+        if self._conversation_deadline is not None and self._clock() < self._conversation_deadline:
+            self._set_state(CONVERSATION)
+        else:
+            self._conversation_deadline = None
+            self._set_state(LISTENING)
 
     def _reset_wake_models(self) -> None:
         for model in self._wake_models:

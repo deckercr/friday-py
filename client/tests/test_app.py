@@ -47,6 +47,16 @@ class MissingKeyProtocolClient:
         yield  # pragma: no cover - unreachable; makes this a generator function
 
 
+def _record_outcomes(monkeypatch, app):
+    outcomes = []
+    monkeypatch.setattr(
+        app._listener, "mark_sending_finished",
+        lambda answered=True: outcomes.append("answered" if answered else "unanswered"),
+    )
+    monkeypatch.setattr(app._listener, "mark_sending_failed", lambda: outcomes.append("failed"))
+    return outcomes
+
+
 def test_on_state_change_updates_icon_color():
     app = FridayApp(server_url="ws://test", wake_models=[])
 
@@ -96,14 +106,13 @@ def test_send_and_report_recovers_from_connection_error(monkeypatch):
     monkeypatch.setattr("app.Player", _player_from(lambda chunk: played.append(chunk)))
     app = FridayApp(server_url="ws://test", wake_models=[])
     app._client = FailingClient()
-    resumed = []
-    monkeypatch.setattr(app._listener, "mark_sending_finished", lambda: resumed.append(True))
+    outcomes = _record_outcomes(monkeypatch, app)
 
     app._send_and_report(b"\x00\x00")
 
     assert played == []
     assert app._client is None
-    assert resumed == [True]
+    assert outcomes == ["failed"]
 
 
 def test_send_and_report_recovers_from_malformed_protocol_response(monkeypatch):
@@ -324,3 +333,52 @@ def test_app_plays_at_announced_rate(monkeypatch):
     player = RecordingPlayer.instances[0]
     assert player.writes == [(b"\x01\x00", 32000), (b"\x02\x00", 32000), (b"\x03\x00", 16000)]
     assert player.closed
+
+
+def test_send_and_report_answer_opens_the_window(monkeypatch):
+    monkeypatch.setattr("app.Player", _player_from(lambda chunk: None))
+    app = FridayApp(server_url="ws://test", wake_models=[])
+    app._client = FakeClient([("transcript", "hi"), ("response_text", "Hey."), ("audio", b"\x01")])
+    outcomes = _record_outcomes(monkeypatch, app)
+
+    app._send_and_report(b"\x00\x00", follow_up=True)
+
+    assert outcomes == ["answered"]
+
+
+def test_send_and_report_blank_follow_up_is_unanswered(monkeypatch):
+    app = FridayApp(server_url="ws://test", wake_models=[])
+    app._client = FakeClient([("transcript", "")])
+    outcomes = _record_outcomes(monkeypatch, app)
+
+    app._send_and_report(b"\x00\x00", follow_up=True)
+
+    assert outcomes == ["unanswered"]
+
+
+def test_send_and_report_error_before_an_answer_is_a_failure(monkeypatch):
+    app = FridayApp(server_url="ws://test", wake_models=[])
+    app._client = FakeClient([("transcript", "hi"), ("error", "boom")])
+    outcomes = _record_outcomes(monkeypatch, app)
+
+    app._send_and_report(b"\x00\x00")
+
+    assert outcomes == ["failed"]
+
+
+def test_send_and_report_cut_off_before_an_answer_is_a_failure(monkeypatch):
+    class CutOffClient:
+        def send_utterance(self, audio_bytes, follow_up=False):
+            yield ("transcript", "hi")
+            raise OSError("connection reset")
+
+        def close(self):
+            pass
+
+    app = FridayApp(server_url="ws://test", wake_models=[])
+    app._client = CutOffClient()
+    outcomes = _record_outcomes(monkeypatch, app)
+
+    app._send_and_report(b"\x00\x00")
+
+    assert outcomes == ["failed"]
