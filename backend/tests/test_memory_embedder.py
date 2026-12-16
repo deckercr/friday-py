@@ -72,3 +72,38 @@ def test_empty_input_makes_no_request():
         raise AssertionError("transport must not be called for empty input")
 
     assert _client(handler).embed([]) == []
+
+
+def _ok_vector() -> list[float]:
+    return [0.5] * EMBED_DIM
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"not json at all",
+        b'{"model": "x"}',
+        b'{"data": "abc"}',
+        b'{"data": null}',
+        b'{"data": {"index": 0, "embedding": []}}',
+        b'{"data": [{"embedding": [0.5]}]}',
+        b'{"data": [{"index": 0}]}',
+        b'{"data": [{"index": 0, "embedding": 5}]}',
+        b'{"data": [{"index": 0, "embedding": ["x"]}]}',
+        b'{"data": [{"index": 0, "embedding": [null]}]}',
+        b'"just a string"',
+    ],
+)
+def test_malformed_payload_raises_unavailable(body: bytes):
+    client = _client(lambda request: httpx.Response(200, content=body))
+
+    with pytest.raises(EmbeddingUnavailable):
+        client.embed(["a"])
+
+
+def test_count_mismatch_raises_unavailable():
+    payload = {"data": [{"index": 0, "embedding": _ok_vector()}]}
+    client = _client(lambda request: httpx.Response(200, json=payload))
+
+    with pytest.raises(EmbeddingUnavailable, match="expected 2 vectors, got 1"):
+        client.embed(["a", "b"])
