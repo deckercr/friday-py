@@ -84,3 +84,15 @@ def test_generate_raises_unavailable_when_stream_has_no_content():
 def test_system_prompt_states_the_model_friday_runs_on():
     # Models often misreport who made them; tell Friday what she runs on.
     assert "Qwen4" in SYSTEM_PROMPT and "Strata" in SYSTEM_PROMPT
+
+
+def test_generate_raises_unavailable_when_stream_ends_without_done():
+    # Text arrived, but the stream stopped before Strata's [DONE] marker:
+    # the answer was cut off and must not be treated as complete.
+    body = _sse({"choices": [{"delta": {"content": "The answer is"}}]})
+    chat = _chat(body)
+    got = []
+    with pytest.raises(LlmUnavailable):
+        for delta in chat.generate([{"role": "user", "content": "hi"}]):
+            got.append(delta)
+    assert got == ["The answer is"]
