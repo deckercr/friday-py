@@ -1,4 +1,5 @@
 _SENTENCE_ENDINGS = (".", "!", "?", "\n")
+_CLOSERS = "*_)]\"'`"
 
 
 class SentenceChunker:
@@ -25,7 +26,16 @@ class SentenceChunker:
 
     @staticmethod
     def _find_boundary(text: str) -> int | None:
+        # ".", "!" and "?" end a sentence only when whitespace follows, so
+        # "3.14" and "example.com" stay whole; one at the very end of the
+        # buffer waits for the next delta (flush() takes the final one).
         for i, ch in enumerate(text):
-            if ch in _SENTENCE_ENDINGS:
+            if ch == "\n":
                 return i + 1
+            if ch in _SENTENCE_ENDINGS:
+                end = i + 1
+                while end < len(text) and text[end] in _CLOSERS:
+                    end += 1  # **Yes.** / "Yes." / (yes.) close the sentence too
+                if end < len(text) and text[end].isspace():
+                    return end
         return None
