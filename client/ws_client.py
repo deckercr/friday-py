@@ -1,6 +1,8 @@
 # client/ws_client.py
 import json
+import socket
 from collections.abc import Iterator
+from urllib.parse import urlsplit
 
 from websockets.sync.client import connect
 
@@ -8,6 +10,7 @@ from websockets.sync.client import connect
 # this, e.g. ws://localhost:8000/ws/session for local development.
 SERVER_URL = "ws://mindForge.local:8000/ws/session"
 RECV_TIMEOUT_SECONDS = 30
+CONNECT_TIMEOUT_SECONDS = 10
 
 
 class FridayClient:
@@ -35,5 +38,23 @@ class FridayClient:
                 return
 
 
-def connect_to_server(url: str = SERVER_URL) -> FridayClient:
-    return FridayClient(connect(url))
+def _ipv4_socket(host: str, port: int, timeout: float) -> socket.socket | None:
+    """A connected TCP socket to the host's first IPv4 address, or None when
+    the name has no IPv4 address. systemd-resolved answers a general mDNS
+    lookup of mindForge.local with IPv6 addresses only, while the backend
+    listens on IPv4, so a plain connect never reaches it."""
+    try:
+        infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+    except socket.gaierror:
+        return None
+    if not infos:
+        return None
+    return socket.create_connection(infos[0][4][:2], timeout=timeout)
+
+
+def connect_to_server(url: str = SERVER_URL, open_ipv4=_ipv4_socket, connector=connect) -> FridayClient:
+    parts = urlsplit(url)
+    sock = open_ipv4(parts.hostname, parts.port or 80, CONNECT_TIMEOUT_SECONDS)
+    if sock is None:
+        return FridayClient(connector(url))
+    return FridayClient(connector(url, sock=sock))

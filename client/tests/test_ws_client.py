@@ -103,3 +103,54 @@ def test_default_server_url_is_mindforge():
     from ws_client import SERVER_URL
 
     assert SERVER_URL == "ws://mindForge.local:8000/ws/session"
+
+
+# mindForge.local: systemd-resolved answers a general (AF_UNSPEC) mDNS lookup
+# with IPv6 addresses only, while the backend listens on IPv4. The client
+# therefore opens an IPv4 socket itself when the name has an IPv4 address.
+
+def test_connect_uses_an_ipv4_socket_when_the_name_has_one():
+    import ws_client
+
+    seen = {}
+    sentinel = object()
+
+    def open_ipv4(host, port, timeout):
+        seen["target"] = (host, port)
+        return sentinel
+
+    def connector(url, **kwargs):
+        seen["url"], seen["kwargs"] = url, kwargs
+        return FakeConnection([])
+
+    ws_client.connect_to_server("ws://mindForge.local:8000/ws/session", open_ipv4=open_ipv4, connector=connector)
+
+    assert seen["target"] == ("mindforge.local", 8000)  # host names are case-insensitive
+    assert seen["url"] == "ws://mindForge.local:8000/ws/session"
+    assert seen["kwargs"] == {"sock": sentinel}
+
+
+def test_connect_falls_back_to_plain_connect_without_ipv4():
+    import ws_client
+
+    seen = {}
+
+    def connector(url, **kwargs):
+        seen["kwargs"] = kwargs
+        return FakeConnection([])
+
+    ws_client.connect_to_server("ws://[::1]:8000/ws/session", open_ipv4=lambda h, p, t: None, connector=connector)
+
+    assert seen["kwargs"] == {}
+
+
+def test_ipv4_socket_is_none_when_the_name_has_no_ipv4_address(monkeypatch):
+    import socket
+
+    import ws_client
+
+    def no_ipv4(*args, **kwargs):
+        raise socket.gaierror("no IPv4 address")
+
+    monkeypatch.setattr(ws_client.socket, "getaddrinfo", no_ipv4)
+    assert ws_client._ipv4_socket("v6only.local", 8000, 1.0) is None
