@@ -193,3 +193,15 @@ def test_on_utterance_ready_dispatches_to_background_thread(monkeypatch):
     app._on_utterance_ready(b"\x00\x00")
 
     assert calls == [b"\x00\x00"]
+
+
+def test_tray_menu_has_quit_that_stops_the_icon():
+    app = FridayApp(server_url="ws://test", wake_models=[])
+    stopped = []
+    app._icon.stop = lambda: stopped.append(True)
+
+    quit_items = [item for item in app._icon.menu.items if item.text == "Quit Friday"]
+    assert len(quit_items) == 1
+    quit_items[0](app._icon)
+
+    assert stopped == [True]

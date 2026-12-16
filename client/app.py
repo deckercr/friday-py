@@ -31,13 +31,23 @@ class FridayApp:
     def __init__(self, server_url: str, wake_models):
         self._server_url = server_url
         self._client = None
-        self._icon = pystray.Icon("friday", icon=_create_icon_image(_ICON_COLORS["listening"]))
+        self._icon = pystray.Icon(
+            "friday",
+            icon=_create_icon_image(_ICON_COLORS["listening"]),
+            title="Friday",
+            menu=pystray.Menu(pystray.MenuItem("Quit Friday", self._quit)),
+        )
         self._listener = WakeWordListener(
             wake_models=wake_models,
             on_utterance_ready=self._on_utterance_ready,
             on_state_change=self._on_state_change,
             on_event=lambda message: print(f"[{time.strftime('%H:%M:%S')}] {message}"),
         )
+
+    def _quit(self, icon=None, item=None) -> None:
+        # Stopping the icon returns from run(); the mic and send threads are
+        # daemons, so the process exits with it.
+        self._icon.stop()
 
     def _on_state_change(self, state: str) -> None:
         self._icon.icon = _create_icon_image(_ICON_COLORS[state])

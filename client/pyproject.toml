@@ -15,6 +15,11 @@ dependencies = [
     "websockets>=13.0",
     "openwakeword>=0.6",
     "onnxruntime>=1.15",
+    # pystray's AppIndicator backend (the only Linux backend with a
+    # right-click menu, e.g. "Quit Friday"); built against the system's
+    # GTK 3 and libayatana-appindicator. Without it pystray falls back to
+    # its X11 backend, which has no menu.
+    "pygobject>=3.50; sys_platform == 'linux'",
 ]
 
 [dependency-groups]
