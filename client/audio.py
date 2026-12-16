@@ -57,14 +57,30 @@ def listen_chunks(chunk_samples: int = CHUNK_SIZE, sample_rate: int = SAMPLE_RAT
             yield chunk_queue.get()
 
 
-def play(audio_bytes: bytes, sample_rate: int = SAMPLE_RATE, channels: int = CHANNELS) -> None:
-    audio = np.frombuffer(audio_bytes, dtype="int16").reshape(-1, channels)
-    stream = sd.OutputStream(
-        samplerate=sample_rate,
-        channels=channels,
-        dtype="int16",
-    )
-    stream.start()
-    stream.write(audio)
-    stream.stop()
-    stream.close()
+class Player:
+    """Plays a response's speech through one open output stream, so pieces
+    that arrive one after another play back to back with no gaps. The stream
+    is reopened only when a sentence comes at a different sample rate (the
+    voice server's 32kHz vs Piper's 16kHz fallback)."""
+
+    def __init__(self, channels: int = CHANNELS):
+        self._channels = channels
+        self._stream = None
+        self._rate = None
+
+    def write(self, pcm: bytes, sample_rate: int) -> None:
+        if self._stream is not None and sample_rate != self._rate:
+            self.close()
+        if self._stream is None:
+            self._stream = sd.OutputStream(samplerate=sample_rate, channels=self._channels, dtype="int16")
+            self._stream.start()
+            self._rate = sample_rate
+        self._stream.write(np.frombuffer(pcm, dtype="int16").reshape(-1, self._channels))
+
+    def close(self) -> None:
+        """Let queued audio finish playing, then release the device."""
+        if self._stream is None:
+            return
+        stream, self._stream, self._rate = self._stream, None, None
+        stream.stop()
+        stream.close()

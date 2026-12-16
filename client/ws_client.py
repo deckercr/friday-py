@@ -40,6 +40,8 @@ class FridayClient:
                 yield ("transcript", parsed["text"])
             elif parsed["type"] == "response_text":
                 yield ("response_text", parsed["text"])
+                # Rate of the audio that follows; older servers only sent 16kHz.
+                yield ("sample_rate", int(parsed.get("sample_rate", 16000)))
             elif parsed["type"] == "error":
                 yield ("error", parsed["message"])
                 return

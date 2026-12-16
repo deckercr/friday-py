@@ -35,6 +35,7 @@ def test_send_utterance_yields_events_in_order():
     assert events == [
         ("transcript", "hello"),
         ("response_text", "You said: hello"),
+        ("sample_rate", 16000),
         ("audio", b"\x01\x02"),
         ("audio", b"\x03\x04"),
     ]
@@ -60,8 +61,10 @@ def test_send_utterance_yields_multiple_response_text_events():
     assert events == [
         ("transcript", "hello"),
         ("response_text", "First."),
+        ("sample_rate", 16000),
         ("audio", b"\x01"),
         ("response_text", "Second."),
+        ("sample_rate", 16000),
         ("audio", b"\x02"),
     ]
 
@@ -214,3 +217,25 @@ def test_close_closes_the_connection():
 
     FridayClient(Closable([])).close()
     assert closed == [True]
+
+
+def test_response_text_yields_sample_rate():
+    connection = FakeConnection(
+        [
+            json.dumps({"type": "response_text", "text": "Hi", "sample_rate": 32000}),
+            json.dumps({"type": "response_complete"}),
+        ]
+    )
+    events = list(FridayClient(connection).send_utterance(b"\x00\x00"))
+    assert events == [("response_text", "Hi"), ("sample_rate", 32000)]
+
+
+def test_missing_sample_rate_means_16k():
+    connection = FakeConnection(
+        [
+            json.dumps({"type": "response_text", "text": "Hi"}),
+            json.dumps({"type": "response_complete"}),
+        ]
+    )
+    events = list(FridayClient(connection).send_utterance(b"\x00\x00"))
+    assert events == [("response_text", "Hi"), ("sample_rate", 16000)]
