@@ -32,3 +32,13 @@ def test_to_speech_keeps_inline_code_and_link_text():
 
 def test_to_speech_strips_headings_bullets_emphasis():
     assert to_speech("# Title\n- **one**\n- _two_") == "Title one two"
+
+
+def test_to_speech_drops_unpaired_emphasis_left_by_sentence_splits():
+    assert to_speech("**Yes.") == "Yes."
+    assert to_speech("** Done.") == "Done."
+    assert to_speech("Call snake_case now") == "Call snake_case now"
+
+
+def test_to_speech_keeps_identifiers_with_several_underscores():
+    assert to_speech("Set my_var_name and __init__ here") == "Set my_var_name and __init__ here"

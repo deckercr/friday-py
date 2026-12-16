@@ -387,3 +387,117 @@ def test_error_send_failure_does_not_propagate_out_of_handle_utterance():
     assert json.loads(ws.sent_texts[0])["type"] == "transcript"
     assert len(ws.sent_texts) == 2
     assert history == []
+
+
+# ---- Strata connection (plan 2026-12-15-strata-connection, Task 2)
+
+from app.llm import LlmUnavailable  # noqa: E402
+
+
+class StubStt:
+    def __init__(self, *transcripts):
+        self._transcripts = list(transcripts)
+
+    def transcribe(self, audio):
+        return self._transcripts.pop(0)
+
+
+class RecordingTts:
+    def __init__(self):
+        self.texts = []
+
+    def synthesize_chunks(self, text):
+        self.texts.append(text)
+        return [b"\x00\x01", b"\x02\x03"]
+
+
+class LlmUnavailableOnce:
+    def __init__(self, deltas):
+        self._deltas = deltas
+        self.calls = []
+
+    def generate(self, history):
+        self.calls.append(list(history))
+        if len(self.calls) == 1:
+            raise LlmUnavailable("connection refused")
+        yield from self._deltas
+
+
+def _utter(ws):
+    ws.send_bytes(b"\x00\x00" * 100)
+    ws.send_text(json.dumps({"type": "end_utterance"}))
+
+
+def test_model_unavailable_sends_unavailable_text():
+    llm = LlmUnavailableOnce(["ok."])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm))
+
+    with client.websocket_connect("/ws/session") as ws:
+        _utter(ws)
+        ws.receive_text()  # transcript
+        assert json.loads(ws.receive_text()) == {
+            "type": "error",
+            "message": "I can't reach my model right now.",
+        }
+        _utter(ws)
+        _drain_utterance(ws)
+
+    assert llm.calls[1] == [{"role": "user", "content": "hello world"}]
+
+
+def test_blank_transcript_skips_model():
+    llm = FakeLlm(["ok."])
+    client = TestClient(create_app(StubStt("   ", "hello world"), FakeTts(), llm))
+
+    with client.websocket_connect("/ws/session") as ws:
+        _utter(ws)
+        _, response_texts = _drain_utterance(ws)
+        assert response_texts == ["I didn't catch that."]
+        assert llm.calls == []
+
+        _utter(ws)
+        _drain_utterance(ws)
+
+    assert llm.calls == [[{"role": "user", "content": "hello world"}]]
+
+
+def test_markdown_is_cleaned_before_speaking_and_storing():
+    llm = FakeLlm(["**Yes.** ", "```py\nx=1\n```", " Done."])
+    tts = RecordingTts()
+    client = TestClient(create_app(FakeStt(), tts, llm))
+
+    with client.websocket_connect("/ws/session") as ws:
+        _utter(ws)
+        _, response_texts = _drain_utterance(ws)
+        _utter(ws)
+        _drain_utterance(ws)
+
+    assert response_texts == ["Yes.", "Done."]
+    assert tts.texts[:2] == ["Yes.", "Done."]
+    assert llm.calls[1][1] == {"role": "assistant", "content": "Yes. Done."}
+
+
+def test_code_only_reply_still_completes():
+    tts = RecordingTts()
+    client = TestClient(create_app(FakeStt(), tts, FakeLlm(["```python\nprint(1)\n```"])))
+
+    with client.websocket_connect("/ws/session") as ws:
+        _utter(ws)
+        _, response_texts = _drain_utterance(ws)
+
+    assert response_texts == []
+    assert tts.texts == []
+
+
+def test_connections_do_not_share_history():
+    llm = FakeLlm(["ok."])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm))
+
+    with client.websocket_connect("/ws/session") as ws:
+        _utter(ws)
+        _drain_utterance(ws)
+    with client.websocket_connect("/ws/session") as ws:
+        _utter(ws)
+        _drain_utterance(ws)
+
+    assert llm.calls[1] == [{"role": "user", "content": "hello world"}]

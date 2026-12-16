@@ -14,13 +14,17 @@ from app.protocol import (
     decode,
     encode,
 )
+from app.llm import LlmUnavailable
 from app.sentence_chunker import SentenceChunker
+from app.speech import FenceFilter, to_speech
 
 logger = logging.getLogger(__name__)
 
 MAX_UTTERANCE_BYTES = 16_000 * 1 * 2 * 30  # 30 seconds of PCM16 mono
 MAX_HISTORY_MESSAGES = 20  # 10 user/assistant turn-pairs
 WORKER_JOIN_TIMEOUT_SECONDS = 120
+UNAVAILABLE_TEXT = "I can't reach my model right now."
+NOT_CAUGHT_TEXT = "I didn't catch that."
 
 
 def pcm16_bytes_to_float32(raw: bytes) -> np.ndarray:
@@ -69,26 +73,43 @@ def _trim_history(history: list) -> None:
 
 
 def _error_text(exc: Exception) -> str:
+    if isinstance(exc, LlmUnavailable):
+        return UNAVAILABLE_TEXT
     return str(exc) or repr(exc)
 
 
 def _generate_and_synthesize(llm, tts, history, result_queue: queue.Queue) -> None:
+    fences = FenceFilter()
     chunker = SentenceChunker()
-    full_text = ""
+    spoken: list[str] = []
+
+    def speak(raw_sentences) -> None:
+        for raw in raw_sentences:
+            sentence = to_speech(raw)
+            if not sentence:
+                continue
+            audio_chunks = tts.synthesize_chunks(sentence)
+            spoken.append(sentence)
+            result_queue.put(("sentence", sentence, audio_chunks))
+
     try:
         for delta in llm.generate(history):
-            full_text += delta
-            for sentence in chunker.feed(delta):
-                audio_chunks = tts.synthesize_chunks(sentence)
-                result_queue.put(("sentence", sentence, audio_chunks))
+            speak(chunker.feed(fences.feed(delta)))
+        speak(chunker.feed(fences.flush()))
         remainder = chunker.flush()
-        if remainder:
-            audio_chunks = tts.synthesize_chunks(remainder)
-            result_queue.put(("sentence", remainder, audio_chunks))
-        result_queue.put(("done", full_text, None))
+        speak([remainder] if remainder else [])
+        result_queue.put(("done", " ".join(spoken), None))
     except Exception as exc:
         logger.exception("LLM generation / synthesis failed")
         result_queue.put(("error", _error_text(exc), None))
+
+
+async def _speak_fixed(websocket: WebSocket, tts, text: str) -> None:
+    audio_chunks = await asyncio.to_thread(tts.synthesize_chunks, text)
+    await websocket.send_text(encode(ResponseTextMessage(text=text)))
+    for chunk in audio_chunks:
+        await websocket.send_bytes(chunk)
+    await websocket.send_text(encode(ResponseCompleteMessage()))
 
 
 async def _handle_utterance(
@@ -99,6 +120,10 @@ async def _handle_utterance(
         audio = pcm16_bytes_to_float32(raw_audio)
         transcript = await asyncio.to_thread(stt.transcribe, audio)
         await websocket.send_text(encode(TranscriptMessage(text=transcript)))
+
+        if not transcript.strip():
+            await _speak_fixed(websocket, tts, NOT_CAUGHT_TEXT)
+            return
 
         history.append({"role": "user", "content": transcript})
         user_turn_appended = True
