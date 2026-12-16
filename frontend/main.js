@@ -53,8 +53,9 @@ function connect() {
 function handleServerMessage(message) {
   if (message.type === "transcript") {
     transcriptEl.textContent = message.text;
+    responseEl.textContent = "";
   } else if (message.type === "response_text") {
-    responseEl.textContent = message.text;
+    responseEl.textContent += (responseEl.textContent ? " " : "") + message.text;
   } else if (message.type === "error") {
     responseEl.textContent = `Error: ${message.message}`;
   }

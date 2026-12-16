@@ -31,12 +31,23 @@ class FridayApp:
     def __init__(self, server_url: str, wake_models):
         self._server_url = server_url
         self._client = None
-        self._icon = pystray.Icon("friday", icon=_create_icon_image(_ICON_COLORS["listening"]))
+        self._icon = pystray.Icon(
+            "friday",
+            icon=_create_icon_image(_ICON_COLORS["listening"]),
+            title="Friday",
+            menu=pystray.Menu(pystray.MenuItem("Quit Friday", self._quit)),
+        )
         self._listener = WakeWordListener(
             wake_models=wake_models,
             on_utterance_ready=self._on_utterance_ready,
             on_state_change=self._on_state_change,
+            on_event=lambda message: print(f"[{time.strftime('%H:%M:%S')}] {message}"),
         )
+
+    def _quit(self, icon=None, item=None) -> None:
+        # Stopping the icon returns from run(); the mic and send threads are
+        # daemons, so the process exits with it.
+        self._icon.stop()
 
     def _on_state_change(self, state: str) -> None:
         self._icon.icon = _create_icon_image(_ICON_COLORS[state])
@@ -51,22 +62,39 @@ class FridayApp:
             try:
                 if self._client is None:
                     self._client = connect_to_server(self._server_url)
-                result = self._client.send_utterance(audio_bytes)
+                events = self._client.send_utterance(audio_bytes)
             except (OSError, WebSocketException, ValueError, KeyError) as exc:
                 print(f"Disconnected ({exc}); will reconnect on next utterance")
                 self._client = None
                 return
 
-            if result.error:
-                print(f"Error: {result.error}")
-                return
-
-            print(f"Transcript: {result.transcript}")
-            print(f"Response: {result.response_text}")
-            for chunk in result.audio_chunks:
-                play(chunk)
+            try:
+                for kind, payload in events:
+                    if kind == "transcript":
+                        print(f"Transcript: {payload}")
+                    elif kind == "response_text":
+                        print(f"Response: {payload}")
+                    elif kind == "audio":
+                        play(payload)
+                    elif kind == "error":
+                        print(f"Error: {payload}")
+            except (OSError, WebSocketException, ValueError, KeyError) as exc:
+                print(f"Disconnected mid-response ({exc}); will reconnect on next utterance")
+                self._discard_client()
+            except Exception as exc:  # noqa: BLE001 - e.g. sounddevice.PortAudioError during play()
+                # The rest of this response is still unread on the socket;
+                # reusing it would replay old audio on the next utterance.
+                print(f"Response interrupted ({exc}); will reconnect on next utterance")
+                self._discard_client()
         finally:
             self._listener.mark_sending_finished()
+
+    def _discard_client(self) -> None:
+        client, self._client = self._client, None
+        try:
+            client.close()
+        except Exception:  # noqa: BLE001 - already broken; closing is best effort
+            pass
 
     def _listen_forever(self) -> None:
         backoff_seconds = 1.0
@@ -103,8 +131,8 @@ if __name__ == "__main__":
         OpenWakeWordModel(os.path.join(MODELS_DIR, "hey_friday.onnx"), "hey_friday"),
         OpenWakeWordModel(os.path.join(MODELS_DIR, "friday.onnx"), "friday"),
     ]
-    # Point at a remote backend (e.g. the GPU host) with FRIDAY_SERVER_URL,
-    # mirroring the backend's own FRIDAY_HOST convention.
+    # Defaults to the backend on Mindforge; FRIDAY_SERVER_URL overrides it
+    # (e.g. ws://localhost:8000/ws/session for local development).
     FridayApp(
         server_url=os.environ.get("FRIDAY_SERVER_URL", SERVER_URL),
         wake_models=wake_models,

@@ -21,8 +21,8 @@ CHUNK_SAMPLES = 1280  # ~80ms at 16kHz - openWakeWord's expected chunk size
 
 WAKE_THRESHOLD = 0.5
 SILENCE_RMS_THRESHOLD = 300
-SILENCE_HANGOVER_SECONDS = 1.5  # was 1.0 - real-world testing found the mic cutting off natural speech, especially the brief pause right after the wake word before the rest of the phrase
-MAX_UTTERANCE_SECONDS = 20.0
+SILENCE_HANGOVER_SECONDS = 2.0  # 1.0 cut off the pause after the wake word; 1.5 still cut mid-thought pauses (2026-12-15 log); each extra second also delays every reply
+MAX_UTTERANCE_SECONDS = 45.0  # 20 cut off longer turns (2026-12-15 log); backend accepts up to 60
 MIN_UTTERANCE_SECONDS = 0.5
 PRE_ROLL_SECONDS = 0.5
 
@@ -33,6 +33,7 @@ class WakeWordListener:
         wake_models,
         on_utterance_ready,
         on_state_change=None,
+        on_event=None,
         wake_threshold: float = WAKE_THRESHOLD,
         silence_rms_threshold: float = SILENCE_RMS_THRESHOLD,
         silence_hangover_seconds: float = SILENCE_HANGOVER_SECONDS,
@@ -45,6 +46,10 @@ class WakeWordListener:
         self._wake_models = wake_models
         self._on_utterance_ready = on_utterance_ready
         self._on_state_change = on_state_change or (lambda state: None)
+        # Human-readable diagnostics (wake word heard, recording sent or
+        # dropped and why) - the only trace of a turn that never reaches
+        # the server.
+        self._on_event = on_event or (lambda message: None)
         self._wake_threshold = wake_threshold
         self._silence_rms_threshold = silence_rms_threshold
         self._silence_hangover_seconds = silence_hangover_seconds
@@ -60,6 +65,7 @@ class WakeWordListener:
         self._silence_seconds = 0.0
         self._recording_seconds = 0.0
         self._voiced_seconds = 0.0
+        self._peak_rms = 0.0
 
     @property
     def state(self) -> str:
@@ -74,7 +80,10 @@ class WakeWordListener:
             return
         if self._state == LISTENING:
             self._pre_roll.append(chunk)
-            if any(model.score(chunk) >= self._wake_threshold for model in self._wake_models):
+            scores = [model.score(chunk) for model in self._wake_models]
+            best = max(scores, default=0.0)
+            if best >= self._wake_threshold:
+                self._on_event(f"wake word heard (score {best:.2f})")
                 self._start_recording()
             return
         self._append_and_check_silence(chunk)
@@ -91,6 +100,7 @@ class WakeWordListener:
         # Voiced time is counted only from chunks seen from here on, via
         # _append_and_check_silence.
         self._voiced_seconds = 0.0
+        self._peak_rms = 0.0
         self._set_state(RECORDING)
         if self._recording_seconds >= self._max_utterance_seconds:
             self._finish_utterance()
@@ -101,6 +111,7 @@ class WakeWordListener:
 
         samples = np.frombuffer(chunk, dtype=np.int16)
         rms = float(np.sqrt(np.mean(samples.astype(np.float64) ** 2))) if samples.size else 0.0
+        self._peak_rms = max(self._peak_rms, rms)
         if rms < self._silence_rms_threshold:
             self._silence_seconds += self._chunk_seconds
         else:
@@ -116,10 +127,16 @@ class WakeWordListener:
     def _finish_utterance(self) -> None:
         audio_bytes = b"".join(self._utterance_chunks)
         self._utterance_chunks = []
+        measurements = (
+            f"speech {self._voiced_seconds:.2f}s of {self._recording_seconds:.2f}s recorded, "
+            f"peak rms {self._peak_rms:.0f} (speech threshold {self._silence_rms_threshold:.0f})"
+        )
         if self._voiced_seconds < self._min_utterance_seconds:
+            self._on_event(f"recording dropped: too little speech - {measurements}")
             self._reset_wake_models()
             self._set_state(LISTENING)
             return
+        self._on_event(f"recording sent: {measurements}")
         self._set_state(SENDING)
         try:
             self._on_utterance_ready(audio_bytes)

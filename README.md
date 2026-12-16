@@ -106,16 +106,20 @@ starting it.
 
 ```bash
 # Native client (separate terminal)
+# Linux first needs GTK 3, AppIndicator and Cairo development files to
+# build PyGObject (the tray icon's right-click menu):
+#   Arch/CachyOS:  sudo pacman -S --needed gtk3 libayatana-appindicator cairo gobject-introspection pkgconf
+#   Debian/Ubuntu: sudo apt install libgtk-3-dev libayatana-appindicator3-dev libcairo2-dev libgirepository-2.0-dev pkg-config
 cd client
 uv sync
 uv run python app.py
 ```
 
-By default the native client connects to `ws://localhost:8000/ws/session`
-and listens continuously for the wake word ("Hey Friday" or "Friday") — no
-key to hold. To point it at a remote backend (e.g. a GPU host on the LAN),
-set `FRIDAY_SERVER_URL` before starting it, e.g.
-`FRIDAY_SERVER_URL=ws://mindforge:8000/ws/session`. It expects trained
+By default the native client connects to `ws://mindForge.local:8000/ws/session`
+(the GPU host on the LAN) and listens continuously for the wake word ("Hey Friday" or "Friday") — no
+key to hold. To point it elsewhere (e.g. a backend running on the same
+machine), set `FRIDAY_SERVER_URL` before starting it, e.g.
+`FRIDAY_SERVER_URL=ws://localhost:8000/ws/session`. It expects trained
 wake-word models at `client/models/hey_friday.onnx` and
 `client/models/friday.onnx` — each is an ONNX external-data model, so its
 matching `client/models/hey_friday.onnx.data` / `friday.onnx.data` file

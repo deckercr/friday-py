@@ -1,9 +1,11 @@
 import asyncio
+import logging
+import queue
+import threading
 
 import numpy as np
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 
-from app.llm_stub import generate_response
 from app.protocol import (
     ErrorMessage,
     ResponseCompleteMessage,
@@ -12,8 +14,17 @@ from app.protocol import (
     decode,
     encode,
 )
+from app.llm import LlmUnavailable
+from app.sentence_chunker import SentenceChunker
+from app.speech import FenceFilter, to_speech
 
-MAX_UTTERANCE_BYTES = 16_000 * 1 * 2 * 30  # 30 seconds of PCM16 mono
+logger = logging.getLogger(__name__)
+
+MAX_UTTERANCE_BYTES = 16_000 * 1 * 2 * 60  # 60 seconds of PCM16 mono (the tray app records up to 45)
+MAX_HISTORY_MESSAGES = 20  # 10 user/assistant turn-pairs
+WORKER_JOIN_TIMEOUT_SECONDS = 120
+UNAVAILABLE_TEXT = "I can't reach my model right now."
+NOT_CAUGHT_TEXT = "I didn't catch that."
 
 
 def pcm16_bytes_to_float32(raw: bytes) -> np.ndarray:
@@ -21,13 +32,15 @@ def pcm16_bytes_to_float32(raw: bytes) -> np.ndarray:
     return audio_int16.astype(np.float32) / 32768.0
 
 
-def create_app(stt, tts) -> FastAPI:
+def create_app(stt, tts, llm) -> FastAPI:
     app = FastAPI()
+    llm_lock = asyncio.Lock()
 
     @app.websocket("/ws/session")
     async def session(websocket: WebSocket):
         await websocket.accept()
         buffer = bytearray()
+        history: list[dict] = []
         try:
             while True:
                 message = await websocket.receive()
@@ -43,7 +56,9 @@ def create_app(stt, tts) -> FastAPI:
                 if message.get("text") is not None:
                     parsed = decode(message["text"])
                     if parsed.get("type") == "end_utterance":
-                        await _handle_utterance(websocket, bytes(buffer), stt, tts)
+                        await _handle_utterance(
+                            websocket, bytes(buffer), stt, tts, llm, llm_lock, history
+                        )
                         buffer = bytearray()
         except WebSocketDisconnect:
             return
@@ -51,19 +66,115 @@ def create_app(stt, tts) -> FastAPI:
     return app
 
 
-async def _handle_utterance(websocket: WebSocket, raw_audio: bytes, stt, tts) -> None:
+def _trim_history(history: list) -> None:
+    excess = len(history) - MAX_HISTORY_MESSAGES
+    if excess > 0:
+        del history[:excess]
+
+
+def _error_text(exc: Exception) -> str:
+    if isinstance(exc, LlmUnavailable):
+        return UNAVAILABLE_TEXT
+    return str(exc) or repr(exc)
+
+
+def _generate_and_synthesize(llm, tts, history, result_queue: queue.Queue) -> None:
+    fences = FenceFilter()
+    chunker = SentenceChunker()
+    spoken: list[str] = []
+
+    def speak(raw_sentences) -> None:
+        for raw in raw_sentences:
+            sentence = to_speech(raw)
+            if not sentence:
+                continue
+            audio_chunks = tts.synthesize_chunks(sentence)
+            spoken.append(sentence)
+            result_queue.put(("sentence", sentence, audio_chunks))
+
+    try:
+        for delta in llm.generate(history):
+            speak(chunker.feed(fences.feed(delta)))
+        speak(chunker.feed(fences.flush()))
+        remainder = chunker.flush()
+        speak([remainder] if remainder else [])
+        result_queue.put(("done", " ".join(spoken), None))
+    except Exception as exc:
+        logger.exception("LLM generation / synthesis failed")
+        result_queue.put(("error", _error_text(exc), None))
+
+
+async def _speak_fixed(websocket: WebSocket, tts, text: str) -> None:
+    audio_chunks = await asyncio.to_thread(tts.synthesize_chunks, text)
+    await websocket.send_text(encode(ResponseTextMessage(text=text)))
+    for chunk in audio_chunks:
+        await websocket.send_bytes(chunk)
+    await websocket.send_text(encode(ResponseCompleteMessage()))
+
+
+async def _handle_utterance(
+    websocket: WebSocket, raw_audio: bytes, stt, tts, llm, llm_lock: asyncio.Lock, history: list
+) -> None:
+    user_turn_appended = False
     try:
         audio = pcm16_bytes_to_float32(raw_audio)
         transcript = await asyncio.to_thread(stt.transcribe, audio)
         await websocket.send_text(encode(TranscriptMessage(text=transcript)))
 
-        response_text = generate_response(transcript)
-        await websocket.send_text(encode(ResponseTextMessage(text=response_text)))
+        if not transcript.strip():
+            await _speak_fixed(websocket, tts, NOT_CAUGHT_TEXT)
+            return
 
-        chunks = await asyncio.to_thread(tts.synthesize_chunks, response_text)
-        for chunk in chunks:
-            await websocket.send_bytes(chunk)
+        history.append({"role": "user", "content": transcript})
+        user_turn_appended = True
+
+        async with llm_lock:
+            result_queue: queue.Queue = queue.Queue()
+            worker = threading.Thread(
+                target=_generate_and_synthesize,
+                args=(llm, tts, list(history), result_queue),
+                daemon=True,
+            )
+            worker.start()
+
+            full_response = ""
+            try:
+                while True:
+                    kind, payload, audio_chunks = await asyncio.to_thread(result_queue.get)
+                    if kind == "sentence":
+                        await websocket.send_text(encode(ResponseTextMessage(text=payload)))
+                        for chunk in audio_chunks:
+                            await websocket.send_bytes(chunk)
+                    elif kind == "done":
+                        full_response = payload
+                        break
+                    elif kind == "error":
+                        raise RuntimeError(payload)
+            finally:
+                await asyncio.to_thread(worker.join, WORKER_JOIN_TIMEOUT_SECONDS)
+                if worker.is_alive():
+                    logger.warning(
+                        "LLM worker thread did not finish within %s seconds; "
+                        "releasing session lock anyway",
+                        WORKER_JOIN_TIMEOUT_SECONDS,
+                    )
+
+            history.append({"role": "assistant", "content": full_response})
+            user_turn_appended = False
+            _trim_history(history)
 
         await websocket.send_text(encode(ResponseCompleteMessage()))
     except Exception as exc:
-        await websocket.send_text(encode(ErrorMessage(message=str(exc))))
+        logger.exception("Failed to handle utterance")
+        if user_turn_appended:
+            history.pop()
+        error_message = encode(ErrorMessage(message=_error_text(exc)))
+        try:
+            await websocket.send_text(error_message)
+        except Exception:
+            # The socket may already be dead (client disconnected mid-turn);
+            # a failed best-effort error notification must not crash the
+            # session's message loop. The exact exception type raised by a
+            # dead Starlette/FastAPI WebSocket send varies by transport
+            # state, so this is deliberately broad -- log it and move on.
+            logger.exception("Failed to send error message to client")

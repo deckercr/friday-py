@@ -1,0 +1,93 @@
+"""Streaming chat client for the main model, served by Strata over its
+OpenAI-compatible HTTP API (CLAUDE.md: models are reached over HTTP, never
+loaded in-process)."""
+import json
+from collections.abc import Iterator
+
+import httpx
+
+DEFAULT_URL = "http://127.0.0.1:8080"
+DEFAULT_MODEL = "qwen4-35b-a3b-balanced"
+LLM_TIMEOUT_SECONDS = 60
+LLM_MAX_TOKENS = 400
+# Qwen4's recommended non-thinking sampling (the benchmarked settings).
+SAMPLING = {
+    "temperature": 0.7,
+    "top_p": 0.8,
+    "top_k": 20,
+    "presence_penalty": 1.5,
+    "chat_template_kwargs": {"enable_thinking": False},
+}
+
+SYSTEM_PROMPT = (
+    "You are Friday, a helpful voice-based coding assistant. Everything you "
+    "say is read aloud, so answer in a few short, plain spoken sentences. "
+    "Do not use markdown, headings, bullet lists, tables or code blocks. "
+    "If the answer needs code, describe it briefly in words and offer to "
+    "show it on screen instead of reading it out. "
+    "If asked what you are or what you run on: you are Friday, running "
+    "locally on the open-weight Qwen4-35B-A3B model, served by Strata on "
+    "the user's own computer, Mindforge."
+)
+
+
+class LlmUnavailable(Exception):
+    """The model server could not be reached, failed, or returned no text."""
+
+
+class StrataChat:
+    def __init__(
+        self,
+        base_url: str = DEFAULT_URL,
+        model: str = DEFAULT_MODEL,
+        timeout_s: float = LLM_TIMEOUT_SECONDS,
+        transport: httpx.BaseTransport | None = None,
+    ):
+        self._base_url = base_url.rstrip("/")
+        self._model = model
+        self._timeout_s = timeout_s
+        self._transport = transport
+
+    def generate(self, history: list[dict]) -> Iterator[str]:
+        body = {
+            "model": self._model,
+            "messages": [{"role": "system", "content": SYSTEM_PROMPT}, *history],
+            "stream": True,
+            "max_tokens": LLM_MAX_TOKENS,
+            **SAMPLING,
+        }
+        yielded = False
+        done = False
+        try:
+            with httpx.Client(timeout=self._timeout_s, transport=self._transport) as client:
+                with client.stream("POST", f"{self._base_url}/v1/chat/completions", json=body) as response:
+                    if response.status_code >= 400:
+                        raise LlmUnavailable(f"model server returned HTTP {response.status_code}")
+                    for line in response.iter_lines():
+                        if not line.startswith("data:"):
+                            continue
+                        data = line[len("data:"):].strip()
+                        if data == "[DONE]":
+                            done = True
+                            break
+                        content = _content_of(json.loads(data))
+                        if content:
+                            yielded = True
+                            yield content
+        except httpx.HTTPError as exc:
+            raise LlmUnavailable(f"model server unreachable: {exc}") from exc
+        except json.JSONDecodeError as exc:
+            raise LlmUnavailable(f"model server sent malformed data: {exc}") from exc
+        if not yielded:
+            raise LlmUnavailable("model server returned no text")
+        if not done:
+            # A clean end without Strata's [DONE] marker means the answer was
+            # cut off; don't let it pass as a complete turn.
+            raise LlmUnavailable("model stream ended before the answer finished")
+
+
+def _content_of(chunk: dict) -> str | None:
+    choices = chunk.get("choices") or []
+    if not choices:
+        return None
+    return (choices[0].get("delta") or {}).get("content")

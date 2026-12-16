@@ -1,3 +1,4 @@
+# client/tests/test_ws_client.py
 import json
 
 import pytest
@@ -17,7 +18,7 @@ class FakeConnection:
         return self._responses.pop(0)
 
 
-def test_send_utterance_collects_transcript_response_and_audio():
+def test_send_utterance_yields_events_in_order():
     connection = FakeConnection(
         [
             json.dumps({"type": "transcript", "text": "hello"}),
@@ -29,17 +30,43 @@ def test_send_utterance_collects_transcript_response_and_audio():
     )
     client = FridayClient(connection)
 
-    result = client.send_utterance(b"\x00\x00")
+    events = list(client.send_utterance(b"\x00\x00"))
 
-    assert result.transcript == "hello"
-    assert result.response_text == "You said: hello"
-    assert result.audio_chunks == [b"\x01\x02", b"\x03\x04"]
-    assert result.error is None
+    assert events == [
+        ("transcript", "hello"),
+        ("response_text", "You said: hello"),
+        ("audio", b"\x01\x02"),
+        ("audio", b"\x03\x04"),
+    ]
     assert connection.sent[0] == b"\x00\x00"
     assert json.loads(connection.sent[1]) == {"type": "end_utterance"}
 
 
-def test_send_utterance_returns_error_message():
+def test_send_utterance_yields_multiple_response_text_events():
+    connection = FakeConnection(
+        [
+            json.dumps({"type": "transcript", "text": "hello"}),
+            json.dumps({"type": "response_text", "text": "First."}),
+            b"\x01",
+            json.dumps({"type": "response_text", "text": "Second."}),
+            b"\x02",
+            json.dumps({"type": "response_complete"}),
+        ]
+    )
+    client = FridayClient(connection)
+
+    events = list(client.send_utterance(b"\x00\x00"))
+
+    assert events == [
+        ("transcript", "hello"),
+        ("response_text", "First."),
+        ("audio", b"\x01"),
+        ("response_text", "Second."),
+        ("audio", b"\x02"),
+    ]
+
+
+def test_send_utterance_yields_error_and_stops():
     connection = FakeConnection(
         [
             json.dumps({"type": "transcript", "text": "hello"}),
@@ -48,10 +75,9 @@ def test_send_utterance_returns_error_message():
     )
     client = FridayClient(connection)
 
-    result = client.send_utterance(b"\x00\x00")
+    events = list(client.send_utterance(b"\x00\x00"))
 
-    assert result.error == "boom"
-    assert result.audio_chunks == []
+    assert events == [("transcript", "hello"), ("error", "boom")]
 
 
 class TimingOutConnection:
@@ -70,4 +96,114 @@ def test_send_utterance_propagates_recv_timeout():
     client = FridayClient(connection)
 
     with pytest.raises(TimeoutError):
-        client.send_utterance(b"\x00\x00")
+        list(client.send_utterance(b"\x00\x00"))
+
+
+def test_default_server_url_is_mindforge():
+    from ws_client import SERVER_URL
+
+    assert SERVER_URL == "ws://mindForge.local:8000/ws/session"
+
+
+# mindForge.local: systemd-resolved answers a general (AF_UNSPEC) mDNS lookup
+# with IPv6 addresses only, while the backend listens on IPv4. The client
+# therefore opens an IPv4 socket itself when the name has an IPv4 address.
+
+def test_connect_uses_an_ipv4_socket_when_the_name_has_one():
+    import ws_client
+
+    seen = {}
+    sentinel = object()
+
+    def open_ipv4(host, port, timeout):
+        seen["target"] = (host, port)
+        return sentinel
+
+    def connector(url, **kwargs):
+        seen["url"], seen["kwargs"] = url, kwargs
+        return FakeConnection([])
+
+    ws_client.connect_to_server("ws://mindForge.local:8000/ws/session", open_ipv4=open_ipv4, connector=connector)
+
+    assert seen["target"] == ("mindforge.local", 8000)  # host names are case-insensitive
+    assert seen["url"] == "ws://mindForge.local:8000/ws/session"
+    assert seen["kwargs"] == {"sock": sentinel}
+
+
+def test_connect_falls_back_to_plain_connect_without_ipv4():
+    import ws_client
+
+    seen = {}
+
+    def connector(url, **kwargs):
+        seen["kwargs"] = kwargs
+        return FakeConnection([])
+
+    ws_client.connect_to_server("ws://[::1]:8000/ws/session", open_ipv4=lambda h, p, t: None, connector=connector)
+
+    assert seen["kwargs"] == {}
+
+
+def test_ipv4_socket_is_none_when_the_name_has_no_ipv4_address(monkeypatch):
+    import socket
+
+    import ws_client
+
+    def no_ipv4(*args, **kwargs):
+        raise socket.gaierror("no IPv4 address")
+
+    monkeypatch.setattr(ws_client.socket, "getaddrinfo", no_ipv4)
+    assert ws_client._ipv4_socket("v6only.local", 8000, 1.0) is None
+
+
+def test_ipv4_socket_has_no_timeout_once_connected():
+    # The connect timeout must not stay on the socket: websockets' reader
+    # would hit it after 10 quiet seconds and drop the connection.
+    import socket
+
+    import ws_client
+
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+    try:
+        sock = ws_client._ipv4_socket("127.0.0.1", server.getsockname()[1], 5.0)
+        try:
+            assert sock.gettimeout() is None
+        finally:
+            sock.close()
+    finally:
+        server.close()
+
+
+@pytest.mark.parametrize(
+    "url, port",
+    [("wss://example.org/ws/session", 443), ("ws://example.org/ws/session", 80), ("wss://example.org:9443/ws", 9443)],
+)
+def test_connect_uses_the_scheme_default_port(url, port):
+    import ws_client
+
+    opened = []
+    ws_client.connect_to_server(
+        url, open_ipv4=lambda h, p, t: opened.append(p), connector=lambda *a, **k: object()
+    )
+    assert opened == [port]
+
+
+def test_tray_waits_longer_than_the_backend_waits_for_the_model():
+    # The backend gives Strata 60 s; the tray must still be listening when
+    # a slow answer, or the backend's "can't reach my model", arrives.
+    import ws_client
+
+    assert ws_client.RECV_TIMEOUT_SECONDS > 60
+
+
+def test_close_closes_the_connection():
+    closed = []
+
+    class Closable(FakeConnection):
+        def close(self):
+            closed.append(True)
+
+    FridayClient(Closable([])).close()
+    assert closed == [True]

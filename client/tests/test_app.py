@@ -1,35 +1,36 @@
 import threading
-from unittest.mock import MagicMock
 
 import numpy as np
 
 from app import FridayApp, _create_icon_image, _ICON_COLORS
-from ws_client import UtteranceResult
 
 
 class FakeClient:
-    def __init__(self, result):
-        self._result = result
+    def __init__(self, events):
+        self._events = events
         self.sent_audio = None
 
     def send_utterance(self, audio_bytes):
         self.sent_audio = audio_bytes
-        return self._result
+        return iter(self._events)
 
 
 class FailingClient:
     def send_utterance(self, audio_bytes):
         raise OSError("connection refused")
+        yield  # pragma: no cover - unreachable; makes this a generator function
 
 
 class MalformedProtocolClient:
     def send_utterance(self, audio_bytes):
         raise ValueError("Expecting value: line 1 column 1 (char 0)")
+        yield  # pragma: no cover - unreachable; makes this a generator function
 
 
 class MissingKeyProtocolClient:
     def send_utterance(self, audio_bytes):
         raise KeyError("type")
+        yield  # pragma: no cover - unreachable; makes this a generator function
 
 
 def test_on_state_change_updates_icon_color():
@@ -46,7 +47,14 @@ def test_send_and_report_plays_audio_and_resumes_listening(monkeypatch):
     played = []
     monkeypatch.setattr("app.play", lambda chunk: played.append(chunk))
     app = FridayApp(server_url="ws://test", wake_models=[])
-    app._client = FakeClient(UtteranceResult("hi", "You said: hi", [b"\x01", b"\x02"]))
+    app._client = FakeClient(
+        [
+            ("transcript", "hi"),
+            ("response_text", "You said: hi"),
+            ("audio", b"\x01"),
+            ("audio", b"\x02"),
+        ]
+    )
     resumed = []
     monkeypatch.setattr(app._listener, "mark_sending_finished", lambda: resumed.append(True))
 
@@ -61,7 +69,7 @@ def test_send_and_report_does_not_play_audio_on_error(monkeypatch):
     played = []
     monkeypatch.setattr("app.play", lambda chunk: played.append(chunk))
     app = FridayApp(server_url="ws://test", wake_models=[])
-    app._client = FakeClient(UtteranceResult("hi", "", [], error="boom"))
+    app._client = FakeClient([("transcript", "hi"), ("error", "boom")])
     monkeypatch.setattr(app._listener, "mark_sending_finished", lambda: None)
 
     app._send_and_report(b"\x00\x00")
@@ -103,7 +111,9 @@ def test_send_and_report_resumes_listening_when_playback_raises(monkeypatch):
 
     monkeypatch.setattr("app.play", _raising_play)
     app = FridayApp(server_url="ws://test", wake_models=[])
-    app._client = FakeClient(UtteranceResult("hi", "You said: hi", [b"\x01"]))
+    app._client = FakeClient(
+        [("transcript", "hi"), ("response_text", "You said: hi"), ("audio", b"\x01")]
+    )
     resumed = []
     monkeypatch.setattr(app._listener, "mark_sending_finished", lambda: resumed.append(True))
 
@@ -183,3 +193,47 @@ def test_on_utterance_ready_dispatches_to_background_thread(monkeypatch):
     app._on_utterance_ready(b"\x00\x00")
 
     assert calls == [b"\x00\x00"]
+
+
+def test_tray_menu_has_quit_that_stops_the_icon():
+    app = FridayApp(server_url="ws://test", wake_models=[])
+    stopped = []
+    app._icon.stop = lambda: stopped.append(True)
+
+    quit_items = [item for item in app._icon.menu.items if item.text == "Quit Friday"]
+    assert len(quit_items) == 1
+    quit_items[0](app._icon)
+
+    assert stopped == [True]
+
+
+class StreamClient:
+    """Yields events until told otherwise; records whether it was closed."""
+
+    def __init__(self, events):
+        self._events = events
+        self.closed = False
+
+    def send_utterance(self, audio_bytes, follow_up=False):
+        return iter(self._events)
+
+    def close(self):
+        self.closed = True
+
+
+def test_playback_failure_discards_the_connection(monkeypatch):
+    # sounddevice.PortAudioError is a plain Exception, not OSError. Unread
+    # frames stay on the socket, so the connection must not be reused.
+    def broken_play(chunk):
+        raise RuntimeError("PortAudio: device unavailable")
+
+    monkeypatch.setattr("app.play", broken_play)
+    app = FridayApp(server_url="ws://test", wake_models=[])
+    client = StreamClient([("transcript", "hi"), ("audio", b"\x00\x00"), ("audio", b"\x01\x01")])
+    app._client = client
+
+    app._send_and_report(b"\x00\x00")
+
+    assert app._client is None
+    assert client.closed
+    assert app._listener.state in ("conversation", "listening")

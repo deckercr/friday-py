@@ -1,47 +1,68 @@
+# client/ws_client.py
 import json
-from dataclasses import dataclass
+import socket
+from collections.abc import Iterator
+from urllib.parse import urlsplit
 
 from websockets.sync.client import connect
 
-SERVER_URL = "ws://localhost:8000/ws/session"
-RECV_TIMEOUT_SECONDS = 30
-
-
-@dataclass
-class UtteranceResult:
-    transcript: str
-    response_text: str
-    audio_chunks: list
-    error: str | None = None
+# The backend runs on Mindforge (the GPU host). FRIDAY_SERVER_URL overrides
+# this, e.g. ws://localhost:8000/ws/session for local development.
+SERVER_URL = "ws://mindForge.local:8000/ws/session"
+RECV_TIMEOUT_SECONDS = 90  # above the backend's 60 s model timeout, so its answer or error still arrives
+CONNECT_TIMEOUT_SECONDS = 10
 
 
 class FridayClient:
     def __init__(self, connection):
         self._connection = connection
 
-    def send_utterance(self, audio_bytes: bytes) -> UtteranceResult:
+    def close(self) -> None:
+        self._connection.close()
+
+    def send_utterance(self, audio_bytes: bytes) -> Iterator[tuple[str, str | bytes]]:
         self._connection.send(audio_bytes)
         self._connection.send(json.dumps({"type": "end_utterance"}))
-
-        transcript = ""
-        response_text = ""
-        audio_chunks = []
 
         while True:
             message = self._connection.recv(timeout=RECV_TIMEOUT_SECONDS)
             if isinstance(message, bytes):
-                audio_chunks.append(message)
+                yield ("audio", message)
                 continue
             parsed = json.loads(message)
             if parsed["type"] == "transcript":
-                transcript = parsed["text"]
+                yield ("transcript", parsed["text"])
             elif parsed["type"] == "response_text":
-                response_text = parsed["text"]
+                yield ("response_text", parsed["text"])
             elif parsed["type"] == "error":
-                return UtteranceResult(transcript, response_text, audio_chunks, error=parsed["message"])
+                yield ("error", parsed["message"])
+                return
             elif parsed["type"] == "response_complete":
-                return UtteranceResult(transcript, response_text, audio_chunks)
+                return
 
 
-def connect_to_server(url: str = SERVER_URL) -> FridayClient:
-    return FridayClient(connect(url))
+def _ipv4_socket(host: str, port: int, timeout: float) -> socket.socket | None:
+    """A connected TCP socket to the host's first IPv4 address, or None when
+    the name has no IPv4 address. systemd-resolved answers a general mDNS
+    lookup of mindForge.local with IPv6 addresses only, while the backend
+    listens on IPv4, so a plain connect never reaches it."""
+    try:
+        infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+    except socket.gaierror:
+        return None
+    if not infos:
+        return None
+    sock = socket.create_connection(infos[0][4][:2], timeout=timeout)
+    # The timeout is for connecting only; left on the socket, websockets'
+    # reader hits it after `timeout` quiet seconds and drops the connection.
+    sock.settimeout(None)
+    return sock
+
+
+def connect_to_server(url: str = SERVER_URL, open_ipv4=_ipv4_socket, connector=connect) -> FridayClient:
+    parts = urlsplit(url)
+    port = parts.port or (443 if parts.scheme == "wss" else 80)
+    sock = open_ipv4(parts.hostname, port, CONNECT_TIMEOUT_SECONDS)
+    if sock is None:
+        return FridayClient(connector(url))
+    return FridayClient(connector(url, sock=sock))
