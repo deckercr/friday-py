@@ -38,11 +38,22 @@ test_pull_does_not_delete_when_remote_empty() {
 
 test_failed_rsync_does_not_prune() {
   local d="$TMP/t3"; make_dumps "$d/local" 20
-  REMOTE="$d/missing/" LOCAL="$d/local/" bash "$SCRIPT" || true
+  local status=0
+  REMOTE="$d/missing/" LOCAL="$d/local/" bash "$SCRIPT" 2>/dev/null || status=$?
   check "failed_rsync count" 20 "$(count "$d/local")"
+  check "failed_rsync exits non-zero" 1 "$status"
+}
+
+test_partial_dump_is_not_copied() {
+  local d="$TMP/t4"; make_dumps "$d/remote" 2; mkdir -p "$d/local"
+  printf 'x' > "$d/remote/friday-20261230-033000.dump.partial"
+  REMOTE="$d/remote/" LOCAL="$d/local/" bash "$SCRIPT"
+  check "partial not copied" 0 "$(find "$d/local" -name '*.partial' | wc -l)"
+  check "partial others copied" 2 "$(count "$d/local")"
 }
 
 test_pull_keeps_newest_14
 test_pull_does_not_delete_when_remote_empty
 test_failed_rsync_does_not_prune
+test_partial_dump_is_not_copied
 exit $((failures > 0))
