@@ -26,7 +26,7 @@ Check it: `systemctl --user list-timers friday-backup-pull.timer` and
 ## Restore
 
 On Mindforge, copy a dump over and run `deploy/mindforge/restore.sh <dump>`; it
-replays the forget log so anything forgotten since the dump stays forgotten.
+saves the live forget log first, then re-applies it after the restore so text forgotten since the dump stays forgotten. If the live database is lost, only forgets made before the dump can be replayed; the script refuses unless given `--no-live-log`.
 
 ## Tests
 

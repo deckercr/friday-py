@@ -63,3 +63,37 @@ def test_reapply_rejects_unknown_table(db_url):
         conn.commit()
         with pytest.raises(ValueError):
             reapply_forget_log(conn)
+
+
+def test_restore_of_old_dump_keeps_later_forgets_forgotten(db_url, tmp_path):
+    from app.memory.forget_log import _read_csv, _write_csv, export_forget_log, import_forget_log
+
+    with psycopg.connect(db_url) as conn:
+        msg_id = _add_message(conn)
+        conn.commit()
+        # The dump is taken here: text present, forget log empty.
+        # Afterwards the message is forgotten in the live database.
+        conn.execute("insert into forget_log (table_name, row_id) values ('messages', %s)", (msg_id,))
+        conn.execute(
+            "update messages set content = null, embedding = null, embedding_model = null,"
+            " forgotten_at = now() where id = %s",
+            (msg_id,),
+        )
+        conn.commit()
+
+        # restore.sh: snapshot the live log before the restore.
+        snapshot = tmp_path / "forget.csv"
+        _write_csv(str(snapshot), export_forget_log(conn))
+
+        # pg_restore of the old dump: text is back, the log is the dump's (empty).
+        conn.execute("delete from forget_log")
+        conn.execute("update messages set content = 'secret', forgotten_at = null where id = %s", (msg_id,))
+        conn.commit()
+        assert reapply_forget_log(conn) == 0
+        assert _row(conn, msg_id)[0] == "secret"
+
+        # Re-insert the snapshot, then replay.
+        import_forget_log(conn, _read_csv(str(snapshot)))
+        assert reapply_forget_log(conn) == 1
+        assert _row(conn, msg_id)[:3] == (None, None, None)
+        assert _row(conn, msg_id)[3] is not None

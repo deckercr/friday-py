@@ -1,4 +1,7 @@
+import csv
 import os
+import sys
+from datetime import datetime
 
 import psycopg
 
@@ -30,6 +33,42 @@ def reapply_forget_log(conn: psycopg.Connection) -> int:
         return conn.execute(_BLANK_MESSAGES).rowcount
 
 
+def export_forget_log(conn: psycopg.Connection) -> list[tuple[str, int, datetime]]:
+    """Every forget_log entry as (table_name, row_id, forgotten_at). Ids only, never text."""
+    return conn.execute(
+        "SELECT table_name, row_id, forgotten_at FROM forget_log ORDER BY id"
+    ).fetchall()
+
+
+def import_forget_log(conn: psycopg.Connection, rows: list[tuple[str, int, datetime]]) -> int:
+    """Append saved entries to forget_log. Duplicates are fine; replay aggregates them."""
+    with conn.transaction():
+        with conn.cursor() as cur:
+            cur.executemany(
+                "INSERT INTO forget_log (table_name, row_id, forgotten_at) VALUES (%s, %s, %s)",
+                rows,
+            )
+    return len(rows)
+
+
+def _write_csv(path: str, rows) -> None:
+    with open(path, "w", newline="") as f:
+        csv.writer(f).writerows((t, r, at.isoformat()) for t, r, at in rows)
+
+
+def _read_csv(path: str) -> list[tuple[str, int, datetime]]:
+    with open(path, newline="") as f:
+        return [(t, int(r), datetime.fromisoformat(at)) for t, r, at in csv.reader(f)]
+
+
 if __name__ == "__main__":
+    args = sys.argv[1:]
     with psycopg.connect(os.environ["FRIDAY_DATABASE_URL"]) as conn:
-        print(reapply_forget_log(conn))
+        if len(args) == 2 and args[0] == "--export":
+            _write_csv(args[1], export_forget_log(conn))
+        elif len(args) == 2 and args[0] == "--import":
+            import_forget_log(conn, _read_csv(args[1]))
+        elif not args:
+            print(reapply_forget_log(conn))
+        else:
+            sys.exit("usage: python -m app.memory.forget_log [--export FILE | --import FILE]")
