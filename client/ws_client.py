@@ -49,7 +49,11 @@ def _ipv4_socket(host: str, port: int, timeout: float) -> socket.socket | None:
         return None
     if not infos:
         return None
-    return socket.create_connection(infos[0][4][:2], timeout=timeout)
+    sock = socket.create_connection(infos[0][4][:2], timeout=timeout)
+    # The timeout is for connecting only; left on the socket, websockets'
+    # reader hits it after `timeout` quiet seconds and drops the connection.
+    sock.settimeout(None)
+    return sock
 
 
 def connect_to_server(url: str = SERVER_URL, open_ipv4=_ipv4_socket, connector=connect) -> FridayClient:

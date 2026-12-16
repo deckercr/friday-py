@@ -154,3 +154,23 @@ def test_ipv4_socket_is_none_when_the_name_has_no_ipv4_address(monkeypatch):
 
     monkeypatch.setattr(ws_client.socket, "getaddrinfo", no_ipv4)
     assert ws_client._ipv4_socket("v6only.local", 8000, 1.0) is None
+
+
+def test_ipv4_socket_has_no_timeout_once_connected():
+    # The connect timeout must not stay on the socket: websockets' reader
+    # would hit it after 10 quiet seconds and drop the connection.
+    import socket
+
+    import ws_client
+
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+    try:
+        sock = ws_client._ipv4_socket("127.0.0.1", server.getsockname()[1], 5.0)
+        try:
+            assert sock.gettimeout() is None
+        finally:
+            sock.close()
+    finally:
+        server.close()
