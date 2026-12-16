@@ -1,0 +1,14 @@
+[Unit]
+Description=Strata serving Qwen4-35B-A3B for Friday (local only, port 8080)
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/strata serve --profile %h/.config/friday/strata-profile.json --host 127.0.0.1 --port 8080
+Restart=on-failure
+RestartSec=10
+TimeoutStartSec=600
+TimeoutStopSec=60
+
+[Install]
+WantedBy=default.target
