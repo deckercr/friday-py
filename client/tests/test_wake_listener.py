@@ -265,3 +265,41 @@ def test_state_restored_to_listening_when_utterance_dispatch_raises():
     assert raised
     assert listener.state == "listening"
     assert model.reset_calls == 1
+
+
+def test_discarded_recording_is_reported_with_its_measurements():
+    events = []
+    listener = WakeWordListener(
+        wake_models=[FakeWakeModel(trigger_on_call=1)],
+        on_utterance_ready=lambda audio: events.append("sent"),
+        on_event=events.append,
+        silence_hangover_seconds=0.24,  # 3 quiet chunks end it
+    )
+    listener.process_chunk(_chunk(0))      # wake word
+    listener.process_chunk(_chunk(1000))   # 0.08 s of speech, below the 0.5 s minimum
+    for _ in range(3):
+        listener.process_chunk(_chunk(0))
+
+    assert "sent" not in events
+    assert events[0].startswith("wake word heard")
+    dropped = events[-1]
+    assert dropped.startswith("recording dropped: too little speech")
+    assert "speech 0.08s" in dropped and "peak rms 1000" in dropped
+
+
+def test_sent_recording_is_reported():
+    events = []
+    listener = WakeWordListener(
+        wake_models=[FakeWakeModel(trigger_on_call=1)],
+        on_utterance_ready=lambda audio: None,
+        on_event=events.append,
+        silence_hangover_seconds=0.24,
+    )
+    listener.process_chunk(_chunk(0))
+    for _ in range(8):                     # 0.64 s of speech
+        listener.process_chunk(_chunk(1000))
+    for _ in range(3):
+        listener.process_chunk(_chunk(0))
+
+    assert events[-1].startswith("recording sent:")
+    assert "speech 0.64s" in events[-1]

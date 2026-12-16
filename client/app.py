@@ -36,6 +36,7 @@ class FridayApp:
             wake_models=wake_models,
             on_utterance_ready=self._on_utterance_ready,
             on_state_change=self._on_state_change,
+            on_event=lambda message: print(f"[{time.strftime('%H:%M:%S')}] {message}"),
         )
 
     def _on_state_change(self, state: str) -> None:
