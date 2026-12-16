@@ -57,6 +57,7 @@ class StrataChat:
             **SAMPLING,
         }
         yielded = False
+        done = False
         try:
             with httpx.Client(timeout=self._timeout_s, transport=self._transport) as client:
                 with client.stream("POST", f"{self._base_url}/v1/chat/completions", json=body) as response:
@@ -67,6 +68,7 @@ class StrataChat:
                             continue
                         data = line[len("data:"):].strip()
                         if data == "[DONE]":
+                            done = True
                             break
                         content = _content_of(json.loads(data))
                         if content:
@@ -78,6 +80,10 @@ class StrataChat:
             raise LlmUnavailable(f"model server sent malformed data: {exc}") from exc
         if not yielded:
             raise LlmUnavailable("model server returned no text")
+        if not done:
+            # A clean end without Strata's [DONE] marker means the answer was
+            # cut off; don't let it pass as a complete turn.
+            raise LlmUnavailable("model stream ended before the answer finished")
 
 
 def _content_of(chunk: dict) -> str | None:

@@ -237,3 +237,36 @@ def test_send_and_report_passes_follow_up_flag(monkeypatch):
     app._send_and_report(b"\x00\x00", True)
 
     assert app._client.follow_up is True
+
+
+
+class StreamClient:
+    """Yields events until told otherwise; records whether it was closed."""
+
+    def __init__(self, events):
+        self._events = events
+        self.closed = False
+
+    def send_utterance(self, audio_bytes, follow_up=False):
+        return iter(self._events)
+
+    def close(self):
+        self.closed = True
+
+
+def test_playback_failure_discards_the_connection(monkeypatch):
+    # sounddevice.PortAudioError is a plain Exception, not OSError. Unread
+    # frames stay on the socket, so the connection must not be reused.
+    def broken_play(chunk):
+        raise RuntimeError("PortAudio: device unavailable")
+
+    monkeypatch.setattr("app.play", broken_play)
+    app = FridayApp(server_url="ws://test", wake_models=[])
+    client = StreamClient([("transcript", "hi"), ("audio", b"\x00\x00"), ("audio", b"\x01\x01")])
+    app._client = client
+
+    app._send_and_report(b"\x00\x00")
+
+    assert app._client is None
+    assert client.closed
+    assert app._listener.state in ("conversation", "listening")

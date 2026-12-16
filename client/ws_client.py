@@ -9,13 +9,16 @@ from websockets.sync.client import connect
 # The backend runs on Mindforge (the GPU host). FRIDAY_SERVER_URL overrides
 # this, e.g. ws://localhost:8000/ws/session for local development.
 SERVER_URL = "ws://mindForge.local:8000/ws/session"
-RECV_TIMEOUT_SECONDS = 30
+RECV_TIMEOUT_SECONDS = 90  # above the backend's 60 s model timeout, so its answer or error still arrives
 CONNECT_TIMEOUT_SECONDS = 10
 
 
 class FridayClient:
     def __init__(self, connection):
         self._connection = connection
+
+    def close(self) -> None:
+        self._connection.close()
 
     def send_utterance(
         self, audio_bytes: bytes, follow_up: bool = False
@@ -64,7 +67,8 @@ def _ipv4_socket(host: str, port: int, timeout: float) -> socket.socket | None:
 
 def connect_to_server(url: str = SERVER_URL, open_ipv4=_ipv4_socket, connector=connect) -> FridayClient:
     parts = urlsplit(url)
-    sock = open_ipv4(parts.hostname, parts.port or 80, CONNECT_TIMEOUT_SECONDS)
+    port = parts.port or (443 if parts.scheme == "wss" else 80)
+    sock = open_ipv4(parts.hostname, port, CONNECT_TIMEOUT_SECONDS)
     if sock is None:
         return FridayClient(connector(url))
     return FridayClient(connector(url, sock=sock))

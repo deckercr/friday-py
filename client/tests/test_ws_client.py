@@ -180,3 +180,37 @@ def test_send_utterance_sends_follow_up_flag():
     connection = FakeConnection([json.dumps({"type": "response_complete"})])
     list(FridayClient(connection).send_utterance(b"\x00\x00", follow_up=True))
     assert json.loads(connection.sent[1]) == {"type": "end_utterance", "follow_up": True}
+
+
+
+@pytest.mark.parametrize(
+    "url, port",
+    [("wss://example.org/ws/session", 443), ("ws://example.org/ws/session", 80), ("wss://example.org:9443/ws", 9443)],
+)
+def test_connect_uses_the_scheme_default_port(url, port):
+    import ws_client
+
+    opened = []
+    ws_client.connect_to_server(
+        url, open_ipv4=lambda h, p, t: opened.append(p), connector=lambda *a, **k: object()
+    )
+    assert opened == [port]
+
+
+def test_tray_waits_longer_than_the_backend_waits_for_the_model():
+    # The backend gives Strata 60 s; the tray must still be listening when
+    # a slow answer, or the backend's "can't reach my model", arrives.
+    import ws_client
+
+    assert ws_client.RECV_TIMEOUT_SECONDS > 60
+
+
+def test_close_closes_the_connection():
+    closed = []
+
+    class Closable(FakeConnection):
+        def close(self):
+            closed.append(True)
+
+    FridayClient(Closable([])).close()
+    assert closed == [True]
