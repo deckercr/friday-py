@@ -85,7 +85,9 @@ and warming up (about 15 s); until then the backend speaks with Piper.
 The backend archives every answered turn in PostgreSQL (with pgvector) and embeds each message
 with `friday-embed`. A nightly timer dumps the database. If the database or the embedding server
 is down, Friday still answers; the backend skips memory and logs why, and embeds the backlog
-once the server is back.
+once the embedding server is back. The database connection is made once, when the backend
+starts (it waits up to 60 s for PostgreSQL first). If PostgreSQL was down then, run
+`systemctl --user restart friday-backend` once it is up; nothing retries the connection.
 
 ### PostgreSQL and pgvector (one time, run by you; needs sudo)
 
@@ -136,10 +138,11 @@ systemctl --user enable --now friday-embed friday-backup.timer
 systemctl --user restart friday-backend     # picks up FRIDAY_DATABASE_URL / FRIDAY_EMBED_URL
 ```
 
-Check the embedding server returns a 1024-number vector, and that it is not on the GPU:
+Check the embedding server returns a 1024-number vector (it prints the length), and that it is not on the GPU:
 
 ```bash
-curl -s localhost:8081/v1/embeddings -d '{"input":["hello"]}' | head -c 300
+curl -s localhost:8081/v1/embeddings -H 'Content-Type: application/json' -d '{"input":["hello"]}' \
+  | python3 -c 'import json,sys;print(len(json.load(sys.stdin)["data"][0]["embedding"]))'   # 1024
 nvidia-smi | grep llama-server              # should print nothing
 ```
 
@@ -165,7 +168,9 @@ systemctl --user start friday-backup.service
 
 The laptop pulls a copy of the dumps; see [`deploy/laptop/README.md`](../laptop/README.md).
 
-To restore a dump:
+To restore a dump (the `friday` database must already exist with the `vector` extension, which
+the install above created). The script stops `friday-backend`, restores, re-applies the forget
+log and starts the backend again:
 
 ```bash
 ~/Projects/friday/deploy/mindforge/restore.sh <dump-file>
