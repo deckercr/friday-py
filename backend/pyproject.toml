@@ -9,6 +9,8 @@ dependencies = [
     "piper-tts>=1.3",
     "numpy>=1.26",
     "httpx>=0.27",
+    "psycopg[binary,pool]>=3.2",
+    "pgvector>=0.3",
 ]
 
 [dependency-groups]
