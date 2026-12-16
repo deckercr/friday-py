@@ -1,13 +1,14 @@
 [Unit]
 Description=Friday backend (speech in, Strata answers, speech out) on port 8000
-After=network-online.target friday-strata.service
-Wants=network-online.target friday-strata.service
+After=network-online.target friday-strata.service friday-voice.service
+Wants=network-online.target friday-strata.service friday-voice.service
 
 [Service]
 Type=simple
 WorkingDirectory=%h/Projects/friday/backend
 Environment=FRIDAY_HOST=0.0.0.0
 Environment=FRIDAY_LLM_URL=http://127.0.0.1:8080
+Environment=FRIDAY_VOICE_URL=http://127.0.0.1:8090
 ExecStart=%h/.local/bin/uv run python -m app.main
 Restart=on-failure
 RestartSec=5

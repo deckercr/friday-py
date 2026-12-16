@@ -18,7 +18,7 @@ def test_encode_transcript_message():
 
 def test_encode_response_text_message():
     result = encode(ResponseTextMessage(text="hi there"))
-    assert json.loads(result) == {"text": "hi there", "type": "response_text"}
+    assert json.loads(result) == {"text": "hi there", "sample_rate": 16000, "type": "response_text"}
 
 
 def test_encode_error_message():

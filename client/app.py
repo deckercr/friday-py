@@ -6,7 +6,7 @@ import pystray
 from PIL import Image, ImageDraw
 from websockets.exceptions import WebSocketException
 
-from audio import listen_chunks, play
+from audio import Player, listen_chunks
 from wake_listener import CHUNK_SAMPLES, SAMPLE_RATE, WakeWordListener
 from wake_word_model import OpenWakeWordModel
 from ws_client import SERVER_URL, connect_to_server
@@ -79,6 +79,8 @@ class FridayApp:
                 failed = True
                 return
 
+            player = Player()
+            sample_rate = 16000
             try:
                 for kind, payload in events:
                     if kind == "transcript":
@@ -86,9 +88,11 @@ class FridayApp:
                     elif kind == "response_text":
                         answered = True
                         print(f"Response: {payload}")
+                    elif kind == "sample_rate":
+                        sample_rate = payload
                     elif kind == "audio":
                         answered = True
-                        play(payload)
+                        player.write(payload, sample_rate)
                     elif kind == "error":
                         failed = True
                         print(f"Error: {payload}")
@@ -96,12 +100,17 @@ class FridayApp:
                 print(f"Disconnected mid-response ({exc}); will reconnect on next utterance")
                 failed = True
                 self._discard_client()
-            except Exception as exc:  # noqa: BLE001 - e.g. sounddevice.PortAudioError during play()
+            except Exception as exc:  # noqa: BLE001 - e.g. sounddevice.PortAudioError during playback
                 # The rest of this response is still unread on the socket;
                 # reusing it would replay old audio on the next utterance.
                 print(f"Response interrupted ({exc}); will reconnect on next utterance")
                 failed = True
                 self._discard_client()
+            finally:
+                try:
+                    player.close()  # lets the last piece finish playing
+                except Exception as exc:  # noqa: BLE001 - a broken device mustn't block listening
+                    print(f"Speaker error ({exc})")
         finally:
             # Only an answer opens a conversation window; a failure before one
             # goes back to needing the wake word, and a turn that ended with

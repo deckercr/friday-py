@@ -36,3 +36,14 @@ def test_synthesize_wav_calls_voice_synthesize_wav(mock_piper_voice_cls, mock_wa
     assert mock_voice.synthesize_wav.call_count == 1
     call_args = mock_voice.synthesize_wav.call_args
     assert call_args.args[0] == "hello"
+
+
+@patch("app.tts.PiperVoice")
+def test_piper_speak_yields_rate(mock_piper_voice_cls):
+    chunk = _fake_chunk(b"\x01\x02")
+    chunk.sample_rate = 16000
+    mock_voice = MagicMock()
+    mock_voice.synthesize.return_value = [chunk]
+    mock_piper_voice_cls.load.return_value = mock_voice
+
+    assert list(TextToSpeech(model_path="fake.onnx").speak("hello")) == [(16000, b"\x01\x02")]

@@ -1,0 +1,15 @@
+[Unit]
+Description=Friday voice server (GPT-SoVITS, streamed speech) on 127.0.0.1:8090
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/Projects/friday/voice
+Environment=UV_HTTP_TIMEOUT=600
+ExecStart=%h/.local/bin/uv run --extra engine python -m voice_server.main
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

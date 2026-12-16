@@ -5,6 +5,19 @@ import numpy as np
 from app import FridayApp, _create_icon_image, _ICON_COLORS
 
 
+def _player_from(write):
+    """A stand-in for audio.Player that hands each written piece to `write`."""
+
+    class _Player:
+        def write(self, pcm, sample_rate):
+            write(pcm)
+
+        def close(self):
+            pass
+
+    return _Player
+
+
 class FakeClient:
     def __init__(self, events):
         self._events = events
@@ -56,7 +69,7 @@ def test_on_state_change_updates_icon_color():
 
 def test_send_and_report_plays_audio_and_resumes_listening(monkeypatch):
     played = []
-    monkeypatch.setattr("app.play", lambda chunk: played.append(chunk))
+    monkeypatch.setattr("app.Player", _player_from(lambda chunk: played.append(chunk)))
     app = FridayApp(server_url="ws://test", wake_models=[])
     app._client = FakeClient(
         [
@@ -78,7 +91,7 @@ def test_send_and_report_plays_audio_and_resumes_listening(monkeypatch):
 
 def test_send_and_report_does_not_play_audio_on_error(monkeypatch):
     played = []
-    monkeypatch.setattr("app.play", lambda chunk: played.append(chunk))
+    monkeypatch.setattr("app.Player", _player_from(lambda chunk: played.append(chunk)))
     app = FridayApp(server_url="ws://test", wake_models=[])
     app._client = FakeClient([("transcript", "hi"), ("error", "boom")])
     monkeypatch.setattr(app._listener, "mark_sending_finished", lambda: None)
@@ -90,7 +103,7 @@ def test_send_and_report_does_not_play_audio_on_error(monkeypatch):
 
 def test_send_and_report_recovers_from_connection_error(monkeypatch):
     played = []
-    monkeypatch.setattr("app.play", lambda chunk: played.append(chunk))
+    monkeypatch.setattr("app.Player", _player_from(lambda chunk: played.append(chunk)))
     app = FridayApp(server_url="ws://test", wake_models=[])
     app._client = FailingClient()
     outcomes = _record_outcomes(monkeypatch, app)
@@ -104,7 +117,7 @@ def test_send_and_report_recovers_from_connection_error(monkeypatch):
 
 def test_send_and_report_recovers_from_malformed_protocol_response(monkeypatch):
     played = []
-    monkeypatch.setattr("app.play", lambda chunk: played.append(chunk))
+    monkeypatch.setattr("app.Player", _player_from(lambda chunk: played.append(chunk)))
     app = FridayApp(server_url="ws://test", wake_models=[])
     app._client = MalformedProtocolClient()
     monkeypatch.setattr(app._listener, "mark_sending_finished", lambda: None)
@@ -119,7 +132,7 @@ def test_send_and_report_resumes_listening_when_playback_raises(monkeypatch):
     def _raising_play(chunk):
         raise RuntimeError("PortAudio error")
 
-    monkeypatch.setattr("app.play", _raising_play)
+    monkeypatch.setattr("app.Player", _player_from(_raising_play))
     app = FridayApp(server_url="ws://test", wake_models=[])
     app._client = FakeClient(
         [("transcript", "hi"), ("response_text", "You said: hi"), ("audio", b"\x01")]
@@ -137,7 +150,7 @@ def test_send_and_report_resumes_listening_when_playback_raises(monkeypatch):
 
 def test_send_and_report_recovers_from_missing_protocol_key(monkeypatch):
     played = []
-    monkeypatch.setattr("app.play", lambda chunk: played.append(chunk))
+    monkeypatch.setattr("app.Player", _player_from(lambda chunk: played.append(chunk)))
     app = FridayApp(server_url="ws://test", wake_models=[])
     app._client = MissingKeyProtocolClient()
     monkeypatch.setattr(app._listener, "mark_sending_finished", lambda: None)
@@ -239,7 +252,7 @@ def test_tray_menu_has_end_conversation():
 
 
 def test_send_and_report_passes_follow_up_flag(monkeypatch):
-    monkeypatch.setattr("app.play", lambda audio: None)
+    monkeypatch.setattr("app.Player", _player_from(lambda audio: None))
     app = FridayApp(server_url="ws://test", wake_models=[])
     app._client = FakeClient([("transcript", "hi")])
 
@@ -269,7 +282,7 @@ def test_playback_failure_discards_the_connection(monkeypatch):
     def broken_play(chunk):
         raise RuntimeError("PortAudio: device unavailable")
 
-    monkeypatch.setattr("app.play", broken_play)
+    monkeypatch.setattr("app.Player", _player_from(broken_play))
     app = FridayApp(server_url="ws://test", wake_models=[])
     client = StreamClient([("transcript", "hi"), ("audio", b"\x00\x00"), ("audio", b"\x01\x01")])
     app._client = client
@@ -281,8 +294,49 @@ def test_playback_failure_discards_the_connection(monkeypatch):
     assert app._listener.state in ("conversation", "listening")
 
 
+class RecordingPlayer:
+    instances = []
+
+    def __init__(self):
+        self.writes = []
+        self.closed = False
+        RecordingPlayer.instances.append(self)
+
+    def write(self, pcm, sample_rate):
+        self.writes.append((pcm, sample_rate))
+
+    def close(self):
+        self.closed = True
+
+
+def test_app_plays_at_announced_rate(monkeypatch):
+    RecordingPlayer.instances = []
+    monkeypatch.setattr("app.Player", RecordingPlayer)
+    app = FridayApp(server_url="ws://test", wake_models=[])
+    app._client = FakeClient(
+        [
+            ("transcript", "hi"),
+            ("response_text", "Hello."),
+            ("sample_rate", 32000),
+            ("audio", b"\x01\x00"),
+            ("audio", b"\x02\x00"),
+            ("response_text", "Again."),
+            ("sample_rate", 16000),
+            ("audio", b"\x03\x00"),
+        ]
+    )
+    monkeypatch.setattr(app._listener, "mark_sending_finished", lambda: None)
+
+    app._send_and_report(b"\x00\x00")
+
+    assert len(RecordingPlayer.instances) == 1
+    player = RecordingPlayer.instances[0]
+    assert player.writes == [(b"\x01\x00", 32000), (b"\x02\x00", 32000), (b"\x03\x00", 16000)]
+    assert player.closed
+
+
 def test_send_and_report_answer_opens_the_window(monkeypatch):
-    monkeypatch.setattr("app.play", lambda chunk: None)
+    monkeypatch.setattr("app.Player", _player_from(lambda chunk: None))
     app = FridayApp(server_url="ws://test", wake_models=[])
     app._client = FakeClient([("transcript", "hi"), ("response_text", "Hey."), ("audio", b"\x01")])
     outcomes = _record_outcomes(monkeypatch, app)
