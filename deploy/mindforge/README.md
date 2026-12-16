@@ -46,6 +46,7 @@ strata launch --model-path ~/models/qwen4-strata/Qwen4-35B-A3B-Balanced.strata \
   --context 33792 --kv fp16 --mtp off --drafting off --effort off --vision off --ple q4 \
   --tune skip --set vram-reserve-mib=8192 --access local --port 8080 --no-tui --yes
 strata launch --stop
+mkdir -p ~/.config/friday
 cp ~/.local/state/strata/launch/balanced-33k.json ~/.config/friday/strata-profile.json
 strata serve --profile ~/.config/friday/strata-profile.json --host 127.0.0.1 --port 8080 --plan
 systemctl --user start friday-strata
