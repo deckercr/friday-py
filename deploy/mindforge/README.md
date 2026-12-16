@@ -93,7 +93,7 @@ starts (it waits up to 60 s for PostgreSQL first). If PostgreSQL was down then, 
 
 ```bash
 sudo pacman -S --needed postgresql pgvector
-sudo -iu postgres initdb -D /var/lib/postgres/data
+sudo -iu postgres initdb --encoding=UTF8 --locale=C.UTF-8 -D /var/lib/postgres/data
 sudo systemctl enable --now postgresql
 sudo -iu postgres createuser deckercr
 sudo -iu postgres createdb -O deckercr friday
@@ -169,18 +169,31 @@ systemctl --user start friday-backup.service
 The laptop pulls a copy of the dumps; see [`deploy/laptop/README.md`](../laptop/README.md).
 
 To restore a dump (the `friday` database must already exist with the `vector` extension, which
-the install above created). The script stops `friday-backend`, restores, re-applies the forget
-log and starts the backend again:
+the install above created):
 
 ```bash
 ~/Projects/friday/deploy/mindforge/restore.sh <dump-file>
 ```
 
 Text you asked Friday to forget must stay forgotten, but the forget log lives in the database
-the restore replaces. So `restore.sh` first saves the live forget log (row ids and timestamps,
-never text), restores the dump, puts the saved entries back and replays the log. If the live
-database cannot be read (lost or broken), it refuses to continue; pass `--no-live-log` to
-restore anyway:
+the restore replaces. So `restore.sh`:
+
+1. checks the dump is readable, and stops without touching anything if it is not;
+2. stops `friday-backend`, so no forget can land after the next step;
+3. saves the live forget log (row ids and timestamps, never text) to a snapshot file in
+   `~/.local/state/friday/`;
+4. restores the dump in a single transaction, so a failed restore leaves the database as it was;
+5. puts the saved entries back (moving the message id counter past every forgotten id, so a
+   new message never reuses one) and replays the log;
+6. starts `friday-backend` again and deletes the snapshot.
+
+If any step fails, `friday-backend` is left **stopped** and the snapshot is kept. The script
+prints the snapshot path and what to run next: re-run `restore.sh` if the database was not
+changed, or the commands that finish re-applying the forget log by hand if the dump was already
+restored (do not re-run `restore.sh` then: the live log would be the dump's).
+
+If the live database cannot be read (lost or broken), it refuses to continue; pass
+`--no-live-log` to restore anyway:
 
 ```bash
 ~/Projects/friday/deploy/mindforge/restore.sh --no-live-log <dump-file>
