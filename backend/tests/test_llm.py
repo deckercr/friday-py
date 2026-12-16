@@ -79,3 +79,8 @@ def test_generate_raises_unavailable_when_stream_has_no_content():
     body = _sse({"choices": [], "usage": {"prompt_tokens": 3}}, "[DONE]")
     with pytest.raises(LlmUnavailable):
         list(_chat(body).generate([{"role": "user", "content": "hi"}]))
+
+
+def test_system_prompt_states_the_model_friday_runs_on():
+    # Models often misreport who made them; tell Friday what she runs on.
+    assert "Qwen4" in SYSTEM_PROMPT and "Strata" in SYSTEM_PROMPT
