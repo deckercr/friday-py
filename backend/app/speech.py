@@ -5,37 +5,74 @@ fenced code block can span many sentences and many deltas; to_speech cleans
 inline markdown from one finished sentence."""
 import re
 
-FENCE = "```"
+_FENCE_CHARS = "`~"
+_MIN_FENCE = 3
 
 
 class FenceFilter:
+    """Drops fenced code blocks (``` or ~~~, three or more) from the stream.
+
+    A fence closes only at the start of a line, with the opening character
+    repeated at least as many times, so a ```` block can show a ``` example.
+    Text after a closing marker on the same line is spoken."""
+
     def __init__(self):
-        self._in_fence = False
-        self._pending = ""  # trailing backticks that may be the start of a fence
+        self._fence = None  # (char, length) of the open fence's marker
+        # Undecided tail: a marker run that may grow, or the current line
+        # inside a fence (which may turn out to be the closing marker).
+        self._pending = ""
 
     def feed(self, delta: str) -> str:
-        text = self._pending + delta
-        self._pending = ""
+        text, self._pending = self._pending + delta, ""
+        return self._scan(text, final=False)
+
+    def flush(self) -> str:
+        text, self._pending = self._pending, ""
+        out = self._scan(text, final=True)
+        self._fence = None
+        return out
+
+    def _scan(self, text: str, final: bool) -> str:
         out = []
         i = 0
         while i < len(text):
-            if text.startswith(FENCE, i):
-                self._in_fence = not self._in_fence
-                i += len(FENCE)
+            if self._fence:
+                newline = text.find("\n", i)
+                if newline == -1 and not final:
+                    self._pending = text[i:]
+                    break
+                line_end = len(text) if newline == -1 else newline + 1
+                char, length = self._fence
+                start = i + len(text[i:line_end]) - len(text[i:line_end].lstrip(" \t"))
+                run_end = _run_end(text, start, char)
+                if run_end - start >= length:
+                    self._fence = None
+                    i = run_end
+                else:
+                    i = line_end
                 continue
-            rest = text[i:]
-            if rest and set(rest) == {"`"}:  # 1-2 trailing backticks: wait for more
-                self._pending = rest
-                break
-            if not self._in_fence:
-                out.append(text[i])
+            ch = text[i]
+            if ch in _FENCE_CHARS:
+                run_end = _run_end(text, i, ch)
+                if run_end == len(text) and not final:
+                    self._pending = text[i:]  # the run may continue in the next delta
+                    break
+                if run_end - i >= _MIN_FENCE:
+                    self._fence = (ch, run_end - i)
+                else:
+                    out.append(text[i:run_end])
+                i = run_end
+                continue
+            out.append(ch)
             i += 1
         return "".join(out)
 
-    def flush(self) -> str:
-        pending, self._pending = self._pending, ""
-        in_fence, self._in_fence = self._in_fence, False
-        return "" if in_fence else pending
+
+def _run_end(text: str, start: int, char: str) -> int:
+    end = start
+    while end < len(text) and text[end] == char:
+        end += 1
+    return end
 
 
 _LINK = re.compile(r"\[([^\]]*)\]\([^)]*\)")

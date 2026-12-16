@@ -176,6 +176,13 @@ def test_ipv4_socket_has_no_timeout_once_connected():
         server.close()
 
 
+def test_send_utterance_sends_follow_up_flag():
+    connection = FakeConnection([json.dumps({"type": "response_complete"})])
+    list(FridayClient(connection).send_utterance(b"\x00\x00", follow_up=True))
+    assert json.loads(connection.sent[1]) == {"type": "end_utterance", "follow_up": True}
+
+
+
 @pytest.mark.parametrize(
     "url, port",
     [("wss://example.org/ws/session", 443), ("ws://example.org/ws/session", 80), ("wss://example.org:9443/ws", 9443)],

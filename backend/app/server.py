@@ -57,7 +57,8 @@ def create_app(stt, tts, llm) -> FastAPI:
                     parsed = decode(message["text"])
                     if parsed.get("type") == "end_utterance":
                         await _handle_utterance(
-                            websocket, bytes(buffer), stt, tts, llm, llm_lock, history
+                            websocket, bytes(buffer), stt, tts, llm, llm_lock, history,
+                            follow_up=parsed.get("follow_up") is True,
                         )
                         buffer = bytearray()
         except WebSocketDisconnect:
@@ -113,7 +114,8 @@ async def _speak_fixed(websocket: WebSocket, tts, text: str) -> None:
 
 
 async def _handle_utterance(
-    websocket: WebSocket, raw_audio: bytes, stt, tts, llm, llm_lock: asyncio.Lock, history: list
+    websocket: WebSocket, raw_audio: bytes, stt, tts, llm, llm_lock: asyncio.Lock, history: list,
+    follow_up: bool = False,
 ) -> None:
     user_turn_appended = False
     try:
@@ -122,7 +124,12 @@ async def _handle_utterance(
         await websocket.send_text(encode(TranscriptMessage(text=transcript)))
 
         if not transcript.strip():
-            await _speak_fixed(websocket, tts, NOT_CAUGHT_TEXT)
+            if follow_up:
+                # Conversation mode started this recording on sound alone
+                # (a cough, a door); staying quiet beats "I didn't catch that."
+                await websocket.send_text(encode(ResponseCompleteMessage()))
+            else:
+                await _speak_fixed(websocket, tts, NOT_CAUGHT_TEXT)
             return
 
         history.append({"role": "user", "content": transcript})

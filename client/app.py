@@ -15,6 +15,7 @@ MODELS_DIR = os.path.join(os.path.dirname(__file__), "models")
 
 _ICON_COLORS = {
     "listening": "gray",
+    "conversation": "green",  # wake word not needed for a follow-up
     "recording": "red",
     "sending": "orange",
 }
@@ -35,7 +36,10 @@ class FridayApp:
             "friday",
             icon=_create_icon_image(_ICON_COLORS["listening"]),
             title="Friday",
-            menu=pystray.Menu(pystray.MenuItem("Quit Friday", self._quit)),
+            menu=pystray.Menu(
+                pystray.MenuItem("End conversation", self._end_conversation),
+                pystray.MenuItem("Quit Friday", self._quit),
+            ),
         )
         self._listener = WakeWordListener(
             wake_models=wake_models,
@@ -43,6 +47,9 @@ class FridayApp:
             on_state_change=self._on_state_change,
             on_event=lambda message: print(f"[{time.strftime('%H:%M:%S')}] {message}"),
         )
+
+    def _end_conversation(self, icon=None, item=None) -> None:
+        self._listener.end_conversation()
 
     def _quit(self, icon=None, item=None) -> None:
         # Stopping the icon returns from run(); the mic and send threads are
@@ -52,20 +59,24 @@ class FridayApp:
     def _on_state_change(self, state: str) -> None:
         self._icon.icon = _create_icon_image(_ICON_COLORS[state])
 
-    def _on_utterance_ready(self, audio_bytes: bytes) -> None:
+    def _on_utterance_ready(self, audio_bytes: bytes, follow_up: bool) -> None:
         # Off the mic-listening thread: send_utterance() blocks on the full
         # network round trip (transcribe + synthesize) plus playback.
-        threading.Thread(target=self._send_and_report, args=(audio_bytes,), daemon=True).start()
+        threading.Thread(
+            target=self._send_and_report, args=(audio_bytes, follow_up), daemon=True
+        ).start()
 
-    def _send_and_report(self, audio_bytes: bytes) -> None:
+    def _send_and_report(self, audio_bytes: bytes, follow_up: bool = False) -> None:
+        answered = failed = False
         try:
             try:
                 if self._client is None:
                     self._client = connect_to_server(self._server_url)
-                events = self._client.send_utterance(audio_bytes)
+                events = self._client.send_utterance(audio_bytes, follow_up=follow_up)
             except (OSError, WebSocketException, ValueError, KeyError) as exc:
                 print(f"Disconnected ({exc}); will reconnect on next utterance")
                 self._client = None
+                failed = True
                 return
 
             try:
@@ -73,21 +84,34 @@ class FridayApp:
                     if kind == "transcript":
                         print(f"Transcript: {payload}")
                     elif kind == "response_text":
+                        answered = True
                         print(f"Response: {payload}")
                     elif kind == "audio":
+                        answered = True
                         play(payload)
                     elif kind == "error":
+                        failed = True
                         print(f"Error: {payload}")
             except (OSError, WebSocketException, ValueError, KeyError) as exc:
                 print(f"Disconnected mid-response ({exc}); will reconnect on next utterance")
+                failed = True
                 self._discard_client()
             except Exception as exc:  # noqa: BLE001 - e.g. sounddevice.PortAudioError during play()
                 # The rest of this response is still unread on the socket;
                 # reusing it would replay old audio on the next utterance.
                 print(f"Response interrupted ({exc}); will reconnect on next utterance")
+                failed = True
                 self._discard_client()
         finally:
-            self._listener.mark_sending_finished()
+            # Only an answer opens a conversation window; a failure before one
+            # goes back to needing the wake word, and a turn that ended with
+            # nothing to say (a blank follow-up) keeps the window it had.
+            if answered:
+                self._listener.mark_sending_finished()
+            elif failed:
+                self._listener.mark_sending_failed()
+            else:
+                self._listener.mark_sending_finished(answered=False)
 
     def _discard_client(self) -> None:
         client, self._client = self._client, None

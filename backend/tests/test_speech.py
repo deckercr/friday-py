@@ -22,6 +22,24 @@ def test_fence_filter_flush_drops_unclosed_block():
     assert _run(["Hi ```\ncode"]) == "Hi "
 
 
+def test_fence_filter_longer_fence_ignores_shorter_inner_fence():
+    out = _run(["Hi.\n````md\n```py\nx=1\n```\nstill code\n````\nBye."])
+    assert out == "Hi.\n\nBye."
+
+
+def test_fence_filter_drops_tilde_fenced_block():
+    out = _run(["Hi.\n~~", "~\nsecret code\n~~~\nBye."])
+    assert out == "Hi.\n\nBye."
+
+
+def test_fence_filter_tilde_fence_ignores_backtick_lines():
+    assert _run(["A\n~~~\n```\ncode\n~~~\nB"]) == "A\n\nB"
+
+
+def test_fence_filter_passes_short_tilde_runs_through():
+    assert _run(["About ~5 files in ~/src"]) == "About ~5 files in ~/src"
+
+
 def test_fence_filter_passes_single_backticks_through():
     assert _run(["Use `pyt", "est` now"]) == "Use `pytest` now"
 
