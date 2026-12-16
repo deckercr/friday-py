@@ -28,7 +28,7 @@ class FakeWakeModel:
 
 def test_ignores_chunks_below_wake_threshold():
     listener = WakeWordListener(
-        wake_models=[FakeWakeModel()], on_utterance_ready=lambda audio: None
+        wake_models=[FakeWakeModel()], on_utterance_ready=lambda audio, follow_up: None
     )
 
     listener.process_chunk(_chunk(0))
@@ -39,7 +39,7 @@ def test_ignores_chunks_below_wake_threshold():
 def test_wake_word_trigger_starts_recording():
     listener = WakeWordListener(
         wake_models=[FakeWakeModel(trigger_on_call=1)],
-        on_utterance_ready=lambda audio: None,
+        on_utterance_ready=lambda audio, follow_up: None,
     )
 
     listener.process_chunk(_chunk(0))
@@ -52,7 +52,7 @@ def test_pre_roll_is_prepended_when_recording_starts():
     chunk_seconds = CHUNK_SAMPLES / SAMPLE_RATE
     listener = WakeWordListener(
         wake_models=[FakeWakeModel(trigger_on_call=2)],
-        on_utterance_ready=delivered.append,
+        on_utterance_ready=lambda audio, follow_up: delivered.append(audio),
         pre_roll_seconds=chunk_seconds * 2,   # keep the 2 most recent chunks
         max_utterance_seconds=chunk_seconds,  # end immediately once recording starts
         min_utterance_seconds=0.0,
@@ -71,7 +71,7 @@ def test_silence_hangover_ends_utterance_and_delivers_audio():
     chunk_seconds = CHUNK_SAMPLES / SAMPLE_RATE
     listener = WakeWordListener(
         wake_models=[FakeWakeModel(trigger_on_call=1)],
-        on_utterance_ready=delivered.append,
+        on_utterance_ready=lambda audio, follow_up: delivered.append(audio),
         silence_rms_threshold=100,
         silence_hangover_seconds=chunk_seconds * 2,
         min_utterance_seconds=0.0,
@@ -91,7 +91,7 @@ def test_loud_chunk_resets_silence_timer():
     chunk_seconds = CHUNK_SAMPLES / SAMPLE_RATE
     listener = WakeWordListener(
         wake_models=[FakeWakeModel(trigger_on_call=1)],
-        on_utterance_ready=delivered.append,
+        on_utterance_ready=lambda audio, follow_up: delivered.append(audio),
         silence_rms_threshold=100,
         silence_hangover_seconds=chunk_seconds * 2,
     )
@@ -110,7 +110,7 @@ def test_max_duration_forces_end_even_without_silence():
     chunk_seconds = CHUNK_SAMPLES / SAMPLE_RATE
     listener = WakeWordListener(
         wake_models=[FakeWakeModel(trigger_on_call=1)],
-        on_utterance_ready=delivered.append,
+        on_utterance_ready=lambda audio, follow_up: delivered.append(audio),
         max_utterance_seconds=chunk_seconds * 2,
         min_utterance_seconds=0.0,
     )
@@ -127,7 +127,7 @@ def test_short_utterance_below_min_duration_is_dropped_silently():
     chunk_seconds = CHUNK_SAMPLES / SAMPLE_RATE
     listener = WakeWordListener(
         wake_models=[FakeWakeModel(trigger_on_call=1)],
-        on_utterance_ready=delivered.append,
+        on_utterance_ready=lambda audio, follow_up: delivered.append(audio),
         max_utterance_seconds=chunk_seconds,  # ends after just 1 chunk
         min_utterance_seconds=1.0,            # far longer than what gets recorded
     )
@@ -143,7 +143,7 @@ def test_sending_state_ignores_further_scoring_until_marked_finished():
     model = FakeWakeModel(trigger_on_call=1)
     listener = WakeWordListener(
         wake_models=[model],
-        on_utterance_ready=lambda audio: None,
+        on_utterance_ready=lambda audio, follow_up: None,
         max_utterance_seconds=chunk_seconds,
         min_utterance_seconds=0.0,
     )
@@ -158,7 +158,7 @@ def test_sending_state_ignores_further_scoring_until_marked_finished():
 
     listener.mark_sending_finished()
 
-    assert listener.state == "listening"
+    assert listener.state == "conversation"  # an answer opens the conversation window
 
 
 def test_mark_sending_finished_resets_wake_models():
@@ -166,7 +166,7 @@ def test_mark_sending_finished_resets_wake_models():
     model = FakeWakeModel(trigger_on_call=1)
     listener = WakeWordListener(
         wake_models=[model],
-        on_utterance_ready=lambda audio: None,
+        on_utterance_ready=lambda audio, follow_up: None,
         max_utterance_seconds=chunk_seconds,
         min_utterance_seconds=0.0,
     )
@@ -176,7 +176,7 @@ def test_mark_sending_finished_resets_wake_models():
 
     listener.mark_sending_finished()
 
-    assert listener.state == "listening"
+    assert listener.state == "conversation"  # an answer opens the conversation window
     assert model.reset_calls == 1
 
 
@@ -186,7 +186,7 @@ def test_min_duration_drop_path_resets_wake_models():
     model = FakeWakeModel(trigger_on_call=1)
     listener = WakeWordListener(
         wake_models=[model],
-        on_utterance_ready=delivered.append,
+        on_utterance_ready=lambda audio, follow_up: delivered.append(audio),
         max_utterance_seconds=chunk_seconds,  # ends after just 1 chunk
         min_utterance_seconds=1.0,            # far longer than what gets recorded
     )
@@ -209,7 +209,7 @@ def test_bare_wake_word_with_no_follow_up_speech_is_dropped_at_realistic_default
     delivered = []
     listener = WakeWordListener(
         wake_models=[FakeWakeModel(trigger_on_call=1)],
-        on_utterance_ready=delivered.append,
+        on_utterance_ready=lambda audio, follow_up: delivered.append(audio),
         # pre_roll_seconds, silence_hangover_seconds, min_utterance_seconds
         # intentionally left at their real-world defaults.
     )
@@ -234,7 +234,7 @@ def test_on_state_change_fires_for_each_transition():
     seen = []
     listener = WakeWordListener(
         wake_models=[FakeWakeModel(trigger_on_call=1)],
-        on_utterance_ready=lambda audio: None,
+        on_utterance_ready=lambda audio, follow_up: None,
         on_state_change=seen.append,
         max_utterance_seconds=chunk_seconds,
         min_utterance_seconds=0.0,
@@ -243,14 +243,14 @@ def test_on_state_change_fires_for_each_transition():
     listener.process_chunk(_chunk(0))  # listening -> recording -> sending
     listener.mark_sending_finished()   # sending -> listening
 
-    assert seen == ["recording", "sending", "listening"]
+    assert seen == ["recording", "sending", "conversation"]
 
 
 def test_state_restored_to_listening_when_utterance_dispatch_raises():
     chunk_seconds = CHUNK_SAMPLES / SAMPLE_RATE
     model = FakeWakeModel(trigger_on_call=1)
 
-    def _raising_callback(audio_bytes):
+    def _raising_callback(audio_bytes, follow_up):
         raise RuntimeError("boom")
 
     listener = WakeWordListener(
@@ -275,7 +275,7 @@ def test_discarded_recording_is_reported_with_its_measurements():
     events = []
     listener = WakeWordListener(
         wake_models=[FakeWakeModel(trigger_on_call=1)],
-        on_utterance_ready=lambda audio: events.append("sent"),
+        on_utterance_ready=lambda audio, follow_up: events.append("sent"),
         on_event=events.append,
         silence_hangover_seconds=0.24,  # 3 quiet chunks end it
     )
@@ -295,7 +295,7 @@ def test_sent_recording_is_reported():
     events = []
     listener = WakeWordListener(
         wake_models=[FakeWakeModel(trigger_on_call=1)],
-        on_utterance_ready=lambda audio: None,
+        on_utterance_ready=lambda audio, follow_up: None,
         on_event=events.append,
         silence_hangover_seconds=0.24,
     )
@@ -316,7 +316,7 @@ def _talk(listener, seconds, amplitude=1000):
 
 def test_default_limits_allow_long_speech_up_to_45_seconds():
     sent = []
-    listener = WakeWordListener(wake_models=[FakeWakeModel(trigger_on_call=1)], on_utterance_ready=sent.append)
+    listener = WakeWordListener(wake_models=[FakeWakeModel(trigger_on_call=1)], on_utterance_ready=lambda audio, follow_up: sent.append(audio))
     listener.process_chunk(_chunk(0))  # wake word
     _talk(listener, 30)
     assert sent == [] and listener.state == "recording"
@@ -326,10 +326,131 @@ def test_default_limits_allow_long_speech_up_to_45_seconds():
 
 def test_default_limits_keep_recording_through_a_1_8_second_pause():
     sent = []
-    listener = WakeWordListener(wake_models=[FakeWakeModel(trigger_on_call=1)], on_utterance_ready=sent.append)
+    listener = WakeWordListener(wake_models=[FakeWakeModel(trigger_on_call=1)], on_utterance_ready=lambda audio, follow_up: sent.append(audio))
     listener.process_chunk(_chunk(0))
     _talk(listener, 1)
     _talk(listener, 1.8, amplitude=0)  # thinking pause
     assert sent == [] and listener.state == "recording"
     _talk(listener, 0.3, amplitude=0)  # 2.1 s of quiet ends it
     assert len(sent) == 1
+
+
+# --- conversation mode -------------------------------------------------------
+
+
+class FakeClock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+
+def _conversation_listener(**kwargs):
+    """A listener that has just finished answering one wake-word turn."""
+    clock = FakeClock()
+    delivered, events = [], []
+    listener = WakeWordListener(
+        wake_models=[FakeWakeModel(trigger_on_call=1)],
+        on_utterance_ready=lambda audio, follow_up: delivered.append((audio, follow_up)),
+        on_event=events.append,
+        silence_hangover_seconds=0.24,
+        clock=clock,
+        **kwargs,
+    )
+    listener.process_chunk(_chunk(0))  # wake word
+    _talk(listener, 0.64)
+    _talk(listener, 0.24, amplitude=0)
+    assert delivered and delivered[-1][1] is False
+    listener.mark_sending_finished()
+    return listener, clock, delivered, events
+
+
+def test_answer_finishing_enters_conversation_mode():
+    listener, _, _, events = _conversation_listener()
+    assert listener.state == "conversation"
+    assert "conversation mode on (120s)" in events
+
+
+def test_sustained_speech_starts_follow_up_recording():
+    listener, _, delivered, events = _conversation_listener()
+    onset = [_chunk(1000 + i) for i in range(4)]  # 0.32 s, distinguishable chunks
+    for chunk in onset:
+        listener.process_chunk(chunk)
+    assert listener.state == "recording"
+    assert "follow-up speech started (no wake word)" in events
+    _talk(listener, 0.4)
+    _talk(listener, 0.24, amplitude=0)
+    audio, follow_up = delivered[-1]
+    assert follow_up is True
+    assert all(chunk in audio for chunk in onset)
+
+
+def test_short_burst_does_not_start_recording():
+    listener, _, _, _ = _conversation_listener()
+    _talk(listener, 0.24)               # 3 loud chunks
+    listener.process_chunk(_chunk(0))   # quiet resets the onset count
+    _talk(listener, 0.24)
+    assert listener.state == "conversation"
+
+
+def test_window_expiry_returns_to_wake_word_mode():
+    listener, clock, _, events = _conversation_listener()
+    clock.now += 121
+    listener.process_chunk(_chunk(0))
+    assert listener.state == "listening"
+    assert "conversation mode off (timed out)" in events
+    _talk(listener, 1.0)                # speech without the wake word is ignored now
+    assert listener.state == "listening"
+
+
+def test_each_answer_restarts_the_window():
+    listener, clock, delivered, _ = _conversation_listener()
+    clock.now += 100
+    _talk(listener, 0.8)
+    _talk(listener, 0.24, amplitude=0)
+    listener.mark_sending_finished()
+    clock.now += 100                    # 200 s after the first answer, 100 s after the second
+    listener.process_chunk(_chunk(0))
+    assert listener.state == "conversation"
+
+
+def test_wake_word_in_conversation_starts_normal_recording():
+    clock = FakeClock()
+    delivered = []
+    listener = WakeWordListener(
+        wake_models=[FakeWakeModel(trigger_on_call=2)],
+        on_utterance_ready=lambda audio, follow_up: delivered.append(follow_up),
+        silence_hangover_seconds=0.24,
+        clock=clock,
+    )
+    listener.mark_sending_finished()    # straight into conversation mode
+    listener.process_chunk(_chunk(0))   # model call 1: nothing
+    listener.process_chunk(_chunk(0))   # model call 2: wake word
+    assert listener.state == "recording"
+    _talk(listener, 0.64)
+    _talk(listener, 0.24, amplitude=0)
+    assert delivered == [False]
+
+
+def test_dropped_follow_up_returns_to_conversation():
+    listener, _, delivered, events = _conversation_listener()
+    count = len(delivered)
+    _talk(listener, 0.32)               # onset only: 0.32 s of speech, under the 0.5 s minimum
+    _talk(listener, 0.24, amplitude=0)
+    assert len(delivered) == count
+    assert listener.state == "conversation"
+
+
+def test_end_conversation_only_acts_in_conversation():
+    listener, _, _, events = _conversation_listener()
+    _talk(listener, 0.32)
+    assert listener.state == "recording"
+    listener.end_conversation()
+    assert listener.state == "recording"
+    _talk(listener, 0.4)
+    _talk(listener, 0.24, amplitude=0)
+    listener.mark_sending_finished()
+    listener.end_conversation()
+    assert listener.state == "listening"
+    assert events[-1] == "conversation mode off (ended)"
