@@ -4,7 +4,9 @@ from collections.abc import Iterator
 
 from websockets.sync.client import connect
 
-SERVER_URL = "ws://localhost:8000/ws/session"
+# The backend runs on Mindforge (the GPU host). FRIDAY_SERVER_URL overrides
+# this, e.g. ws://localhost:8000/ws/session for local development.
+SERVER_URL = "ws://mindForge.local:8000/ws/session"
 RECV_TIMEOUT_SECONDS = 30
 
 

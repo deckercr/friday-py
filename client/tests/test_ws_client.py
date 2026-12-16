@@ -97,3 +97,9 @@ def test_send_utterance_propagates_recv_timeout():
 
     with pytest.raises(TimeoutError):
         list(client.send_utterance(b"\x00\x00"))
+
+
+def test_default_server_url_is_mindforge():
+    from ws_client import SERVER_URL
+
+    assert SERVER_URL == "ws://mindForge.local:8000/ws/session"

@@ -108,8 +108,8 @@ if __name__ == "__main__":
         OpenWakeWordModel(os.path.join(MODELS_DIR, "hey_friday.onnx"), "hey_friday"),
         OpenWakeWordModel(os.path.join(MODELS_DIR, "friday.onnx"), "friday"),
     ]
-    # Point at a remote backend (e.g. the GPU host) with FRIDAY_SERVER_URL,
-    # mirroring the backend's own FRIDAY_HOST convention.
+    # Defaults to the backend on Mindforge; FRIDAY_SERVER_URL overrides it
+    # (e.g. ws://localhost:8000/ws/session for local development).
     FridayApp(
         server_url=os.environ.get("FRIDAY_SERVER_URL", SERVER_URL),
         wake_models=wake_models,
