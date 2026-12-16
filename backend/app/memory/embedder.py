@@ -12,6 +12,18 @@ class EmbeddingUnavailable(Exception):
     """The embedding server could not be reached, failed, or returned bad vectors."""
 
 
+class EmbeddingRejected(EmbeddingUnavailable):
+    """The server answered but refused this input (HTTP 400/413/422) or sent back a
+    malformed reply. Retrying the same batch will not help, but other input may work.
+    Unreachable servers, timeouts, 5xx and other 4xx (a wrong URL, say) stay plain
+    EmbeddingUnavailable: they are about the server, not the text, and pass with time."""
+
+
+# Statuses that mean "this input", not "this server". Anything else that is an
+# error (404 from a wrong URL, 401, 5xx) would fail for every message alike.
+_INPUT_REJECTED_STATUSES = {400, 413, 422}
+
+
 class EmbeddingClient:
     def __init__(
         self,
@@ -35,6 +47,8 @@ class EmbeddingClient:
                 response = client.post(f"{self._base_url}/v1/embeddings", json=body)
         except httpx.HTTPError as exc:
             raise EmbeddingUnavailable(f"embedding server unreachable: {exc}") from exc
+        if response.status_code in _INPUT_REJECTED_STATUSES:
+            raise EmbeddingRejected(f"embedding server rejected the input: HTTP {response.status_code}")
         if response.status_code >= 400:
             raise EmbeddingUnavailable(f"embedding server returned HTTP {response.status_code}")
         try:
@@ -42,9 +56,9 @@ class EmbeddingClient:
             ordered = sorted(items, key=lambda item: item["index"])
             vectors = [[float(x) for x in item["embedding"]] for item in ordered]
         except (ValueError, KeyError, TypeError) as exc:
-            raise EmbeddingUnavailable(f"embedding server sent malformed data: {exc}") from exc
+            raise EmbeddingRejected(f"embedding server sent malformed data: {exc}") from exc
         if len(vectors) != len(texts):
-            raise EmbeddingUnavailable(f"expected {len(texts)} vectors, got {len(vectors)}")
+            raise EmbeddingRejected(f"expected {len(texts)} vectors, got {len(vectors)}")
         for vector in vectors:
             if len(vector) != EMBED_DIM:
                 raise EmbeddingUnavailable(f"expected {EMBED_DIM} dimensions, got {len(vector)}")

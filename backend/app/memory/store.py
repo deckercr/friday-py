@@ -75,14 +75,26 @@ class Store:
         with self._pool.connection() as conn:
             return conn.execute(
                 "SELECT id, content FROM messages "
-                "WHERE embedding IS NULL AND forgotten_at IS NULL ORDER BY id LIMIT %s",
+                "WHERE embedding IS NULL AND forgotten_at IS NULL AND embed_failed_at IS NULL "
+                "ORDER BY id LIMIT %s",
                 (limit,),
             ).fetchall()
 
     def set_embeddings(self, rows: list[tuple[int, list[float]]], model: str) -> None:
+        """Store vectors in one transaction. A message forgotten while it was being
+        embedded is skipped, so its vector never outlives its text."""
         with self._pool.connection() as conn:
             with conn.cursor() as cur:
                 cur.executemany(
-                    "UPDATE messages SET embedding = %s, embedding_model = %s WHERE id = %s",
+                    "UPDATE messages SET embedding = %s, embedding_model = %s "
+                    "WHERE id = %s AND forgotten_at IS NULL",
                     [(vector, model, message_id) for message_id, vector in rows],
                 )
+
+    def mark_embed_failed(self, message_ids: list[int]) -> None:
+        """Take messages that cannot be embedded out of the embedding queue."""
+        with self._pool.connection() as conn:
+            conn.execute(
+                "UPDATE messages SET embed_failed_at = now() WHERE id = ANY(%s)",
+                (message_ids,),
+            )

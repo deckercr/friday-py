@@ -3,7 +3,7 @@ import json
 import httpx
 import pytest
 
-from app.memory.embedder import EMBED_DIM, EmbeddingClient, EmbeddingUnavailable
+from app.memory.embedder import EMBED_DIM, EmbeddingClient, EmbeddingRejected, EmbeddingUnavailable
 
 
 def _vector(seed: float) -> list[float]:
@@ -44,19 +44,39 @@ def test_sends_model_and_inputs():
     assert json.loads(request.content) == {"model": "qwen3-embedding-0.6b", "input": ["a", "b"]}
 
 
-def test_http_error_raises_unavailable():
-    client = _client(lambda request: httpx.Response(500, content=b"oops"))
+@pytest.mark.parametrize("status", [500, 503, 404, 401])
+def test_server_side_http_error_raises_unavailable_not_rejected(status):
+    client = _client(lambda request: httpx.Response(status, content=b"oops"))
 
-    with pytest.raises(EmbeddingUnavailable):
+    with pytest.raises(EmbeddingUnavailable) as raised:
         client.embed(["a"])
+    assert not isinstance(raised.value, EmbeddingRejected)
 
 
-def test_connection_error_raises_unavailable():
+@pytest.mark.parametrize("status", [400, 413, 422])
+def test_input_rejection_raises_rejected(status):
+    client = _client(lambda request: httpx.Response(status, content=b"bad input"))
+
+    with pytest.raises(EmbeddingRejected):
+        client.embed([""])
+
+
+def test_connection_error_raises_unavailable_not_rejected():
     def handler(request):
         raise httpx.ConnectError("refused", request=request)
 
-    with pytest.raises(EmbeddingUnavailable):
+    with pytest.raises(EmbeddingUnavailable) as raised:
         _client(handler).embed(["a"])
+    assert not isinstance(raised.value, EmbeddingRejected)
+
+
+def test_timeout_raises_unavailable_not_rejected():
+    def handler(request):
+        raise httpx.ReadTimeout("slow", request=request)
+
+    with pytest.raises(EmbeddingUnavailable) as raised:
+        _client(handler).embed(["a"])
+    assert not isinstance(raised.value, EmbeddingRejected)
 
 
 def test_wrong_dimension_raises_unavailable():
@@ -94,10 +114,10 @@ def _ok_vector() -> list[float]:
         b'"just a string"',
     ],
 )
-def test_malformed_payload_raises_unavailable(body: bytes):
+def test_malformed_payload_raises_rejected(body: bytes):
     client = _client(lambda request: httpx.Response(200, content=body))
 
-    with pytest.raises(EmbeddingUnavailable):
+    with pytest.raises(EmbeddingRejected):
         client.embed(["a"])
 
 
