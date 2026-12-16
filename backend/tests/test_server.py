@@ -517,3 +517,22 @@ def test_accepts_a_45_second_utterance():
 
     assert transcript_msg["type"] == "transcript"
     assert response_texts == ["ok."]
+
+
+def test_blank_follow_up_gets_no_spoken_reply():
+    # A cough or a door during conversation mode: no "I didn't catch that."
+    llm = FakeLlm(["ok."])
+    tts = RecordingTts()
+    client = TestClient(create_app(StubStt("   ", "hello world"), tts, llm))
+
+    with client.websocket_connect("/ws/session") as ws:
+        ws.send_bytes(b"\x00\x00" * 100)
+        ws.send_text(json.dumps({"type": "end_utterance", "follow_up": True}))
+        assert json.loads(ws.receive_text()) == {"type": "transcript", "text": "   "}
+        assert json.loads(ws.receive_text()) == {"type": "response_complete"}
+
+        _utter(ws)
+        _drain_utterance(ws)
+
+    assert tts.texts == ["ok."]
+    assert llm.calls == [[{"role": "user", "content": "hello world"}]]
