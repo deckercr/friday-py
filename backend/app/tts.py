@@ -1,4 +1,5 @@
 import wave
+from collections.abc import Iterator
 
 from piper import PiperVoice
 
@@ -9,6 +10,11 @@ class TextToSpeech:
 
     def synthesize_chunks(self, text: str) -> list[bytes]:
         return [chunk.audio_int16_bytes for chunk in self._voice.synthesize(text)]
+
+    def speak(self, text: str) -> Iterator[tuple[int, bytes]]:
+        """(sample_rate, pcm16) pieces, the same shape the voice server gives."""
+        for chunk in self._voice.synthesize(text):
+            yield (chunk.sample_rate, chunk.audio_int16_bytes)
 
     def synthesize_wav(self, text: str, output_path: str) -> None:
         with wave.open(output_path, "wb") as wav_file:
