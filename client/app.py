@@ -80,9 +80,21 @@ class FridayApp:
                         print(f"Error: {payload}")
             except (OSError, WebSocketException, ValueError, KeyError) as exc:
                 print(f"Disconnected mid-response ({exc}); will reconnect on next utterance")
-                self._client = None
+                self._discard_client()
+            except Exception as exc:  # noqa: BLE001 - e.g. sounddevice.PortAudioError during play()
+                # The rest of this response is still unread on the socket;
+                # reusing it would replay old audio on the next utterance.
+                print(f"Response interrupted ({exc}); will reconnect on next utterance")
+                self._discard_client()
         finally:
             self._listener.mark_sending_finished()
+
+    def _discard_client(self) -> None:
+        client, self._client = self._client, None
+        try:
+            client.close()
+        except Exception:  # noqa: BLE001 - already broken; closing is best effort
+            pass
 
     def _listen_forever(self) -> None:
         backoff_seconds = 1.0
