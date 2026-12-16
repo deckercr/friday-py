@@ -14,6 +14,10 @@ from app.memory.worker import EmbedWorker
 logger = logging.getLogger(__name__)
 
 DB_TIMEOUT_SECONDS = 5
+# How long an archive write waits for a pooled connection before giving up.
+# Writes run off the reply path, but a short wait keeps a database outage from
+# piling up a backlog of stuck writes.
+POOL_TIMEOUT_SECONDS = 2
 
 
 @dataclass
@@ -36,7 +40,14 @@ def build_memory(database_url: str | None, embed_url: str) -> Memory | None:
             database_url, autocommit=True, connect_timeout=DB_TIMEOUT_SECONDS
         ) as conn:
             apply_migrations(conn)
-        pool = ConnectionPool(database_url, configure=register_vector, open=False)
+        pool = ConnectionPool(
+            database_url,
+            configure=register_vector,
+            open=False,
+            timeout=POOL_TIMEOUT_SECONDS,
+            # Drop connections a PostgreSQL restart left dead instead of handing them out.
+            check=ConnectionPool.check_connection,
+        )
         pool.open(wait=True, timeout=DB_TIMEOUT_SECONDS)
         store = Store(pool)
         return Memory(

@@ -602,6 +602,16 @@ def test_sentence_with_no_audio_still_sends_text():
         assert json.loads(ws.receive_text())["type"] == "response_complete"
 
 
+def _wait_until(predicate, timeout=5.0):
+    """Archive writes run on the session's own thread after the reply, so poll for them."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return predicate()
+
+
 class FakeArchive:
     def __init__(self):
         self.calls = []
@@ -641,7 +651,7 @@ def test_completed_turn_is_recorded_after_response_complete():
     client = TestClient(create_app(FakeStt(), FakeTts(), FakeLlm(["Hi there."]), archive))
     with client.websocket_connect("/ws/session?client=tray") as ws:
         _one_turn(ws)
-    assert ("record", "tray", "hello world", "Hi there.") in archive.calls
+    assert _wait_until(lambda: ("record", "tray", "hello world", "Hi there.") in archive.calls)
 
 
 def test_blank_transcript_is_not_recorded():
@@ -653,6 +663,7 @@ def test_blank_transcript_is_not_recorded():
     client = TestClient(create_app(BlankStt(), FakeTts(), FakeLlm(["x"]), archive))
     with client.websocket_connect("/ws/session?client=tray") as ws:
         _one_turn(ws)
+    assert _wait_until(lambda: ("end", "tray") in archive.calls)
     assert [c for c in archive.calls if c[0] == "record"] == []
 
 
@@ -661,6 +672,7 @@ def test_error_turn_is_not_recorded():
     client = TestClient(create_app(FakeStt(), FakeTts(), FakeLlmThatFails(), archive))
     with client.websocket_connect("/ws/session?client=tray") as ws:
         _one_turn(ws)
+    assert _wait_until(lambda: ("end", "tray") in archive.calls)
     assert [c for c in archive.calls if c[0] == "record"] == []
 
 
@@ -669,7 +681,7 @@ def test_disconnect_ends_session():
     client = TestClient(create_app(FakeStt(), FakeTts(), FakeLlm(["Hi."]), archive))
     with client.websocket_connect("/ws/session?client=tray") as ws:
         _one_turn(ws)
-    assert ("end", "tray") in archive.calls
+    assert _wait_until(lambda: ("end", "tray") in archive.calls)
 
 
 def test_missing_client_param_is_unknown():
@@ -677,7 +689,7 @@ def test_missing_client_param_is_unknown():
     client = TestClient(create_app(FakeStt(), FakeTts(), FakeLlm(["Hi."]), archive))
     with client.websocket_connect("/ws/session") as ws:
         _one_turn(ws)
-    assert ("record", "unknown", "hello world", "Hi.") in archive.calls
+    assert _wait_until(lambda: ("record", "unknown", "hello world", "Hi.") in archive.calls)
 
 
 def test_archive_failure_does_not_break_reply():
@@ -688,3 +700,56 @@ def test_archive_failure_does_not_break_reply():
             assert "response_text" in kinds
             assert "audio" in kinds
             assert kinds[-1] == "response_complete"
+
+
+class CountingStt:
+    def __init__(self):
+        self.count = 0
+
+    def transcribe(self, audio):
+        self.count += 1
+        return f"utterance {self.count}"
+
+
+class SlowArchive:
+    """Each turn takes a second to write, like a database that has stopped answering."""
+
+    def __init__(self, delay=1.0):
+        self.delay = delay
+        self.calls = []
+
+    def record_turn(self, session, user_text, assistant_text):
+        time.sleep(self.delay)
+        self.calls.append(("record", user_text))
+
+    def end_session(self, session):
+        self.calls.append(("end",))
+
+
+def test_slow_archive_does_not_delay_the_next_reply():
+    archive = SlowArchive()
+    client = TestClient(create_app(CountingStt(), FakeTts(), FakeLlm(["Hi."]), archive))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _one_turn(ws)
+        started = time.monotonic()
+        kinds = [kind for kind, _ in _one_turn(ws)]
+        second_reply_s = time.monotonic() - started
+        assert archive.calls == []  # the first write is still sleeping
+    assert kinds[-1] == "response_complete"
+    assert "audio" in kinds
+    assert second_reply_s < 0.5
+
+
+def test_slow_archive_keeps_turn_order_and_ends_after_the_last_turn():
+    archive = SlowArchive(delay=0.2)
+    client = TestClient(create_app(CountingStt(), FakeTts(), FakeLlm(["Hi."]), archive))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        for _ in range(3):
+            _one_turn(ws)
+    assert _wait_until(lambda: ("end",) in archive.calls)
+    assert archive.calls == [
+        ("record", "utterance 1"),
+        ("record", "utterance 2"),
+        ("record", "utterance 3"),
+        ("end",),
+    ]
