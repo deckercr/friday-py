@@ -149,3 +149,29 @@ def test_client_type_maps_unknown_values():
     assert [client_type(v) for v in ("tray", "browser", None, "TRAY", "x")] == [
         "tray", "browser", "unknown", "unknown", "unknown"
     ]
+
+
+def test_failed_first_write_does_not_break_the_session(archive, store, pool, monkeypatch):
+    session = SessionInfo(client="tray")
+    real = store.add_turn
+    calls = []
+
+    def flaky(*args):
+        calls.append(args)
+        if len(calls) == 1:
+            raise RuntimeError("db blip")
+        return real(*args)
+
+    monkeypatch.setattr(store, "add_turn", flaky)
+    with pytest.raises(RuntimeError):
+        archive.record_turn(session, "lost", "lost")
+    archive.record_turn(session, "a", "b")
+    assert [m for m in messages(pool)] == [("user", "a"), ("assistant", "b")]
+
+
+def test_add_turn_is_atomic(store, pool):
+    conv = store.start_conversation(1, "tray", T0)
+    # An object psycopg cannot adapt makes the second insert fail after the first ran.
+    with pytest.raises(Exception):
+        store.add_turn(conv, 1, "user text", object(), T0)
+    assert messages(pool) == []

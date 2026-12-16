@@ -48,11 +48,11 @@ class Archive:
             session.conversation_id = self._store.start_conversation(
                 PRIMARY_PERSON_ID, session.client, now
             )
-        self._store.add_message(session.conversation_id, PRIMARY_PERSON_ID, "user", user_text, now)
-        self._store.add_message(
-            session.conversation_id, PRIMARY_PERSON_ID, "assistant", assistant_text, now
-        )
+        # Set before the writes so a failed write cannot leave the session half-initialised.
         session.last_turn_at = now
+        self._store.add_turn(
+            session.conversation_id, PRIMARY_PERSON_ID, user_text, assistant_text, now
+        )
 
     def end_session(self, session: SessionInfo) -> None:
         if session.conversation_id is not None:

@@ -37,6 +37,23 @@ class Store:
             ).fetchone()
         return row[0]
 
+    def add_turn(
+        self, conversation_id: int, speaker_id: int, user_text: str, assistant_text: str, at: datetime
+    ) -> tuple[int, int]:
+        """Insert the user and assistant messages of one turn in a single transaction."""
+        sql = (
+            "INSERT INTO messages (conversation_id, speaker_id, role, content, created_at) "
+            "VALUES (%s, %s, %s, %s, %s) RETURNING id"
+        )
+        with self._pool.connection() as conn:
+            user_id = conn.execute(
+                sql, (conversation_id, speaker_id, "user", user_text, at)
+            ).fetchone()[0]
+            assistant_id = conn.execute(
+                sql, (conversation_id, speaker_id, "assistant", assistant_text, at)
+            ).fetchone()[0]
+        return user_id, assistant_id
+
     def end_conversation(self, conversation_id: int) -> None:
         with self._pool.connection() as conn:
             conn.execute(
