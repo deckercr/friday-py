@@ -217,8 +217,12 @@ def test_bare_wake_word_with_no_follow_up_speech_is_dropped_at_realistic_default
     listener.process_chunk(_chunk(5000))  # loud trigger chunk ("Friday" itself)
     assert listener.state == "recording"
 
-    # Enough consecutive silent chunks to reach the default 1.5s hangover.
-    for _ in range(19):
+    # Enough consecutive silent chunks to reach the default hangover.
+    import math
+
+    from wake_listener import SILENCE_HANGOVER_SECONDS
+
+    for _ in range(math.ceil(SILENCE_HANGOVER_SECONDS / 0.08) + 1):
         listener.process_chunk(_chunk(0))
 
     assert listener.state == "listening"
@@ -303,3 +307,29 @@ def test_sent_recording_is_reported():
 
     assert events[-1].startswith("recording sent:")
     assert "speech 0.64s" in events[-1]
+
+
+def _talk(listener, seconds, amplitude=1000):
+    for _ in range(round(seconds / 0.08)):
+        listener.process_chunk(_chunk(amplitude))
+
+
+def test_default_limits_allow_long_speech_up_to_45_seconds():
+    sent = []
+    listener = WakeWordListener(wake_models=[FakeWakeModel(trigger_on_call=1)], on_utterance_ready=sent.append)
+    listener.process_chunk(_chunk(0))  # wake word
+    _talk(listener, 30)
+    assert sent == [] and listener.state == "recording"
+    _talk(listener, 16)
+    assert len(sent) == 1
+
+
+def test_default_limits_keep_recording_through_a_1_8_second_pause():
+    sent = []
+    listener = WakeWordListener(wake_models=[FakeWakeModel(trigger_on_call=1)], on_utterance_ready=sent.append)
+    listener.process_chunk(_chunk(0))
+    _talk(listener, 1)
+    _talk(listener, 1.8, amplitude=0)  # thinking pause
+    assert sent == [] and listener.state == "recording"
+    _talk(listener, 0.3, amplitude=0)  # 2.1 s of quiet ends it
+    assert len(sent) == 1

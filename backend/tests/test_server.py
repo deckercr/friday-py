@@ -501,3 +501,19 @@ def test_connections_do_not_share_history():
         _drain_utterance(ws)
 
     assert llm.calls[1] == [{"role": "user", "content": "hello world"}]
+
+
+def test_accepts_a_45_second_utterance():
+    # The tray app records up to 45 s; the backend must take it.
+    llm = FakeLlm(["ok."])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm))
+    one_second = b"\x00\x00" * 16_000
+
+    with client.websocket_connect("/ws/session") as ws:
+        for _ in range(45):
+            ws.send_bytes(one_second)
+        ws.send_text(json.dumps({"type": "end_utterance"}))
+        transcript_msg, response_texts = _drain_utterance(ws)
+
+    assert transcript_msg["type"] == "transcript"
+    assert response_texts == ["ok."]

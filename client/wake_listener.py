@@ -21,8 +21,8 @@ CHUNK_SAMPLES = 1280  # ~80ms at 16kHz - openWakeWord's expected chunk size
 
 WAKE_THRESHOLD = 0.5
 SILENCE_RMS_THRESHOLD = 300
-SILENCE_HANGOVER_SECONDS = 1.5  # was 1.0 - real-world testing found the mic cutting off natural speech, especially the brief pause right after the wake word before the rest of the phrase
-MAX_UTTERANCE_SECONDS = 20.0
+SILENCE_HANGOVER_SECONDS = 2.0  # 1.0 cut off the pause after the wake word; 1.5 still cut mid-thought pauses (2026-12-15 log); each extra second also delays every reply
+MAX_UTTERANCE_SECONDS = 45.0  # 20 cut off longer turns (2026-12-15 log); backend accepts up to 60
 MIN_UTTERANCE_SECONDS = 0.5
 PRE_ROLL_SECONDS = 0.5
 

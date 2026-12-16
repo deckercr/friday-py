@@ -20,7 +20,7 @@ from app.speech import FenceFilter, to_speech
 
 logger = logging.getLogger(__name__)
 
-MAX_UTTERANCE_BYTES = 16_000 * 1 * 2 * 30  # 30 seconds of PCM16 mono
+MAX_UTTERANCE_BYTES = 16_000 * 1 * 2 * 60  # 60 seconds of PCM16 mono (the tray app records up to 45)
 MAX_HISTORY_MESSAGES = 20  # 10 user/assistant turn-pairs
 WORKER_JOIN_TIMEOUT_SECONDS = 120
 UNAVAILABLE_TEXT = "I can't reach my model right now."
