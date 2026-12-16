@@ -17,9 +17,15 @@ class FridayClient:
     def __init__(self, connection):
         self._connection = connection
 
-    def send_utterance(self, audio_bytes: bytes) -> Iterator[tuple[str, str | bytes]]:
+    def send_utterance(
+        self, audio_bytes: bytes, follow_up: bool = False
+    ) -> Iterator[tuple[str, str | bytes]]:
         self._connection.send(audio_bytes)
-        self._connection.send(json.dumps({"type": "end_utterance"}))
+        end = {"type": "end_utterance"}
+        if follow_up:
+            # Started without the wake word: the server stays quiet if no words were heard.
+            end["follow_up"] = True
+        self._connection.send(json.dumps(end))
 
         while True:
             message = self._connection.recv(timeout=RECV_TIMEOUT_SECONDS)

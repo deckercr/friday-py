@@ -10,25 +10,26 @@ class FakeClient:
         self._events = events
         self.sent_audio = None
 
-    def send_utterance(self, audio_bytes):
+    def send_utterance(self, audio_bytes, follow_up=False):
         self.sent_audio = audio_bytes
+        self.follow_up = follow_up
         return iter(self._events)
 
 
 class FailingClient:
-    def send_utterance(self, audio_bytes):
+    def send_utterance(self, audio_bytes, follow_up=False):
         raise OSError("connection refused")
         yield  # pragma: no cover - unreachable; makes this a generator function
 
 
 class MalformedProtocolClient:
-    def send_utterance(self, audio_bytes):
+    def send_utterance(self, audio_bytes, follow_up=False):
         raise ValueError("Expecting value: line 1 column 1 (char 0)")
         yield  # pragma: no cover - unreachable; makes this a generator function
 
 
 class MissingKeyProtocolClient:
-    def send_utterance(self, audio_bytes):
+    def send_utterance(self, audio_bytes, follow_up=False):
         raise KeyError("type")
         yield  # pragma: no cover - unreachable; makes this a generator function
 
@@ -178,7 +179,7 @@ def test_listen_forever_retries_with_backoff_when_capture_fails(monkeypatch):
 def test_on_utterance_ready_dispatches_to_background_thread(monkeypatch):
     app = FridayApp(server_url="ws://test", wake_models=[])
     calls = []
-    monkeypatch.setattr(app, "_send_and_report", lambda audio: calls.append(audio))
+    monkeypatch.setattr(app, "_send_and_report", lambda audio, follow_up: calls.append(audio))
 
     class ImmediateThread:
         def __init__(self, target, args, daemon):
@@ -190,7 +191,7 @@ def test_on_utterance_ready_dispatches_to_background_thread(monkeypatch):
 
     monkeypatch.setattr(threading, "Thread", ImmediateThread)
 
-    app._on_utterance_ready(b"\x00\x00")
+    app._on_utterance_ready(b"\x00\x00", False)
 
     assert calls == [b"\x00\x00"]
 
@@ -205,3 +206,34 @@ def test_tray_menu_has_quit_that_stops_the_icon():
     quit_items[0](app._icon)
 
     assert stopped == [True]
+
+
+def test_conversation_state_shows_green_icon():
+    app = FridayApp(server_url="ws://test", wake_models=[])
+
+    app._on_state_change("conversation")
+
+    expected = np.array(_create_icon_image("green"))
+    np.testing.assert_array_equal(np.array(app._icon.icon), expected)
+
+
+def test_tray_menu_has_end_conversation():
+    app = FridayApp(server_url="ws://test", wake_models=[])
+    app._listener.mark_sending_finished()
+    assert app._listener.state == "conversation"
+
+    items = [item for item in app._icon.menu.items if item.text == "End conversation"]
+    assert len(items) == 1
+    items[0](app._icon)
+
+    assert app._listener.state == "listening"
+
+
+def test_send_and_report_passes_follow_up_flag(monkeypatch):
+    monkeypatch.setattr("app.play", lambda audio: None)
+    app = FridayApp(server_url="ws://test", wake_models=[])
+    app._client = FakeClient([("transcript", "hi")])
+
+    app._send_and_report(b"\x00\x00", True)
+
+    assert app._client.follow_up is True
