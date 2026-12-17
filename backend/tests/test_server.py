@@ -801,6 +801,33 @@ class FailingRecall:
         raise RuntimeError("database down")
 
 
+IDENTITY = "You are Friday, a voice assistant running on this household's own computer."
+
+
+class RecallThatBreaks:
+    """Succeeds once with Friday's identity as a core fact, then hangs (up to 2 s)
+    or fails on every later call."""
+
+    def __init__(self, then: str):
+        self.then = then
+        self.calls = 0
+        self.release = threading.Event()
+
+    def recall(self, speaker_id, utterance, exclude_conversation_id):
+        from app.memory.recall import RecallResult
+        from app.memory.store import Fact
+
+        self.calls += 1
+        if self.calls == 1:
+            core = Fact(id=1, text=IDENTITY, owner_layer="friday", core=True, similarity=None)
+            snippet_fact = Fact(id=2, text="Sam likes tea.", owner_layer="household",
+                                core=False, similarity=0.9)
+            return RecallResult(core=[core], facts=[snippet_fact], snippets=[])
+        if self.then == "hang":
+            self.release.wait(timeout=2.0)
+        raise RuntimeError("database down")
+
+
 class ConversationArchive(FakeArchive):
     """Assigns conversation 42 on the first recorded turn, like the real archive."""
 
@@ -834,7 +861,8 @@ def test_memory_block_reaches_the_model_but_not_the_history():
     ]
 
 
-def test_slow_recall_is_skipped_within_the_budget():
+def test_slow_first_recall_is_skipped_within_the_budget():
+    # No recall has succeeded yet, so there is nothing cached to fall back on.
     recall = SlowRecall()
     llm = FakeLlm(["Hi."])
     client = TestClient(create_app(FakeStt(), FakeTts(), llm, recall=recall))
@@ -853,7 +881,7 @@ def test_slow_recall_is_skipped_within_the_budget():
     assert llm.calls == [[{"role": "user", "content": "hello world"}]]
 
 
-def test_recall_error_still_answers():
+def test_first_recall_error_still_answers():
     llm = FakeLlm(["Hi."])
     client = TestClient(create_app(FakeStt(), FakeTts(), llm, recall=FailingRecall()))
     with client.websocket_connect("/ws/session?client=tray") as ws:
@@ -861,6 +889,59 @@ def test_recall_error_still_answers():
     assert "response_text" in kinds
     assert kinds[-1] == "response_complete"
     assert llm.calls == [[{"role": "user", "content": "hello world"}]]
+
+
+def test_identity_survives_a_recall_that_hangs_after_succeeding():
+    recall = RecallThatBreaks(then="hang")
+    llm = FakeLlm(["Hi."])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, recall=recall))
+    try:
+        with client.websocket_connect("/ws/session?client=tray") as ws:
+            _one_turn(ws)
+            ws.send_bytes(b"\x00\x00" * 100)
+            ws.send_text(json.dumps({"type": "end_utterance"}))
+            assert json.loads(ws.receive_text())["type"] == "transcript"
+            started = time.monotonic()
+            first = json.loads(ws.receive_text())
+            second_response_s = time.monotonic() - started
+            assert first["type"] == "response_text"
+            assert second_response_s < 1.0  # the gate waited 0.3 s, not the 2 s hang
+    finally:
+        recall.release.set()
+    second = llm.calls[1]
+    assert len(_system_entries(second)) == 1
+    assert IDENTITY in second[0]["content"]
+    assert "Sam likes tea." not in second[0]["content"]  # only core facts are cached
+
+
+def test_identity_survives_a_recall_error_after_succeeding():
+    llm = FakeLlm(["Hi."])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, recall=RecallThatBreaks("fail")))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _one_turn(ws)
+        kinds = [kind for kind, _ in _one_turn(ws)]
+    assert kinds[-1] == "response_complete"
+    second = llm.calls[1]
+    assert second[0]["role"] == "system"
+    assert IDENTITY in second[0]["content"]
+    assert "Sam likes tea." not in second[0]["content"]
+
+
+def test_cached_core_facts_are_kept_per_speaker():
+    from app.server import RecallGate
+
+    gate = RecallGate(RecallThatBreaks(then="fail"))
+
+    async def turns():
+        first = await gate.memory_block(1, "hi", None)
+        other_speaker = await gate.memory_block(2, "hi", None)
+        same_speaker = await gate.memory_block(1, "hi", None)
+        return first, other_speaker, same_speaker
+
+    first, other_speaker, same_speaker = asyncio.run(turns())
+    assert IDENTITY in first
+    assert other_speaker is None
+    assert IDENTITY in same_speaker
 
 
 def test_without_recall_the_history_is_unchanged():

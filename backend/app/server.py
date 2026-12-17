@@ -21,6 +21,7 @@ from app.protocol import (
 from app.llm import LlmUnavailable
 from app.memory.archive import PRIMARY_PERSON_ID, Archive, SessionInfo, client_type
 from app.memory.prompt import format_memory_block
+from app.memory.recall import RecallResult
 from app.sentence_chunker import SentenceChunker
 from app.speech import FenceFilter, to_speech
 
@@ -40,14 +41,18 @@ class RecallGate:
 
     Recall and formatting run on the gate's own threads. The reply waits at
     most timeout_s; a slower recall keeps running in its thread and its
-    result is thrown away. Any failure is logged and the turn goes on
-    without memories.
+    result is thrown away. A recall that fails or runs late falls back to the
+    core facts (Friday's identity among them) from the speaker's last
+    successful recall; before any success the turn goes on without memories.
     """
 
     def __init__(self, recall, timeout_s: float = RECALL_TIMEOUT_SECONDS):
         self._recall = recall
         self._timeout_s = timeout_s
         self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="recall")
+        # speaker_id -> core facts from that speaker's last successful recall.
+        # Only touched on the event loop, so it needs no lock.
+        self._last_core: dict = {}
 
     async def memory_block(
         self, speaker_id: int | None, utterance: str, exclude_conversation_id: int | None
@@ -68,15 +73,25 @@ class RecallGate:
                 raise TimeoutError(f"no answer within {self._timeout_s} s")
             result, block = future.result()
         except Exception as exc:
-            logger.warning(
-                "recall skipped after %d ms: %s", _elapsed_ms(started), str(exc) or repr(exc)
-            )
-            return None
+            return self._fallback(speaker_id, started, exc)
+        self._last_core[speaker_id] = result.core
         logger.info(
             "recall took %d ms (%d core, %d facts, %d snippets)", _elapsed_ms(started),
             len(result.core), len(result.facts), len(result.snippets),
         )
         return block
+
+    def _fallback(self, speaker_id: int | None, started: float, exc: Exception) -> str | None:
+        reason = str(exc) or repr(exc)
+        core = self._last_core.get(speaker_id)
+        if core is None:
+            logger.warning("recall skipped after %d ms: %s", _elapsed_ms(started), reason)
+            return None
+        logger.warning(
+            "recall skipped after %d ms, using cached core facts: %s",
+            _elapsed_ms(started), reason,
+        )
+        return format_memory_block(RecallResult(core=core, facts=[], snippets=[]), date.today())
 
 
 def _elapsed_ms(started: float) -> int:
