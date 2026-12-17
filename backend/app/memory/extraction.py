@@ -13,10 +13,17 @@ WINDOW_EXCHANGES = 6  # messages per request = 2 * WINDOW_EXCHANGES
 MESSAGE_MAX_CHARS = 1200
 RELATED_FACT_LIMIT = 12
 RELATED_MIN_SIMILARITY = 0.3
-EXTRACT_MAX_TOKENS = 600
+EXTRACT_MAX_TOKENS = 1500  # ~25 operations; live turns still interrupt per token
 MAX_OPERATIONS = 20
 FACT_MAX_CHARS = 300
 NAME_MAX_CHARS = 60
+CONVERSATION_FACT_LIMIT = 40  # the conversation's own facts offered back to later windows
+
+# Person names the model may give that are really the user or Friday herself.
+_USER_NAMES = {"user", "the user", "me", "myself"}
+_FRIDAY_NAMES = {"friday"}
+# Friday herself is "she", so only these pronouns point at someone else.
+_OTHER_PRONOUNS = ("he", "him", "his")
 
 EXTRACTION_SYSTEM_PROMPT = """\
 You maintain the long-term memory of Friday, a voice assistant, about the user (the person
@@ -108,20 +115,29 @@ def build_request(
     return "\n".join(lines)
 
 
-def _parse_one(raw, offered_ids: set[int]) -> AddOp | UpdateOp | None:
+def _clean(text: str) -> str:
+    return text.replace("\x00", "").strip()
+
+
+def _parse_one(raw, offered_ids: set[int]) -> AddOp | UpdateOp | str:
+    """The operation, or the reason it was dropped."""
     if not isinstance(raw, dict):
-        return None
+        return "not an object"
     kind = raw.get("op")
     text = raw.get("text")
-    if kind not in ("add", "update") or not isinstance(text, str):
-        return None
-    text = text.strip()
-    if not text or len(text) > FACT_MAX_CHARS:
-        return None
+    if kind not in ("add", "update"):
+        return "unknown op"
+    if not isinstance(text, str):
+        return "no text"
+    text = _clean(text)
+    if not text:
+        return "empty text"
+    if len(text) > FACT_MAX_CHARS:
+        return "text too long"
     if kind == "update":
         fid = raw.get("id")
         if isinstance(fid, bool) or not isinstance(fid, int) or fid not in offered_ids:
-            return None
+            return "id was not offered"
         return UpdateOp(fid, text)
     subject = raw.get("subject")
     if subject == "user":
@@ -130,17 +146,47 @@ def _parse_one(raw, offered_ids: set[int]) -> AddOp | UpdateOp | None:
         ref = SubjectRef("friday")
     elif isinstance(subject, dict):
         name = subject.get("name")
-        if not isinstance(name, str) or not name.strip() or len(name.strip()) > NAME_MAX_CHARS:
-            return None
+        name = _clean(name) if isinstance(name, str) else ""
+        if not name or len(name) > NAME_MAX_CHARS:
+            return "bad subject name"
         rel = subject.get("relationship")
-        rel = rel.strip()[:NAME_MAX_CHARS] if isinstance(rel, str) else ""
-        ref = SubjectRef("person", name.strip(), rel)
+        rel = _clean(rel)[:NAME_MAX_CHARS] if isinstance(rel, str) else ""
+        if name.lower() in _USER_NAMES:
+            ref = SubjectRef("user")
+        elif name.lower() in _FRIDAY_NAMES:
+            ref = SubjectRef("friday")
+        else:
+            ref = SubjectRef("person", name, rel)
     else:
-        return None
+        return "bad subject"
     layer = raw.get("layer")
     if layer not in _LAYERS:
         layer = "private"
     return AddOp(text, ref, layer, raw.get("core") is True)
+
+
+_OPERATIONS_ARRAY = re.compile(r'"operations"\s*:\s*\[')
+
+
+def _salvage(body: str) -> list | None:
+    """The complete elements of a cut-off operations array, in order, or None
+    when no element completed (or there is no array at all)."""
+    found = _OPERATIONS_ARRAY.search(body)
+    if found is None:
+        return None
+    decoder = json.JSONDecoder()
+    items, pos = [], found.end()
+    while True:
+        while pos < len(body) and body[pos] in " \t\r\n,":
+            pos += 1
+        if pos >= len(body) or body[pos] == "]":
+            break
+        try:
+            item, pos = decoder.raw_decode(body, pos)
+        except json.JSONDecodeError:
+            break
+        items.append(item)
+    return items or None
 
 
 def parse_operations(text: str, offered_ids: set[int]) -> list[AddOp | UpdateOp]:
@@ -148,19 +194,34 @@ def parse_operations(text: str, offered_ids: set[int]) -> list[AddOp | UpdateOp]
     body = re.sub(r"^```[a-zA-Z]*\s*", "", body)
     body = re.sub(r"\s*```$", "", body)
     start, end = body.find("{"), body.rfind("}")
-    if start == -1 or end < start:
-        raise ExtractionOutputInvalid("no JSON object in the reply")
-    try:
-        data = json.loads(body[start : end + 1])
-    except json.JSONDecodeError as e:
-        raise ExtractionOutputInvalid(f"reply is not valid JSON: {e}") from e
-    if not isinstance(data, dict) or not isinstance(data.get("operations"), list):
-        raise ExtractionOutputInvalid("reply has no operations list")
+    raw_ops = None
+    error = "no JSON object in the reply"
+    if start != -1 and end > start:
+        try:
+            data = json.loads(body[start : end + 1])
+        except json.JSONDecodeError as e:
+            error = f"reply is not valid JSON: {e}"
+        else:
+            if not isinstance(data, dict) or not isinstance(data.get("operations"), list):
+                raise ExtractionOutputInvalid("reply has no operations list")
+            raw_ops = data["operations"]
+    if raw_ops is None:
+        raw_ops = _salvage(body)
+        if raw_ops is None:
+            raise ExtractionOutputInvalid(error)
+        logger.warning(
+            "Extraction reply was cut off or malformed; keeping its %d complete operations",
+            len(raw_ops),
+        )
     kept: list[AddOp | UpdateOp] = []
-    for raw in data["operations"]:
+    for raw in raw_ops:
         op = _parse_one(raw, offered_ids)
-        if op is None:
-            logger.warning("Dropped an invalid extraction operation: %.200r", raw)
+        if isinstance(op, str):
+            kind = raw.get("op") if isinstance(raw, dict) else None
+            logger.warning(
+                "Dropped an invalid extraction operation (%s): %s",
+                kind if kind in ("add", "update") else "unknown", op,
+            )
             continue
         kept.append(op)
         if len(kept) >= MAX_OPERATIONS:
@@ -168,13 +229,22 @@ def parse_operations(text: str, offered_ids: set[int]) -> list[AddOp | UpdateOp]
     return kept
 
 
-def _mentions(text: str, word: str) -> bool:
-    return re.search(rf"\b{re.escape(word)}\b", text, re.IGNORECASE) is not None
+def mentions(text: str, word: str) -> bool:
+    """Whole-word, case-insensitive; works for names that end in punctuation."""
+    return re.search(rf"(?<!\w){re.escape(word)}(?!\w)", text, re.IGNORECASE) is not None
+
+
+def _names_someone(text: str, known_names: list[str]) -> bool:
+    return any(mentions(text, n) for n in known_names if n) or any(
+        mentions(text, w) for w in _OTHER_PRONOUNS
+    )
 
 
 def resolve_add(
     op: AddOp, speaker_id: int, subject_person_id: int | None, known_names: list[str]
 ) -> NewFact:
+    """known_names must hold every person named anywhere in the reply, not just
+    those seen so far, so the order of operations cannot leak a name."""
     if op.subject.kind == "user":
         subject_id = speaker_id
     elif op.subject.kind == "friday":
@@ -184,8 +254,8 @@ def resolve_add(
     layer = op.layer
     if layer == "friday" and (
         op.subject.kind != "friday"
-        or _mentions(op.text, "user")
-        or any(_mentions(op.text, n) for n in known_names if n)
+        or mentions(op.text, "user")
+        or _names_someone(op.text, known_names)
     ):
         layer = "private"
     if layer == "friday":
@@ -193,6 +263,20 @@ def resolve_add(
     if layer == "household":
         return NewFact("household", None, subject_id, op.text, op.core)
     return NewFact("person", speaker_id, subject_id, op.text, op.core)
+
+
+def friday_update_allowed(old_text: str, new_text: str, known_names: list[str]) -> bool:
+    """An update of a friday-layer fact keeps that layer, so it must not bring in
+    a person: no known name, no he/him/his, and no "user" unless the old text
+    already had it (some of Friday's own facts say "the user")."""
+    if _names_someone(new_text, known_names):
+        return False
+    return not (mentions(new_text, "user") and not mentions(old_text, "user"))
+
+
+def reply_names(ops: list[AddOp | UpdateOp]) -> list[str]:
+    """Every person-subject name the reply's adds introduce."""
+    return [op.subject.name for op in ops if isinstance(op, AddOp) and op.subject.kind == "person"]
 
 
 def normalize(text: str) -> str:

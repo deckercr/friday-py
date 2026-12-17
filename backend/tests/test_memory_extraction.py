@@ -161,3 +161,92 @@ def test_friday_layer_fact_naming_a_person_becomes_private():
 
 def test_normalize_ignores_case_spacing_and_final_period():
     assert normalize("  The  User likes\nTea. ") == normalize("the user likes tea")
+
+
+def test_cut_off_reply_keeps_its_complete_operations():
+    second = {"op": "update", "id": 12, "text": "The user likes coffee."}
+    full = ops_json(GOOD, second, GOOD)
+    cut = full[: full.rindex('{"op"') + 20]  # third operation incomplete
+    out = parse_operations(cut, {12})
+    assert out == [
+        AddOp("The user likes tea.", SubjectRef("user"), "private", False),
+        UpdateOp(12, "The user likes coffee."),
+    ]
+    nested = ops_json({**GOOD, "subject": {"name": "Jenna", "relationship": "sister"}})
+    assert parse_operations(nested[:-2], set())[0].subject == SubjectRef("person", "Jenna", "sister")
+
+
+def test_cut_off_reply_with_no_complete_operation_is_invalid():
+    for bad in ('{"operations": [', '{"operations": [{"op": "add"', "nothing here {"):
+        with pytest.raises(ExtractionOutputInvalid):
+            parse_operations(bad, set())
+
+
+def test_nul_characters_are_stripped():
+    out = parse_operations(
+        ops_json({**GOOD, "text": "The user\x00 likes tea.",
+                  "subject": {"name": "Jen\x00na", "relationship": "sis\x00ter"}}),
+        set(),
+    )
+    assert out[0].text == "The user likes tea."
+    assert out[0].subject == SubjectRef("person", "Jenna", "sister")
+
+
+def test_reserved_person_names_map_to_the_user_or_friday():
+    names = ["Friday", "FRIDAY", "user", "The User", "me", "Myself"]
+    out = parse_operations(
+        ops_json(*[{**GOOD, "subject": {"name": n, "relationship": "x"}} for n in names]), set()
+    )
+    assert [o.subject for o in out] == [SubjectRef("friday")] * 2 + [SubjectRef("user")] * 4
+
+
+def test_dropped_operations_log_kind_and_reason_but_no_text(caplog):
+    with caplog.at_level("WARNING"):
+        parse_operations(
+            ops_json({**GOOD, "text": "secret42 " * 50}, {"op": "update", "id": 9, "text": "secret42"}),
+            set(),
+        )
+    assert "secret42" not in caplog.text
+    assert "(add): text too long" in caplog.text
+    assert "(update): id was not offered" in caplog.text
+
+
+def test_name_matching_is_whole_word_case_insensitive_and_escaped():
+    assert ex.mentions("Friday sang for JENNA.", "Jenna")
+    assert not ex.mentions("Friday met Jennaro.", "Jenna")
+    assert not ex.mentions("Friday has many users.", "user")
+    assert ex.mentions("Friday read to Mary-Ann.", "Mary-Ann")
+    assert ex.mentions("Friday called J. yesterday.", "J.")
+    assert not ex.mentions("Friday called JX yesterday.", "J.")
+
+
+def _friday_add(text, names=()):
+    return resolve_add(AddOp(text, SubjectRef("friday"), "friday", False), 1, None, list(names))
+
+
+def test_friday_layer_fact_with_he_or_his_becomes_private():
+    assert _friday_add("Friday reminded him about the dentist.").owner_layer == "person"
+    assert _friday_add("Friday helped with his homework.").owner_layer == "person"
+    assert _friday_add("Friday says he is late.").owner_layer == "person"
+    assert _friday_add("Friday promised MARY-ANN a song.", ["Mary-Ann"]).owner_layer == "person"
+    assert _friday_add("Friday knows she has a new voice.").owner_layer == "friday"
+    assert _friday_add("Friday has a theme song.", ["Jenna"]).owner_layer == "friday"
+
+
+def test_friday_update_may_not_bring_in_a_person():
+    plain = "Friday's voice runs at speed 0.9."
+    assert ex.friday_update_allowed(plain, "Friday's voice now runs at speed 0.95.", ["Jenna"])
+    assert not ex.friday_update_allowed(plain, "Friday's voice was chosen by Jenna.", ["Jenna"])
+    assert not ex.friday_update_allowed(plain, "Friday's voice is the one he picked.", [])
+    assert not ex.friday_update_allowed(plain, "Friday's voice was chosen by the user.", [])
+    with_user = "Friday runs on Mindforge, the user's own computer."
+    assert ex.friday_update_allowed(with_user, "Friday runs on Mindforge, the user's own PC.", [])
+
+
+def test_reply_names_lists_person_subjects_of_adds():
+    ops = [
+        AddOp("x", SubjectRef("friday"), "friday", False),
+        UpdateOp(3, "y"),
+        AddOp("z", SubjectRef("person", "Jenna", "sister"), "household", False),
+    ]
+    assert ex.reply_names(ops) == ["Jenna"]
