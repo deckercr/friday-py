@@ -1,6 +1,18 @@
+from dataclasses import dataclass
 from datetime import datetime
 
 from psycopg_pool import ConnectionPool
+
+from app.memory.visibility import Visibility
+
+
+@dataclass
+class Fact:
+    id: int
+    text: str
+    owner_layer: str
+    core: bool
+    similarity: float | None
 
 
 class Store:
@@ -71,30 +83,93 @@ class Store:
             )
             return cur.rowcount
 
-    def unembedded_messages(self, limit: int) -> list[tuple[int, str]]:
+    def unembedded_messages(self, limit: int, table: str = "messages") -> list[tuple[int, str]]:
+        """Rows waiting for an embedding, as (id, text)."""
+        text_col, forgotten = _queue_table(table)
         with self._pool.connection() as conn:
             return conn.execute(
-                "SELECT id, content FROM messages "
-                "WHERE embedding IS NULL AND forgotten_at IS NULL AND embed_failed_at IS NULL "
+                f"SELECT id, {text_col} FROM {table} "
+                f"WHERE embedding IS NULL AND embed_failed_at IS NULL{forgotten} "
                 "ORDER BY id LIMIT %s",
                 (limit,),
             ).fetchall()
 
-    def set_embeddings(self, rows: list[tuple[int, list[float]]], model: str) -> None:
+    def set_embeddings(
+        self, rows: list[tuple[int, list[float]]], model: str, table: str = "messages"
+    ) -> None:
         """Store vectors in one transaction. A message forgotten while it was being
         embedded is skipped, so its vector never outlives its text."""
+        _, forgotten = _queue_table(table)
         with self._pool.connection() as conn:
             with conn.cursor() as cur:
                 cur.executemany(
-                    "UPDATE messages SET embedding = %s, embedding_model = %s "
-                    "WHERE id = %s AND forgotten_at IS NULL",
-                    [(vector, model, message_id) for message_id, vector in rows],
+                    f"UPDATE {table} SET embedding = %s, embedding_model = %s "
+                    f"WHERE id = %s{forgotten}",
+                    [(vector, model, row_id) for row_id, vector in rows],
                 )
 
-    def mark_embed_failed(self, message_ids: list[int]) -> None:
-        """Take messages that cannot be embedded out of the embedding queue."""
+    def mark_embed_failed(self, ids: list[int], table: str = "messages") -> None:
+        """Take rows that cannot be embedded out of the embedding queue."""
+        _queue_table(table)
         with self._pool.connection() as conn:
             conn.execute(
-                "UPDATE messages SET embed_failed_at = now() WHERE id = ANY(%s)",
-                (message_ids,),
+                f"UPDATE {table} SET embed_failed_at = now() WHERE id = ANY(%s)",
+                (ids,),
             )
+
+    _FACT_COLUMNS = "id, text, owner_layer, core"
+    _VISIBLE = (
+        "replaced_by IS NULL AND ("
+        "(owner_layer = 'friday' AND %(friday)s) "
+        "OR (owner_layer = 'household' AND %(household)s) "
+        "OR (owner_layer = 'person' AND owner_person_id = ANY(%(people)s)))"
+    )
+
+    def core_facts(self, vis: Visibility, limit: int) -> list[Fact]:
+        """Always-on facts the speaker may see: friday, then household, then person."""
+        with self._pool.connection() as conn:
+            rows = conn.execute(
+                f"SELECT {self._FACT_COLUMNS} FROM memories "
+                f"WHERE core AND {self._VISIBLE} "
+                "ORDER BY CASE owner_layer WHEN 'friday' THEN 0 WHEN 'household' THEN 1 ELSE 2 END, id "
+                "LIMIT %(limit)s",
+                _visibility_params(vis, limit=limit),
+            ).fetchall()
+        return [Fact(id, text, layer, core, None) for id, text, layer, core in rows]
+
+    def search_facts(
+        self, vector: list[float], vis: Visibility, limit: int, min_similarity: float
+    ) -> list[Fact]:
+        """Embedded, non-core visible facts by cosine similarity, best first."""
+        with self._pool.connection() as conn:
+            rows = conn.execute(
+                f"SELECT {self._FACT_COLUMNS}, 1 - (embedding <=> %(vector)s::vector) AS similarity "
+                f"FROM memories WHERE NOT core AND embedding IS NOT NULL AND {self._VISIBLE} "
+                "AND 1 - (embedding <=> %(vector)s::vector) >= %(floor)s "
+                "ORDER BY embedding <=> %(vector)s::vector, id LIMIT %(limit)s",
+                _visibility_params(vis, vector=vector, floor=min_similarity, limit=limit),
+            ).fetchall()
+        return [Fact(id, text, layer, core, sim) for id, text, layer, core, sim in rows]
+
+
+_QUEUE_TABLES = {
+    # table -> (text column, extra condition for rows that were forgotten)
+    "messages": ("content", " AND forgotten_at IS NULL"),
+    "memories": ("text", ""),
+}
+
+
+def _queue_table(table: str) -> tuple[str, str]:
+    try:
+        return _QUEUE_TABLES[table]
+    except KeyError:
+        raise ValueError(f"not an embeddable table: {table!r}") from None
+
+
+def _visibility_params(vis: Visibility, **extra) -> dict:
+    return {
+        "friday": vis.friday,
+        "household": vis.household,
+        "people": list(vis.person_ids),
+        **extra,
+    }
