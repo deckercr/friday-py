@@ -115,7 +115,12 @@ class StrataChat:
                         if data == "[DONE]":
                             done = True
                             break
-                        content = _content_of(json.loads(data))
+                        try:
+                            content = _content_of(json.loads(data))
+                        except (AttributeError, TypeError, KeyError, IndexError) as exc:
+                            raise LlmUnavailable(
+                                f"model server sent an unexpected chunk: {type(exc).__name__}"
+                            ) from exc
                         if content:
                             yielded = True
                             yield content
@@ -132,7 +137,12 @@ class StrataChat:
 
 
 def _content_of(chunk: dict) -> str | None:
+    """The text delta of one SSE chunk. Raises AttributeError/TypeError when the
+    chunk is not shaped like an OpenAI stream chunk."""
     choices = chunk.get("choices") or []
     if not choices:
         return None
-    return (choices[0].get("delta") or {}).get("content")
+    content = (choices[0].get("delta") or {}).get("content")
+    if content is not None and not isinstance(content, str):
+        raise TypeError(f"content is {type(content).__name__}, not text")
+    return content

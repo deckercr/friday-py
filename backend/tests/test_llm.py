@@ -161,3 +161,16 @@ def test_complete_without_done_marker_is_unavailable():
     seen, produced = [], []
     with pytest.raises(LlmUnavailable):
         _counting_chat(2, seen, produced, with_done=False).complete("S", [], 50)
+
+
+@pytest.mark.parametrize("chunk", [
+    '"just a string"',
+    "[1, 2]",
+    '{"choices": "abc"}',
+    '{"choices": {"x": 1}}',
+    '{"choices": [{"delta": {"content": 5}}]}',
+    '{"choices": [{"delta": "text"}]}',
+])
+def test_malformed_chunk_is_unavailable(chunk):
+    with pytest.raises(LlmUnavailable):
+        _chat(_sse(chunk, "[DONE]")).complete("S", [], 50)

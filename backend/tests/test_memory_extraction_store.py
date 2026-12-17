@@ -144,3 +144,24 @@ def test_record_extraction_failure_counts_then_gives_up(store, pool):
     assert conversation_row(pool, cid)[2] == T0 + timedelta(seconds=600)
     assert store.record_extraction_failure(cid, T0, 300, 3) is True
     assert conversation_row(pool, cid)[4] is not None
+
+
+def test_conversation_facts_are_visible_current_and_from_that_conversation(store, pool):
+    cid = ended_conversation(store)
+    other = ended_conversation(store)
+    store.apply_extraction(cid, None, [
+        NewFact("person", 1, 1, "The user likes tea.", False),
+        NewFact("household", None, None, "Dinner is at six.", False),
+    ], [], False)
+    store.apply_extraction(other, None, [NewFact("person", 1, 1, "Other talk.", False)], [], False)
+    with pool.connection() as conn:
+        sam = conn.execute("INSERT INTO people (name, relationship) VALUES ('Sam', 'brother') "
+                           "RETURNING id").fetchone()[0]
+    store.apply_extraction(cid, None, [NewFact("person", sam, sam, "Sam's secret.", False)], [], False)
+    tea = next(f for f in store.conversation_facts(cid, visible_layers(1), 10) if "tea" in f.text)
+    store.apply_extraction(cid, None, [], [FactUpdate(tea.id, "The user likes green tea.")], False)
+    texts = [f.text for f in store.conversation_facts(cid, visible_layers(1), 10)]
+    assert texts == ["Dinner is at six.", "The user likes green tea."]
+    assert [f.text for f in store.conversation_facts(cid, visible_layers(1), 1)] == [
+        "The user likes green tea."
+    ]

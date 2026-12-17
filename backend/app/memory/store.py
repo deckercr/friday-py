@@ -215,6 +215,18 @@ class Store:
             ).fetchall()
         return [Fact(id, text, layer, core, sim) for id, text, layer, core, sim in rows]
 
+    def conversation_facts(self, conversation_id: int, vis: Visibility, limit: int) -> list[Fact]:
+        """Visible, current facts this conversation produced, oldest first (the
+        newest `limit` of them), embedded or not."""
+        with self._pool.connection() as conn:
+            rows = conn.execute(
+                f"SELECT {self._FACT_COLUMNS} FROM memories "
+                f"WHERE source_conversation_id = %(cid)s AND {self._VISIBLE} "
+                "ORDER BY id DESC LIMIT %(limit)s",
+                _visibility_params(vis, cid=conversation_id, limit=limit),
+            ).fetchall()
+        return [Fact(id, text, layer, core, None) for id, text, layer, core in reversed(rows)]
+
     def search_exchanges(
         self,
         vector: list[float],
