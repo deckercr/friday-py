@@ -165,15 +165,22 @@ up to 4 relevant earlier exchanges from other conversations (never forgotten one
 always-on core facts (her own identity) are added every time. The results go into the system prompt
 as a dated "What you remember" block, capped at about 800 tokens.
 
-Recall has a hard 0.3 s limit. If `friday-embed` or the database is slow or down, that turn gets no
-memories and Friday answers normally. To see how long recall takes and how often it is skipped:
+Recall has a hard 0.3 s limit, and each of its database queries is cancelled after 1 s so a hung
+database cannot tie up the backend. If `friday-embed` is down or a search fails, recall still
+returns the core facts, so Friday keeps her identity and only loses the relevant facts and
+exchanges for that turn. If recall misses the 0.3 s limit or fails outright, the turn uses the core
+facts from the last successful recall (cached in the backend); only before the first successful
+recall after a restart does a turn go without memories. Either way Friday answers normally. To see
+how long recall takes and how often it is skipped:
 
 ```bash
-journalctl --user -u friday-backend --since today | grep -E "recall (took|skipped)"
+journalctl --user -u friday-backend --since today | grep -E "recall (took|skipped)|query embedding failed"
 ```
 
 Each turn logs `recall took <ms> ms (<n> core, <n> facts, <n> snippets)`, or
-`recall skipped after <ms> ms: <reason>` as a warning.
+`recall skipped after <ms> ms: <reason>` as a warning (with `using cached core facts` when the
+cached identity was used). `recall without embeddings, query embedding failed: <reason>` means
+`friday-embed` did not answer and that turn had core facts only.
 
 ### Backups and restore
 
