@@ -5,6 +5,7 @@ import uvicorn
 from fastapi.staticfiles import StaticFiles
 
 from app.llm import DEFAULT_MODEL, DEFAULT_URL, StrataChat
+from app.logging_setup import configure_logging
 from app.memory import build_memory
 from app.memory.embedder import DEFAULT_EMBED_URL
 from app.server import create_app
@@ -42,4 +43,5 @@ def build_app():
 
 
 if __name__ == "__main__":
+    configure_logging()
     uvicorn.run(build_app(), host=os.environ.get("FRIDAY_HOST", "127.0.0.1"), port=8000)
