@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import logging
 import queue
 import threading
@@ -9,6 +10,7 @@ from datetime import date
 import numpy as np
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 
+from app.activity import TurnActivity
 from app.protocol import (
     ErrorMessage,
     ResponseCompleteMessage,
@@ -165,7 +167,8 @@ def pcm16_bytes_to_float32(raw: bytes) -> np.ndarray:
     return audio_int16.astype(np.float32) / 32768.0
 
 
-def create_app(stt, tts, llm, archive: Archive | None = None, recall=None) -> FastAPI:
+def create_app(stt, tts, llm, archive: Archive | None = None, recall=None,
+               activity: TurnActivity | None = None) -> FastAPI:
     app = FastAPI()
     llm_lock = asyncio.Lock()
     gate = RecallGate(recall) if recall is not None else None
@@ -195,11 +198,13 @@ def create_app(stt, tts, llm, archive: Archive | None = None, recall=None) -> Fa
                 if message.get("text") is not None:
                     parsed = decode(message["text"])
                     if parsed.get("type") == "end_utterance":
-                        await _handle_utterance(
-                            websocket, bytes(buffer), stt, tts, llm, llm_lock, history,
-                            follow_up=parsed.get("follow_up") is True, recorder=recorder,
-                            gate=gate,
-                        )
+                        # The whole turn, error paths included, counts as live.
+                        with activity.turn() if activity else contextlib.nullcontext():
+                            await _handle_utterance(
+                                websocket, bytes(buffer), stt, tts, llm, llm_lock, history,
+                                follow_up=parsed.get("follow_up") is True, recorder=recorder,
+                                gate=gate,
+                            )
                         buffer = bytearray()
         except WebSocketDisconnect:
             return

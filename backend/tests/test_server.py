@@ -974,3 +974,37 @@ def test_recall_excludes_the_current_conversation():
         (PRIMARY_PERSON_ID, "hello world", None),
         (PRIMARY_PERSON_ID, "hello world", 42),
     ]
+
+
+def test_turn_is_marked_busy_while_the_model_answers():
+    from app.activity import TurnActivity
+
+    activity = TurnActivity()
+
+    class BusyCheckingLlm(FakeLlm):
+        saw_busy = False
+
+        def generate(self, history):
+            BusyCheckingLlm.saw_busy = activity.busy()
+            yield from super().generate(history)
+
+    client = TestClient(create_app(FakeStt(), FakeTts(), BusyCheckingLlm(["Hi."]), activity=activity))
+    with client.websocket_connect("/ws/session") as ws:
+        ws.send_bytes(b"\x00\x00" * 100)
+        ws.send_text(json.dumps({"type": "end_utterance"}))
+        _drain_utterance(ws)
+    assert BusyCheckingLlm.saw_busy is True
+    assert not activity.busy()
+
+
+def test_failed_turn_still_ends_the_activity():
+    from app.activity import TurnActivity
+
+    activity = TurnActivity()
+    client = TestClient(create_app(FakeStt(), FakeTts(), FakeLlmThatFails(), activity=activity))
+    with client.websocket_connect("/ws/session") as ws:
+        ws.send_bytes(b"\x00\x00" * 100)
+        ws.send_text(json.dumps({"type": "end_utterance"}))
+        ws.receive_text()
+        ws.receive_text()
+    assert not activity.busy()
