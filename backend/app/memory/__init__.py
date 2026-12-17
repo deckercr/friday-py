@@ -7,6 +7,7 @@ from psycopg_pool import ConnectionPool
 
 from app.memory.archive import Archive
 from app.memory.embedder import EmbeddingClient
+from app.memory.extractor import ExtractionWorker
 from app.memory.migrate import apply_migrations
 from app.memory.recall import Recall
 from app.memory.store import Store
@@ -27,9 +28,12 @@ class Memory:
     worker: EmbedWorker
     recall: Recall
     pool: ConnectionPool
+    extractor: ExtractionWorker | None = None
 
 
-def build_memory(database_url: str | None, embed_url: str) -> Memory | None:
+def build_memory(
+    database_url: str | None, embed_url: str, llm=None, activity=None
+) -> Memory | None:
     """Connect, migrate and assemble the archive. Returns None (after logging
     why) when memory is not configured or the database is unusable, so the
     assistant still runs without it."""
@@ -52,11 +56,15 @@ def build_memory(database_url: str | None, embed_url: str) -> Memory | None:
         )
         pool.open(wait=True, timeout=DB_TIMEOUT_SECONDS)
         store = Store(pool)
+        extractor = None
+        if llm is not None and activity is not None:
+            extractor = ExtractionWorker(store, EmbeddingClient(embed_url), llm, activity)
         return Memory(
             archive=Archive(store),
             worker=EmbedWorker(store, EmbeddingClient(embed_url)),
             recall=Recall(store, EmbeddingClient(embed_url)),
             pool=pool,
+            extractor=extractor,
         )
     except Exception as exc:
         logger.warning("Conversation memory is off: %s", exc)
