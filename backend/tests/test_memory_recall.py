@@ -116,3 +116,14 @@ def test_below_similarity_floor_is_dropped_and_limit_applies(recall, store, pool
 def test_core_facts_still_come_back_when_embedding_fails(store):
     result = Recall(store, FailingEmbedder()).recall(1, "hi", None)
     assert result.core and result.facts == [] and result.snippets == []
+
+
+def test_forgotten_partner_exchanges_do_not_crowd_out_candidates(store, pool):
+    for i in range(13):
+        _, user_id, _ = add_exchange(store, pool, 1, f"forgotten {i}", "strong reply", None, unit(0))
+        with pool.connection() as conn:
+            conn.execute("UPDATE messages SET forgotten_at = now() WHERE id = %s", (user_id,))
+    for i in range(4):
+        add_exchange(store, pool, 1, f"ordinary {i}", "x", [0.9, 0.43589] + [0.0] * (DIM - 2))
+    found = store.search_exchanges(unit(0), (1,), None, 4, 0.5)
+    assert sorted(e.user_text for e in found) == [f"ordinary {i}" for i in range(4)]
