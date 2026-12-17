@@ -144,6 +144,7 @@ def _generate_and_synthesize(llm, tts, history, result_queue: queue.Queue) -> No
     fences = FenceFilter()
     chunker = SentenceChunker()
     spoken: list[str] = []
+    raw: list[str] = []  # everything the model wrote, code included, for the archive
 
     def speak(raw_sentences) -> None:
         for raw in raw_sentences:
@@ -164,11 +165,12 @@ def _generate_and_synthesize(llm, tts, history, result_queue: queue.Queue) -> No
 
     try:
         for delta in llm.generate(history):
+            raw.append(delta)
             speak(chunker.feed(fences.feed(delta)))
         speak(chunker.feed(fences.flush()))
         remainder = chunker.flush()
         speak([remainder] if remainder else [])
-        result_queue.put(("done", " ".join(spoken), None))
+        result_queue.put(("done", (" ".join(spoken), "".join(raw)), None))
     except Exception as exc:
         logger.exception("LLM generation / synthesis failed")
         result_queue.put(("error", _error_text(exc), None))
@@ -216,6 +218,7 @@ async def _handle_utterance(
             worker.start()
 
             full_response = ""
+            written_response = ""
             try:
                 while True:
                     kind, payload, rate = await asyncio.to_thread(result_queue.get)
@@ -226,7 +229,7 @@ async def _handle_utterance(
                     elif kind == "audio":
                         await websocket.send_bytes(payload)
                     elif kind == "done":
-                        full_response = payload
+                        full_response, written_response = payload
                         break
                     elif kind == "error":
                         raise RuntimeError(payload)
@@ -245,7 +248,9 @@ async def _handle_utterance(
 
         await websocket.send_text(encode(ResponseCompleteMessage()))
         if recorder is not None:
-            recorder.record(transcript, full_response)
+            # The archive keeps everything she wrote (code included); the
+            # session history keeps what she said aloud.
+            recorder.record(transcript, written_response)
     except Exception as exc:
         logger.exception("Failed to handle utterance")
         if user_turn_appended:

@@ -654,6 +654,18 @@ def test_completed_turn_is_recorded_after_response_complete():
     assert _wait_until(lambda: ("record", "tray", "hello world", "Hi there.") in archive.calls)
 
 
+def test_recorded_reply_keeps_the_code_that_was_not_spoken():
+    reply = ["Here you go.\n", "```python\nprint('zebra42')\n```\n", "That prints hi."]
+    archive = FakeArchive()
+    client = TestClient(create_app(FakeStt(), FakeTts(), FakeLlm(reply), archive))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        messages = _one_turn(ws)
+    spoken = [m[1]["text"] for m in messages if m[0] == "response_text"]
+    assert spoken and all("zebra42" not in text for text in spoken)
+    full = "".join(reply)
+    assert _wait_until(lambda: ("record", "tray", "hello world", full) in archive.calls)
+
+
 def test_blank_transcript_is_not_recorded():
     class BlankStt:
         def transcribe(self, audio):
