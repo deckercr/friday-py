@@ -127,3 +127,30 @@ def test_count_mismatch_raises_unavailable():
 
     with pytest.raises(EmbeddingUnavailable, match="expected 2 vectors, got 1"):
         client.embed(["a", "b"])
+
+
+def test_embed_query_sends_the_instruction_prefix():
+    seen = []
+    payload = {"data": [{"index": 0, "embedding": _vector(0.5)}]}
+    client = _client(lambda request: httpx.Response(200, json=payload), seen=seen)
+
+    assert client.embed_query("what's my dog called") == _vector(0.5)
+
+    assert json.loads(seen[0].content)["input"] == [
+        "Instruct: Given something a person just said to their voice assistant, retrieve "
+        "memories and past conversations that help answer it\nQuery:what's my dog called"
+    ]
+
+
+def test_embed_query_uses_its_own_short_timeout():
+    seen = []
+    payload = {"data": [{"index": 0, "embedding": _vector(0.5)}]}
+    client = _client(lambda request: httpx.Response(200, json=payload), seen=seen)
+    client.embed_query("hi")
+    assert seen[0].extensions["timeout"]["read"] == 0.25
+
+    def slow(request):
+        raise httpx.ReadTimeout("slow", request=request)
+
+    with pytest.raises(EmbeddingUnavailable):
+        _client(slow).embed_query("hi")

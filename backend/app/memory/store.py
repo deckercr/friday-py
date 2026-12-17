@@ -15,6 +15,15 @@ class Fact:
     similarity: float | None
 
 
+@dataclass
+class Exchange:
+    conversation_id: int
+    at: datetime
+    user_text: str
+    assistant_text: str | None
+    similarity: float
+
+
 class Store:
     """SQL access to the conversation archive. The caller owns the pool's lifetime."""
 
@@ -150,6 +159,55 @@ class Store:
                 _visibility_params(vis, vector=vector, floor=min_similarity, limit=limit),
             ).fetchall()
         return [Fact(id, text, layer, core, sim) for id, text, layer, core, sim in rows]
+
+    def search_exchanges(
+        self,
+        vector: list[float],
+        speaker_ids: tuple[int, ...],
+        exclude_conversation_id: int | None,
+        limit: int,
+        min_similarity: float,
+    ) -> list[Exchange]:
+        """Past exchanges whose user or assistant message matches, best first. A turn's
+        two messages share conversation_id and created_at, so a hit on either yields
+        that exchange once. A forgotten user message hides the whole exchange; a
+        forgotten or missing reply leaves assistant_text None.
+
+        The scan is exact (`+ 0` keeps the planner off the HNSW index): a filtered
+        approximate scan can return fewer rows than match, and the table is small."""
+        with self._pool.connection() as conn:
+            rows = conn.execute(
+                "SELECT h.conversation_id, h.created_at, u.content, a.content, h.similarity FROM ("
+                "  SELECT conversation_id, created_at, "
+                "         1 - (embedding <=> %(vector)s::vector) AS similarity "
+                "  FROM messages "
+                "  WHERE embedding IS NOT NULL AND forgotten_at IS NULL "
+                "    AND speaker_id = ANY(%(speakers)s) "
+                "    AND (%(exclude)s::bigint IS NULL OR conversation_id <> %(exclude)s::bigint) "
+                "    AND 1 - (embedding <=> %(vector)s::vector) >= %(floor)s "
+                "  ORDER BY (embedding <=> %(vector)s::vector) + 0, id LIMIT %(candidates)s"
+                ") h "
+                "JOIN messages u ON u.conversation_id = h.conversation_id "
+                "  AND u.created_at = h.created_at AND u.role = 'user' AND u.forgotten_at IS NULL "
+                "LEFT JOIN messages a ON a.conversation_id = h.conversation_id "
+                "  AND a.created_at = h.created_at AND a.role = 'assistant' AND a.forgotten_at IS NULL "
+                "ORDER BY h.similarity DESC, h.created_at DESC",
+                {
+                    "vector": vector,
+                    "speakers": list(speaker_ids),
+                    "exclude": exclude_conversation_id,
+                    "floor": min_similarity,
+                    "candidates": limit * 3,
+                },
+            ).fetchall()
+        exchanges: list[Exchange] = []
+        seen: set[tuple[int, datetime]] = set()
+        for conversation_id, at, user_text, assistant_text, similarity in rows:
+            if (conversation_id, at) in seen:
+                continue
+            seen.add((conversation_id, at))
+            exchanges.append(Exchange(conversation_id, at, user_text, assistant_text, similarity))
+        return exchanges[:limit]
 
 
 _QUEUE_TABLES = {

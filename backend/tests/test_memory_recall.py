@@ -1,0 +1,118 @@
+from datetime import datetime, timezone
+
+import pytest
+from pgvector.psycopg import register_vector
+from psycopg_pool import ConnectionPool
+
+from app.memory.embedder import EmbeddingUnavailable
+from app.memory.recall import Recall
+from app.memory.store import Store
+
+DIM = 1024
+AT = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
+QUESTION = "what's my dog called?"
+
+
+def unit(axis: int) -> list[float]:
+    return [1.0 if i == axis else 0.0 for i in range(DIM)]
+
+
+class FakeEmbedder:
+    def embed_query(self, text, timeout_s=0.25):
+        return unit(0)
+
+
+class FailingEmbedder:
+    def embed_query(self, text, timeout_s=0.25):
+        raise EmbeddingUnavailable("down")
+
+
+@pytest.fixture
+def pool(db_url):
+    pool = ConnectionPool(db_url, configure=register_vector, open=True)
+    yield pool
+    pool.close()
+
+
+@pytest.fixture
+def store(pool):
+    return Store(pool)
+
+
+@pytest.fixture
+def recall(store):
+    return Recall(store, FakeEmbedder())
+
+
+def add_person(pool):
+    with pool.connection() as conn:
+        return conn.execute(
+            "INSERT INTO people (name, relationship) VALUES ('Sam', 'sister') RETURNING id"
+        ).fetchone()[0]
+
+
+def add_exchange(store, pool, speaker, user, reply, user_vec=None, reply_vec=None, at=AT):
+    conversation = store.start_conversation(speaker, "tray", at)
+    user_id, reply_id = store.add_turn(conversation, speaker, user, reply, at)
+    with pool.connection() as conn:
+        for row_id, vec in ((user_id, user_vec), (reply_id, reply_vec)):
+            if vec is not None:
+                conn.execute("UPDATE messages SET embedding = %s WHERE id = %s", (vec, row_id))
+    return conversation, user_id, reply_id
+
+
+def test_recalls_an_earlier_exchange_with_its_reply(recall, store, pool):
+    add_exchange(store, pool, 1, "my dog's name is Biscuit", "Biscuit is a great name", unit(0), unit(1))
+    result = recall.recall(1, QUESTION, exclude_conversation_id=None)
+    assert result.snippets[0].user_text == "my dog's name is Biscuit"
+    assert result.snippets[0].assistant_text == "Biscuit is a great name"
+
+
+def test_current_conversation_is_not_recalled(recall, store, pool):
+    current, _, _ = add_exchange(store, pool, 1, "my dog's name is Biscuit", "ok", unit(0))
+    assert recall.recall(1, QUESTION, exclude_conversation_id=current).snippets == []
+
+
+def test_snippets_hide_forgotten_and_other_speakers(recall, store, pool):
+    sam = add_person(pool)
+    add_exchange(store, pool, sam, "Sam's dog is Rex", "ok", unit(0))
+    _, user_id, _ = add_exchange(store, pool, 1, "my dog is Biscuit", "ok", unit(0))
+    with pool.connection() as conn:
+        conn.execute("UPDATE messages SET forgotten_at = now() WHERE id = %s", (user_id,))
+    assert recall.recall(1, QUESTION, exclude_conversation_id=None).snippets == []
+
+
+def test_one_exchange_matched_on_both_sides_appears_once(recall, store, pool):
+    add_exchange(store, pool, 1, "my dog is Biscuit", "Biscuit it is", unit(0), unit(0))
+    snippets = recall.recall(1, QUESTION, None).snippets
+    assert len(snippets) == 1 and snippets[0].assistant_text == "Biscuit it is"
+
+
+def test_reply_only_match_returns_the_exchange(recall, store, pool):
+    add_exchange(store, pool, 1, "tell me about pets", "your dog is Biscuit", None, unit(0))
+    snippets = recall.recall(1, QUESTION, None).snippets
+    assert [(s.user_text, s.assistant_text) for s in snippets] == [
+        ("tell me about pets", "your dog is Biscuit")
+    ]
+
+
+def test_forgotten_reply_leaves_assistant_text_none(recall, store, pool):
+    _, _, reply_id = add_exchange(store, pool, 1, "my dog is Biscuit", "nice", unit(0), None)
+    with pool.connection() as conn:
+        conn.execute("UPDATE messages SET forgotten_at = now() WHERE id = %s", (reply_id,))
+    snippets = recall.recall(1, QUESTION, None).snippets
+    assert [(s.user_text, s.assistant_text) for s in snippets] == [("my dog is Biscuit", None)]
+
+
+def test_below_similarity_floor_is_dropped_and_limit_applies(recall, store, pool):
+    add_exchange(store, pool, 1, "unrelated", "x", unit(5))
+    for i in range(6):
+        add_exchange(store, pool, 1, f"dog {i}", "x", unit(0))
+    snippets = recall.recall(1, QUESTION, None).snippets
+    assert len(snippets) == 4
+    assert all(s.user_text.startswith("dog") for s in snippets)
+
+
+def test_core_facts_still_come_back_when_embedding_fails(store):
+    result = Recall(store, FailingEmbedder()).recall(1, "hi", None)
+    assert result.core and result.facts == [] and result.snippets == []
