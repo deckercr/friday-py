@@ -6,6 +6,11 @@ import httpx
 EMBED_DIM = 1024
 DEFAULT_EMBED_URL = "http://127.0.0.1:8081"
 DEFAULT_EMBED_MODEL = "qwen3-embedding-0.6b"
+QUERY_EMBED_TIMEOUT_SECONDS = 0.25
+QUERY_INSTRUCTION = (
+    "Given something a person just said to their voice assistant, "
+    "retrieve memories and past conversations that help answer it"
+)
 
 
 class EmbeddingUnavailable(Exception):
@@ -37,13 +42,21 @@ class EmbeddingClient:
         self._timeout_s = timeout_s
         self._transport = transport
 
+    def embed_query(self, text: str, timeout_s: float = QUERY_EMBED_TIMEOUT_SECONDS) -> list[float]:
+        """Embed a search query with Qwen3-Embedding's instruction prefix. The short
+        timeout keeps a slow embedder from delaying the spoken reply."""
+        return self._embed([f"Instruct: {QUERY_INSTRUCTION}\nQuery:{text}"], timeout_s)[0]
+
     def embed(self, texts: list[str]) -> list[list[float]]:
         """Embed documents as-is, returning vectors in the order of `texts`."""
         if not texts:
             return []
+        return self._embed(texts, self._timeout_s)
+
+    def _embed(self, texts: list[str], timeout_s: float) -> list[list[float]]:
         body = {"model": self.model, "input": texts}
         try:
-            with httpx.Client(timeout=self._timeout_s, transport=self._transport) as client:
+            with httpx.Client(timeout=timeout_s, transport=self._transport) as client:
                 response = client.post(f"{self._base_url}/v1/embeddings", json=body)
         except httpx.HTTPError as exc:
             raise EmbeddingUnavailable(f"embedding server unreachable: {exc}") from exc

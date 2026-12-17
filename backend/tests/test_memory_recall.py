@@ -1,0 +1,166 @@
+import time
+from datetime import datetime, timezone
+
+import psycopg
+import pytest
+from pgvector.psycopg import register_vector
+from psycopg_pool import ConnectionPool
+
+from app.memory.embedder import EmbeddingUnavailable
+from app.memory.recall import Recall
+from app.memory.store import Store
+
+DIM = 1024
+AT = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
+QUESTION = "what's my dog called?"
+
+
+def unit(axis: int) -> list[float]:
+    return [1.0 if i == axis else 0.0 for i in range(DIM)]
+
+
+class FakeEmbedder:
+    def embed_query(self, text, timeout_s=0.25):
+        return unit(0)
+
+
+class FailingEmbedder:
+    def embed_query(self, text, timeout_s=0.25):
+        raise EmbeddingUnavailable("down")
+
+
+@pytest.fixture
+def pool(db_url):
+    pool = ConnectionPool(db_url, configure=register_vector, open=True)
+    yield pool
+    pool.close()
+
+
+@pytest.fixture
+def store(pool):
+    return Store(pool)
+
+
+@pytest.fixture
+def recall(store):
+    return Recall(store, FakeEmbedder())
+
+
+def add_person(pool):
+    with pool.connection() as conn:
+        return conn.execute(
+            "INSERT INTO people (name, relationship) VALUES ('Sam', 'sister') RETURNING id"
+        ).fetchone()[0]
+
+
+def add_exchange(store, pool, speaker, user, reply, user_vec=None, reply_vec=None, at=AT):
+    conversation = store.start_conversation(speaker, "tray", at)
+    user_id, reply_id = store.add_turn(conversation, speaker, user, reply, at)
+    with pool.connection() as conn:
+        for row_id, vec in ((user_id, user_vec), (reply_id, reply_vec)):
+            if vec is not None:
+                conn.execute("UPDATE messages SET embedding = %s WHERE id = %s", (vec, row_id))
+    return conversation, user_id, reply_id
+
+
+def test_recalls_an_earlier_exchange_with_its_reply(recall, store, pool):
+    add_exchange(store, pool, 1, "my dog's name is Biscuit", "Biscuit is a great name", unit(0), unit(1))
+    result = recall.recall(1, QUESTION, exclude_conversation_id=None)
+    assert result.snippets[0].user_text == "my dog's name is Biscuit"
+    assert result.snippets[0].assistant_text == "Biscuit is a great name"
+
+
+def test_current_conversation_is_not_recalled(recall, store, pool):
+    current, _, _ = add_exchange(store, pool, 1, "my dog's name is Biscuit", "ok", unit(0))
+    assert recall.recall(1, QUESTION, exclude_conversation_id=current).snippets == []
+
+
+def test_snippets_hide_forgotten_and_other_speakers(recall, store, pool):
+    sam = add_person(pool)
+    add_exchange(store, pool, sam, "Sam's dog is Rex", "ok", unit(0))
+    _, user_id, _ = add_exchange(store, pool, 1, "my dog is Biscuit", "ok", unit(0))
+    with pool.connection() as conn:
+        conn.execute("UPDATE messages SET forgotten_at = now() WHERE id = %s", (user_id,))
+    assert recall.recall(1, QUESTION, exclude_conversation_id=None).snippets == []
+
+
+def test_one_exchange_matched_on_both_sides_appears_once(recall, store, pool):
+    add_exchange(store, pool, 1, "my dog is Biscuit", "Biscuit it is", unit(0), unit(0))
+    snippets = recall.recall(1, QUESTION, None).snippets
+    assert len(snippets) == 1 and snippets[0].assistant_text == "Biscuit it is"
+
+
+def test_reply_only_match_returns_the_exchange(recall, store, pool):
+    add_exchange(store, pool, 1, "tell me about pets", "your dog is Biscuit", None, unit(0))
+    snippets = recall.recall(1, QUESTION, None).snippets
+    assert [(s.user_text, s.assistant_text) for s in snippets] == [
+        ("tell me about pets", "your dog is Biscuit")
+    ]
+
+
+def test_forgotten_reply_leaves_assistant_text_none(recall, store, pool):
+    _, _, reply_id = add_exchange(store, pool, 1, "my dog is Biscuit", "nice", unit(0), None)
+    with pool.connection() as conn:
+        conn.execute("UPDATE messages SET forgotten_at = now() WHERE id = %s", (reply_id,))
+    snippets = recall.recall(1, QUESTION, None).snippets
+    assert [(s.user_text, s.assistant_text) for s in snippets] == [("my dog is Biscuit", None)]
+
+
+def test_below_similarity_floor_is_dropped_and_limit_applies(recall, store, pool):
+    add_exchange(store, pool, 1, "unrelated", "x", unit(5))
+    for i in range(6):
+        add_exchange(store, pool, 1, f"dog {i}", "x", unit(0))
+    snippets = recall.recall(1, QUESTION, None).snippets
+    assert len(snippets) == 4
+    assert all(s.user_text.startswith("dog") for s in snippets)
+
+
+def test_core_facts_still_come_back_when_embedding_fails(store):
+    result = Recall(store, FailingEmbedder()).recall(1, "hi", None)
+    assert result.core and result.facts == [] and result.snippets == []
+
+
+def test_forgotten_partner_exchanges_do_not_crowd_out_candidates(store, pool):
+    for i in range(13):
+        _, user_id, _ = add_exchange(store, pool, 1, f"forgotten {i}", "strong reply", None, unit(0))
+        with pool.connection() as conn:
+            conn.execute("UPDATE messages SET forgotten_at = now() WHERE id = %s", (user_id,))
+    for i in range(4):
+        add_exchange(store, pool, 1, f"ordinary {i}", "x", [0.9, 0.43589] + [0.0] * (DIM - 2))
+    found = store.search_exchanges(unit(0), (1,), None, 4, 0.5)
+    assert sorted(e.user_text for e in found) == [f"ordinary {i}" for i in range(4)]
+
+
+class SearchFailingStore(Store):
+    def search_exchanges(self, *args, **kwargs):
+        raise psycopg.errors.QueryCanceled("canceling statement due to statement timeout")
+
+
+def test_core_facts_still_come_back_when_a_search_fails(pool):
+    result = Recall(SearchFailingStore(pool), FakeEmbedder()).recall(1, "hi", None)
+    assert result.core and result.facts == [] and result.snippets == []
+
+
+def test_a_reply_from_another_speaker_is_not_recalled(store, pool):
+    sam = add_person(pool)
+    _, _, reply_id = add_exchange(store, pool, 1, "my dog is Biscuit", "Sam's secret", unit(0))
+    with pool.connection() as conn:
+        conn.execute("UPDATE messages SET speaker_id = %s WHERE id = %s", (sam, reply_id))
+    found = store.search_exchanges(unit(0), (1,), None, 4, 0.5)
+    assert [(e.user_text, e.assistant_text) for e in found] == [("my dog is Biscuit", None)]
+
+
+def test_recall_queries_are_cut_off_by_the_statement_timeout(db_url):
+    # Autocommit, like the server's pool.
+    with ConnectionPool(
+        db_url, kwargs={"autocommit": True}, min_size=1, max_size=1, open=True
+    ) as one_connection:
+        store = Store(one_connection)
+        started = time.monotonic()
+        with pytest.raises(psycopg.errors.QueryCanceled):
+            with store._recall_connection() as conn:
+                conn.execute("SELECT pg_sleep(5)")
+        assert time.monotonic() - started < 2.0
+        # The limit belongs to recall alone: the pooled connection comes back without it.
+        with one_connection.connection() as conn:
+            assert conn.execute("SHOW statement_timeout").fetchone()[0] == "0"

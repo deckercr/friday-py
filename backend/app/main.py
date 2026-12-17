@@ -5,6 +5,7 @@ import uvicorn
 from fastapi.staticfiles import StaticFiles
 
 from app.llm import DEFAULT_MODEL, DEFAULT_URL, StrataChat
+from app.logging_setup import configure_logging
 from app.memory import build_memory
 from app.memory.embedder import DEFAULT_EMBED_URL
 from app.server import create_app
@@ -32,10 +33,15 @@ def build_app():
     )
     if memory is not None:
         memory.worker.start()
-    app = create_app(stt, tts, llm, memory.archive if memory is not None else None)
+    app = create_app(
+        stt, tts, llm,
+        archive=memory.archive if memory is not None else None,
+        recall=memory.recall if memory is not None else None,
+    )
     app.mount("/", StaticFiles(directory=str(BASE_DIR.parent / "frontend"), html=True), name="frontend")
     return app
 
 
 if __name__ == "__main__":
+    configure_logging()
     uvicorn.run(build_app(), host=os.environ.get("FRIDAY_HOST", "127.0.0.1"), port=8000)

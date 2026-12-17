@@ -39,6 +39,14 @@ def store(pool):
     return Store(pool)
 
 
+@pytest.fixture(autouse=True)
+def seeds_already_embedded(pool):
+    """The migration seeds facts that wait for an embedding; the message tests below
+    count queue rows, so start them with the seeds already taken off the queue."""
+    with pool.connection() as conn:
+        conn.execute("UPDATE memories SET embedding = %s", ([0.1] * 1024,))
+
+
 def make_worker(store, embedder=None, **kwargs):
     return EmbedWorker(store, embedder or FakeEmbedder(), clock=lambda: NOW, **kwargs)
 
@@ -228,3 +236,24 @@ def test_message_forgotten_mid_embed_keeps_no_vector(store, pool):
 
     embedded = {mid: has for mid, has, _ in embedding_rows(pool)}
     assert embedded[user_id] is False
+
+
+def test_worker_embeds_facts_after_messages(store, pool):
+    conv = add_conversation(store)
+    store.add_turn(conv, PRIMARY_PERSON_ID, "hello", "hi", NOW)
+    with pool.connection() as conn:
+        conn.execute("UPDATE memories SET embedding = NULL")
+        blank_id = conn.execute(
+            "INSERT INTO memories (owner_layer, text) VALUES ('household', '  ') RETURNING id"
+        ).fetchone()[0]
+
+    assert make_worker(store).run_once() == 2 + 5
+
+    with pool.connection() as conn:
+        rows = conn.execute(
+            "SELECT id, embedding IS NOT NULL, embedding_model, embed_failed_at IS NOT NULL "
+            "FROM memories ORDER BY id"
+        ).fetchall()
+    seeds = [r for r in rows if r[0] != blank_id]
+    assert len(seeds) == 4 and all(r[1] and r[2] == "fake-embed" and not r[3] for r in seeds)
+    assert [r for r in rows if r[0] == blank_id] == [(blank_id, False, None, True)]

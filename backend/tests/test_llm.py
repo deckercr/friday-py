@@ -81,9 +81,22 @@ def test_generate_raises_unavailable_when_stream_has_no_content():
         list(_chat(body).generate([{"role": "user", "content": "hi"}]))
 
 
-def test_system_prompt_states_the_model_friday_runs_on():
-    # Models often misreport who made them; tell Friday what she runs on.
-    assert "Qwen4" in SYSTEM_PROMPT and "Strata" in SYSTEM_PROMPT
+def test_identity_sentence_left_the_system_prompt():
+    # What she runs on is now a core fact in memory, not part of the prompt.
+    assert "what you run on" not in SYSTEM_PROMPT
+    assert "You are Friday" in SYSTEM_PROMPT
+
+
+def test_leading_system_messages_join_the_system_prompt():
+    seen = []
+    block = "Things you remember:\n- The user likes tea."
+    history = [{"role": "system", "content": block}, {"role": "user", "content": "hi"}]
+    list(_chat(_sse(_delta("ok"), "[DONE]"), seen=seen).generate(history))
+
+    sent = json.loads(seen[0].content)
+    assert sent["messages"][0] == {"role": "system", "content": SYSTEM_PROMPT + "\n\n" + block}
+    assert [m for m in sent["messages"][1:] if m["role"] == "system"] == []
+    assert sent["messages"][1:] == [{"role": "user", "content": "hi"}]
 
 
 def test_generate_raises_unavailable_when_stream_ends_without_done():

@@ -2,7 +2,9 @@ import asyncio
 import logging
 import queue
 import threading
+import time
 from concurrent.futures import Future, ThreadPoolExecutor
+from datetime import date
 
 import numpy as np
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
@@ -17,7 +19,9 @@ from app.protocol import (
     encode,
 )
 from app.llm import LlmUnavailable
-from app.memory.archive import Archive, SessionInfo, client_type
+from app.memory.archive import PRIMARY_PERSON_ID, Archive, SessionInfo, client_type
+from app.memory.prompt import format_memory_block
+from app.memory.recall import RecallResult
 from app.sentence_chunker import SentenceChunker
 from app.speech import FenceFilter, to_speech
 
@@ -29,6 +33,75 @@ WORKER_JOIN_TIMEOUT_SECONDS = 120
 UNAVAILABLE_TEXT = "I can't reach my model right now."
 NOT_CAUGHT_TEXT = "I didn't catch that."
 ARCHIVE_CLOSE_TIMEOUT_SECONDS = 5
+RECALL_TIMEOUT_SECONDS = 0.3
+
+
+class RecallGate:
+    """Fetches recalled memories for a turn without ever holding up the reply.
+
+    Recall and formatting run on the gate's own threads. The reply waits at
+    most timeout_s; a slower recall keeps running in its thread and its
+    result is thrown away. A recall that fails or runs late falls back to the
+    core facts (Friday's identity among them) from the speaker's last
+    successful recall; before any success the turn goes on without memories.
+    """
+
+    def __init__(self, recall, timeout_s: float = RECALL_TIMEOUT_SECONDS):
+        self._recall = recall
+        self._timeout_s = timeout_s
+        self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="recall")
+        # speaker_id -> core facts from that speaker's last successful recall.
+        # Only touched on the event loop, so it needs no lock.
+        self._last_core: dict = {}
+
+    async def memory_block(
+        self, speaker_id: int | None, utterance: str, exclude_conversation_id: int | None
+    ) -> str | None:
+        started = time.monotonic()
+
+        def run():
+            result = self._recall.recall(speaker_id, utterance, exclude_conversation_id)
+            return result, format_memory_block(result, date.today())
+
+        try:
+            future = asyncio.wrap_future(self._executor.submit(run))
+            # asyncio.wait, unlike wait_for, never cancels the recall on
+            # timeout; it finishes in its thread and the result is dropped.
+            done, _ = await asyncio.wait({future}, timeout=self._timeout_s)
+            if not done:
+                future.add_done_callback(_discard_result)
+                raise TimeoutError(f"no answer within {self._timeout_s} s")
+            result, block = future.result()
+        except Exception as exc:
+            return self._fallback(speaker_id, started, exc)
+        self._last_core[speaker_id] = result.core
+        logger.info(
+            "recall took %d ms (%d core, %d facts, %d snippets)", _elapsed_ms(started),
+            len(result.core), len(result.facts), len(result.snippets),
+        )
+        return block
+
+    def _fallback(self, speaker_id: int | None, started: float, exc: Exception) -> str | None:
+        reason = str(exc) or repr(exc)
+        core = self._last_core.get(speaker_id)
+        if core is None:
+            logger.warning("recall skipped after %d ms: %s", _elapsed_ms(started), reason)
+            return None
+        logger.warning(
+            "recall skipped after %d ms, using cached core facts: %s",
+            _elapsed_ms(started), reason,
+        )
+        return format_memory_block(RecallResult(core=core, facts=[], snippets=[]), date.today())
+
+
+def _elapsed_ms(started: float) -> int:
+    return round((time.monotonic() - started) * 1000)
+
+
+def _discard_result(future: asyncio.Future) -> None:
+    # Retrieve a late recall's exception so asyncio doesn't log it as never retrieved.
+    if not future.cancelled():
+        future.exception()
 
 
 class TurnRecorder:
@@ -45,6 +118,13 @@ class TurnRecorder:
         self._archive = archive
         self._info = info
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="archive")
+
+    @property
+    def conversation_id(self) -> int | None:
+        """The session's current archive conversation. Set by the archive
+        thread, so it may be a turn stale; good enough to keep recall from
+        echoing the conversation back to itself."""
+        return self._info.conversation_id
 
     def record(self, user_text: str, assistant_text: str) -> None:
         self._submit(
@@ -85,9 +165,10 @@ def pcm16_bytes_to_float32(raw: bytes) -> np.ndarray:
     return audio_int16.astype(np.float32) / 32768.0
 
 
-def create_app(stt, tts, llm, archive: Archive | None = None) -> FastAPI:
+def create_app(stt, tts, llm, archive: Archive | None = None, recall=None) -> FastAPI:
     app = FastAPI()
     llm_lock = asyncio.Lock()
+    gate = RecallGate(recall) if recall is not None else None
 
     @app.websocket("/ws/session")
     async def session(websocket: WebSocket):
@@ -117,6 +198,7 @@ def create_app(stt, tts, llm, archive: Archive | None = None) -> FastAPI:
                         await _handle_utterance(
                             websocket, bytes(buffer), stt, tts, llm, llm_lock, history,
                             follow_up=parsed.get("follow_up") is True, recorder=recorder,
+                            gate=gate,
                         )
                         buffer = bytearray()
         except WebSocketDisconnect:
@@ -189,6 +271,7 @@ async def _speak_fixed(websocket: WebSocket, tts, text: str) -> None:
 async def _handle_utterance(
     websocket: WebSocket, raw_audio: bytes, stt, tts, llm, llm_lock: asyncio.Lock, history: list,
     follow_up: bool = False, recorder: TurnRecorder | None = None,
+    gate: RecallGate | None = None,
 ) -> None:
     user_turn_appended = False
     try:
@@ -205,14 +288,25 @@ async def _handle_utterance(
                 await _speak_fixed(websocket, tts, NOT_CAUGHT_TEXT)
             return
 
+        block = None
+        if gate is not None:
+            block = await gate.memory_block(
+                PRIMARY_PERSON_ID, transcript,
+                recorder.conversation_id if recorder is not None else None,
+            )
+
         history.append({"role": "user", "content": transcript})
         user_turn_appended = True
+        # The model sees the memories for this turn only; history never keeps them.
+        messages = list(history)
+        if block is not None:
+            messages.insert(0, {"role": "system", "content": block})
 
         async with llm_lock:
             result_queue: queue.Queue = queue.Queue()
             worker = threading.Thread(
                 target=_generate_and_synthesize,
-                args=(llm, tts, list(history), result_queue),
+                args=(llm, tts, messages, result_queue),
                 daemon=True,
             )
             worker.start()

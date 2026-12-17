@@ -41,56 +41,60 @@ class EmbedWorker:
         self._thread: threading.Thread | None = None
 
     def run_once(self) -> int:
-        """One pass: close idle conversations, then embed one batch. Returns the
-        number of messages taken off the queue (embedded or marked failed).
+        """One pass: close idle conversations, then embed one batch of
+        messages and one of facts. Returns the number of rows taken off the
+        queues (embedded or marked failed).
 
         A plain EmbeddingUnavailable (server unreachable, timeout, 5xx) propagates
         and marks nothing, so the whole batch is retried on a later pass."""
         self._store.close_idle(self._clock() - timedelta(seconds=self._idle_seconds))
-        rows = self._store.unembedded_messages(self._batch_size)
+        return self._embed_batch("messages") + self._embed_batch("memories")
+
+    def _embed_batch(self, table: str) -> int:
+        rows = self._store.unembedded_messages(self._batch_size, table=table)
         if not rows:
             return 0
-        blank = [message_id for message_id, content in rows if not (content or "").strip()]
+        blank = [row_id for row_id, content in rows if not (content or "").strip()]
         if blank:
             # llama-server rejects empty input; an all-code reply is archived as "".
-            logger.info("Not embedding %d message(s) with no text: %s", len(blank), blank)
-            self._store.mark_embed_failed(blank)
-        rows = [(message_id, content) for message_id, content in rows if message_id not in blank]
+            logger.info("Not embedding %d %s row(s) with no text: %s", len(blank), table, blank)
+            self._store.mark_embed_failed(blank, table=table)
+        rows = [(row_id, content) for row_id, content in rows if row_id not in blank]
         if not rows:
             return len(blank)
         try:
             vectors = self._embedder.embed([content for _, content in rows])
         except EmbeddingRejected as exc:
-            logger.warning("Embedding batch rejected (%s); retrying one message at a time", exc)
-            for message_id, content in rows:
-                self._embed_one(message_id, content)
+            logger.warning("Embedding batch rejected (%s); retrying one row at a time", exc)
+            for row_id, content in rows:
+                self._embed_one(table, row_id, content)
             return len(blank) + len(rows)
-        embedded = [(message_id, vector) for (message_id, _), vector in zip(rows, vectors)]
+        embedded = [(row_id, vector) for (row_id, _), vector in zip(rows, vectors)]
         try:
-            self._store.set_embeddings(embedded, self._embedder.model)
+            self._store.set_embeddings(embedded, self._embedder.model, table=table)
         except psycopg.DataError as exc:
             logger.warning("Database refused a vector batch (%s); storing one at a time", exc)
-            for message_id, vector in embedded:
-                self._store_one(message_id, vector)
+            for row_id, vector in embedded:
+                self._store_one(table, row_id, vector)
         return len(blank) + len(rows)
 
-    def _embed_one(self, message_id: int, content: str) -> None:
+    def _embed_one(self, table: str, row_id: int, content: str) -> None:
         try:
             [vector] = self._embedder.embed([content])
         except EmbeddingRejected as exc:
-            self._mark_failed(message_id, exc)
+            self._mark_failed(table, row_id, exc)
             return
-        self._store_one(message_id, vector)
+        self._store_one(table, row_id, vector)
 
-    def _store_one(self, message_id: int, vector: list[float]) -> None:
+    def _store_one(self, table: str, row_id: int, vector: list[float]) -> None:
         try:
-            self._store.set_embeddings([(message_id, vector)], self._embedder.model)
+            self._store.set_embeddings([(row_id, vector)], self._embedder.model, table=table)
         except psycopg.DataError as exc:
-            self._mark_failed(message_id, exc)
+            self._mark_failed(table, row_id, exc)
 
-    def _mark_failed(self, message_id: int, exc: Exception) -> None:
-        logger.warning("Message %s cannot be embedded (%s); skipping it from now on", message_id, exc)
-        self._store.mark_embed_failed([message_id])
+    def _mark_failed(self, table: str, row_id: int, exc: Exception) -> None:
+        logger.warning("%s row %s cannot be embedded (%s); skipping it from now on", table, row_id, exc)
+        self._store.mark_embed_failed([row_id], table=table)
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
