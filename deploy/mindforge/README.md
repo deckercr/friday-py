@@ -182,6 +182,36 @@ Each turn logs `recall took <ms> ms (<n> core, <n> facts, <n> snippets)`, or
 cached identity was used). `recall without embeddings, query embedding failed: <reason>` means
 `friday-embed` did not answer and that turn had core facts only.
 
+### Extraction
+
+When a conversation ends (10 idle minutes, `IDLE_SECONDS`, or a disconnect), a background worker
+reads it in windows of 6 exchanges (`WINDOW_EXCHANGES`), but only after a quiet moment: no live turn
+for 5 s (`QUIET_SECONDS`). The model proposes facts, each filed as private (`person`), household, or
+Friday's own. A live turn always wins: when one starts, the extraction request is cancelled (logged
+as `extraction yielded to a live turn`) and the conversation is tried again later.
+
+An unreachable embedder or model defers the conversation by 60 s without counting an attempt. An
+answer that does not parse, or a rejected embedding request, counts as an attempt, and the retry
+waits 300 s times the attempt number. After 5 attempts (`MAX_EXTRACT_ATTEMPTS`) it gives up
+(`gave up on conversation <id> after 5 attempts`). To retry a given-up conversation:
+
+```bash
+psql friday -c "UPDATE conversations SET extract_failed_at = NULL, extract_attempts = 0 WHERE id = …"
+```
+
+To see what she has learned:
+
+```bash
+psql friday -c "select m.id, m.owner_layer, p.name as subject, m.core, m.text from memories m left join people p on p.id = m.subject_person_id where m.replaced_by is null order by m.id"
+```
+
+To watch it, look for `extracted conversation <id> (messages <first>-<last>): <n> added, <n> updated`
+and for the warnings `Extraction of conversation <id> ...` (deferred or failed):
+
+```bash
+journalctl --user -u friday-backend --since today | grep -iE "extract|gave up"
+```
+
 ### Backups and restore
 
 `friday-backup.timer` runs `backup.sh` nightly. To run one now:
