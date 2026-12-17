@@ -158,6 +158,23 @@ psql friday -c "select c.id, c.client, count(m.*) as messages, count(m.embedding
 `journalctl --user -u friday-backend` shows the migrations and the worker starting.
 `systemctl --user list-timers` shows `friday-backup.timer`.
 
+### Recall
+
+Before every reply, the backend embeds what you just said and looks up up to 8 relevant facts and
+up to 4 relevant earlier exchanges from other conversations (never forgotten ones). Friday's
+always-on core facts (her own identity) are added every time. The results go into the system prompt
+as a dated "What you remember" block, capped at about 800 tokens.
+
+Recall has a hard 0.3 s limit. If `friday-embed` or the database is slow or down, that turn gets no
+memories and Friday answers normally. To see how long recall takes and how often it is skipped:
+
+```bash
+journalctl --user -u friday-backend --since today | grep -E "recall (took|skipped)"
+```
+
+Each turn logs `recall took <ms> ms (<n> core, <n> facts, <n> snippets)`, or
+`recall skipped after <ms> ms: <reason>` as a warning.
+
 ### Backups and restore
 
 `friday-backup.timer` runs `backup.sh` nightly. To run one now:
