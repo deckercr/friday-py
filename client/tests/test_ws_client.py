@@ -1,5 +1,6 @@
 # client/tests/test_ws_client.py
 import json
+import time
 
 import pytest
 
@@ -130,7 +131,7 @@ def test_connect_uses_an_ipv4_socket_when_the_name_has_one():
 
     assert seen["target"] == ("mindforge.local", 8000)  # host names are case-insensitive
     assert seen["url"] == "ws://mindForge.local:8000/ws/session?client=tray"
-    assert seen["kwargs"] == {"sock": sentinel}
+    assert seen["kwargs"] == {"sock": sentinel, "max_queue": None}
 
 
 def test_connect_falls_back_to_plain_connect_without_ipv4():
@@ -144,7 +145,7 @@ def test_connect_falls_back_to_plain_connect_without_ipv4():
 
     ws_client.connect_to_server("ws://[::1]:8000/ws/session", open_ipv4=lambda h, p, t: None, connector=connector)
 
-    assert seen["kwargs"] == {}
+    assert seen["kwargs"] == {"max_queue": None}
 
 
 def test_ipv4_socket_is_none_when_the_name_has_no_ipv4_address(monkeypatch):
@@ -269,3 +270,31 @@ def test_connect_keeps_existing_client_param():
     )
 
     assert seen["url"] == "ws://h:8000/ws/session?client=x"
+
+
+def test_keepalive_still_answered_while_a_long_reply_waits_unread():
+    # The server sends a reply far faster than it plays. While the app is busy
+    # playing audio it stops reading; the connection must still see the
+    # server's pong, or the keepalive check hangs up in the middle of the reply.
+    import threading
+
+    from websockets.sync.server import serve
+
+    import ws_client
+
+    def flood(connection):
+        for _ in range(64):
+            connection.send(b"\x00" * 4096)
+        connection.recv()  # stay open until the client closes
+
+    with serve(flood, "127.0.0.1", 0) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        port = server.socket.getsockname()[1]
+        client = ws_client.connect_to_server(f"ws://127.0.0.1:{port}/ws/session")
+        try:
+            time.sleep(0.5)  # every audio frame has arrived; none has been read
+            pong = client._connection.ping()
+            assert pong.wait(2), "pong never read: the unread reply blocked the connection"
+        finally:
+            client.close()
+            server.shutdown()
