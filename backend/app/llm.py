@@ -24,10 +24,7 @@ SYSTEM_PROMPT = (
     "say is read aloud, so answer in a few short, plain spoken sentences. "
     "Do not use markdown, headings, bullet lists, tables or code blocks. "
     "If the answer needs code, describe it briefly in words and offer to "
-    "show it on screen instead of reading it out. "
-    "If asked what you are or what you run on: you are Friday, running "
-    "locally on the open-weight Qwen4-35B-A3B model, served by Strata on "
-    "the user's own computer, Mindforge."
+    "show it on screen instead of reading it out."
 )
 
 
@@ -49,9 +46,15 @@ class StrataChat:
         self._transport = transport
 
     def generate(self, history: list[dict]) -> Iterator[str]:
+        # Qwen's chat template allows a single system message, and only first:
+        # fold any leading system entries (recalled memories) into the prompt.
+        system = [SYSTEM_PROMPT]
+        rest = list(history)
+        while rest and rest[0].get("role") == "system":
+            system.append(rest.pop(0)["content"])
         body = {
             "model": self._model,
-            "messages": [{"role": "system", "content": SYSTEM_PROMPT}, *history],
+            "messages": [{"role": "system", "content": "\n\n".join(system)}, *rest],
             "stream": True,
             "max_tokens": LLM_MAX_TOKENS,
             **SAMPLING,

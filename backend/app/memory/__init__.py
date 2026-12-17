@@ -8,6 +8,7 @@ from psycopg_pool import ConnectionPool
 from app.memory.archive import Archive
 from app.memory.embedder import EmbeddingClient
 from app.memory.migrate import apply_migrations
+from app.memory.recall import Recall
 from app.memory.store import Store
 from app.memory.worker import EmbedWorker
 
@@ -24,6 +25,7 @@ POOL_TIMEOUT_SECONDS = 2
 class Memory:
     archive: Archive
     worker: EmbedWorker
+    recall: Recall
     pool: ConnectionPool
 
 
@@ -53,6 +55,7 @@ def build_memory(database_url: str | None, embed_url: str) -> Memory | None:
         return Memory(
             archive=Archive(store),
             worker=EmbedWorker(store, EmbeddingClient(embed_url)),
+            recall=Recall(store, EmbeddingClient(embed_url)),
             pool=pool,
         )
     except Exception as exc:

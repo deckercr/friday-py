@@ -32,7 +32,11 @@ def build_app():
     )
     if memory is not None:
         memory.worker.start()
-    app = create_app(stt, tts, llm, memory.archive if memory is not None else None)
+    app = create_app(
+        stt, tts, llm,
+        archive=memory.archive if memory is not None else None,
+        recall=memory.recall if memory is not None else None,
+    )
     app.mount("/", StaticFiles(directory=str(BASE_DIR.parent / "frontend"), html=True), name="frontend")
     return app
 

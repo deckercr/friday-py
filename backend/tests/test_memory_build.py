@@ -1,6 +1,7 @@
 import time
 
 from app.memory import Memory, build_memory
+from app.memory.recall import Recall
 
 
 def test_build_memory_returns_none_without_url():
@@ -19,6 +20,7 @@ def test_build_memory_migrates_and_returns_memory(db_url):
     try:
         assert isinstance(memory, Memory)
         assert memory.archive is not None
+        assert isinstance(memory.recall, Recall)
         assert memory.worker._thread is None  # built, not started
     finally:
         memory.pool.close()
