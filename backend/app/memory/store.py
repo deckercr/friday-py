@@ -1,9 +1,16 @@
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 
+import psycopg
 from psycopg_pool import ConnectionPool
 
 from app.memory.visibility import Visibility
+
+# Recall runs on the reply path's own threads; a database that stops answering
+# must give them back rather than hold them until the connection dies.
+RECALL_STATEMENT_TIMEOUT = "1s"
 
 
 @dataclass
@@ -29,6 +36,16 @@ class Store:
 
     def __init__(self, pool: ConnectionPool):
         self._pool = pool
+
+    @contextmanager
+    def _recall_connection(self) -> Iterator[psycopg.Connection]:
+        """A connection whose statements are cancelled after RECALL_STATEMENT_TIMEOUT.
+        The limit is transaction-local, so the pooled connection goes back unchanged."""
+        with self._pool.connection() as conn, conn.transaction():
+            conn.execute(
+                "SELECT set_config('statement_timeout', %s, true)", (RECALL_STATEMENT_TIMEOUT,)
+            )
+            yield conn
 
     def start_conversation(self, speaker_id: int, client: str, at: datetime) -> int:
         with self._pool.connection() as conn:
@@ -136,7 +153,7 @@ class Store:
 
     def core_facts(self, vis: Visibility, limit: int) -> list[Fact]:
         """Always-on facts the speaker may see: friday, then household, then person."""
-        with self._pool.connection() as conn:
+        with self._recall_connection() as conn:
             rows = conn.execute(
                 f"SELECT {self._FACT_COLUMNS} FROM memories "
                 f"WHERE core AND {self._VISIBLE} "
@@ -150,7 +167,7 @@ class Store:
         self, vector: list[float], vis: Visibility, limit: int, min_similarity: float
     ) -> list[Fact]:
         """Embedded, non-core visible facts by cosine similarity, best first."""
-        with self._pool.connection() as conn:
+        with self._recall_connection() as conn:
             rows = conn.execute(
                 f"SELECT {self._FACT_COLUMNS}, 1 - (embedding <=> %(vector)s::vector) AS similarity "
                 f"FROM memories WHERE NOT core AND embedding IS NOT NULL AND {self._VISIBLE} "
@@ -175,7 +192,7 @@ class Store:
 
         The scan is exact (`+ 0` keeps the planner off the HNSW index): a filtered
         approximate scan can return fewer rows than match, and the table is small."""
-        with self._pool.connection() as conn:
+        with self._recall_connection() as conn:
             rows = conn.execute(
                 "SELECT h.conversation_id, h.created_at, u.content, a.content, h.similarity FROM ("
                 "  SELECT conversation_id, created_at, "
@@ -186,15 +203,18 @@ class Store:
                 "    AND EXISTS (SELECT 1 FROM messages pu "
                 "                WHERE pu.conversation_id = messages.conversation_id "
                 "                  AND pu.created_at = messages.created_at "
-                "                  AND pu.role = 'user' AND pu.forgotten_at IS NULL) "
+                "                  AND pu.role = 'user' AND pu.forgotten_at IS NULL "
+                "                  AND pu.speaker_id = ANY(%(speakers)s)) "
                 "    AND (%(exclude)s::bigint IS NULL OR conversation_id <> %(exclude)s::bigint) "
                 "    AND 1 - (embedding <=> %(vector)s::vector) >= %(floor)s "
                 "  ORDER BY (embedding <=> %(vector)s::vector) + 0, id LIMIT %(candidates)s"
                 ") h "
                 "JOIN messages u ON u.conversation_id = h.conversation_id "
                 "  AND u.created_at = h.created_at AND u.role = 'user' AND u.forgotten_at IS NULL "
+                "  AND u.speaker_id = ANY(%(speakers)s) "
                 "LEFT JOIN messages a ON a.conversation_id = h.conversation_id "
                 "  AND a.created_at = h.created_at AND a.role = 'assistant' AND a.forgotten_at IS NULL "
+                "  AND a.speaker_id = ANY(%(speakers)s) "
                 "ORDER BY h.similarity DESC, h.created_at DESC",
                 {
                     "vector": vector,

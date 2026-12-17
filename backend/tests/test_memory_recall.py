@@ -1,5 +1,7 @@
+import time
 from datetime import datetime, timezone
 
+import psycopg
 import pytest
 from pgvector.psycopg import register_vector
 from psycopg_pool import ConnectionPool
@@ -127,3 +129,38 @@ def test_forgotten_partner_exchanges_do_not_crowd_out_candidates(store, pool):
         add_exchange(store, pool, 1, f"ordinary {i}", "x", [0.9, 0.43589] + [0.0] * (DIM - 2))
     found = store.search_exchanges(unit(0), (1,), None, 4, 0.5)
     assert sorted(e.user_text for e in found) == [f"ordinary {i}" for i in range(4)]
+
+
+class SearchFailingStore(Store):
+    def search_exchanges(self, *args, **kwargs):
+        raise psycopg.errors.QueryCanceled("canceling statement due to statement timeout")
+
+
+def test_core_facts_still_come_back_when_a_search_fails(pool):
+    result = Recall(SearchFailingStore(pool), FakeEmbedder()).recall(1, "hi", None)
+    assert result.core and result.facts == [] and result.snippets == []
+
+
+def test_a_reply_from_another_speaker_is_not_recalled(store, pool):
+    sam = add_person(pool)
+    _, _, reply_id = add_exchange(store, pool, 1, "my dog is Biscuit", "Sam's secret", unit(0))
+    with pool.connection() as conn:
+        conn.execute("UPDATE messages SET speaker_id = %s WHERE id = %s", (sam, reply_id))
+    found = store.search_exchanges(unit(0), (1,), None, 4, 0.5)
+    assert [(e.user_text, e.assistant_text) for e in found] == [("my dog is Biscuit", None)]
+
+
+def test_recall_queries_are_cut_off_by_the_statement_timeout(db_url):
+    # Autocommit, like the server's pool.
+    with ConnectionPool(
+        db_url, kwargs={"autocommit": True}, min_size=1, max_size=1, open=True
+    ) as one_connection:
+        store = Store(one_connection)
+        started = time.monotonic()
+        with pytest.raises(psycopg.errors.QueryCanceled):
+            with store._recall_connection() as conn:
+                conn.execute("SELECT pg_sleep(5)")
+        assert time.monotonic() - started < 2.0
+        # The limit belongs to recall alone: the pooled connection comes back without it.
+        with one_connection.connection() as conn:
+            assert conn.execute("SHOW statement_timeout").fetchone()[0] == "0"
