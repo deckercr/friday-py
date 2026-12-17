@@ -24,10 +24,15 @@ CODE_PLACEHOLDER = "(code shown on screen)"
 _FENCED_CODE = re.compile(r"(```|~~~).*?(?:\1|\Z)", re.DOTALL)
 
 
+def strip_code(text: str) -> str:
+    """Replace fenced code with a placeholder, leaving line breaks alone."""
+    return _FENCED_CODE.sub(f" {CODE_PLACEHOLDER} ", text)
+
+
 def _one_line(text: str) -> str:
     """Archived text as a single prompt line: code blocks become a placeholder
     and every run of whitespace, line breaks included, becomes one space."""
-    return " ".join(_FENCED_CODE.sub(f" {CODE_PLACEHOLDER} ", text).split())
+    return " ".join(strip_code(text).split())
 
 
 def _clip(text: str) -> str:
