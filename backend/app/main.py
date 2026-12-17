@@ -5,6 +5,8 @@ import uvicorn
 from fastapi.staticfiles import StaticFiles
 
 from app.llm import DEFAULT_MODEL, DEFAULT_URL, StrataChat
+from app.memory import build_memory
+from app.memory.embedder import DEFAULT_EMBED_URL
 from app.server import create_app
 from app.stt import SpeechToText
 from app.tts import TextToSpeech
@@ -24,7 +26,13 @@ def build_app():
         base_url=os.environ.get("FRIDAY_LLM_URL", DEFAULT_URL),
         model=os.environ.get("FRIDAY_LLM_MODEL", DEFAULT_MODEL),
     )
-    app = create_app(stt, tts, llm)
+    memory = build_memory(
+        os.environ.get("FRIDAY_DATABASE_URL"),
+        os.environ.get("FRIDAY_EMBED_URL", DEFAULT_EMBED_URL),
+    )
+    if memory is not None:
+        memory.worker.start()
+    app = create_app(stt, tts, llm, memory.archive if memory is not None else None)
     app.mount("/", StaticFiles(directory=str(BASE_DIR.parent / "frontend"), html=True), name="frontend")
     return app
 

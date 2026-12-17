@@ -1,0 +1,177 @@
+from datetime import datetime, timedelta, timezone
+
+import pytest
+from pgvector.psycopg import register_vector
+from psycopg_pool import ConnectionPool
+
+from app.memory.archive import Archive, SessionInfo, client_type
+from app.memory.store import Store
+
+T0 = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
+
+
+class FakeClock:
+    def __init__(self, now: datetime = T0):
+        self.now = now
+
+    def __call__(self) -> datetime:
+        return self.now
+
+    def advance(self, seconds: int) -> None:
+        self.now += timedelta(seconds=seconds)
+
+
+@pytest.fixture
+def pool(db_url):
+    pool = ConnectionPool(db_url, configure=register_vector, open=True)
+    yield pool
+    pool.close()
+
+
+@pytest.fixture
+def store(pool):
+    return Store(pool)
+
+
+@pytest.fixture
+def clock():
+    return FakeClock()
+
+
+@pytest.fixture
+def archive(store, clock):
+    return Archive(store, clock=clock)
+
+
+def conversations(pool):
+    with pool.connection() as conn:
+        return conn.execute(
+            "SELECT id, speaker_id, client, last_turn_at, ended_at FROM conversations ORDER BY id"
+        ).fetchall()
+
+
+def messages(pool, conversation_id=None):
+    with pool.connection() as conn:
+        if conversation_id is None:
+            rows = conn.execute("SELECT role, content FROM messages ORDER BY id")
+        else:
+            rows = conn.execute(
+                "SELECT role, content FROM messages WHERE conversation_id = %s ORDER BY id",
+                (conversation_id,),
+            )
+        return rows.fetchall()
+
+
+def test_first_turn_starts_conversation_with_both_messages(archive, pool):
+    archive.record_turn(SessionInfo(client="tray"), "hi", "Hello.")
+    convs = conversations(pool)
+    assert len(convs) == 1
+    assert convs[0][1] == 1 and convs[0][2] == "tray"
+    assert messages(pool) == [("user", "hi"), ("assistant", "Hello.")]
+
+
+def test_turn_within_idle_window_continues_conversation(archive, clock, pool):
+    session = SessionInfo(client="tray")
+    archive.record_turn(session, "a", "b")
+    clock.advance(599)
+    archive.record_turn(session, "c", "d")
+    convs = conversations(pool)
+    assert len(convs) == 1
+    assert convs[0][3] == clock.now
+    assert len(messages(pool)) == 4
+
+
+def test_turn_after_idle_window_starts_new_and_ends_old(archive, clock, pool):
+    session = SessionInfo(client="tray")
+    archive.record_turn(session, "a", "b")
+    first_turn = clock.now
+    clock.advance(601)
+    archive.record_turn(session, "c", "d")
+    convs = conversations(pool)
+    assert len(convs) == 2
+    assert convs[0][4] == first_turn
+    assert convs[1][4] is None
+    assert messages(pool, convs[1][0]) == [("user", "c"), ("assistant", "d")]
+
+
+def test_turn_after_sweep_starts_new_conversation(archive, store, clock, pool):
+    session = SessionInfo(client="tray")
+    archive.record_turn(session, "a", "b")
+    old_id = session.conversation_id
+    clock.advance(30)
+    store.close_idle(clock.now + timedelta(seconds=1))
+    archive.record_turn(session, "c", "d")
+    assert session.conversation_id != old_id
+    assert len(conversations(pool)) == 2
+
+
+def test_end_session_ends_conversation(archive, clock, pool):
+    session = SessionInfo(client="browser")
+    archive.record_turn(session, "a", "b")
+    archive.end_session(session)
+    ended = conversations(pool)[0][4]
+    assert ended == clock.now
+    clock.advance(5)
+    archive.end_session(session)
+    assert conversations(pool)[0][4] == ended
+
+
+def test_two_sessions_get_separate_conversations(archive, pool):
+    tray, browser = SessionInfo(client="tray"), SessionInfo(client="browser")
+    archive.record_turn(tray, "t1", "ta1")
+    archive.record_turn(browser, "b1", "ba1")
+    archive.record_turn(tray, "t2", "ta2")
+    convs = conversations(pool)
+    assert [c[2] for c in convs] == ["tray", "browser"]
+    assert messages(pool, convs[0][0]) == [
+        ("user", "t1"), ("assistant", "ta1"), ("user", "t2"), ("assistant", "ta2")
+    ]
+    assert messages(pool, convs[1][0]) == [("user", "b1"), ("assistant", "ba1")]
+
+
+def test_unicode_text_round_trips(archive, pool):
+    text = "Café — naïve 😀"
+    archive.record_turn(SessionInfo(client="tray"), text, text)
+    assert messages(pool) == [("user", text), ("assistant", text)]
+
+
+def test_unembedded_messages_skip_forgotten_and_set_embeddings(archive, store, pool):
+    archive.record_turn(SessionInfo(client="tray"), "keep", "me")
+    with pool.connection() as conn:
+        conn.execute("UPDATE messages SET forgotten_at = now() WHERE content = 'me'")
+    rows = store.unembedded_messages(10)
+    assert [r[1] for r in rows] == ["keep"]
+    store.set_embeddings([(rows[0][0], [0.5] * 1024)], "test-model")
+    assert store.unembedded_messages(10) == []
+
+
+def test_client_type_maps_unknown_values():
+    assert [client_type(v) for v in ("tray", "browser", None, "TRAY", "x")] == [
+        "tray", "browser", "unknown", "unknown", "unknown"
+    ]
+
+
+def test_failed_first_write_does_not_break_the_session(archive, store, pool, monkeypatch):
+    session = SessionInfo(client="tray")
+    real = store.add_turn
+    calls = []
+
+    def flaky(*args):
+        calls.append(args)
+        if len(calls) == 1:
+            raise RuntimeError("db blip")
+        return real(*args)
+
+    monkeypatch.setattr(store, "add_turn", flaky)
+    with pytest.raises(RuntimeError):
+        archive.record_turn(session, "lost", "lost")
+    archive.record_turn(session, "a", "b")
+    assert [m for m in messages(pool)] == [("user", "a"), ("assistant", "b")]
+
+
+def test_add_turn_is_atomic(store, pool):
+    conv = store.start_conversation(1, "tray", T0)
+    # An object psycopg cannot adapt makes the second insert fail after the first ran.
+    with pytest.raises(Exception):
+        store.add_turn(conv, 1, "user text", object(), T0)
+    assert messages(pool) == []

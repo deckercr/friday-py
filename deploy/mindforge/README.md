@@ -1,11 +1,12 @@
 # Running Friday on Mindforge
 
-Three systemd **user** services:
+Four systemd **user** services (plus the memory timer, see [Memory](#memory)):
 
 | Unit | What | Listens on |
 |---|---|---|
 | `friday-strata` | Strata serving Qwen4-35B-A3B (16 GB VRAM cap) | `127.0.0.1:8080` only |
 | `friday-voice` | GPT-SoVITS voice server, streamed speech (~1.7 GB VRAM) | `127.0.0.1:8090` only |
+| `friday-embed` | Qwen3-Embedding-0.6B on the CPU, for memory | `127.0.0.1:8081` only |
 | `friday-backend` | FastAPI backend: STT, Strata client, TTS, web page | `0.0.0.0:8000` (home LAN) |
 
 The laptop tray app connects to `ws://mindForge.local:8000/ws/session` by default.
@@ -78,3 +79,125 @@ Settings come from environment variables (add them to the unit to change them):
 `FRIDAY_VOICE_SPEED` (0.9), `FRIDAY_VOICE_GAIN_DB` (8.5), `FRIDAY_VOICE_PORT` (8090),
 `FRIDAY_VOICE_REF_WAV`, `FRIDAY_VOICE_REF_TEXT`. The server opens its port only after loading
 and warming up (about 15 s); until then the backend speaks with Piper.
+
+## Memory
+
+The backend archives every answered turn in PostgreSQL (with pgvector) and embeds each message
+with `friday-embed`. A nightly timer dumps the database. If the database or the embedding server
+is down, Friday still answers; the backend skips memory and logs why, and embeds the backlog
+once the embedding server is back. The database connection is made once, when the backend
+starts (it waits up to 60 s for PostgreSQL first). If PostgreSQL was down then, run
+`systemctl --user restart friday-backend` once it is up; nothing retries the connection.
+
+### PostgreSQL and pgvector (one time, run by you; needs sudo)
+
+```bash
+sudo pacman -S --needed postgresql pgvector
+sudo -iu postgres initdb --encoding=UTF8 --locale=C.UTF-8 -D /var/lib/postgres/data
+sudo systemctl enable --now postgresql
+sudo -iu postgres createuser deckercr
+sudo -iu postgres createdb -O deckercr friday
+sudo -iu postgres psql -d friday -c 'CREATE EXTENSION vector;'
+```
+
+Check the extension (as `deckercr`); it should print `1.0.0`:
+
+```bash
+psql friday -c 'select extversion from pg_extension where extname = $$vector$$'
+```
+
+`postgresql:///friday` uses local peer authentication, which Arch's default `pg_hba.conf`
+allows. Confirm Postgres listens on localhost only: `listen_addresses` in
+`/var/lib/postgres/data/postgresql.conf` should be unset or `'localhost'`, and
+`ss -ltn | grep 5432` should show only `127.0.0.1` / `::1`.
+
+### The embedding model
+
+```bash
+mkdir -p ~/models/qwen3-embedding
+cd ~/models/qwen3-embedding
+curl -L -O https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF/resolve/main/Qwen3-Embedding-0.6B-Q8_0.gguf
+{
+  echo "qwen3-embedding/Qwen3-Embedding-0.6B-Q8_0.gguf"
+  echo "  source: https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF"
+  echo "  sha256: $(sha256sum Qwen3-Embedding-0.6B-Q8_0.gguf | cut -d' ' -f1)"
+} >> ~/models/SOURCES.txt
+```
+
+It runs on the CPU only (`CUDA_VISIBLE_DEVICES=` and `-ngl 0`), so it takes no VRAM. It uses
+`llama-server` from `~/src/llama.cpp/build/bin/`.
+
+### Install the services
+
+```bash
+ln -sf ~/Projects/friday/deploy/mindforge/friday-embed.service ~/.config/systemd/user/
+ln -sf ~/Projects/friday/deploy/mindforge/friday-backup.service ~/.config/systemd/user/
+ln -sf ~/Projects/friday/deploy/mindforge/friday-backup.timer ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now friday-embed friday-backup.timer
+systemctl --user restart friday-backend     # picks up FRIDAY_DATABASE_URL / FRIDAY_EMBED_URL
+```
+
+Check the embedding server returns a 1024-number vector (it prints the length), and that it is not on the GPU:
+
+```bash
+curl -s localhost:8081/v1/embeddings -H 'Content-Type: application/json' -d '{"input":["hello"]}' \
+  | python3 -c 'import json,sys;print(len(json.load(sys.stdin)["data"][0]["embedding"]))'   # 1024
+nvidia-smi | grep llama-server              # should print nothing
+```
+
+### Is memory working?
+
+After a few turns, every message should be embedded within a few seconds:
+
+```bash
+psql friday -c "select c.id, c.client, count(m.*) as messages, count(m.embedding) as embedded
+                from conversations c join messages m on m.conversation_id = c.id group by c.id"
+```
+
+`journalctl --user -u friday-backend` shows the migrations and the worker starting.
+`systemctl --user list-timers` shows `friday-backup.timer`.
+
+### Backups and restore
+
+`friday-backup.timer` runs `backup.sh` nightly. To run one now:
+
+```bash
+systemctl --user start friday-backup.service
+```
+
+The laptop pulls a copy of the dumps; see [`deploy/laptop/README.md`](../laptop/README.md).
+
+To restore a dump (the `friday` database must already exist with the `vector` extension, which
+the install above created):
+
+```bash
+~/Projects/friday/deploy/mindforge/restore.sh <dump-file>
+```
+
+Text you asked Friday to forget must stay forgotten, but the forget log lives in the database
+the restore replaces. So `restore.sh`:
+
+1. checks the dump is readable, and stops without touching anything if it is not;
+2. stops `friday-backend`, so no forget can land after the next step;
+3. saves the live forget log (row ids and timestamps, never text) to a snapshot file in
+   `~/.local/state/friday/`;
+4. restores the dump in a single transaction, so a failed restore leaves the database as it was;
+5. puts the saved entries back (moving the message id counter past every forgotten id, so a
+   new message never reuses one) and replays the log;
+6. starts `friday-backend` again and deletes the snapshot.
+
+If any step fails, `friday-backend` is left **stopped** and the snapshot is kept. The script
+prints the snapshot path and what to run next: re-run `restore.sh` if the database was not
+changed, or the commands that finish re-applying the forget log by hand if the dump was already
+restored (do not re-run `restore.sh` then: the live log would be the dump's).
+
+If the live database cannot be read (lost or broken), it refuses to continue; pass
+`--no-live-log` to restore anyway:
+
+```bash
+~/Projects/friday/deploy/mindforge/restore.sh --no-live-log <dump-file>
+```
+
+With `--no-live-log` only forgets made before the dump was taken are replayed, so anything
+forgotten after the dump comes back.

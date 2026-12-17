@@ -1,7 +1,10 @@
 [Unit]
 Description=Friday backend (speech in, Strata answers, speech out) on port 8000
-After=network-online.target friday-strata.service friday-voice.service
-Wants=network-online.target friday-strata.service friday-voice.service
+After=network-online.target friday-strata.service friday-voice.service friday-embed.service
+Wants=network-online.target friday-strata.service friday-voice.service friday-embed.service
+# postgresql.service is a system unit, so a user unit cannot order against it. Instead the
+# backend waits up to 60 s for PostgreSQL (ExecStartPre), then starts without memory if it is
+# still absent (the reason is logged).
 
 [Service]
 Type=simple
@@ -9,6 +12,10 @@ WorkingDirectory=%h/Projects/friday/backend
 Environment=FRIDAY_HOST=0.0.0.0
 Environment=FRIDAY_LLM_URL=http://127.0.0.1:8080
 Environment=FRIDAY_VOICE_URL=http://127.0.0.1:8090
+Environment=FRIDAY_DATABASE_URL=postgresql:///friday
+Environment=FRIDAY_EMBED_URL=http://127.0.0.1:8081
+TimeoutStartSec=90
+ExecStartPre=-/usr/bin/bash -c 'for i in $(seq 60); do pg_isready -q && exit 0; sleep 1; done; echo "PostgreSQL not ready after 60 s; starting without memory" >&2; exit 1'
 ExecStart=%h/.local/bin/uv run python -m app.main
 Restart=on-failure
 RestartSec=5

@@ -2,6 +2,7 @@ import asyncio
 import logging
 import queue
 import threading
+from concurrent.futures import Future, ThreadPoolExecutor
 
 import numpy as np
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
@@ -16,6 +17,7 @@ from app.protocol import (
     encode,
 )
 from app.llm import LlmUnavailable
+from app.memory.archive import Archive, SessionInfo, client_type
 from app.sentence_chunker import SentenceChunker
 from app.speech import FenceFilter, to_speech
 
@@ -26,6 +28,56 @@ MAX_HISTORY_MESSAGES = 20  # 10 user/assistant turn-pairs
 WORKER_JOIN_TIMEOUT_SECONDS = 120
 UNAVAILABLE_TEXT = "I can't reach my model right now."
 NOT_CAUGHT_TEXT = "I didn't catch that."
+ARCHIVE_CLOSE_TIMEOUT_SECONDS = 5
+
+
+class TurnRecorder:
+    """Writes one session's turns to the archive off the reply path.
+
+    Every write runs on a single worker thread owned by the session, so turns
+    land in the order they were spoken and the conversation end is always
+    written after the last turn, even if the session's coroutine is cancelled.
+    A slow or unreachable database therefore never delays the next reply.
+    Failures are logged here; nothing is left on a future for anyone to miss.
+    """
+
+    def __init__(self, archive: Archive, info: SessionInfo):
+        self._archive = archive
+        self._info = info
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="archive")
+
+    def record(self, user_text: str, assistant_text: str) -> None:
+        self._submit(
+            "Failed to record the turn in the archive",
+            self._archive.record_turn, self._info, user_text, assistant_text,
+        )
+
+    async def close(self) -> None:
+        """Queue the conversation end behind any pending turns and wait for it, bounded."""
+        done = self._submit(
+            "Failed to close the conversation in the archive",
+            self._archive.end_session, self._info,
+        )
+        self._executor.shutdown(wait=False)
+        # asyncio.wait, unlike wait_for, never cancels the write on timeout:
+        # it still runs (after the pending turns) once the database answers.
+        _, pending = await asyncio.wait(
+            {asyncio.wrap_future(done)}, timeout=ARCHIVE_CLOSE_TIMEOUT_SECONDS
+        )
+        if pending:
+            logger.warning(
+                "Archive writes still pending after %s seconds; the conversation end "
+                "will be written when they finish", ARCHIVE_CLOSE_TIMEOUT_SECONDS,
+            )
+
+    def _submit(self, failure: str, fn, *args) -> Future:
+        def run() -> None:
+            try:
+                fn(*args)
+            except Exception:
+                logger.exception(failure)
+
+        return self._executor.submit(run)
 
 
 def pcm16_bytes_to_float32(raw: bytes) -> np.ndarray:
@@ -33,7 +85,7 @@ def pcm16_bytes_to_float32(raw: bytes) -> np.ndarray:
     return audio_int16.astype(np.float32) / 32768.0
 
 
-def create_app(stt, tts, llm) -> FastAPI:
+def create_app(stt, tts, llm, archive: Archive | None = None) -> FastAPI:
     app = FastAPI()
     llm_lock = asyncio.Lock()
 
@@ -42,6 +94,11 @@ def create_app(stt, tts, llm) -> FastAPI:
         await websocket.accept()
         buffer = bytearray()
         history: list[dict] = []
+        recorder = None
+        if archive is not None:
+            recorder = TurnRecorder(
+                archive, SessionInfo(client=client_type(websocket.query_params.get("client")))
+            )
         try:
             while True:
                 message = await websocket.receive()
@@ -59,11 +116,14 @@ def create_app(stt, tts, llm) -> FastAPI:
                     if parsed.get("type") == "end_utterance":
                         await _handle_utterance(
                             websocket, bytes(buffer), stt, tts, llm, llm_lock, history,
-                            follow_up=parsed.get("follow_up") is True,
+                            follow_up=parsed.get("follow_up") is True, recorder=recorder,
                         )
                         buffer = bytearray()
         except WebSocketDisconnect:
             return
+        finally:
+            if recorder is not None:
+                await recorder.close()
 
     return app
 
@@ -84,6 +144,7 @@ def _generate_and_synthesize(llm, tts, history, result_queue: queue.Queue) -> No
     fences = FenceFilter()
     chunker = SentenceChunker()
     spoken: list[str] = []
+    raw: list[str] = []  # everything the model wrote, code included, for the archive
 
     def speak(raw_sentences) -> None:
         for raw in raw_sentences:
@@ -104,11 +165,12 @@ def _generate_and_synthesize(llm, tts, history, result_queue: queue.Queue) -> No
 
     try:
         for delta in llm.generate(history):
+            raw.append(delta)
             speak(chunker.feed(fences.feed(delta)))
         speak(chunker.feed(fences.flush()))
         remainder = chunker.flush()
         speak([remainder] if remainder else [])
-        result_queue.put(("done", " ".join(spoken), None))
+        result_queue.put(("done", (" ".join(spoken), "".join(raw)), None))
     except Exception as exc:
         logger.exception("LLM generation / synthesis failed")
         result_queue.put(("error", _error_text(exc), None))
@@ -126,7 +188,7 @@ async def _speak_fixed(websocket: WebSocket, tts, text: str) -> None:
 
 async def _handle_utterance(
     websocket: WebSocket, raw_audio: bytes, stt, tts, llm, llm_lock: asyncio.Lock, history: list,
-    follow_up: bool = False,
+    follow_up: bool = False, recorder: TurnRecorder | None = None,
 ) -> None:
     user_turn_appended = False
     try:
@@ -156,6 +218,7 @@ async def _handle_utterance(
             worker.start()
 
             full_response = ""
+            written_response = ""
             try:
                 while True:
                     kind, payload, rate = await asyncio.to_thread(result_queue.get)
@@ -166,7 +229,7 @@ async def _handle_utterance(
                     elif kind == "audio":
                         await websocket.send_bytes(payload)
                     elif kind == "done":
-                        full_response = payload
+                        full_response, written_response = payload
                         break
                     elif kind == "error":
                         raise RuntimeError(payload)
@@ -184,6 +247,10 @@ async def _handle_utterance(
             _trim_history(history)
 
         await websocket.send_text(encode(ResponseCompleteMessage()))
+        if recorder is not None:
+            # The archive keeps everything she wrote (code included); the
+            # session history keeps what she said aloud.
+            recorder.record(transcript, written_response)
     except Exception as exc:
         logger.exception("Failed to handle utterance")
         if user_turn_appended:
