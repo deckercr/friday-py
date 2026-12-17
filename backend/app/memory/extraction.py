@@ -42,7 +42,9 @@ Rules:
 - Use update, not add, when a remembered fact is now wrong, out of date or incomplete. Never add
   something already remembered.
 - "relationship" is the person's relationship to the user ("sister", "coworker"); reuse the
-  names of people already known.
+  names of people already known. A subject given as {"name", "relationship"} must be a person:
+  devices, apps, pets, places and things are never people, so file facts about them with
+  subject "user" (or "friday" if they are Friday's).
 - layer: "private" (only the user may hear it) is the default. Use "household" only for
   everyday family knowledge everyone at home may know (birthdays, schedules, allergies, who is
   who), or when the user says everyone can know. Use "friday" only for facts about Friday
@@ -265,13 +267,17 @@ def resolve_add(
     return NewFact("person", speaker_id, subject_id, op.text, op.core)
 
 
+def _user_mentions(text: str) -> int:
+    return len(re.findall(r"(?<!\w)user(?!\w)", text, re.IGNORECASE))
+
+
 def friday_update_allowed(old_text: str, new_text: str, known_names: list[str]) -> bool:
     """An update of a friday-layer fact keeps that layer, so it must not bring in
-    a person: no known name, no he/him/his, and no "user" unless the old text
-    already had it (some of Friday's own facts say "the user")."""
+    a person: no known name, no he/him/his, and no more mentions of "the user"
+    than the old text had (some of Friday's own facts say "the user")."""
     if _names_someone(new_text, known_names):
         return False
-    return not (mentions(new_text, "user") and not mentions(old_text, "user"))
+    return _user_mentions(new_text) <= _user_mentions(old_text)
 
 
 def reply_names(ops: list[AddOp | UpdateOp]) -> list[str]:

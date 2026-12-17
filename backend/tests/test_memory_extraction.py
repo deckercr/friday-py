@@ -250,3 +250,15 @@ def test_reply_names_lists_person_subjects_of_adds():
         AddOp("z", SubjectRef("person", "Jenna", "sister"), "household", False),
     ]
     assert ex.reply_names(ops) == ["Jenna"]
+
+
+def test_prompt_says_non_people_are_never_people_subjects():
+    assert "never people" in ex.EXTRACTION_SYSTEM_PROMPT
+
+
+def test_friday_update_cannot_add_another_user_mention():
+    old = "Friday keeps her conversations with the user in a database."
+    assert not ex.friday_update_allowed(
+        old, old + " The user installed PgVector for this on 2026-12-16.", []
+    )
+    assert ex.friday_update_allowed(old, "Friday stores her chats with the user in a database.", [])
