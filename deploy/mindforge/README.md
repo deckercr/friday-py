@@ -188,15 +188,19 @@ When a conversation ends (10 idle minutes, `IDLE_SECONDS`, or a disconnect), a b
 reads it in windows of 6 exchanges (`WINDOW_EXCHANGES`), but only after a quiet moment: no live turn
 for 5 s (`QUIET_SECONDS`). The model proposes facts, each filed as private (`person`), household, or
 Friday's own. A live turn always wins: when one starts, the extraction request is cancelled (logged
-as `extraction yielded to a live turn`) and the conversation is tried again later.
+as `extraction yielded to a live turn (conversation <id>)`) and the conversation is tried again later.
 
-An unreachable embedder or model defers the conversation by 60 s without counting an attempt. An
-answer that does not parse, or a rejected embedding request, counts as an attempt, and the retry
-waits 300 s times the attempt number. After 5 attempts (`MAX_EXTRACT_ATTEMPTS`) it gives up
-(`gave up on conversation <id> after 5 attempts`). To retry a given-up conversation:
+An unreachable embedder or model defers the conversation by 60 s without counting an attempt; a
+database outage only pauses the worker, also without counting. If the embedding server rejects the window, extraction goes on without
+related facts. An answer that was cut off (it is capped at 1500 tokens, `EXTRACT_MAX_TOKENS`)
+keeps the operations that completed (logged as `Extraction reply was cut off or malformed`). An
+answer with no usable operations, or any other unexpected error, counts as an attempt, and the
+retry waits 300 s times the attempt number. After 5 attempts (`MAX_EXTRACT_ATTEMPTS`) it gives up
+(`gave up on conversation <id> after 5 attempts`), and the queue moves on. To retry a given-up
+conversation:
 
 ```bash
-psql friday -c "UPDATE conversations SET extract_failed_at = NULL, extract_attempts = 0 WHERE id = …"
+psql friday -c "UPDATE conversations SET extract_failed_at = NULL, extract_attempts = 0, extract_retry_at = NULL WHERE id = …"
 ```
 
 To see what she has learned:
