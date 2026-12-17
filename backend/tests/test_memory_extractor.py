@@ -252,3 +252,50 @@ def test_empty_conversation_is_marked_extracted_without_a_model_call(pool, store
     assert make_worker(store, llm).run_once() is True
     assert llm.calls == []
     assert row(pool, "SELECT extracted_at FROM conversations WHERE id = %s", cid)[0] is not None
+
+
+def test_conversation_date_is_the_local_date(pool, store, monkeypatch):
+    import time
+
+    monkeypatch.setenv("TZ", "America/Los_Angeles")
+    time.tzset()
+    try:
+        evening_utc = datetime(2026, 12, 17, 3, 0, tzinfo=timezone.utc)  # 19:00 on the 16th, Pacific
+        cid = store.start_conversation(PRIMARY_PERSON_ID, "tray", evening_utc)
+        store.add_message(cid, PRIMARY_PERSON_ID, "user", "hello", evening_utc)
+        store.end_conversation(cid)
+        llm = FakeLlm(ops())
+        make_worker(store, llm).run_once()
+        assert "Wednesday, 16 December 2026" in llm.calls[0][1][0]["content"]
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+
+
+def test_rejected_window_counts_an_attempt(pool, store):
+    from app.memory.embedder import EmbeddingRejected
+
+    class Rejecting:
+        def embed_query(self, text, timeout_s=10.0):
+            raise EmbeddingRejected("HTTP 400")
+
+    cid, _ = ended_conversation(store, [("hello", "hi")])
+    llm = FakeLlm(ops())
+    assert make_worker(store, llm, embedder=Rejecting()).run_once() is True
+    attempts = row(pool, "SELECT extract_attempts FROM conversations WHERE id = %s", cid)[0]
+    assert attempts == 1 and llm.calls == []
+
+
+def test_blank_window_skips_the_related_search_but_still_extracts(pool, store):
+    class Counting:
+        calls = 0
+
+        def embed_query(self, text, timeout_s=10.0):
+            Counting.calls += 1
+            return VECTOR
+
+    cid, _ = ended_conversation(store, [("  ", "")])
+    llm = FakeLlm(ops())
+    assert make_worker(store, llm, embedder=Counting()).run_once() is True
+    assert Counting.calls == 0 and len(llm.calls) == 1
+    assert row(pool, "SELECT extracted_at FROM conversations WHERE id = %s", cid)[0] is not None

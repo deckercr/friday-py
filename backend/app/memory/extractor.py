@@ -98,7 +98,7 @@ class ExtractionWorker:
         core = self._store.core_facts(vis, CORE_LIMIT)
         people = self._store.list_people()
 
-        request = build_request(job.started_at.date(), messages, core, related, people)
+        request = build_request(job.started_at.astimezone().date(), messages, core, related, people)
         try:
             text = self._llm.complete(
                 EXTRACTION_SYSTEM_PROMPT,
