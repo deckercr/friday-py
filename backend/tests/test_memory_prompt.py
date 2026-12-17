@@ -91,3 +91,38 @@ def test_item_that_does_not_fit_is_skipped_and_later_ones_still_tried():
 
 def test_nothing_fits_gives_no_block():
     assert format_memory_block(RecallResult([fact(1, "x")], [], []), TODAY, token_budget=5) is None
+
+
+def _only_snippet_line(block):
+    return block.split("\n")[-1]
+
+
+def test_fenced_code_in_a_reply_becomes_a_placeholder_on_one_line():
+    reply = (
+        "Here's how:\n\n```python\nfor i in range(3):\n    print(i)\n```\n\n"
+        "That prints\nthree numbers."
+    )
+    block = format_memory_block(
+        RecallResult(core=[], facts=[], snippets=[exchange("loop in python?", reply)]), TODAY
+    )
+    line = _only_snippet_line(block)
+    assert block.count("\n") == 2  # header, section title, one snippet line
+    assert "(code shown on screen)" in line
+    assert "`" not in line and "print(i)" not in line
+    assert 'you replied "Here\'s how: (code shown on screen) That prints three numbers."' in line
+
+
+def test_unclosed_fence_hides_the_rest_of_the_reply():
+    reply = "Try this:\n~~~\nrm -rf build\nmake all"
+    block = format_memory_block(
+        RecallResult(core=[], facts=[], snippets=[exchange("how do I rebuild?", reply)]), TODAY
+    )
+    assert _only_snippet_line(block).endswith('you replied "Try this: (code shown on screen)"')
+
+
+def test_fact_with_a_line_break_stays_on_one_line():
+    block = format_memory_block(
+        RecallResult(core=[fact(1, "Sam lives\nin Leeds.", True)], facts=[], snippets=[]), TODAY
+    )
+    assert block.split("\n")[-1] == "- Sam lives in Leeds."
+    assert block.count("\n") == 2

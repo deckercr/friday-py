@@ -1,3 +1,4 @@
+import re
 from datetime import date
 
 from app.memory.recall import RecallResult
@@ -18,7 +19,19 @@ _SECTIONS = (
 )
 
 
+CODE_PLACEHOLDER = "(code shown on screen)"
+# A ``` or ~~~ fence up to its matching close, or to the end if it never closes.
+_FENCED_CODE = re.compile(r"(```|~~~).*?(?:\1|\Z)", re.DOTALL)
+
+
+def _one_line(text: str) -> str:
+    """Archived text as a single prompt line: code blocks become a placeholder
+    and every run of whitespace, line breaks included, becomes one space."""
+    return " ".join(_FENCED_CODE.sub(f" {CODE_PLACEHOLDER} ", text).split())
+
+
 def _clip(text: str) -> str:
+    text = _one_line(text)
     if len(text) <= SNIPPET_SIDE_MAX_CHARS:
         return text
     return text[: SNIPPET_SIDE_MAX_CHARS - 1].rstrip() + "…"
@@ -36,8 +49,8 @@ def format_memory_block(
 ) -> str | None:
     """Render recalled memories as a system prompt block, or None if nothing fits."""
     candidates = (
-        [f"- {f.text}" for f in result.core],
-        [f"- {f.text}" for f in result.facts],
+        [f"- {_one_line(f.text)}" for f in result.core],
+        [f"- {_one_line(f.text)}" for f in result.facts],
         [_snippet_line(e) for e in result.snippets],
     )
     header = _HEADER.format(today=today)
