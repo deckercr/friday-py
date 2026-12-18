@@ -36,7 +36,7 @@ class Recall:
         try:
             vector = self._embedder.embed_query(utterance)
         except Exception as exc:  # EmbeddingUnavailable, or anything unexpected
-            log.warning("recall without embeddings, query embedding failed: %s", _describe(exc))
+            log.warning("recall without embeddings, query embedding failed: %s", _describe(exc), exc_info=True)
             return RecallResult(core=core, facts=[], snippets=[])
         try:
             facts = self._store.search_facts(vector, vis, FACT_LIMIT, FACT_MIN_SIMILARITY)
@@ -46,7 +46,7 @@ class Recall:
             )
         except Exception as exc:
             # Core facts carry Friday's identity; keep them even when the search fails.
-            log.warning("recall with core facts only, search failed: %s", _describe(exc))
+            log.warning("recall with core facts only, search failed: %s", _describe(exc), exc_info=True)
             return RecallResult(core=core, facts=[], snippets=[])
         return RecallResult(core=core, facts=facts, snippets=snippets)
 

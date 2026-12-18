@@ -35,3 +35,25 @@ def test_build_memory_pool_fails_fast_and_checks_connections(db_url):
         assert memory.pool._check == ConnectionPool.check_connection
     finally:
         memory.pool.close()
+
+
+def test_build_memory_builds_extractor_only_with_llm_and_activity(db_url):
+    from app.activity import TurnActivity
+    from app.memory.extractor import ExtractionWorker
+
+    plain = build_memory(db_url, "http://127.0.0.1:1")
+    try:
+        assert plain.extractor is None
+    finally:
+        plain.pool.close()
+    half = build_memory(db_url, "http://127.0.0.1:1", llm=object())
+    try:
+        assert half.extractor is None
+    finally:
+        half.pool.close()
+    full = build_memory(db_url, "http://127.0.0.1:1", llm=object(), activity=TurnActivity())
+    try:
+        assert isinstance(full.extractor, ExtractionWorker)
+        assert full.extractor._thread is None  # built, not started
+    finally:
+        full.pool.close()

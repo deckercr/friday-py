@@ -94,3 +94,15 @@ def test_store_queue_methods_reject_unknown_tables(store):
         store.set_embeddings([], "m", table="people")
     with pytest.raises(ValueError):
         store.mark_embed_failed([1], table="people")
+
+
+def test_core_facts_hide_other_peoples_and_household_from_unknown(store, pool):
+    with pool.connection() as conn:
+        conn.execute("INSERT INTO people (name, relationship) VALUES ('Sam', 'sister')")
+        other = conn.execute("SELECT id FROM people WHERE name = 'Sam'").fetchone()[0]
+    add_fact(pool, "core fact of sam", "person", other, core=True)
+    add_fact(pool, "core household fact", "household", core=True)
+    known = {f.text for f in store.core_facts(visible_layers(1), limit=50)}
+    assert "core household fact" in known and "core fact of sam" not in known
+    unknown = store.core_facts(visible_layers(None), limit=50)
+    assert {f.owner_layer for f in unknown} == {"friday"}

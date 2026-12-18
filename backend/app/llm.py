@@ -2,7 +2,7 @@
 OpenAI-compatible HTTP API (CLAUDE.md: models are reached over HTTP, never
 loaded in-process)."""
 import json
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 
 import httpx
 
@@ -19,6 +19,16 @@ SAMPLING = {
     "chat_template_kwargs": {"enable_thinking": False},
 }
 
+# Background extraction: slightly cooler, and no presence penalty, which would
+# punish JSON for repeating its own keys.
+EXTRACT_SAMPLING = {
+    "temperature": 0.3,
+    "top_p": 0.8,
+    "top_k": 20,
+    "presence_penalty": 0.0,
+    "chat_template_kwargs": {"enable_thinking": False},
+}
+
 SYSTEM_PROMPT = (
     "You are Friday, a helpful voice-based coding assistant. Everything you "
     "say is read aloud, so answer in a few short, plain spoken sentences. "
@@ -30,6 +40,10 @@ SYSTEM_PROMPT = (
 
 class LlmUnavailable(Exception):
     """The model server could not be reached, failed, or returned no text."""
+
+
+class LlmInterrupted(Exception):
+    """A background call was abandoned because should_stop() turned true."""
 
 
 class StrataChat:
@@ -59,6 +73,32 @@ class StrataChat:
             "max_tokens": LLM_MAX_TOKENS,
             **SAMPLING,
         }
+        yield from self._stream(body, require_text=True)
+
+    def complete(
+        self,
+        system: str,
+        messages: list[dict],
+        max_tokens: int,
+        should_stop: Callable[[], bool] = lambda: False,
+    ) -> str:
+        """One background completion with its own system prompt. Streams the
+        answer and abandons it (closing the connection, which frees Strata)
+        as soon as should_stop() is true, raising LlmInterrupted."""
+        body = {
+            "model": self._model,
+            "messages": [{"role": "system", "content": system}, *messages],
+            "stream": True,
+            "max_tokens": max_tokens,
+            **EXTRACT_SAMPLING,
+        }
+        return "".join(self._stream(body, require_text=False, should_stop=should_stop))
+
+    def _stream(
+        self, body: dict, require_text: bool, should_stop: Callable[[], bool] = lambda: False
+    ) -> Iterator[str]:
+        if should_stop():
+            raise LlmInterrupted("stopped before the request was sent")
         yielded = False
         done = False
         try:
@@ -67,13 +107,20 @@ class StrataChat:
                     if response.status_code >= 400:
                         raise LlmUnavailable(f"model server returned HTTP {response.status_code}")
                     for line in response.iter_lines():
+                        if should_stop():
+                            raise LlmInterrupted("stopped while the model was answering")
                         if not line.startswith("data:"):
                             continue
                         data = line[len("data:"):].strip()
                         if data == "[DONE]":
                             done = True
                             break
-                        content = _content_of(json.loads(data))
+                        try:
+                            content = _content_of(json.loads(data))
+                        except (AttributeError, TypeError, KeyError, IndexError) as exc:
+                            raise LlmUnavailable(
+                                f"model server sent an unexpected chunk: {type(exc).__name__}"
+                            ) from exc
                         if content:
                             yielded = True
                             yield content
@@ -81,7 +128,7 @@ class StrataChat:
             raise LlmUnavailable(f"model server unreachable: {exc}") from exc
         except json.JSONDecodeError as exc:
             raise LlmUnavailable(f"model server sent malformed data: {exc}") from exc
-        if not yielded:
+        if require_text and not yielded:
             raise LlmUnavailable("model server returned no text")
         if not done:
             # A clean end without Strata's [DONE] marker means the answer was
@@ -90,7 +137,12 @@ class StrataChat:
 
 
 def _content_of(chunk: dict) -> str | None:
+    """The text delta of one SSE chunk. Raises AttributeError/TypeError when the
+    chunk is not shaped like an OpenAI stream chunk."""
     choices = chunk.get("choices") or []
     if not choices:
         return None
-    return (choices[0].get("delta") or {}).get("content")
+    content = (choices[0].get("delta") or {}).get("content")
+    if content is not None and not isinstance(content, str):
+        raise TypeError(f"content is {type(content).__name__}, not text")
+    return content

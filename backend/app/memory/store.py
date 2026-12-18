@@ -31,6 +31,44 @@ class Exchange:
     similarity: float
 
 
+@dataclass
+class ExtractionJob:
+    conversation_id: int
+    speaker_id: int
+    started_at: datetime
+    extracted_through: int | None
+
+
+@dataclass
+class ArchivedMessage:
+    id: int
+    role: str
+    content: str
+    created_at: datetime
+
+
+@dataclass
+class Person:
+    id: int
+    name: str | None
+    relationship: str
+
+
+@dataclass
+class NewFact:
+    owner_layer: str
+    owner_person_id: int | None
+    subject_person_id: int | None
+    text: str
+    core: bool
+
+
+@dataclass
+class FactUpdate:
+    fact_id: int
+    text: str
+
+
 class Store:
     """SQL access to the conversation archive. The caller owns the pool's lifetime."""
 
@@ -177,6 +215,18 @@ class Store:
             ).fetchall()
         return [Fact(id, text, layer, core, sim) for id, text, layer, core, sim in rows]
 
+    def conversation_facts(self, conversation_id: int, vis: Visibility, limit: int) -> list[Fact]:
+        """Visible, current facts this conversation produced, oldest first (the
+        newest `limit` of them), embedded or not."""
+        with self._pool.connection() as conn:
+            rows = conn.execute(
+                f"SELECT {self._FACT_COLUMNS} FROM memories "
+                f"WHERE source_conversation_id = %(cid)s AND {self._VISIBLE} "
+                "ORDER BY id DESC LIMIT %(limit)s",
+                _visibility_params(vis, cid=conversation_id, limit=limit),
+            ).fetchall()
+        return [Fact(id, text, layer, core, None) for id, text, layer, core in reversed(rows)]
+
     def search_exchanges(
         self,
         vector: list[float],
@@ -232,6 +282,124 @@ class Store:
             seen.add((conversation_id, at))
             exchanges.append(Exchange(conversation_id, at, user_text, assistant_text, similarity))
         return exchanges[:limit]
+
+    def next_conversation_to_extract(self, now: datetime) -> ExtractionJob | None:
+        """The oldest ended conversation still waiting for fact extraction."""
+        with self._pool.connection() as conn:
+            row = conn.execute(
+                "SELECT id, speaker_id, started_at, extracted_through FROM conversations "
+                "WHERE ended_at IS NOT NULL AND extracted_at IS NULL AND extract_failed_at IS NULL "
+                "AND (extract_retry_at IS NULL OR extract_retry_at <= %s) "
+                "ORDER BY id LIMIT 1",
+                (now,),
+            ).fetchone()
+        return ExtractionJob(*row) if row else None
+
+    def conversation_messages(
+        self, conversation_id: int, after_id: int | None, limit: int
+    ) -> list[ArchivedMessage]:
+        """Unforgotten messages of a conversation in id order, after `after_id`."""
+        with self._pool.connection() as conn:
+            rows = conn.execute(
+                "SELECT id, role, COALESCE(content, ''), created_at FROM messages "
+                "WHERE conversation_id = %s AND forgotten_at IS NULL "
+                "AND (%s::bigint IS NULL OR id > %s::bigint) ORDER BY id LIMIT %s",
+                (conversation_id, after_id, after_id, limit),
+            ).fetchall()
+        return [ArchivedMessage(*row) for row in rows]
+
+    def list_people(self) -> list[Person]:
+        with self._pool.connection() as conn:
+            rows = conn.execute("SELECT id, name, relationship FROM people ORDER BY id").fetchall()
+        return [Person(*row) for row in rows]
+
+    def find_or_create_person(self, name: str, relationship: str) -> int:
+        """The person with this name (case-insensitive), created if there is none."""
+        with self._pool.connection() as conn:
+            row = conn.execute(
+                "SELECT id FROM people WHERE lower(name) = lower(%s) ORDER BY id LIMIT 1", (name,)
+            ).fetchone()
+            if row:
+                return row[0]
+            return conn.execute(
+                "INSERT INTO people (name, relationship) VALUES (%s, %s) RETURNING id",
+                (name, relationship),
+            ).fetchone()[0]
+
+    def apply_extraction(
+        self,
+        conversation_id: int,
+        through_message_id: int | None,
+        adds: list[NewFact],
+        updates: list[FactUpdate],
+        finished: bool,
+    ) -> tuple[int, int]:
+        """Store extracted facts and advance the conversation's cursor in one
+        transaction. An update copies the old fact with new text and points the old
+        one at the copy; one already replaced is skipped. Returns (added, updated)."""
+        insert = (
+            "INSERT INTO memories (owner_layer, owner_person_id, subject_person_id, text, core, "
+            "source_conversation_id) VALUES (%s, %s, %s, %s, %s, %s) RETURNING id"
+        )
+        updated = 0
+        with self._pool.connection() as conn, conn.transaction():
+            for fact in adds:
+                conn.execute(
+                    insert,
+                    (fact.owner_layer, fact.owner_person_id, fact.subject_person_id,
+                     fact.text, fact.core, conversation_id),
+                )
+            for update in updates:
+                old = conn.execute(
+                    "SELECT owner_layer, owner_person_id, subject_person_id, core, replaced_by "
+                    "FROM memories WHERE id = %s FOR UPDATE",
+                    (update.fact_id,),
+                ).fetchone()
+                if old is None or old[4] is not None:
+                    continue
+                new_id = conn.execute(
+                    insert, (old[0], old[1], old[2], update.text, old[3], conversation_id)
+                ).fetchone()[0]
+                conn.execute(
+                    "UPDATE memories SET replaced_by = %s, updated_at = now() WHERE id = %s",
+                    (new_id, update.fact_id),
+                )
+                updated += 1
+            conn.execute(
+                "UPDATE conversations SET "
+                "extracted_through = COALESCE(%s, extracted_through), "
+                "extract_attempts = 0, extract_retry_at = NULL, "
+                "extracted_at = CASE WHEN %s THEN now() ELSE extracted_at END "
+                "WHERE id = %s",
+                (through_message_id, finished, conversation_id),
+            )
+        return len(adds), updated
+
+    def defer_extraction(self, conversation_id: int, retry_at: datetime) -> None:
+        with self._pool.connection() as conn:
+            conn.execute(
+                "UPDATE conversations SET extract_retry_at = %s WHERE id = %s",
+                (retry_at, conversation_id),
+            )
+
+    def record_extraction_failure(
+        self, conversation_id: int, now: datetime, retry_step_s: float, max_attempts: int
+    ) -> bool:
+        """Count a failed attempt and back off. Returns True when it gave up."""
+        with self._pool.connection() as conn:
+            attempts = conn.execute(
+                "UPDATE conversations SET extract_attempts = extract_attempts + 1, "
+                "extract_retry_at = %s::timestamptz + (extract_attempts + 1) * %s * interval '1 second' "
+                "WHERE id = %s RETURNING extract_attempts",
+                (now, retry_step_s, conversation_id),
+            ).fetchone()[0]
+            if attempts < max_attempts:
+                return False
+            conn.execute(
+                "UPDATE conversations SET extract_failed_at = %s WHERE id = %s",
+                (now, conversation_id),
+            )
+            return True
 
 
 _QUEUE_TABLES = {

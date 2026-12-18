@@ -4,6 +4,7 @@ from pathlib import Path
 import uvicorn
 from fastapi.staticfiles import StaticFiles
 
+from app.activity import TurnActivity
 from app.llm import DEFAULT_MODEL, DEFAULT_URL, StrataChat
 from app.logging_setup import configure_logging
 from app.memory import build_memory
@@ -27,16 +28,22 @@ def build_app():
         base_url=os.environ.get("FRIDAY_LLM_URL", DEFAULT_URL),
         model=os.environ.get("FRIDAY_LLM_MODEL", DEFAULT_MODEL),
     )
+    activity = TurnActivity()
     memory = build_memory(
         os.environ.get("FRIDAY_DATABASE_URL"),
         os.environ.get("FRIDAY_EMBED_URL", DEFAULT_EMBED_URL),
+        llm=llm,
+        activity=activity,
     )
     if memory is not None:
         memory.worker.start()
+        if memory.extractor is not None:
+            memory.extractor.start()
     app = create_app(
         stt, tts, llm,
         archive=memory.archive if memory is not None else None,
         recall=memory.recall if memory is not None else None,
+        activity=activity,
     )
     app.mount("/", StaticFiles(directory=str(BASE_DIR.parent / "frontend"), html=True), name="frontend")
     return app

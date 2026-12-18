@@ -3,7 +3,7 @@ import json
 import httpx
 import pytest
 
-from app.llm import SYSTEM_PROMPT, LlmUnavailable, StrataChat
+from app.llm import SYSTEM_PROMPT, LlmInterrupted, LlmUnavailable, StrataChat
 
 
 def _sse(*payloads) -> bytes:
@@ -109,3 +109,68 @@ def test_generate_raises_unavailable_when_stream_ends_without_done():
         for delta in chat.generate([{"role": "user", "content": "hi"}]):
             got.append(delta)
     assert got == ["The answer is"]
+
+
+def _counting_chat(n_chunks: int, seen: list, produced: list, with_done: bool = True) -> StrataChat:
+    def stream():
+        for i in range(n_chunks):
+            produced.append(i)
+            yield _sse(_delta(f"c{i} "))
+        if with_done:
+            yield _sse("[DONE]")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, content=stream(), headers={"content-type": "text/event-stream"})
+
+    return StrataChat(base_url="http://strata", transport=httpx.MockTransport(handler))
+
+
+def test_complete_uses_its_own_system_prompt_and_sampling():
+    seen, produced = [], []
+    _counting_chat(2, seen, produced).complete("EXTRACT", [{"role": "user", "content": "x"}], 100)
+    sent = json.loads(seen[0].content)
+    assert sent["messages"][0] == {"role": "system", "content": "EXTRACT"}
+    assert not any(SYSTEM_PROMPT in m["content"] for m in sent["messages"])
+    assert sent["presence_penalty"] == 0.0
+    assert sent["temperature"] == 0.3
+    assert sent["max_tokens"] == 100
+
+
+def test_complete_returns_joined_text():
+    seen, produced = [], []
+    assert _counting_chat(3, seen, produced).complete("S", [], 50) == "c0 c1 c2 "
+
+
+def test_complete_stops_mid_stream_when_asked():
+    seen, produced = [], []
+    chat = _counting_chat(10, seen, produced)
+    with pytest.raises(LlmInterrupted):
+        chat.complete("S", [], 50, should_stop=lambda: len(produced) >= 2)
+    assert len(produced) < 10
+
+
+def test_complete_does_not_send_when_already_stopped():
+    seen, produced = [], []
+    with pytest.raises(LlmInterrupted):
+        _counting_chat(3, seen, produced).complete("S", [], 50, should_stop=lambda: True)
+    assert seen == []
+
+
+def test_complete_without_done_marker_is_unavailable():
+    seen, produced = [], []
+    with pytest.raises(LlmUnavailable):
+        _counting_chat(2, seen, produced, with_done=False).complete("S", [], 50)
+
+
+@pytest.mark.parametrize("chunk", [
+    '"just a string"',
+    "[1, 2]",
+    '{"choices": "abc"}',
+    '{"choices": {"x": 1}}',
+    '{"choices": [{"delta": {"content": 5}}]}',
+    '{"choices": [{"delta": "text"}]}',
+])
+def test_malformed_chunk_is_unavailable(chunk):
+    with pytest.raises(LlmUnavailable):
+        _chat(_sse(chunk, "[DONE]")).complete("S", [], 50)
