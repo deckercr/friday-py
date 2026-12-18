@@ -31,3 +31,45 @@ saves the live forget log first, then re-applies it after the restore so text fo
 ## Tests
 
 `bash deploy/laptop/test-pull-backups.sh`
+
+## Echo cancellation
+
+Friday listens while she talks, so the mic must not hear her through the
+speakers. PipeWire's WebRTC echo canceller sits between all laptop audio and
+the speakers, and between the mic and every app:
+
+```bash
+deploy/laptop/echo-cancel.sh on      # route everything through the canceller
+deploy/laptop/echo-cancel.sh off     # back to the plain mic and speakers
+deploy/laptop/echo-cancel.sh status
+```
+
+`on` uses whatever mic and speakers are the defaults at that moment, saves them
+in `~/.config/friday/echo-cancel.devices`, writes
+`~/.config/pipewire/pipewire.conf.d/friday-echo-cancel.conf` from
+`deploy/laptop/pipewire/echo-cancel.conf.in`, restarts PipeWire (a second or two
+of silence in every app) and makes "Echo-cancelled speakers" and
+"Echo-cancelled mic" the defaults. `off` removes the file and restores the saved
+devices. To change mic or speakers, switch it off, pick the new defaults, and
+switch it on again. Only echo cancellation and a high-pass filter are enabled
+(no noise suppression or automatic gain), so the mic sounds like the raw mic.
+Test: `bash deploy/laptop/test-echo-cancel.sh`.
+
+Measured 2026-12-18 (Blue Yeti, external speakers on the Arctis Nova Pro base
+station, normal volume; RMS of 80 ms chunks of 16 kHz audio, as the tray app
+measures it):
+
+| | Raw Yeti | Echo-cancelled |
+|---|---|---|
+| Friday playing, nobody talking: median | 137 | 20 |
+| Friday playing, nobody talking: 99th percentile | 608 | 78-85 |
+| Room, nothing playing | 31 | 26 |
+| The user speaking: median | 1327 | 1238 |
+| The user speaking: quietest 10% of chunks | 291 | 270 |
+
+Leftover echo never stayed above 120 for more than one chunk, except in the
+first ~3.5 s of a reply while the canceller re-locks (up to 3 chunks above 150,
+2 chunks up to ~700). The tray app's in-playback barge-in threshold is
+`BARGE_IN_RMS_THRESHOLD = 300` with 0.3 s (4 chunks) required, so those
+start-of-reply bursts are too short to stop her; at worst a false pause is
+resumed by the backend.
