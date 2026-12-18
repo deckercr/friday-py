@@ -244,3 +244,12 @@ def test_candidates_include_the_current_conversations_unembedded_facts(store, po
     outcome = corrector(store, llm).correct(1, cid, "forget that fact", [])
     assert outcome.forgot_facts == 1
     assert f"[{fid}]" in llm.calls[0][1][0]["content"]
+
+
+def test_forget_that_with_a_stub_as_latest_turn_takes_no_last_exchange(store, pool):
+    cid = store.start_conversation(1, "tray", NOW)
+    store.add_turn(cid, 1, "hello", "Hi.", NOW)
+    store.add_turn(cid, 1, "stub", "stub", NOW.replace(minute=1), forgotten=True)
+    llm = FakeLlm(ops({"op": "forget", "ids": [], "terms": ["sisterxyz"]}))
+    outcome = corrector(store, llm).correct(1, cid, "forget that", [])
+    assert not outcome.forgot_last_exchange

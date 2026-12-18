@@ -65,6 +65,7 @@ class ForgetResult:
 
     fact_ids: list[int]
     message_ids: list[int]
+    last_exchange_blanked: bool = False
 
 
 @dataclass
@@ -296,6 +297,7 @@ class Store:
                      "floor": min_similarity},
                 )
             ]
+            last_id = None
             if last_exchange_of is not None:
                 # The latest user message of the conversation, whatever its state:
                 # if that turn is already a stub there is nothing before it to take.
@@ -305,7 +307,8 @@ class Store:
                     (last_exchange_of, speaker_id),
                 ).fetchone()
                 if latest is not None:
-                    hit_ids.append(latest[0])
+                    last_id = latest[0]
+                    hit_ids.append(last_id)
             message_ids = []
             if hit_ids:
                 message_ids = sorted(
@@ -333,7 +336,10 @@ class Store:
             logger.warning(
                 "forget blanked %d messages and deleted %d facts", len(message_ids), len(doomed)
             )
-        return ForgetResult(fact_ids=doomed, message_ids=message_ids)
+        return ForgetResult(
+            fact_ids=doomed, message_ids=message_ids,
+            last_exchange_blanked=last_id is not None and last_id in message_ids,
+        )
 
     def end_conversation(self, conversation_id: int) -> None:
         with self._pool.connection() as conn:

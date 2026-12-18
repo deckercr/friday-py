@@ -303,3 +303,13 @@ def test_is_deictic_forget():
     assert is_deictic_forget("forget it")
     assert not is_deictic_forget("forget the new job")
     assert not is_deictic_forget("forget thatcher")
+
+
+def test_is_deictic_forget_ignores_do_not_forget():
+    from app.memory.corrections import is_deictic_forget
+
+    assert not is_deictic_forget("don't forget that I like tea")
+    assert not is_deictic_forget("Don’t forget that")
+    assert not is_deictic_forget("do not forget that")
+    assert not is_deictic_forget("never forget that")
+    assert is_deictic_forget("ok, forget that")

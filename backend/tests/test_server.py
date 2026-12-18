@@ -1351,3 +1351,47 @@ def test_forget_that_drops_the_last_exchange_from_history():
         _one_turn(ws)
     last = [m["content"] for m in llm.calls[3] if m["role"] != "system"]
     assert last == ["hello", "Hi.", "what's up"]
+
+
+def _history_app(outcome, stt_texts, replies):
+    corrector = FakeCorrector(outcome)
+    ready = {"on": False}
+    original = corrector.correct
+
+    def correct(*a, **k):
+        if not ready["on"]:
+            raise AssertionError("only called on the forget turn")
+        return original(*a, **k)
+
+    corrector.correct = correct
+    llm = FakeLlm(replies)
+    client = _correction_app(ScriptedStt(*stt_texts), llm, corrector)
+    return client, llm, ready
+
+
+def test_forget_that_with_terms_matching_the_last_exchange_keeps_the_one_before():
+    client, llm, ready = _history_app(
+        _outcome(forgot_exchanges=1, forgot_last_exchange=True, forget_requested=True,
+                 terms=("two",)),
+        ["secret one", "secret two", "forget that", "what's up"], ["Hi."])
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _one_turn(ws)
+        _one_turn(ws)
+        ready["on"] = True
+        _one_turn(ws)
+        _one_turn(ws)
+    last = [m["content"] for m in llm.calls[3] if m["role"] != "system"]
+    assert last == ["secret one", "Hi.", "what's up"]
+
+
+def test_forget_without_last_exchange_or_matching_terms_leaves_history():
+    client, llm, ready = _history_app(
+        _outcome(forget_requested=True, terms=("zzzz",)),
+        ["hello", "forget zzzz", "what's up"], ["Hi."])
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _one_turn(ws)
+        ready["on"] = True
+        _one_turn(ws)
+        _one_turn(ws)
+    last = [m["content"] for m in llm.calls[2] if m["role"] != "system"]
+    assert last == ["hello", "Hi.", "what's up"]

@@ -50,7 +50,7 @@ def wants_correction(text: str) -> bool:
     return _TRIGGERS.search(text.replace("’", "'")) is not None
 
 
-_DEICTIC_FORGET = re.compile(r"\bforget (that|this|it)\b", re.IGNORECASE)
+_DEICTIC_FORGET = re.compile(r"(?<!don't )(?<!not )(?<!never )\bforget (that|this|it)\b", re.IGNORECASE)
 
 
 def is_deictic_forget(text: str) -> bool:

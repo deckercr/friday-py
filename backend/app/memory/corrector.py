@@ -122,7 +122,7 @@ class Corrector:
                 speaker_id, vis, list(plan.forget.fact_ids), list(plan.forget.terms),
                 self._clock(), FORGET_MESSAGE_MIN_SIMILARITY, last_exchange_of=last,
             )
-            outcome.forgot_last_exchange = last is not None
+            outcome.forgot_last_exchange = result.last_exchange_blanked
             outcome.forget_requested = True
             outcome.terms = plan.forget.terms
             outcome.forgot_facts = len(result.fact_ids)
