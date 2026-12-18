@@ -155,3 +155,27 @@ def test_wait_done_raises_when_device_stops_calling_back():
     player.write(ramp(10).tobytes())
     with pytest.raises(RuntimeError):
         player.wait_done(None)  # nobody ever pulls
+
+
+def test_audio_callback_during_first_open_does_not_open_a_second_stream():
+    # The device's first callback can land as soon as the stream starts,
+    # before _reopen has finished; it must not see a half-open player.
+    player, streams = make_player()
+    lock = threading.Lock()
+    fired = []
+
+    class CallbackOnRelease:
+        def __enter__(self):
+            lock.acquire()
+
+        def __exit__(self, *exc):
+            lock.release()
+            half_open = streams and not player._reopening and player._stream is None
+            if half_open and not fired and threading.current_thread() is threading.main_thread():
+                fired.append(True)
+                streams[0].pull(10)
+
+    player._lock = CallbackOnRelease()
+    player.start_sentence(0, RATE)
+    time.sleep(0.1)  # a background reopen, if one started, opens its stream
+    assert len(streams) == 1

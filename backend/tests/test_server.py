@@ -1808,3 +1808,58 @@ def test_cancel_before_the_first_delta_stops_generation():
     _generate_and_synthesize(ThinkingLlm(), FakeTts(), [], results, cancel)
     assert time.monotonic() - started < 1
     assert results.get_nowait() == ("done", ([], ""), None)
+
+
+def test_server_shutdown_mid_turn_still_closes_the_conversation():
+    # On shutdown every task is cancelled, the running turn included, so
+    # waiting for it raises CancelledError; the session must still clean up.
+    release = threading.Event()
+
+    class BlockingStt:
+        def transcribe(self, audio):
+            release.wait(5)
+            return "hello world"
+
+    class ShutdownSocket:
+        query_params = {"client": "tray", "played": "1"}
+
+        def __init__(self):
+            self._steps = [
+                {"type": "websocket.receive", "bytes": b"\x00\x00" * 100},
+                {"type": "websocket.receive", "text": json.dumps({"type": "end_utterance"})},
+            ]
+
+        async def accept(self):
+            pass
+
+        async def receive(self):
+            if self._steps:
+                return self._steps.pop(0)
+            await asyncio.sleep(0.05)  # the turn is now waiting on the STT thread
+            for task in asyncio.all_tasks():
+                if task is not asyncio.current_task():
+                    task.cancel()
+            raise asyncio.CancelledError
+
+        async def send_text(self, data):
+            pass
+
+        async def send_bytes(self, data):
+            pass
+
+    archive = FakeArchive()
+    app = create_app(BlockingStt(), FakeTts(), FakeLlm(["Hi."]), archive)
+    session = next(r.endpoint for r in app.router.routes if getattr(r, "path", "") == "/ws/session")
+
+    async def run():
+        try:
+            await session(ShutdownSocket())
+        except asyncio.CancelledError:
+            return "cancelled"
+        finally:
+            release.set()  # lets asyncio.run's executor shutdown finish
+        return "returned"
+
+    outcome = asyncio.run(run())
+    assert outcome == "cancelled"
+    assert ("end", "tray") in archive.calls

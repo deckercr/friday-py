@@ -439,12 +439,15 @@ def create_app(stt, tts, llm, archive: Archive | None = None, recall=None,
             # Nobody is listening: free the model (and llm_lock) at once.
             turns.cancel_turn()
             try:
-                await turns.wait_for_turn()
-            except Exception:
-                logger.exception("Turn failed while the session closed")
-            turns.finalize()
-            if recorder is not None:
-                await recorder.close()
+                try:
+                    await turns.wait_for_turn()
+                except Exception:
+                    logger.exception("Turn failed while the session closed")
+            finally:
+                # Also on server shutdown, when waiting raises CancelledError.
+                turns.finalize()
+                if recorder is not None:
+                    await recorder.close()
 
     return app
 

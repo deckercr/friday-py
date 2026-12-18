@@ -1018,3 +1018,54 @@ def test_backend_confirm_still_stops_her_if_a_new_onset_lands_meanwhile(monkeypa
     assert player.history[-1] == "drop"
     assert client.played() == [{"type": "played", "sentences": 0, "complete": False}]
     assert "confirm" in listener.calls
+
+
+def test_late_confirm_for_the_previous_reply_does_not_stop_the_next(monkeypatch):
+    # Reply A's probe times out and A finishes before the backend's answer
+    # arrives; the answer is then the first thing on the socket for reply B.
+    players = []
+
+    def make_player():
+        player = BargePlayer()
+        players.append(player)
+        return player
+
+    monkeypatch.setattr("app.Player", make_player)
+    client = ScriptedClient(
+        [("response_text", "A one."), ("sample_rate", 16000), ("audio", b"\x01")],
+        [("interrupt_confirmed", None), ("transcript", "next"),
+         ("response_text", "B one."), ("sample_rate", 16000), ("audio", b"\x02")],
+    )
+    app = FridayApp(server_url="ws://test", wake_models=[])
+    app._listener = FakeListener()
+    app._client = client
+    app._probe_timeout = 0.05
+
+    def probe_times_out():
+        app._on_barge_in()
+        app._on_probe_ready(b"\x05\x00")
+        _wait_for(lambda: app._barge is None)
+
+    client._scripts[0].append(probe_times_out)
+    app._send_and_report(b"\x00\x00")
+    assert app._late_answers == 1
+    app._send_and_report(b"\x00\x00")
+
+    assert "drop" not in players[1].history
+    assert players[1].writes == [b"\x02"]
+    assert client.played() == [
+        {"type": "played", "sentences": 1, "complete": True},
+        {"type": "played", "sentences": 1, "complete": True},
+    ]
+    assert app._listener.calls[-1] == ("finished", True)
+
+
+def test_reply_with_nothing_spoken_still_reports_played(monkeypatch):
+    # A code-only reply has no spoken sentences; the report lets the backend
+    # file it now rather than at the next utterance.
+    client = ScriptedClient([("transcript", "show me the code")])
+    app, _, _ = _barge_app(monkeypatch, client)
+
+    app._send_and_report(b"\x00\x00")
+
+    assert client.played() == [{"type": "played", "sentences": 0, "complete": True}]

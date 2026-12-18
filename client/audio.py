@@ -191,11 +191,12 @@ class Player:
         except Exception as exc:
             with self._lock:
                 self._error = exc
-            raise
-        finally:
-            with self._lock:
                 self._reopening = False
+            raise
+        # One step: a callback of the new stream must never see it neither
+        # reopening nor installed, or it would start a second stream.
         with self._lock:
+            self._reopening = False
             if not self._closed:
                 self._stream, self._rate = stream, rate
                 self._last_progress = time.monotonic()

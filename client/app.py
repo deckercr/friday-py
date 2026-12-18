@@ -116,6 +116,10 @@ class FridayApp:
             player = Player()
             with self._barge_lock:
                 self._player, self._barge, self._played_unsent = player, None, None
+                # An answer still owed to the last reply's timed-out probe
+                # arrives before anything of this one (the backend reads one
+                # message at a time), so it can't be meant for this reply.
+                self._late_answers = 0
             sentence = 0
             playing = False
             try:
@@ -201,10 +205,10 @@ class FridayApp:
             if played_unsent is None:
                 return  # already sent when the backend confirmed the barge-in
             message = {"type": "played", "sentences": played_unsent, "complete": False}
-        elif sentences or not complete:
-            message = {"type": "played", "sentences": sentences, "complete": complete}
         else:
-            return
+            # Even with nothing spoken (a code-only reply), so the backend
+            # files the turn now rather than at the next utterance.
+            message = {"type": "played", "sentences": sentences, "complete": complete}
         try:
             client.send_message(message)
         except (OSError, WebSocketException) as exc:
