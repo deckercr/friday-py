@@ -19,6 +19,9 @@ def _player_from(write):
         def wait_done(self, timeout):
             return True
 
+        def sentences_started(self):
+            return 0
+
         def close(self):
             pass
 
@@ -324,6 +327,9 @@ class RecordingPlayer:
     def wait_done(self, timeout):
         return True
 
+    def sentences_started(self):
+        return 0
+
     def close(self):
         self.closed = True
 
@@ -435,7 +441,7 @@ class FakeListener:
     def set_playing(self, playing):
         self.calls.append(("set_playing", playing))
 
-    def cancel_barge_in(self):
+    def cancel_barge_in(self, barge_in_id=None):
         self.calls.append("cancel")
         return self.cancel_result
 
@@ -478,8 +484,9 @@ class BargePlayer:
         self.history.append("pause")
 
     def resume(self):
+        if self.paused:  # resuming a player that isn't paused changes nothing
+            self.history.append("resume")
         self.paused = False
-        self.history.append("resume")
 
     def drop(self):
         self.history.append("drop")
@@ -491,6 +498,9 @@ class BargePlayer:
             assert not self.paused, "waiting on a paused player would hang"
             return True
         return self.finished.is_set() and not self.paused
+
+    def sentences_started(self):
+        return self.started
 
     def close(self):
         self.closed = True
@@ -778,7 +788,8 @@ def test_speaker_stall_after_the_stream_keeps_the_connection(monkeypatch):
     app._send_and_report(b"\x00\x00")
 
     assert app._client is client
-    assert client.played() == [{"type": "played", "sentences": 1, "complete": True}]
+    # The speaker failed, so nobody can say she was heard to the end.
+    assert client.played() == [{"type": "played", "sentences": 1, "complete": False}]
     assert listener.calls[-1] == ("finished", True)
 
 
@@ -815,3 +826,150 @@ def test_barge_in_end_to_end_with_the_real_listener(monkeypatch):
         listener.process_chunk(quiet)
     assert delivered == [True, True]
     assert listener.state == "sending"
+
+
+# --- fix round 1 ---------------------------------------------------------------
+
+
+def _idle_app(monkeypatch, listener=None, timeout=3.0):
+    """An app with a reply 'playing' and no turn thread, for driving the
+    barge-in handlers directly."""
+    client = ScriptedClient()
+    app, player, listener = _barge_app(monkeypatch, client, listener=listener)
+    app._player = player
+    app._probe_timeout = timeout
+    return app, client, player, listener
+
+
+def test_stale_probe_timer_does_not_cancel_a_newer_barge_in(monkeypatch):
+    app, client, player, listener = _idle_app(monkeypatch, timeout=0.15)
+    app._on_barge_in()                     # a noise
+    app._on_probe_ready(b"\x05\x00")
+    app._settle_barge_in("resume")         # answered: she carries on
+    assert player.history == ["pause", "resume"]
+    app._on_barge_in()                     # the user really talks; probe not out yet
+    time.sleep(0.3)                        # the first probe's timer would have fired
+    assert app._barge == "pending"
+    assert player.paused
+    assert listener.calls.count("cancel") == 1
+
+
+def test_late_confirm_after_timeout_stops_her(monkeypatch):
+    app, client, player, listener = _idle_app(monkeypatch, timeout=0.05)
+    player.started = 2
+    app._on_barge_in()
+    app._on_probe_ready(b"\x05\x00")
+    _wait_for(lambda: player.history == ["pause", "resume"])
+    app._settle_barge_in("interrupt_confirmed")  # the slow answer finally lands
+    assert player.history[-1] == "drop"
+    assert client.played() == [{"type": "played", "sentences": 2, "complete": False}]
+    assert "confirm" in listener.calls
+    assert ("set_playing", False) in listener.calls
+
+
+def test_late_resume_after_timeout_does_not_settle_a_newer_barge_in(monkeypatch):
+    app, client, player, listener = _idle_app(monkeypatch, timeout=0.05)
+    app._on_barge_in()
+    app._on_probe_ready(b"\x05\x00")
+    _wait_for(lambda: player.history == ["pause", "resume"])
+    app._on_barge_in()                     # a new barge-in, still waiting for its probe
+    app._settle_barge_in("resume")         # the first probe's late answer
+    assert app._barge == "pending" and player.paused
+    assert listener.calls.count("cancel") == 1
+
+
+def test_exit_while_a_timeout_settle_is_in_progress_does_not_hang(monkeypatch):
+    # The timer thread is inside cancel_barge_in (blocked on the listener)
+    # when the reply thread exits on a disconnect: the player must not be left
+    # paused, or wait_done(None) would never return.
+    blocked = threading.Event()
+    release = threading.Event()
+
+    class BlockingListener(FakeListener):
+        def cancel_barge_in(self, barge_in_id=None):
+            blocked.set()
+            release.wait(5)
+            return super().cancel_barge_in(barge_in_id)
+
+    class DroppingClient(ScriptedClient):
+        def send_utterance(self, audio_bytes, follow_up=False):
+            yield from super().send_utterance(audio_bytes, follow_up)
+            raise OSError("connection reset")
+
+    client = DroppingClient([])
+    app, player, listener = _barge_app(monkeypatch, client, listener=BlockingListener())
+    app._probe_timeout = 60
+
+    def timer_fires():
+        _run_in_thread(app._settle_barge_in, "resume", app._barge_seq)
+        blocked.wait(2)
+
+    client._scripts = [[
+        ("response_text", "One."), ("sample_rate", 16000), ("audio", b"\x01"),
+        _barge_in(app), timer_fires,
+    ]]
+    reply = _run_in_thread(app._send_and_report, b"\x00\x00")
+    reply.join(2)
+    release.set()
+    assert not reply.is_alive(), "reply thread hung on a paused player"
+    assert not player.paused
+
+
+def test_settle_and_a_new_onset_cannot_cancel_the_new_barge_in(monkeypatch):
+    # Race: the "resume" for barge-in 1 is being applied when the mic thread
+    # starts barge-in 2. Barge-in 2 must survive and keep her paused.
+    from wake_listener import WakeWordListener
+
+    loud = np.full(1280, 1000, dtype=np.int16).tobytes()
+    quiet = bytes(2560)
+    client = ScriptedClient()
+    app, player, _ = _barge_app(monkeypatch, client)
+    listener = WakeWordListener(
+        wake_models=[],
+        on_utterance_ready=lambda audio, follow_up: None,
+        on_barge_in=app._on_barge_in,
+        on_probe_ready=app._on_probe_ready,
+        min_utterance_seconds=5.0,
+        silence_hangover_seconds=0.24,
+    )
+    app._listener = listener
+    app._player = player
+    listener.mark_sending_finished()
+    listener._set_state("sending")
+    listener.set_playing(True)
+    for _ in range(13):                    # barge-in 1 and its probe
+        listener.process_chunk(loud)
+    for _ in range(3):                     # too short: dropped, still unsettled
+        listener.process_chunk(quiet)
+    assert listener.state == "sending" and app._barge == "pending"
+
+    real_cancel = listener.cancel_barge_in
+
+    def cancel_after_a_new_onset(barge_in_id=None):
+        for _ in range(4):                 # the mic thread wins the race
+            listener.process_chunk(loud)
+        return real_cancel(barge_in_id)
+
+    listener.cancel_barge_in = cancel_after_a_new_onset
+    app._settle_barge_in("resume")
+
+    assert listener.state == "recording"
+    assert app._barge == "pending"
+    assert player.paused
+
+
+def test_normal_end_reports_sentences_that_started_playing(monkeypatch):
+    client = ScriptedClient([
+        ("response_text", "One."), ("sample_rate", 16000), ("audio", b"\x01"),
+        ("response_text", "Two."), ("sample_rate", 16000), ("audio", b"\x02"),
+    ])
+
+    class ShortPlayer(BargePlayer):
+        def sentences_started(self):
+            return 1
+
+    app, _, _ = _barge_app(monkeypatch, client, player=ShortPlayer())
+
+    app._send_and_report(b"\x00\x00")
+
+    assert client.played() == [{"type": "played", "sentences": 1, "complete": True}]

@@ -640,3 +640,44 @@ def test_confirmed_barge_in_with_too_little_speech_opens_a_conversation():
     _talk(listener, 0.24, amplitude=0)
     assert calls["delivered"] == []
     assert listener.state == "conversation"
+
+
+def test_confirm_after_a_dropped_barge_in_opens_a_conversation():
+    # A late interrupt_confirmed after the short recording was already dropped
+    # must not leave the listener deaf in SENDING.
+    listener, _, calls = _playing_listener(min_utterance_seconds=2.0)
+    _talk(listener, 1.2)
+    _talk(listener, 0.24, amplitude=0)     # dropped: too little speech
+    assert listener.state == "sending"
+    listener.confirm_barge_in()
+    assert listener.state == "conversation"
+    _talk(listener, 0.32)                  # the user can simply speak again
+    assert listener.state == "recording"
+
+
+def test_confirm_after_a_cancelled_barge_in_opens_a_conversation():
+    listener, _, _ = _playing_listener()
+    _talk(listener, 1.2)
+    listener.cancel_barge_in()             # e.g. the probe timed out
+    listener.confirm_barge_in()            # then the backend said words after all
+    assert listener.state == "conversation"
+
+
+def test_confirm_while_the_recording_is_in_flight_stays_sending():
+    listener, _, calls = _playing_listener()
+    _talk(listener, 1.2)
+    _talk(listener, 0.24, amplitude=0)     # went out as the next turn
+    listener.confirm_barge_in()
+    assert listener.state == "sending"
+
+
+def test_stale_cancel_leaves_a_newer_barge_in_alone():
+    listener, _, calls = _playing_listener()
+    _talk(listener, 1.2)                   # barge-in 1
+    assert listener.cancel_barge_in(1) is True
+    _talk(listener, 0.32)                  # barge-in 2 starts
+    assert calls["barge_in"] == 2
+    assert listener.cancel_barge_in(1) is True  # an answer meant for barge-in 1
+    assert listener.state == "recording"
+    assert listener.cancel_barge_in(2) is True
+    assert listener.state == "sending"

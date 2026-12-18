@@ -104,6 +104,7 @@ class WakeWordListener:
         self._barge_in = False      # recording a barge-in that is not yet settled
         self._barge_in_sent = False  # that recording finished and went out before it was settled
         self._probe_sent = False
+        self._barge_in_count = 0    # barge-in N is the Nth on_barge_in() call
 
         pre_roll_len = max(1, round(pre_roll_seconds / self._chunk_seconds))
         self._pre_roll = collections.deque(maxlen=pre_roll_len)
@@ -127,12 +128,16 @@ class WakeWordListener:
             self._onset_seconds = 0.0
             self._pre_roll.clear()
 
-    def cancel_barge_in(self) -> bool:
+    def cancel_barge_in(self, barge_in_id: "int | None" = None) -> bool:
         """The barge-in was not speech: drop its recording and go back to
         SENDING with her reply playing. Returns False only when the recording
         had already finished and gone out as the next turn (then nothing is
-        dropped, and the caller should treat the barge-in as confirmed)."""
+        dropped, and the caller should treat the barge-in as confirmed).
+        With barge_in_id (N for the Nth on_barge_in call), a newer barge-in
+        is left alone: it has its own probe coming."""
         with self._lock:
+            if barge_in_id is not None and barge_in_id != self._barge_in_count:
+                return True
             if self._barge_in and self._state == RECORDING:
                 self._barge_in = False
                 self._utterance_chunks = []
@@ -153,11 +158,20 @@ class WakeWordListener:
         ordinary follow-up in a fresh conversation window (she did answer)."""
         with self._lock:
             self._playing = False
-            self._barge_in_sent = False
             if self._barge_in:
                 self._barge_in = False
                 self._conversation_deadline = self._clock() + self._conversation_window_seconds
                 self._on_event("barge-in confirmed; recording continues as a follow-up")
+            elif self._barge_in_sent:
+                self._barge_in_sent = False  # the user's words are already on their way
+            elif self._state == SENDING:
+                # The confirm came after the recording was dropped (or after
+                # a timeout cancelled it): nothing is in flight, so listen for
+                # the user again instead of waiting for a turn that never ends.
+                self._reset_wake_models()
+                self._conversation_deadline = self._clock() + self._conversation_window_seconds
+                self._on_event("barge-in confirmed late; conversation mode on")
+                self._set_state(CONVERSATION)
 
     def mark_sending_finished(self, answered: bool = True) -> None:
         """The turn is done. An answer opens (or restarts) the conversation
@@ -237,6 +251,7 @@ class WakeWordListener:
             self._barge_in = True
             self._barge_in_sent = False
             self._probe_sent = False
+            self._barge_in_count += 1
             self._on_barge_in()
             self._start_recording(follow_up=True)
 

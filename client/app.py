@@ -48,7 +48,13 @@ class FridayApp:
         self._barge_lock = threading.Lock()
         self._player = None        # the playing reply's Player
         self._barge = None         # None | "pending" | "resolving" | "confirmed"
-        self._probe_id = 0
+        # Barge-in N is the listener's Nth on_barge_in call; a probe timer or
+        # a cancel only acts on the barge-in it was made for.
+        self._barge_seq = 0
+        self._probe_timer = None
+        # Probes the timeout gave up on whose answers are still to come. The
+        # backend answers every probe in order, so the next answers are theirs.
+        self._late_answers = 0
         self._played_unsent = None  # sentences heard, for a stop the backend never confirmed
         self._probe_timeout = PROBE_ANSWER_TIMEOUT_SECONDS
         self._icon = pystray.Icon(
@@ -92,11 +98,13 @@ class FridayApp:
             self._run_turn(audio_bytes, follow_up)
 
     def _run_turn(self, audio_bytes: bytes, follow_up: bool) -> None:
-        answered = failed = stopped = False
+        answered = failed = stopped = speaker_failed = False
         try:
             try:
                 if self._client is None:
                     self._client = connect_to_server(self._server_url)
+                    with self._barge_lock:
+                        self._late_answers = 0
                 client = self._client
                 events = client.send_utterance(audio_bytes, follow_up=follow_up)
             except (OSError, WebSocketException, ValueError, KeyError) as exc:
@@ -136,7 +144,7 @@ class FridayApp:
                         print(f"Error: {payload}")
                 # The stream ends long before playback does; the user can
                 # still talk over her until it has finished.
-                self._finish_playback(client, player)
+                speaker_failed = not self._finish_playback(client, player)
             except (OSError, WebSocketException, ValueError, KeyError) as exc:
                 print(f"Disconnected mid-response ({exc}); will reconnect on next utterance")
                 failed = True
@@ -150,45 +158,51 @@ class FridayApp:
             finally:
                 # A probe still waiting can't be answered now: carry on as if
                 # it had no words, so the leftover audio isn't stuck paused.
-                self._settle_barge_in("resume")
+                self._settle_barge_in("resume", from_backend=False)
                 self._listener.set_playing(False)
                 with self._barge_lock:
                     stopped = self._barge == "confirmed"
                     played_unsent = self._played_unsent
                     self._player, self._barge, self._played_unsent = None, None, None
+                heard = 0
                 try:
                     try:
                         if not stopped:
+                            # Nothing can pause it now (no _player), but a
+                            # settle that was mid-way when we got here may
+                            # have left it paused; wait_done would never end.
+                            player.resume()
                             player.wait_done(None)  # lets the last piece finish playing
                     finally:
+                        heard = player.sentences_started()
                         player.close()
                 except Exception as exc:  # noqa: BLE001 - a broken device mustn't block listening
                     print(f"Speaker error ({exc})")
+                    speaker_failed = True
             if self._client is client:
-                self._report_played(client, stopped, played_unsent, sentence)
+                self._report_played(client, stopped, played_unsent, heard, complete=not speaker_failed)
         finally:
             # After a confirmed barge-in the listener has already moved on to
             # the user's new words; resetting it would throw them away.
-            if stopped:
-                pass
-            # Only an answer opens a conversation window; a failure before one
-            # goes back to needing the wake word, and a turn that ended with
-            # nothing to say (a blank follow-up) keeps the window it had.
-            elif answered:
-                self._listener.mark_sending_finished()
-            elif failed:
-                self._listener.mark_sending_failed()
-            else:
-                self._listener.mark_sending_finished(answered=False)
+            if not stopped:
+                # Only an answer opens a conversation window; a failure before
+                # one goes back to needing the wake word, and a turn that ended
+                # with nothing to say (a blank follow-up) keeps the window it had.
+                if answered:
+                    self._listener.mark_sending_finished()
+                elif failed:
+                    self._listener.mark_sending_failed()
+                else:
+                    self._listener.mark_sending_finished(answered=False)
 
-    def _report_played(self, client, stopped: bool, played_unsent, sentences: int) -> None:
+    def _report_played(self, client, stopped: bool, played_unsent, sentences: int, complete: bool) -> None:
         """Tell the backend how much of the reply was heard, before the next turn."""
         if stopped:
             if played_unsent is None:
                 return  # already sent when the backend confirmed the barge-in
             message = {"type": "played", "sentences": played_unsent, "complete": False}
-        elif sentences:
-            message = {"type": "played", "sentences": sentences, "complete": True}
+        elif sentences or not complete:
+            message = {"type": "played", "sentences": sentences, "complete": complete}
         else:
             return
         try:
@@ -197,23 +211,26 @@ class FridayApp:
             print(f"Could not report playback ({exc}); will reconnect on next utterance")
             self._discard_client()
 
-    def _finish_playback(self, client, player) -> None:
-        """Wait for playback to end, answering barge-ins meanwhile."""
+    def _finish_playback(self, client, player) -> bool:
+        """Wait for playback to end, answering barge-ins meanwhile. False if
+        the speaker failed on the way."""
+        speaker_ok = True
         while True:
             state = self._barge_state()
             if state == "confirmed":
-                return
+                return speaker_ok
             try:
                 done = state is None and player.wait_done(0)
             except RuntimeError as exc:
                 # The reply was read in full, so the connection is still good.
                 print(f"Speaker error ({exc})")
+                speaker_ok = False
                 done = True
             if done:
                 # Stop barge-in detection, then make sure none started meanwhile.
                 self._listener.set_playing(False)
                 if self._barge_state() is None:
-                    return
+                    return speaker_ok
                 continue
             answer = client.receive_control(CONTROL_POLL_SECONDS)
             if answer is not None:
@@ -229,6 +246,7 @@ class FridayApp:
         """The user started talking over her: pause until the backend says
         whether it was words."""
         with self._barge_lock:
+            self._barge_seq += 1  # counts every call, to stay in step with the listener
             if self._player is None or self._barge == "confirmed":
                 return
             self._barge = "pending"
@@ -238,8 +256,7 @@ class FridayApp:
         with self._barge_lock:
             if self._barge != "pending":
                 return
-            self._probe_id += 1
-            probe_id = self._probe_id
+            barge_id = self._barge_seq
             client = self._client
         try:
             client.send_message(
@@ -247,42 +264,68 @@ class FridayApp:
             )
         except Exception as exc:  # noqa: BLE001 - no answer will come; carry on talking
             print(f"Could not send barge-in probe ({exc}); carrying on")
-            self._settle_barge_in("resume")
+            self._settle_barge_in("resume", from_backend=False)
             return
-        timer = threading.Timer(self._probe_timeout, self._settle_barge_in, args=("resume", probe_id))
+        timer = threading.Timer(self._probe_timeout, self._settle_barge_in, args=("resume", barge_id))
         timer.daemon = True
+        with self._barge_lock:
+            if self._barge != "pending" or self._barge_seq != barge_id:
+                return  # already answered while the probe was going out
+            self._probe_timer = timer
         timer.start()
 
-    def _settle_barge_in(self, answer: str, probe_id=None) -> None:
-        """Apply the backend's answer ("interrupt_confirmed" or "resume") to a
-        pending barge-in. probe_id is set by the timeout, which only applies
-        to the probe it was started for."""
+    def _settle_barge_in(self, answer: str, barge_id=None, from_backend: bool = True) -> None:
+        """Apply an answer ("interrupt_confirmed" or "resume") to the pending
+        barge-in. from_backend=False means no answer will come (the probe
+        couldn't be sent, or the reply ended). barge_id is set by the probe
+        timeout, which only applies to the barge-in it was started for."""
+        timed_out = barge_id is not None
         with self._barge_lock:
-            if self._barge != "pending" or (probe_id is not None and probe_id != self._probe_id):
-                return
-            self._barge = "resolving"
+            if from_backend and not timed_out and self._late_answers:
+                # The answer to a probe the timeout already gave up on.
+                self._late_answers -= 1
+                if answer != "interrupt_confirmed" or self._barge is not None or self._player is None:
+                    return
+                # The backend has stopped generating, so she must stop too.
+                self._barge = "resolving"
+                late_confirm = True
+            else:
+                if self._barge != "pending" or (timed_out and barge_id != self._barge_seq):
+                    return
+                if timed_out:
+                    self._late_answers += 1
+                self._barge = "resolving"
+                late_confirm = False
+            seq = self._barge_seq
             player = self._player
             client = self._client
-        if probe_id is not None:
+            timer, self._probe_timer = self._probe_timer, None
+        if timer is not None:
+            timer.cancel()
+        if timed_out:
             print("Barge-in probe got no answer; carrying on")
-        confirmed_by_backend = answer == "interrupt_confirmed"
-        if not confirmed_by_backend and self._listener.cancel_barge_in():
+        confirmed_by_backend = from_backend and answer == "interrupt_confirmed"
+        # The id keeps a barge-in that began after we let go of the lock from
+        # being cancelled along with this one.
+        if not confirmed_by_backend and self._listener.cancel_barge_in(seq):
             with self._barge_lock:
                 if self._barge == "resolving":
                     self._barge = None
                     player.resume()
-                # else a new barge-in began meanwhile: stay paused for it
+                # else a new barge-in began meanwhile, or the reply ended
             return
-        # Stop her. (A "resume" lands here only when the user's words have
-        # already gone out as the next turn.)
+        # Stop her. (Without a confirm this happens only when the user's words
+        # have already gone out as the next turn.)
         with self._barge_lock:
+            if self._barge != "resolving":
+                return  # the reply ended meanwhile
             self._barge = "confirmed"
             heard = player.drop()
             if not confirmed_by_backend:
                 self._played_unsent = heard
         self._listener.set_playing(False)
         self._listener.confirm_barge_in()
-        print(f"Interrupted after {heard} sentence(s)")
+        print(f"Interrupted after {heard} sentence(s)" + (" (late confirm)" if late_confirm else ""))
         if confirmed_by_backend:
             try:
                 client.send_message({"type": "played", "sentences": heard, "complete": False})
@@ -290,6 +333,8 @@ class FridayApp:
                 print(f"Could not report playback ({exc})")
 
     def _discard_client(self) -> None:
+        with self._barge_lock:
+            self._late_answers = 0  # they died with the connection
         client, self._client = self._client, None
         try:
             client.close()
