@@ -167,3 +167,50 @@ def test_forgotten_turn_is_stored_as_a_stub(store, pool):
         assert content is None and emb is None
         assert at == T0 + timedelta(seconds=1)
     assert logged(pool, "messages") == sorted([u, a])
+
+
+def test_forget_locks_the_fact_so_a_concurrent_update_waits(store, pool, db_url):
+    import threading
+    import time
+
+    import psycopg
+
+    fact = add_fact(pool, "likes tea")
+    holder = psycopg.connect(db_url)
+    holder.execute("SELECT id FROM memories WHERE id = %s FOR UPDATE", (fact,))
+    out = []
+    thread = threading.Thread(target=lambda: out.append(store.forget(1, VIS, [fact], [], T0, 0.75)))
+    thread.start()
+    time.sleep(0.5)
+    assert thread.is_alive()  # forget is waiting for the row lock
+    holder.rollback()
+    holder.close()
+    thread.join(5)
+    assert out[0].fact_ids == [fact]
+
+
+def test_forget_follows_a_version_added_before_it_took_the_lock(store, pool, db_url):
+    import threading
+    import time
+
+    import psycopg
+
+    fact = add_fact(pool, "likes tea")
+    holder = psycopg.connect(db_url)
+    holder.execute("SELECT id FROM memories WHERE id = %s FOR UPDATE", (fact,))
+    newer = holder.execute(
+        "INSERT INTO memories (owner_layer, owner_person_id, text) VALUES ('person', 1, 'likes cocoa') "
+        "RETURNING id"
+    ).fetchone()[0]
+    holder.execute("UPDATE memories SET replaced_by = %s WHERE id = %s", (newer, fact))
+    out = []
+    thread = threading.Thread(target=lambda: out.append(store.forget(1, VIS, [fact], [], T0, 0.75)))
+    thread.start()
+    time.sleep(0.5)
+    holder.commit()
+    holder.close()
+    thread.join(5)
+    # The fact was replaced while forget waited: it is no longer current, so it is
+    # ignored (never half-deleted, never leaving the chain dangling).
+    assert out[0].fact_ids == []
+    assert {fact, newer} <= fact_ids(pool)

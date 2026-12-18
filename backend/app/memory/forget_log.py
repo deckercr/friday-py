@@ -2,6 +2,7 @@ import csv
 import os
 import sys
 from datetime import datetime
+from typing import NamedTuple
 
 import psycopg
 
@@ -18,15 +19,22 @@ _BLANK_MESSAGES = """
     WHERE m.id = l.row_id AND (m.content IS NOT NULL OR m.embedding IS NOT NULL)
 """
 
-# Facts come back with a restore. Detach survivors that point at a forgotten fact
-# (an older version of something still kept), then delete the forgotten ones.
-_CLEAR_POINTERS = """
-    UPDATE memories SET replaced_by = NULL
-    WHERE replaced_by IN (SELECT row_id FROM forget_log WHERE table_name = 'memories')
-      AND id NOT IN (SELECT row_id FROM forget_log WHERE table_name = 'memories')
-"""
+# Facts come back with a restore. Delete every logged fact and, transitively, every
+# older version whose replaced_by chain leads into one: a surviving older version
+# would still hold the forgotten text.
 _DELETE_FACTS = """
-    DELETE FROM memories WHERE id IN (SELECT row_id FROM forget_log WHERE table_name = 'memories')
+    WITH RECURSIVE doomed(id) AS (
+        SELECT row_id FROM forget_log WHERE table_name = 'memories'
+        UNION
+        SELECT m.id FROM memories m JOIN doomed d ON m.replaced_by = d.id
+    )
+    DELETE FROM memories WHERE id IN (SELECT id FROM doomed) RETURNING id
+"""
+# Older versions found by the walk are logged too, so a later replay stays consistent.
+_LOG_FACTS = """
+    INSERT INTO forget_log (table_name, row_id)
+    SELECT 'memories', i FROM unnest(%s::bigint[]) i
+    WHERE NOT EXISTS (SELECT 1 FROM forget_log WHERE table_name = 'memories' AND row_id = i)
 """
 
 # After a restore the id sequences are back at the dump's values, so ids forgotten
@@ -40,10 +48,15 @@ _ADVANCE_IDS = """
 """
 
 
-def reapply_forget_log(conn: psycopg.Connection) -> int:
-    """Blank every message and delete every fact the forget log names; return how many
-    message rows still held text or a vector (a vector can outlive its text if it was
-    written mid-forget).
+class ReplayResult(NamedTuple):
+    messages: int  # message rows that still held text or a vector and were blanked
+    facts: int  # fact rows deleted (logged ones plus their older versions)
+
+
+def reapply_forget_log(conn: psycopg.Connection) -> ReplayResult:
+    """Blank every message and delete every fact the forget log names, with the older
+    versions of those facts; return how many of each were still there (a vector can
+    outlive its text if it was written mid-forget).
 
     Run after restoring a backup so text forgotten since the dump cannot come back.
     Safe to repeat: a second run finds nothing left to blank and returns 0.
@@ -53,9 +66,11 @@ def reapply_forget_log(conn: psycopg.Connection) -> int:
         unknown = tables - {"messages", "memories"}
         if unknown:
             raise ValueError(f"forget_log names unknown tables: {sorted(unknown)}")
-        conn.execute(_CLEAR_POINTERS)
-        conn.execute(_DELETE_FACTS)
-        return conn.execute(_BLANK_MESSAGES).rowcount
+        deleted = [r[0] for r in conn.execute(_DELETE_FACTS)]
+        if deleted:
+            conn.execute(_LOG_FACTS, (deleted,))
+        blanked = conn.execute(_BLANK_MESSAGES).rowcount
+        return ReplayResult(messages=blanked, facts=len(deleted))
 
 
 def export_forget_log(conn: psycopg.Connection) -> list[tuple[str, int, datetime]]:
@@ -97,6 +112,7 @@ if __name__ == "__main__":
         elif len(args) == 2 and args[0] == "--import":
             import_forget_log(conn, _read_csv(args[1]))
         elif not args:
-            print(reapply_forget_log(conn))
+            result = reapply_forget_log(conn)
+            print(f"blanked {result.messages} messages, deleted {result.facts} facts")
         else:
             sys.exit("usage: python -m app.memory.forget_log [--export FILE | --import FILE]")

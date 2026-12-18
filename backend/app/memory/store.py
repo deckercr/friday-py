@@ -170,18 +170,32 @@ class Store:
         """Delete the given facts (current and visible to `vis`) with their whole
         replaced_by history, and blank the speaker's user messages that mention a term
         as a whole word or phrase or resemble a deleted fact, with Friday's reply in the
-        same exchange. Every deleted id goes into forget_log. One transaction."""
+        same exchange. Every deleted id goes into forget_log. One transaction.
+        Facts without an embedding contribute to message matching only through terms.
+        The requested facts are row-locked before their history is read, so a
+        concurrent extraction update cannot add a version the delete would miss."""
         patterns = [p for t in terms if (p := _term_pattern(t))]
         with self._pool.connection() as conn, conn.transaction():
+            # Lock first (re-checked against the latest committed row once the lock is
+            # held), then walk the chain in a fresh statement so it sees what a
+            # concurrent writer committed meanwhile.
+            seeds = [
+                r[0]
+                for r in conn.execute(
+                    f"SELECT id FROM memories WHERE id = ANY(%(ids)s) AND {self._VISIBLE} "
+                    "ORDER BY id FOR UPDATE",
+                    _visibility_params(vis, ids=list(fact_ids)),
+                )
+            ]
             doomed = [
                 r[0]
                 for r in conn.execute(
                     "WITH RECURSIVE chain(id) AS ("
-                    f"  SELECT id FROM memories WHERE id = ANY(%(ids)s) AND {self._VISIBLE} "
+                    "  SELECT id FROM memories WHERE id = ANY(%(seeds)s) "
                     "  UNION "
                     "  SELECT m.id FROM memories m JOIN chain c ON m.replaced_by = c.id"
                     ") SELECT id FROM chain ORDER BY id",
-                    _visibility_params(vis, ids=list(fact_ids)),
+                    {"seeds": seeds},
                 )
             ]
             hit_ids = [
