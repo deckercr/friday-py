@@ -1,5 +1,8 @@
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 
+import psycopg
 import pytest
 from pgvector.psycopg import register_vector
 from psycopg_pool import ConnectionPool
@@ -176,47 +179,84 @@ def test_forgotten_turn_is_stored_as_a_stub(store, pool):
     assert logged(pool, "messages") == sorted([u, a])
 
 
+def run_forget(store, fact, out):
+    """Run forget in a thread, keeping its result or its exception for the test."""
+    def target():
+        try:
+            out.append(store.forget(1, VIS, [fact], [], T0, 0.75))
+        except Exception as exc:  # reported by the test, not lost in the thread
+            out.append(exc)
+
+    return threading.Thread(target=target)
+
+
+def result(out):
+    assert len(out) == 1, "forget did not finish"
+    if isinstance(out[0], Exception):
+        raise out[0]
+    return out[0]
+
+
 def test_forget_locks_the_fact_so_a_concurrent_update_waits(store, pool, db_url):
-    import threading
-    import time
-
-    import psycopg
-
     fact = add_fact(pool, "likes tea")
-    holder = psycopg.connect(db_url)
-    holder.execute("SELECT id FROM memories WHERE id = %s FOR UPDATE", (fact,))
     out = []
-    thread = threading.Thread(target=lambda: out.append(store.forget(1, VIS, [fact], [], T0, 0.75)))
-    thread.start()
-    time.sleep(0.5)
-    assert thread.is_alive()  # forget is waiting for the row lock
-    holder.rollback()
-    holder.close()
+    with psycopg.connect(db_url) as holder:
+        try:
+            holder.execute("SELECT id FROM memories WHERE id = %s FOR UPDATE", (fact,))
+            thread = run_forget(store, fact, out)
+            thread.start()
+            time.sleep(0.5)
+            assert thread.is_alive()  # forget is waiting for the row lock
+        finally:
+            holder.rollback()
     thread.join(5)
-    assert out[0].fact_ids == [fact]
+    assert result(out).fact_ids == [fact]
 
 
-def test_forget_follows_a_version_added_before_it_took_the_lock(store, pool, db_url):
-    import threading
-    import time
-
-    import psycopg
-
-    fact = add_fact(pool, "likes tea")
-    holder = psycopg.connect(db_url)
+def hold_and_replace(holder, fact):
+    """In the holder's open transaction, lock `fact` and replace it with a new version."""
     holder.execute("SELECT id FROM memories WHERE id = %s FOR UPDATE", (fact,))
     newer = holder.execute(
         "INSERT INTO memories (owner_layer, owner_person_id, text) VALUES ('person', 1, 'likes cocoa') "
         "RETURNING id"
     ).fetchone()[0]
     holder.execute("UPDATE memories SET replaced_by = %s WHERE id = %s", (newer, fact))
+    return newer
+
+
+def test_forget_follows_a_version_added_before_it_took_the_lock(store, pool, db_url):
+    fact = add_fact(pool, "likes tea")
     out = []
-    thread = threading.Thread(target=lambda: out.append(store.forget(1, VIS, [fact], [], T0, 0.75)))
-    thread.start()
-    time.sleep(0.5)
-    holder.commit()
-    holder.close()
+    with psycopg.connect(db_url) as holder:
+        try:
+            newer = hold_and_replace(holder, fact)
+            thread = run_forget(store, fact, out)
+            thread.start()
+            time.sleep(0.5)
+            holder.commit()
+        finally:
+            holder.rollback()
     thread.join(5)
     # The fact was replaced while forget waited: the newer version is forgotten too.
-    assert out[0].fact_ids == sorted([fact, newer])
+    assert result(out).fact_ids == sorted([fact, newer])
     assert not ({fact, newer} & fact_ids(pool))
+
+
+def test_forget_fails_rather_than_delete_a_partial_set(store, pool, db_url, monkeypatch):
+    monkeypatch.setattr("app.memory.store._FORGET_LOCK_ROUNDS", 1)
+    fact = add_fact(pool, "likes tea")
+    out = []
+    with psycopg.connect(db_url) as holder:
+        try:
+            newer = hold_and_replace(holder, fact)
+            thread = run_forget(store, fact, out)
+            thread.start()
+            time.sleep(0.5)
+            holder.commit()
+        finally:
+            holder.rollback()
+    thread.join(5)
+    with pytest.raises(RuntimeError):
+        result(out)
+    assert {fact, newer} <= fact_ids(pool)
+    assert logged(pool, "memories") == []

@@ -59,7 +59,7 @@ def reapply_forget_log(conn: psycopg.Connection) -> ReplayResult:
     outlive its text if it was written mid-forget).
 
     Run after restoring a backup so text forgotten since the dump cannot come back.
-    Safe to repeat: a second run finds nothing left to blank and returns 0.
+    Safe to repeat: a second run finds nothing left to blank or delete and returns ReplayResult(0, 0).
     """
     with conn.transaction():
         tables = {r[0] for r in conn.execute("SELECT DISTINCT table_name FROM forget_log")}

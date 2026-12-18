@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta, timezone
 
+import psycopg
 import pytest
 from pgvector.psycopg import register_vector
 from psycopg_pool import ConnectionPool
@@ -91,6 +92,14 @@ def test_find_or_create_person_matches_name_case_insensitively(store):
         ("Jenna", "sister"),
     ]
     assert people[1].id == first
+
+
+def test_find_or_create_person_is_case_insensitive_and_unique(store, pool):
+    first = store.find_or_create_person("Jenna", "sister")
+    assert store.find_or_create_person("JENNA", "friend") == first
+    with pool.connection() as conn:
+        with pytest.raises(psycopg.errors.UniqueViolation):
+            conn.execute("INSERT INTO people (name, relationship) VALUES ('jenna', 'x')")
 
 
 def add_person_fact(pool, text):

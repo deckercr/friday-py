@@ -78,6 +78,56 @@ class FactUpdate:
     text: str
 
 
+@dataclass
+class Move:
+    fact_id: int
+    to_layer: str  # "person" (the speaker's private layer) or "household"
+
+
+@dataclass
+class CorrectionCounts:
+    added: int
+    fixed: int
+    moved: int
+
+
+# How many times forget re-resolves its facts when one is replaced while it waits.
+_FORGET_LOCK_ROUNDS = 5
+
+_INSERT_FACT = (
+    "INSERT INTO memories (owner_layer, owner_person_id, subject_person_id, text, core, "
+    "source_conversation_id) VALUES (%s, %s, %s, %s, %s, %s) RETURNING id"
+)
+
+
+def _insert_fact(conn: psycopg.Connection, fact: NewFact, conversation_id: int | None) -> int:
+    return conn.execute(
+        _INSERT_FACT,
+        (fact.owner_layer, fact.owner_person_id, fact.subject_person_id, fact.text, fact.core,
+         conversation_id),
+    ).fetchone()[0]
+
+
+def _replace_fact(conn: psycopg.Connection, update: FactUpdate, conversation_id: int | None) -> bool:
+    """Copy the fact with new text and point the old row at the copy. A missing fact,
+    or one already replaced, is left alone (False)."""
+    old = conn.execute(
+        "SELECT owner_layer, owner_person_id, subject_person_id, core, replaced_by "
+        "FROM memories WHERE id = %s FOR UPDATE",
+        (update.fact_id,),
+    ).fetchone()
+    if old is None or old[4] is not None:
+        return False
+    new_id = conn.execute(
+        _INSERT_FACT, (old[0], old[1], old[2], update.text, old[3], conversation_id)
+    ).fetchone()[0]
+    conn.execute(
+        "UPDATE memories SET replaced_by = %s, updated_at = now() WHERE id = %s",
+        (new_id, update.fact_id),
+    )
+    return True
+
+
 class Store:
     """SQL access to the conversation archive. The caller owns the pool's lifetime."""
 
@@ -183,7 +233,7 @@ class Store:
             # again), then walk the chain in a fresh statement so it sees what a
             # concurrent writer committed meanwhile.
             params = _visibility_params(vis, ids=list(fact_ids))
-            for _ in range(5):
+            for _ in range(_FORGET_LOCK_ROUNDS):
                 heads = [
                     r[0]
                     for r in conn.execute(
@@ -206,6 +256,13 @@ class Store:
                 ]
                 if len(seeds) == len(heads):
                     break
+            else:
+                # Facts kept being replaced under us; a partial delete would leave
+                # some of what was asked to be forgotten behind.
+                raise RuntimeError(
+                    f"forget could not settle {len(fact_ids)} requested facts "
+                    f"in {_FORGET_LOCK_ROUNDS} rounds"
+                )
             doomed = [
                 r[0]
                 for r in conn.execute(
@@ -441,16 +498,16 @@ class Store:
         return [Person(*row) for row in rows]
 
     def find_or_create_person(self, name: str, relationship: str) -> int:
-        """The person with this name (case-insensitive), created if there is none."""
-        with self._pool.connection() as conn:
-            row = conn.execute(
-                "SELECT id FROM people WHERE lower(name) = lower(%s) ORDER BY id LIMIT 1", (name,)
-            ).fetchone()
-            if row:
-                return row[0]
-            return conn.execute(
-                "INSERT INTO people (name, relationship) VALUES (%s, %s) RETURNING id",
+        """The person with this name (case-insensitive), created if there is none.
+        The unique index on lower(name) settles a race between two creators."""
+        with self._pool.connection() as conn, conn.transaction():
+            conn.execute(
+                "INSERT INTO people (name, relationship) VALUES (%s, %s) "
+                "ON CONFLICT (lower(name)) WHERE name IS NOT NULL DO NOTHING",
                 (name, relationship),
+            )
+            return conn.execute(
+                "SELECT id FROM people WHERE lower(name) = lower(%s)", (name,)
             ).fetchone()[0]
 
     def apply_extraction(
@@ -464,34 +521,12 @@ class Store:
         """Store extracted facts and advance the conversation's cursor in one
         transaction. An update copies the old fact with new text and points the old
         one at the copy; one already replaced is skipped. Returns (added, updated)."""
-        insert = (
-            "INSERT INTO memories (owner_layer, owner_person_id, subject_person_id, text, core, "
-            "source_conversation_id) VALUES (%s, %s, %s, %s, %s, %s) RETURNING id"
-        )
         updated = 0
         with self._pool.connection() as conn, conn.transaction():
             for fact in adds:
-                conn.execute(
-                    insert,
-                    (fact.owner_layer, fact.owner_person_id, fact.subject_person_id,
-                     fact.text, fact.core, conversation_id),
-                )
+                _insert_fact(conn, fact, conversation_id)
             for update in updates:
-                old = conn.execute(
-                    "SELECT owner_layer, owner_person_id, subject_person_id, core, replaced_by "
-                    "FROM memories WHERE id = %s FOR UPDATE",
-                    (update.fact_id,),
-                ).fetchone()
-                if old is None or old[4] is not None:
-                    continue
-                new_id = conn.execute(
-                    insert, (old[0], old[1], old[2], update.text, old[3], conversation_id)
-                ).fetchone()[0]
-                conn.execute(
-                    "UPDATE memories SET replaced_by = %s, updated_at = now() WHERE id = %s",
-                    (new_id, update.fact_id),
-                )
-                updated += 1
+                updated += _replace_fact(conn, update, conversation_id)
             conn.execute(
                 "UPDATE conversations SET "
                 "extracted_through = COALESCE(%s, extracted_through), "
@@ -501,6 +536,55 @@ class Store:
                 (through_message_id, finished, conversation_id),
             )
         return len(adds), updated
+
+    def apply_correction(
+        self,
+        speaker_id: int,
+        conversation_id: int | None,
+        adds: list[NewFact],
+        fixes: list[FactUpdate],
+        moves: list[Move],
+    ) -> CorrectionCounts:
+        """Apply what the speaker asked Friday to change in one transaction: moves,
+        then fixes (a fix works like an extraction update), then adds. Anything
+        that fails rolls the whole call back."""
+        moved = fixed = 0
+        with self._pool.connection() as conn, conn.transaction():
+            for move in moves:
+                moved += self._move_fact(conn, speaker_id, move)
+            for fix in fixes:
+                fixed += _replace_fact(conn, fix, conversation_id)
+            for fact in adds:
+                _insert_fact(conn, fact, conversation_id)
+        return CorrectionCounts(added=len(adds), fixed=fixed, moved=moved)
+
+    @staticmethod
+    def _move_fact(conn: psycopg.Connection, speaker_id: int, move: Move) -> int:
+        """Re-layer a current fact and every older version of it, so no version stays
+        behind in the old layer. Only the speaker's own private facts and household
+        facts move, and only to the other of the two."""
+        if move.to_layer not in ("person", "household"):
+            return 0
+        row = conn.execute(
+            "SELECT owner_layer, owner_person_id, replaced_by FROM memories "
+            "WHERE id = %s FOR UPDATE",
+            (move.fact_id,),
+        ).fetchone()
+        if row is None or row[2] is not None or row[0] == move.to_layer:
+            return 0
+        if not (row[0] == "household" or (row[0] == "person" and row[1] == speaker_id)):
+            return 0
+        owner = speaker_id if move.to_layer == "person" else None
+        conn.execute(
+            "WITH RECURSIVE chain(id) AS ("
+            "  SELECT id FROM memories WHERE id = %(id)s "
+            "  UNION "
+            "  SELECT m.id FROM memories m JOIN chain c ON m.replaced_by = c.id"
+            ") UPDATE memories SET owner_layer = %(layer)s, owner_person_id = %(owner)s, "
+            "updated_at = now() WHERE id IN (SELECT id FROM chain)",
+            {"id": move.fact_id, "layer": move.to_layer, "owner": owner},
+        )
+        return 1
 
     def defer_extraction(self, conversation_id: int, retry_at: datetime) -> None:
         with self._pool.connection() as conn:
