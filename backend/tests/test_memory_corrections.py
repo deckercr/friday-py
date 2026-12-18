@@ -282,3 +282,24 @@ def test_forget_wins_over_fix_and_move_of_same_fact():
     )
     assert plan.fixes == []
     assert plan.moves == [Move(8, "person")]
+
+
+def test_drop_exchanges_mentioning_drops_pair_when_only_the_reply_matches():
+    h = [
+        {"role": "user", "content": "what should I do"},
+        {"role": "assistant", "content": "Maybe call Jenna."},
+        {"role": "user", "content": "unrelated"},
+        {"role": "assistant", "content": "ok"},
+    ]
+    drop_exchanges_mentioning(h, ("Jenna",))
+    assert [m["content"] for m in h] == ["unrelated", "ok"]
+
+
+def test_is_deictic_forget():
+    from app.memory.corrections import is_deictic_forget
+
+    assert is_deictic_forget("Forget that.")
+    assert is_deictic_forget("please forget this")
+    assert is_deictic_forget("forget it")
+    assert not is_deictic_forget("forget the new job")
+    assert not is_deictic_forget("forget thatcher")

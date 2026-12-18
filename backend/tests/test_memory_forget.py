@@ -260,3 +260,60 @@ def test_forget_fails_rather_than_delete_a_partial_set(store, pool, db_url, monk
         result(out)
     assert {fact, newer} <= fact_ids(pool)
     assert logged(pool, "memories") == []
+
+
+def test_forget_matches_a_term_only_in_friday_reply(store, pool):
+    cid = store.start_conversation(1, "tray", T0)
+    u, a = store.add_turn(cid, 1, "what should I do this weekend", "Maybe visit Jenna.", T0)
+    _, u2, a2 = add_exchange(store, pool, "unrelated", cid=cid, at=T0 + timedelta(minutes=1))
+    result = store.forget(1, VIS, [], ["Jenna"], T0, 0.75)
+    assert result.message_ids == sorted([u, a])
+    assert message(pool, u)[0] is None and message(pool, a)[0] is None
+    assert logged(pool, "messages") == sorted([u, a])
+    assert message(pool, u2)[0] == "unrelated"
+
+
+def test_forget_matches_similarity_on_friday_reply(store, pool):
+    fact = add_fact(pool, "has a new job", embedding=vec(1))
+    cid, u, a = add_exchange(store, pool, "plain words")
+    with pool.connection() as conn:
+        conn.execute(
+            "UPDATE messages SET embedding = %s, embedding_model = 'm' WHERE id = %s",
+            (vec(1), a),
+        )
+    result = store.forget(1, VIS, [fact], [], T0, 0.75)
+    assert result.message_ids == sorted([u, a])
+
+
+def test_forget_last_exchange_blanks_the_latest_exchange_of_the_conversation(store, pool):
+    cid, u1, a1 = add_exchange(store, pool, "first thing")
+    _, u2, a2 = add_exchange(store, pool, "second thing", cid=cid, at=T0 + timedelta(minutes=1))
+    result = store.forget(1, VIS, [], [], T0 + timedelta(minutes=2), 0.75, last_exchange_of=cid)
+    assert result.message_ids == sorted([u2, a2])
+    assert message(pool, u1)[0] == "first thing"
+    assert logged(pool, "messages") == sorted([u2, a2])
+
+
+def test_forget_last_exchange_skips_an_already_forgotten_latest_turn(store, pool):
+    cid, u1, _ = add_exchange(store, pool, "first thing")
+    store.add_turn(cid, 1, "stub", "stub", T0 + timedelta(minutes=1), forgotten=True)
+    result = store.forget(1, VIS, [], [], T0 + timedelta(minutes=2), 0.75, last_exchange_of=cid)
+    assert result.message_ids == []
+    assert message(pool, u1)[0] == "first thing"
+
+
+def test_forget_warns_with_counts_only_when_blanking_many(store, pool, caplog):
+    cid = store.start_conversation(1, "tray", T0)
+    for i in range(11):
+        store.add_turn(cid, 1, f"my new job {i}", "ok", T0 + timedelta(seconds=i))
+    with caplog.at_level("WARNING"):
+        result = store.forget(1, VIS, [], ["new job"], T0, 0.75)
+    assert len(result.message_ids) == 22
+    assert "22" in caplog.text and "new job" not in caplog.text
+
+
+def test_forget_does_not_warn_for_a_few(store, pool, caplog):
+    add_exchange(store, pool, "my new job")
+    with caplog.at_level("WARNING"):
+        store.forget(1, VIS, [], ["new job"], T0, 0.75)
+    assert caplog.text == ""

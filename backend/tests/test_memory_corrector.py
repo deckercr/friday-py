@@ -189,3 +189,58 @@ def test_log_counts_exact_blanked_messages(store, pool, caplog):
     with caplog.at_level(logging.INFO):
         corrector(store, llm).correct(1, cid, "forget tea", [])
     assert "forgot 1 facts, 2 messages" in caplog.text
+
+
+def test_forget_that_also_forgets_the_last_exchange(store, pool):
+    cid = store.start_conversation(1, "tray", NOW)
+    u1, a1 = store.add_turn(cid, 1, "hello", "Hi.", NOW)
+    u2, a2 = store.add_turn(cid, 1, "my sister has a secret", "Oh.", NOW.replace(minute=1))
+    llm = FakeLlm(ops({"op": "forget", "ids": [], "terms": ["sisterxyz"]}))
+    outcome = corrector(store, llm).correct(1, cid, "Forget that.", [])
+    assert outcome.forgot_last_exchange
+    assert outcome.forgot_messages == 2 and outcome.forgot_exchanges == 1
+    with pool.connection() as conn:
+        rows = dict(conn.execute("SELECT id, content FROM messages").fetchall())
+    assert rows[u2] is None and rows[a2] is None and rows[u1] == "hello"
+
+
+def test_a_specific_forget_does_not_touch_the_last_exchange(store, pool):
+    cid = store.start_conversation(1, "tray", NOW)
+    u1, _ = store.add_turn(cid, 1, "hello", "Hi.", NOW)
+    llm = FakeLlm(ops({"op": "forget", "ids": [], "terms": ["sisterxyz"]}))
+    outcome = corrector(store, llm).correct(1, cid, "forget sisterxyz", [])
+    assert not outcome.forgot_last_exchange
+    with pool.connection() as conn:
+        assert conn.execute("SELECT content FROM messages WHERE id = %s", (u1,)).fetchone()[0] == "hello"
+
+
+def test_stopped_correction_creates_no_person(store, pool):
+    calls = {"n": 0}
+
+    def should_stop():
+        # False on the check right after the model call, True from then on:
+        # the timeout fires while the correction is being resolved.
+        calls["n"] += 1
+        return calls["n"] > 1
+
+    llm = FakeLlm(ops({"op": "remember", "text": "Jenna lives in Ohio",
+                       "subject": {"name": "Jenna", "relationship": "sister"},
+                       "layer": "private", "core": False}))
+    outcome = corrector(store, llm).correct(
+        1, None, "remember that Jenna lives in Ohio", [], should_stop=should_stop
+    )
+    assert outcome.failed
+    assert not any(p.name == "Jenna" for p in store.list_people())
+
+
+def test_candidates_include_the_current_conversations_unembedded_facts(store, pool):
+    cid = store.start_conversation(1, "tray", NOW)
+    with pool.connection() as conn:
+        fid = conn.execute(
+            "INSERT INTO memories (owner_layer, owner_person_id, text, source_conversation_id) "
+            "VALUES ('person', 1, 'The user just said something', %s) RETURNING id", (cid,)
+        ).fetchone()[0]
+    llm = FakeLlm(ops({"op": "forget", "ids": [fid], "terms": []}))
+    outcome = corrector(store, llm).correct(1, cid, "forget that fact", [])
+    assert outcome.forgot_facts == 1
+    assert f"[{fid}]" in llm.calls[0][1][0]["content"]

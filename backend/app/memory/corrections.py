@@ -50,6 +50,14 @@ def wants_correction(text: str) -> bool:
     return _TRIGGERS.search(text.replace("’", "'")) is not None
 
 
+_DEICTIC_FORGET = re.compile(r"\bforget (that|this|it)\b", re.IGNORECASE)
+
+
+def is_deictic_forget(text: str) -> bool:
+    """"Forget that": the user means the last exchange, not a named thing."""
+    return _DEICTIC_FORGET.search(text.replace("’", "'")) is not None
+
+
 CORRECTION_SYSTEM_PROMPT = """\
 You change the long-term memory of Friday, a voice assistant, when the user asks her to. You
 will see the last exchanges, the facts she remembers and the user's latest request. Reply with
@@ -280,6 +288,7 @@ class CorrectionOutcome:
     forgot_messages: int = 0
     terms: tuple[str, ...] = ()
     forget_requested: bool = False
+    forgot_last_exchange: bool = False
     fixed: list[str] = field(default_factory=list)
     moved: list[tuple[str, str]] = field(default_factory=list)
     remembered: list[str] = field(default_factory=list)
@@ -341,8 +350,8 @@ def _term_regex(term: str) -> re.Pattern | None:
 
 
 def drop_exchanges_mentioning(history: list[dict], terms: tuple[str, ...]) -> None:
-    """Remove, in place, each user message that mentions a term, with the
-    assistant message right after it."""
+    """Remove, in place, each user message with the assistant message right after
+    it when either of the two mentions a term."""
     patterns = [p for t in terms if (p := _term_regex(t))]
     if not patterns:
         return
@@ -350,11 +359,13 @@ def drop_exchanges_mentioning(history: list[dict], terms: tuple[str, ...]) -> No
     i = 0
     while i < len(history):
         m = history[i]
-        if m.get("role") == "user" and any(p.search(str(m.get("content", ""))) for p in patterns):
-            i += 1
-            if i < len(history) and history[i].get("role") == "assistant":
-                i += 1
-            continue
+        if m.get("role") == "user":
+            nxt = history[i + 1] if i + 1 < len(history) else None
+            reply = nxt if nxt is not None and nxt.get("role") == "assistant" else None
+            texts = [str(m.get("content", ""))] + ([str(reply.get("content", ""))] if reply else [])
+            if any(p.search(t) for p in patterns for t in texts):
+                i += 2 if reply else 1
+                continue
         kept.append(m)
         i += 1
     history[:] = kept

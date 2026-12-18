@@ -1302,3 +1302,52 @@ def test_corrector_gets_the_conversation_id_of_an_earlier_pending_write():
         _one_turn(ws)
         _one_turn(ws)
     assert corrector.calls[0][1] == 42
+
+
+def test_forget_drops_pair_where_only_friday_reply_mentions_the_term():
+    corrector = FakeCorrector(_outcome(forgot_facts=1, forgot_exchanges=1, terms=("Jenna",),
+                                       forget_requested=True))
+    ready = {"on": False}
+    original = corrector.correct
+
+    def correct(*a, **k):
+        if not ready["on"]:
+            raise AssertionError("only called on the forget turn")
+        return original(*a, **k)
+
+    corrector.correct = correct
+    llm = FakeLlm(["Maybe visit Jenna.", "Okay.", "Fine."])
+    stt = ScriptedStt("what should I do", "forget Jenna", "what's up")
+    client = _correction_app(stt, llm, corrector)
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _one_turn(ws)
+        ready["on"] = True
+        _one_turn(ws)
+        _one_turn(ws)
+    third = [m["content"] for m in llm.calls[2] if m["role"] != "system"]
+    assert third == ["what's up"]
+
+
+def test_forget_that_drops_the_last_exchange_from_history():
+    corrector = FakeCorrector(_outcome(forgot_exchanges=1, forgot_last_exchange=True,
+                                       forget_requested=True))
+    ready = {"on": False}
+    original = corrector.correct
+
+    def correct(*a, **k):
+        if not ready["on"]:
+            raise AssertionError("only called on the forget turn")
+        return original(*a, **k)
+
+    corrector.correct = correct
+    llm = FakeLlm(["Hi."])
+    stt = ScriptedStt("hello", "secret stuff", "forget that", "what's up")
+    client = _correction_app(stt, llm, corrector)
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _one_turn(ws)
+        _one_turn(ws)
+        ready["on"] = True
+        _one_turn(ws)
+        _one_turn(ws)
+    last = [m["content"] for m in llm.calls[3] if m["role"] != "system"]
+    assert last == ["hello", "Hi.", "what's up"]

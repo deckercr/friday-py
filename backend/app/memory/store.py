@@ -1,3 +1,4 @@
+import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -12,6 +13,9 @@ from app.memory.visibility import Visibility
 # Recall runs on the reply path's own threads; a database that stops answering
 # must give them back rather than hold them until the connection dies.
 RECALL_STATEMENT_TIMEOUT = "1s"
+
+logger = logging.getLogger(__name__)
+FORGET_WARN_MESSAGES = 20
 
 
 @dataclass
@@ -216,12 +220,15 @@ class Store:
         terms: list[str],
         at: datetime,
         min_similarity: float,
+        last_exchange_of: int | None = None,
     ) -> ForgetResult:
         """Delete the given facts (a replaced id means its current version, which must be
         visible to `vis`; missing or invisible ones are ignored) with their whole
-        replaced_by history, and blank the speaker's user messages that mention a term
-        as a whole word or phrase or resemble a deleted fact, with Friday's reply in the
-        same exchange. Every deleted id goes into forget_log. One transaction.
+        replaced_by history, and blank every exchange of the speaker in which either
+        message (the user's or Friday's reply) mentions a term as a whole word or
+        phrase or resembles a deleted fact, both messages of it. With last_exchange_of
+        (a conversation id) the latest exchange of that conversation is blanked too.
+        Every deleted id goes into forget_log. One transaction.
         Facts without an embedding contribute to message matching only through terms.
         The requested facts are row-locked before their history is read, so a
         concurrent extraction update cannot add a version the delete would miss."""
@@ -278,7 +285,7 @@ class Store:
                 r[0]
                 for r in conn.execute(
                     "SELECT m.id FROM messages m "
-                    "WHERE m.role = 'user' AND m.speaker_id = %(speaker)s "
+                    "WHERE m.speaker_id = %(speaker)s "
                     "AND m.forgotten_at IS NULL AND ("
                     "  (m.content IS NOT NULL AND m.content ~* ANY(%(patterns)s)) "
                     "  OR (m.embedding IS NOT NULL AND EXISTS ("
@@ -289,6 +296,16 @@ class Store:
                      "floor": min_similarity},
                 )
             ]
+            if last_exchange_of is not None:
+                # The latest user message of the conversation, whatever its state:
+                # if that turn is already a stub there is nothing before it to take.
+                latest = conn.execute(
+                    "SELECT id FROM messages WHERE conversation_id = %s AND speaker_id = %s "
+                    "AND role = 'user' ORDER BY created_at DESC, id DESC LIMIT 1",
+                    (last_exchange_of, speaker_id),
+                ).fetchone()
+                if latest is not None:
+                    hit_ids.append(latest[0])
             message_ids = []
             if hit_ids:
                 message_ids = sorted(
@@ -297,7 +314,7 @@ class Store:
                         "UPDATE messages SET content = NULL, embedding = NULL, "
                         "embedding_model = NULL, forgotten_at = %(at)s "
                         "WHERE forgotten_at IS NULL AND (id = ANY(%(hits)s) OR ("
-                        "  role = 'assistant' AND (conversation_id, created_at) IN ("
+                        "  (conversation_id, created_at) IN ("
                         "    SELECT conversation_id, created_at FROM messages "
                         "    WHERE id = ANY(%(hits)s)))) RETURNING id",
                         {"at": at, "hits": hit_ids},
@@ -312,6 +329,10 @@ class Store:
                     [("memories", i, at) for i in doomed]
                     + [("messages", i, at) for i in message_ids],
                 )
+        if len(message_ids) > FORGET_WARN_MESSAGES:
+            logger.warning(
+                "forget blanked %d messages and deleted %d facts", len(message_ids), len(doomed)
+            )
         return ForgetResult(fact_ids=doomed, message_ids=message_ids)
 
     def end_conversation(self, conversation_id: int) -> None:

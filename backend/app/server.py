@@ -346,6 +346,10 @@ async def _handle_utterance(
                 gate.forget_cached(PRIMARY_PERSON_ID)
             if outcome.forgot:
                 drop_exchanges_mentioning(history, outcome.terms)
+                if outcome.forgot_last_exchange and len(history) >= 2 \
+                        and history[-1].get("role") == "assistant" \
+                        and history[-2].get("role") == "user":
+                    del history[-2:]
         # A turn that deleted something, or whose correction failed (it may have
         # been a forget, and a timed-out one may still finish), leaves no trace:
         # not in the history and only a stub in the archive.

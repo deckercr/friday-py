@@ -13,6 +13,7 @@ from app.memory.corrections import (
     CORRECTION_SYSTEM_PROMPT,
     CorrectionOutcome,
     build_correction_request,
+    is_deictic_forget,
     parse_correction,
     plan_correction,
 )
@@ -77,6 +78,10 @@ class Corrector:
         context = "\n".join(
             strip_code(str(m.get("content", ""))).strip() for m in recent if m.get("content")
         ).strip()
+        if conversation_id is not None:
+            # Facts this conversation just saved may not be embedded yet.
+            for fact in self._store.conversation_facts(conversation_id, vis, CANDIDATE_LIMIT):
+                offered.setdefault(fact.id, fact)
         for query in (request.strip(), context):
             for fact in self._search(query, vis):
                 offered.setdefault(fact.id, fact)
@@ -98,6 +103,8 @@ class Corrector:
             logger.info("correction: no operations in %d ms", (time.monotonic() - started) * 1000)
             return CorrectionOutcome(attempted=True)
 
+        if should_stop():
+            raise LlmInterrupted("stopped before the correction was applied")
         subject_ids: dict[str, int] = {}
         for op in ops:
             if isinstance(op, AddOp) and op.subject.kind == "person" and op.subject.name:
@@ -110,10 +117,12 @@ class Corrector:
         if should_stop():
             raise LlmInterrupted("stopped before the correction was applied")
         if plan.forget is not None:
+            last = conversation_id if is_deictic_forget(request) else None
             result = self._store.forget(
                 speaker_id, vis, list(plan.forget.fact_ids), list(plan.forget.terms),
-                self._clock(), FORGET_MESSAGE_MIN_SIMILARITY,
+                self._clock(), FORGET_MESSAGE_MIN_SIMILARITY, last_exchange_of=last,
             )
+            outcome.forgot_last_exchange = last is not None
             outcome.forget_requested = True
             outcome.terms = plan.forget.terms
             outcome.forgot_facts = len(result.fact_ids)
