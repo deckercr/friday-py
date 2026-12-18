@@ -244,3 +244,41 @@ def test_drop_exchanges_mentioning_removes_pairs():
     ]
     drop_exchanges_mentioning(h, ("job", "ab"))
     assert [m["content"] for m in h] == ["unrelated", "ok", "jobless is not the word"]
+
+
+def test_prompt_limits_core_to_identity_facts():
+    from app.memory.corrections import CORRECTION_SYSTEM_PROMPT as p
+
+    assert "core: true only for identity facts" in p
+    assert '"core": false' in p
+
+
+def test_parse_correction_caps_operations_and_warns(caplog):
+    import logging
+
+    ops = [{"op": "forget", "ids": [], "terms": [f"term{i:02d}"]} for i in range(11)]
+    with caplog.at_level(logging.WARNING):
+        kept = parse_correction(reply(*ops), OFFERED)
+    assert len(kept) == 10
+    assert any("10" in r.getMessage() and "11" in r.getMessage() for r in caplog.records)
+    assert not any("term" in r.getMessage() for r in caplog.records)
+
+
+def test_parse_correction_logs_dropped_op_without_text(caplog):
+    import logging
+
+    with caplog.at_level(logging.WARNING):
+        parse_correction(reply({"op": "fix", "id": 99, "text": "secret words"}), OFFERED)
+    msgs = [r.getMessage() for r in caplog.records]
+    assert any("fix" in m and "id was not offered" in m for m in msgs)
+    assert not any("secret" in m for m in msgs)
+
+
+def test_forget_wins_over_fix_and_move_of_same_fact():
+    plan = plan_correction(
+        [FixOp(4, "Jaden starts piano in May."), MoveOp(7, "household"), MoveOp(8, "private"),
+         ForgetOp((4, 7), ())],
+        1, OFFERED, PEOPLE, {},
+    )
+    assert plan.fixes == []
+    assert plan.moves == [Move(8, "person")]

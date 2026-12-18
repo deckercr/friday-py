@@ -1,11 +1,12 @@
+import logging
 import re
 from dataclasses import dataclass, field
 
 from app.memory.extraction import (
-    FACT_MAX_CHARS,
     AddOp,
     ExtractionOutputInvalid,
     _clean,
+    _text_of,
     friday_update_allowed,
     load_operations,
     parse_add,
@@ -14,6 +15,8 @@ from app.memory.extraction import (
 )
 from app.memory.prompt import strip_code
 from app.memory.store import Fact, FactUpdate, Move, NewFact, Person
+
+logger = logging.getLogger(__name__)
 
 CORRECTION_MAX_TOKENS = 600
 RECENT_MESSAGE_MAX_CHARS = 600
@@ -69,6 +72,8 @@ Rules:
 - remember: write facts about the user in the third person ("The user ...", "Jenna, the user's
   sister, ..."), as an absolute statement, not a quote. A subject given as {"name",
   "relationship"} must be a person. When unsure whether something is household, keep it private.
+- core: true only for identity facts: a person's name, their relationship to the user, who
+  someone is. Otherwise false.
 """
 
 
@@ -165,10 +170,9 @@ def _parse_correction_op(raw, offered: dict[int, Fact]):
     if isinstance(fid, bool) or not isinstance(fid, int) or fid not in offered:
         return "id was not offered"
     if kind == "fix":
-        text = raw.get("text")
-        text = _clean(text) if isinstance(text, str) else ""
-        if not text or len(text) > FACT_MAX_CHARS:
-            return "bad text"
+        text = _text_of(raw)
+        if text.startswith("!"):
+            return text[1:]
         return FixOp(fid, text)
     current = {"person": "private", "household": "household"}.get(offered[fid].owner_layer)
     to = raw.get("to")
@@ -188,10 +192,19 @@ def parse_correction(text: str, offered: dict[int, Fact]) -> list[ForgetOp | Fix
     for raw in raw_ops:
         op = _parse_correction_op(raw, offered)
         if isinstance(op, str):
+            kind = raw.get("op") if isinstance(raw, dict) else None
+            logger.warning(
+                "Dropped an invalid correction operation (%s): %s",
+                kind if kind in ("forget", "fix", "move", "remember") else "unknown", op,
+            )
             continue
         kept.append(op)
-        if len(kept) >= MAX_OPERATIONS:
-            break
+    if len(kept) > MAX_OPERATIONS:
+        logger.warning(
+            "Correction reply had %d valid operations; kept %d, dropped %d",
+            len(kept), MAX_OPERATIONS, len(kept) - MAX_OPERATIONS,
+        )
+        kept = kept[:MAX_OPERATIONS]
     return kept
 
 
@@ -251,6 +264,10 @@ def plan_correction(
         seen: set[str] = set()
         terms = tuple(t for t in forget_terms if not (t.lower() in seen or seen.add(t.lower())))
         forget = ForgetOp(tuple(dict.fromkeys(forget_ids)), terms)
+    if forget is not None and forget.fact_ids:
+        gone = set(forget.fact_ids)
+        fixes = [f for f in fixes if f.fact_id not in gone]
+        moves = [m for m in moves if m.fact_id not in gone]
     return CorrectionPlan(forget, adds, fixes, moves)
 
 
