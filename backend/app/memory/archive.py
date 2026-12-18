@@ -33,7 +33,8 @@ class Archive:
         self._idle_seconds = idle_seconds
 
     def record_turn(
-        self, session: SessionInfo, user_text: str, assistant_text: str, forgotten: bool = False
+        self, session: SessionInfo, user_text: str, assistant_text: str, forgotten: bool = False,
+        interrupted: bool = False,
     ) -> None:
         now = self._clock()
         if (
@@ -54,7 +55,7 @@ class Archive:
         session.last_turn_at = now
         self._store.add_turn(
             session.conversation_id, PRIMARY_PERSON_ID, user_text, assistant_text, now,
-            forgotten=forgotten,
+            forgotten=forgotten, interrupted=interrupted,
         )
 
     def end_session(self, session: SessionInfo) -> None:

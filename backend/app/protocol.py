@@ -35,6 +35,38 @@ class ResponseCompleteMessage:
     type: str = "response_complete"
 
 
+@dataclass
+class MaybeInterruptMessage:
+    """Client -> server: the user started talking over the reply. Playback is
+    paused; audio is about 1 s of their voice, base64 16 kHz mono int16."""
+    audio: str
+    type: str = "maybe_interrupt"
+
+
+@dataclass
+class PlayedMessage:
+    """Client -> server: how much of the last reply was heard. sentences counts
+    the response_text sentences whose audio started playing (numbered from 0 in
+    the order they arrived); complete says the whole reply played."""
+    sentences: int
+    complete: bool
+    type: str = "played"
+
+
+@dataclass
+class InterruptConfirmedMessage:
+    """Server -> client: the probe held words; drop the rest of the reply.
+    No response_text or reply audio follows it; response_complete (or error)
+    still ends the turn if one is running."""
+    type: str = "interrupt_confirmed"
+
+
+@dataclass
+class ResumeMessage:
+    """Server -> client: the probe held no words; carry on playing."""
+    type: str = "resume"
+
+
 def encode(message) -> str:
     return json.dumps(asdict(message))
 

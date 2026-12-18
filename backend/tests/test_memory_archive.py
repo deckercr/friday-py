@@ -187,3 +187,25 @@ def test_record_turn_forgotten_writes_a_stub(archive, pool):
     assert [(r[0], r[1]) for r in rows] == [("user", None), ("assistant", None)]
     assert all(r[2] is not None for r in rows)
     assert logged == 2
+
+
+def _interrupted_flags(pool):
+    with pool.connection() as conn:
+        return conn.execute("SELECT role, content, interrupted FROM messages ORDER BY id").fetchall()
+
+
+def test_turns_are_not_interrupted_by_default(archive, pool):
+    archive.record_turn(SessionInfo(client="tray"), "hi", "Hello.")
+    assert _interrupted_flags(pool) == [("user", "hi", False), ("assistant", "Hello.", False)]
+
+
+def test_interrupted_turn_marks_only_the_assistant_message(archive, pool):
+    archive.record_turn(SessionInfo(client="tray"), "tell me", "First part.", interrupted=True)
+    assert _interrupted_flags(pool) == [
+        ("user", "tell me", False), ("assistant", "First part.", True)]
+
+
+def test_store_add_turn_records_interrupted(store, pool):
+    conv = store.start_conversation(1, "tray", T0)
+    store.add_turn(conv, 1, "q", "a", T0, interrupted=True)
+    assert _interrupted_flags(pool) == [("user", "q", False), ("assistant", "a", True)]
