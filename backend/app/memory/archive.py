@@ -34,9 +34,11 @@ class Archive:
 
     def record_turn(
         self, session: SessionInfo, user_text: str, assistant_text: str, forgotten: bool = False,
-        interrupted: bool = False,
+        interrupted: bool = False, at: datetime | None = None,
     ) -> None:
-        now = self._clock()
+        """Record one turn. at is when the turn ended (default: now); a turn
+        recorded late still lands at its own time, in its own conversation."""
+        now = at if at is not None else self._clock()
         if (
             session.conversation_id is None
             or (now - session.last_turn_at).total_seconds() > self._idle_seconds

@@ -63,7 +63,12 @@ class StrataChat:
         self._timeout_s = timeout_s
         self._transport = transport
 
-    def generate(self, history: list[dict]) -> Iterator[str]:
+    def generate(
+        self, history: list[dict], should_stop: Callable[[], bool] = lambda: False
+    ) -> Iterator[str]:
+        """Stream the reply. Once should_stop() is true (checked before the
+        request and on every line the server sends) it closes the connection,
+        which frees Strata, and raises LlmInterrupted."""
         # Qwen's chat template allows a single system message, and only first:
         # fold any leading system entries (recalled memories) into the prompt.
         system = [SYSTEM_PROMPT]
@@ -77,7 +82,7 @@ class StrataChat:
             "max_tokens": LLM_MAX_TOKENS,
             **SAMPLING,
         }
-        yield from self._stream(body, require_text=True)
+        yield from self._stream(body, require_text=True, should_stop=should_stop)
 
     def complete(
         self,

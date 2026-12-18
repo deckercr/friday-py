@@ -1,5 +1,6 @@
-import logging
 import asyncio
+import base64
+import logging
 import json
 import threading
 import time
@@ -32,13 +33,13 @@ class FakeLlm:
         self._deltas = deltas
         self.calls = []
 
-    def generate(self, history):
+    def generate(self, history, should_stop=None):
         self.calls.append(list(history))
         yield from self._deltas
 
 
 class FakeLlmThatFails:
-    def generate(self, history):
+    def generate(self, history, should_stop=None):
         raise RuntimeError("model failed")
         yield  # pragma: no cover - unreachable; makes this a generator function
 
@@ -53,7 +54,7 @@ class LlmThatFailsFirstCallOnly:
         self.calls = []
         self._call_count = 0
 
-    def generate(self, history):
+    def generate(self, history, should_stop=None):
         self._call_count += 1
         self.calls.append(list(history))
         if self._call_count == 1:
@@ -96,7 +97,7 @@ class LlmThatBlocksMidStreamOnFirstCall:
         self.mid_stream_reached = threading.Event()
         self.release_mid_stream = threading.Event()
 
-    def generate(self, history):
+    def generate(self, history, should_stop=None):
         self.call_count += 1
         call_number = self.call_count
         yield "First. "
@@ -436,7 +437,7 @@ class LlmUnavailableOnce:
         self._deltas = deltas
         self.calls = []
 
-    def generate(self, history):
+    def generate(self, history, should_stop=None):
         self.calls.append(list(history))
         if len(self.calls) == 1:
             raise LlmUnavailable("connection refused")
@@ -641,7 +642,7 @@ class FakeArchive:
         self.calls = []
 
     def record_turn(self, session, user_text, assistant_text, forgotten=False,
-                    interrupted=False):
+                    interrupted=False, at=None):
         self.calls.append(("record", session.client, user_text, assistant_text))
 
     def end_session(self, session):
@@ -650,7 +651,7 @@ class FakeArchive:
 
 class FailingArchive:
     def record_turn(self, session, user_text, assistant_text, forgotten=False,
-                    interrupted=False):
+                    interrupted=False, at=None):
         raise RuntimeError("database down")
 
     def end_session(self, session):
@@ -757,7 +758,7 @@ class SlowArchive:
         self.calls = []
 
     def record_turn(self, session, user_text, assistant_text, forgotten=False,
-                    interrupted=False):
+                    interrupted=False, at=None):
         time.sleep(self.delay)
         self.calls.append(("record", user_text))
 
@@ -859,7 +860,7 @@ class ConversationArchive(FakeArchive):
     """Assigns conversation 42 on the first recorded turn, like the real archive."""
 
     def record_turn(self, session, user_text, assistant_text, forgotten=False,
-                    interrupted=False):
+                    interrupted=False, at=None):
         session.conversation_id = 42
         super().record_turn(session, user_text, assistant_text, forgotten, interrupted)
 
@@ -996,7 +997,6 @@ def test_recall_excludes_the_current_conversation():
     client = TestClient(create_app(FakeStt(), FakeTts(), FakeLlm(["Hi."]), archive, recall=recall))
     with client.websocket_connect("/ws/session?client=tray") as ws:
         _one_turn(ws)
-        ws.send_text(json.dumps({"type": "played", "sentences": 1, "complete": True}))
         assert _wait_until(lambda: any(c[0] == "record" for c in archive.calls))
         _one_turn(ws)
     assert recall.calls == [
@@ -1013,7 +1013,7 @@ def test_turn_is_marked_busy_while_the_model_answers():
     class BusyCheckingLlm(FakeLlm):
         saw_busy = False
 
-        def generate(self, history):
+        def generate(self, history, should_stop=None):
             BusyCheckingLlm.saw_busy = activity.busy()
             yield from super().generate(history)
 
@@ -1070,7 +1070,7 @@ class FormArchive:
         self.calls = []
 
     def record_turn(self, session, user_text, assistant_text, forgotten=False,
-                    interrupted=False):
+                    interrupted=False, at=None):
         if self.first_delay and not self.calls:
             time.sleep(self.first_delay)
         self.calls.append(("record", user_text, forgotten))
@@ -1222,7 +1222,7 @@ def test_forget_waits_for_earlier_archive_writes():
 
     class OrderedArchive(FormArchive):
         def record_turn(self, session, user_text, assistant_text, forgotten=False,
-                        interrupted=False):
+                        interrupted=False, at=None):
             super().record_turn(session, user_text, assistant_text, forgotten, interrupted)
             order.append(("record", user_text))
 
@@ -1297,7 +1297,7 @@ def test_failed_correction_clears_cached_core_facts():
 def test_corrector_gets_the_conversation_id_of_an_earlier_pending_write():
     class IdArchive(FormArchive):
         def record_turn(self, session, user_text, assistant_text, forgotten=False,
-                        interrupted=False):
+                        interrupted=False, at=None):
             time.sleep(0.2)
             session.conversation_id = 42
             super().record_turn(session, user_text, assistant_text, forgotten, interrupted)
@@ -1417,9 +1417,8 @@ def test_unchanged_correction_tells_friday_nothing_changed():
 
 # --- barge-in: probe, cancel, archive what was played ---
 
-import base64  # noqa: E402
-
 PROBE = {"type": "maybe_interrupt", "audio": base64.b64encode(b"\x00\x00" * 16000).decode()}
+TRAY_PLAYED = "/ws/session?client=tray&played=1"
 THREE = ["One two three four. ", "Five six seven eight. ", "Nine ten eleven twelve."]
 
 
@@ -1437,7 +1436,7 @@ class GatedLlm:
         self.finished = False
         self.calls = []
 
-    def generate(self, history):
+    def generate(self, history, should_stop=None):
         self.calls.append(list(history))
         try:
             yield self.first
@@ -1455,10 +1454,12 @@ class GatedLlm:
 class FlagArchive:
     def __init__(self):
         self.calls = []
+        self.stamps = []
 
     def record_turn(self, session, user_text, assistant_text, forgotten=False,
-                    interrupted=False):
+                    interrupted=False, at=None):
         self.calls.append(("record", user_text, assistant_text, forgotten, interrupted))
+        self.stamps.append(at)
 
     def end_session(self, session):
         self.calls.append(("end",))
@@ -1559,7 +1560,7 @@ def test_played_trims_pending_turn():
     archive = FlagArchive()
     llm = FakeLlm(THREE)
     client = TestClient(create_app(CountingStt(), FakeTts(), llm, archive))
-    with client.websocket_connect("/ws/session?client=tray") as ws:
+    with client.websocket_connect(TRAY_PLAYED) as ws:
         messages = _one_turn(ws)
         assert [m["text"] for k, m in messages if k == "response_text"] == [
             "One two three four.", "Five six seven eight.", "Nine ten eleven twelve."]
@@ -1580,7 +1581,7 @@ def test_played_complete_archives_full_reply():
     archive = FlagArchive()
     llm = FakeLlm(reply)
     client = TestClient(create_app(CountingStt(), FakeTts(), llm, archive))
-    with client.websocket_connect("/ws/session?client=tray") as ws:
+    with client.websocket_connect(TRAY_PLAYED) as ws:
         _one_turn(ws)
         ws.send_text(json.dumps({"type": "played", "sentences": 2, "complete": True}))
         assert _wait_until(lambda: _records(archive))
@@ -1594,7 +1595,7 @@ def test_pending_turn_archived_on_next_utterance_and_on_disconnect():
     archive = FlagArchive()
     client = TestClient(create_app(CountingStt(), FakeTts(), FakeLlm(["Hi there, how are you."]),
                                    archive))
-    with client.websocket_connect("/ws/session?client=tray") as ws:
+    with client.websocket_connect(TRAY_PLAYED) as ws:
         _one_turn(ws)
         time.sleep(0.1)
         assert _records(archive) == []  # waiting for played or the next utterance
@@ -1613,7 +1614,7 @@ def test_pending_turn_archived_on_next_utterance_and_on_disconnect():
 def test_played_is_applied_exactly_once():
     archive = FlagArchive()
     client = TestClient(create_app(CountingStt(), FakeTts(), FakeLlm(THREE), archive))
-    with client.websocket_connect("/ws/session?client=tray") as ws:
+    with client.websocket_connect(TRAY_PLAYED) as ws:
         _one_turn(ws)
         ws.send_text(json.dumps({"type": "played", "sentences": 1, "complete": False}))
         ws.send_text(json.dumps({"type": "played", "sentences": 3, "complete": True}))
@@ -1630,7 +1631,7 @@ def test_played_sent_before_the_cancelled_turn_finishes_is_applied():
     llm = GatedLlm()
     client = TestClient(create_app(ScriptedStt("hello world", "wait", "next"), FakeTts(), llm,
                                    archive))
-    with client.websocket_connect("/ws/session?client=tray") as ws:
+    with client.websocket_connect(TRAY_PLAYED) as ws:
         _utter(ws)
         _first_sentence(ws)
         ws.send_text(json.dumps(PROBE))
@@ -1646,7 +1647,7 @@ def test_cancelled_turn_without_played_keeps_only_what_was_sent():
     llm = GatedLlm()
     client = TestClient(create_app(ScriptedStt("hello world", "wait", "next"), FakeTts(), llm,
                                    archive))
-    with client.websocket_connect("/ws/session?client=tray") as ws:
+    with client.websocket_connect(TRAY_PLAYED) as ws:
         _utter(ws)
         _first_sentence(ws)
         ws.send_text(json.dumps(PROBE))
@@ -1661,7 +1662,7 @@ def test_forget_turn_still_leaves_no_trace_when_interrupted():
     archive = FlagArchive()
     llm = FakeLlm(THREE)
     client = _correction_app(ScriptedStt("forget the tea", "what's up"), llm, corrector, archive)
-    with client.websocket_connect("/ws/session?client=tray") as ws:
+    with client.websocket_connect(TRAY_PLAYED) as ws:
         _one_turn(ws)
         ws.send_text(json.dumps({"type": "played", "sentences": 1, "complete": False}))
         assert _wait_until(lambda: _records(archive))
@@ -1696,3 +1697,114 @@ def test_generation_stops_when_cancelled_and_reports_what_was_made():
     assert items[-1][1] == (["One two three four."], "One two three four. ")
     assert llm.closed_early.is_set()
     assert not llm.finished
+
+
+def test_without_the_played_opt_in_each_turn_is_archived_when_it_ends():
+    archive = FlagArchive()
+    client = TestClient(create_app(CountingStt(), FakeTts(), FakeLlm(THREE), archive))
+    with client.websocket_connect("/ws/session?client=browser") as ws:
+        _one_turn(ws)
+        assert _wait_until(lambda: _records(archive))
+        # A played report means nothing to a session that didn't opt in.
+        ws.send_text(json.dumps({"type": "played", "sentences": 1, "complete": False}))
+        _one_turn(ws)
+    assert _wait_until(lambda: ("end",) in archive.calls)
+    assert [r[1:] for r in _records(archive)] == [
+        ("utterance 1", "".join(THREE), False, False),
+        ("utterance 2", "".join(THREE), False, False),
+    ]
+
+
+def test_late_finalization_keeps_the_time_the_turn_ended():
+    from datetime import datetime, timezone
+
+    archive = FlagArchive()
+    client = TestClient(create_app(CountingStt(), FakeTts(), FakeLlm(THREE), archive))
+    with client.websocket_connect(TRAY_PLAYED) as ws:
+        _one_turn(ws)
+        ended = datetime.now(timezone.utc)
+        time.sleep(0.3)
+        ws.send_text(json.dumps({"type": "played", "sentences": 3, "complete": True}))
+        assert _wait_until(lambda: _records(archive))
+    stamp = archive.stamps[0]
+    assert stamp is not None
+    assert abs((ended - stamp).total_seconds()) < 0.2
+
+
+def test_a_crashed_turn_is_reported_and_the_session_keeps_going(monkeypatch):
+    import app.server as server
+
+    real = server._handle_utterance
+    calls = {"n": 0}
+
+    async def crash_once(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("bug in the turn")
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(server, "_handle_utterance", crash_once)
+    client = TestClient(create_app(FakeStt(), FakeTts(), FakeLlm(["Hi there, how are you."])))
+    with client.websocket_connect("/ws/session") as ws:
+        _utter(ws)
+        assert json.loads(ws.receive_text()) == {"type": "error", "message": "bug in the turn"}
+        kinds = [k for k, _ in _one_turn(ws)]
+    assert kinds[-1] == "response_complete"
+
+
+def test_disconnect_mid_reply_cancels_generation():
+    llm = GatedLlm()
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm))
+    with client.websocket_connect("/ws/session") as ws:
+        _utter(ws)
+        _first_sentence(ws)
+    assert llm.closed_early.wait(2)  # well before the 5 s gate
+    assert not llm.finished
+
+
+def test_late_played_for_the_previous_turn_is_ignored():
+    archive = FlagArchive()
+    llm = GatedLlm()
+    client = TestClient(create_app(CountingStt(), FakeTts(), llm, archive))
+    with client.websocket_connect(TRAY_PLAYED) as ws:
+        llm.gate.set()
+        _one_turn(ws)
+        llm.gate.clear()
+        _utter(ws)  # turn 2 starts and waits at the gate
+        # A report for turn 1 that came too late must not trim turn 2.
+        ws.send_text(json.dumps({"type": "played", "sentences": 0, "complete": False}))
+        time.sleep(0.1)
+        llm.gate.set()
+        _receive_until_complete(ws)
+    assert _wait_until(lambda: ("end",) in archive.calls)
+    full = "One two three four. Five six seven eight."
+    assert [r[1:] for r in _records(archive)] == [
+        ("utterance 1", full, False, False),
+        ("utterance 2", full, False, False),
+    ]
+
+
+def test_cancel_before_the_first_delta_stops_generation():
+    import queue
+
+    from app.llm import LlmInterrupted
+    from app.server import _generate_and_synthesize
+
+    class ThinkingLlm:
+        """Takes long to write its first word, stopping when asked, like Strata."""
+
+        def generate(self, history, should_stop=None):
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                if should_stop():
+                    raise LlmInterrupted("stopped while the model was answering")
+                time.sleep(0.01)
+            yield "Too late to matter now."
+
+    cancel = threading.Event()
+    threading.Timer(0.1, cancel.set).start()
+    results: queue.Queue = queue.Queue()
+    started = time.monotonic()
+    _generate_and_synthesize(ThinkingLlm(), FakeTts(), [], results, cancel)
+    assert time.monotonic() - started < 1
+    assert results.get_nowait() == ("done", ([], ""), None)
