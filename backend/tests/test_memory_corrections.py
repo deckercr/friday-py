@@ -1,0 +1,246 @@
+import json
+
+import pytest
+
+from app.memory.corrections import (
+    CorrectionOutcome,
+    CorrectionOutputInvalid,
+    FixOp,
+    ForgetOp,
+    MoveOp,
+    build_correction_request,
+    describe,
+    drop_exchanges_mentioning,
+    parse_correction,
+    plan_correction,
+    wants_correction,
+)
+from app.memory.extraction import AddOp, SubjectRef
+from app.memory.store import Fact, FactUpdate, Move, Person
+
+
+def fact(i, text, layer="person"):
+    return Fact(id=i, text=text, owner_layer=layer, core=False, similarity=None)
+
+
+OFFERED = {
+    4: fact(4, "Jaden starts piano in January."),
+    7: fact(7, "The user likes tea.", "person"),
+    8: fact(8, "The family eats at six.", "household"),
+    9: fact(9, "Friday likes mornings.", "friday"),
+}
+PEOPLE = [Person(2, "Jenna", "sister")]
+
+
+def reply(*ops):
+    return json.dumps({"operations": list(ops)})
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "forget that",
+        "Remember that I hate onions",
+        "remember this please",
+        "don't forget my keys",
+        "dont forget it",
+        "don’t forget the milk",
+        "this is between us",
+        "between you and me",
+        "keep that private",
+        "keep it to yourself",
+        "keep this secret",
+        "everyone can know",
+        "anybody can know",
+        "the family can know",
+        "tell everyone",
+        "tell the family",
+        "that's wrong",
+        "that’s not right",
+        "thats not true",
+        "that's incorrect",
+        "it's not true anymore",
+        "not right anymore",
+        "update that",
+        "correct that",
+    ],
+)
+def test_wants_correction_matches_each_phrase(text):
+    assert wants_correction(text)
+
+
+@pytest.mark.parametrize(
+    "text", ["what do you remember about Jaden", "I'm thinking about lunch", "I forgot my keys"]
+)
+def test_wants_correction_ignores_ordinary_speech(text):
+    assert not wants_correction(text)
+
+
+def test_parses_each_op():
+    ops = parse_correction(
+        reply(
+            {"op": "forget", "ids": [4], "terms": ["new job", "job offer"]},
+            {"op": "fix", "id": 4, "text": "Jaden starts piano in February."},
+            {"op": "move", "id": 7, "to": "household"},
+            {"op": "remember", "text": "The user likes jazz.", "subject": "user",
+             "layer": "private", "core": False},
+        ),
+        OFFERED,
+    )
+    assert ops == [
+        ForgetOp((4,), ("new job", "job offer")),
+        FixOp(4, "Jaden starts piano in February."),
+        MoveOp(7, "household"),
+        AddOp("The user likes jazz.", SubjectRef("user"), "private", False),
+    ]
+
+
+def test_accepts_fences_and_prose():
+    text = "Sure:\n```json\n" + reply({"op": "move", "id": 8, "to": "private"}) + "\n```"
+    assert parse_correction(text, OFFERED) == [MoveOp(8, "private")]
+
+
+def test_no_operations_is_valid():
+    assert parse_correction(reply(), OFFERED) == []
+
+
+def test_drops_ids_not_offered():
+    ops = parse_correction(
+        reply(
+            {"op": "fix", "id": 99, "text": "x"},
+            {"op": "move", "id": 99, "to": "household"},
+            {"op": "forget", "ids": [99], "terms": []},
+            {"op": "forget", "ids": [99, 4], "terms": []},
+        ),
+        OFFERED,
+    )
+    assert ops == [ForgetOp((4,), ())]
+
+
+def test_drops_move_of_friday_fact():
+    assert parse_correction(reply({"op": "move", "id": 9, "to": "household"}), OFFERED) == []
+
+
+def test_drops_move_to_same_or_unknown_layer():
+    ops = parse_correction(
+        reply(
+            {"op": "move", "id": 7, "to": "private"},
+            {"op": "move", "id": 8, "to": "household"},
+            {"op": "move", "id": 7, "to": "friday"},
+        ),
+        OFFERED,
+    )
+    assert ops == []
+
+
+def test_drops_forget_without_ids_or_terms():
+    assert parse_correction(reply({"op": "forget", "ids": [], "terms": []}), OFFERED) == []
+
+
+def test_drops_short_and_long_terms():
+    terms = ["ab", "x" * 61, "ok name"] + [f"term{i}" for i in range(20)]
+    (op,) = parse_correction(reply({"op": "forget", "ids": [], "terms": terms}), OFFERED)
+    assert len(op.terms) == 10
+    assert op.terms[0] == "ok name"
+    assert "ab" not in op.terms and "x" * 61 not in op.terms
+
+
+@pytest.mark.parametrize("text", ["not json", '{"nothing": 1}', ""])
+def test_invalid_json_raises(text):
+    with pytest.raises(CorrectionOutputInvalid):
+        parse_correction(text, OFFERED)
+
+
+def test_remember_about_another_person_never_lands_in_friday_layer():
+    op = AddOp("Jenna likes pie.", SubjectRef("person", "Jenna", "sister"), "friday", False)
+    plan = plan_correction([op], 1, OFFERED, PEOPLE, {"jenna": 2})
+    assert plan.adds[0].owner_layer == "person"
+    assert plan.adds[0].subject_person_id == 2
+
+
+def test_remember_named_subject_without_resolved_id_is_dropped():
+    op = AddOp("Bo likes pie.", SubjectRef("person", "Bo", "friend"), "private", False)
+    assert plan_correction([op], 1, OFFERED, PEOPLE, {}).adds == []
+
+
+def test_fix_of_friday_fact_adding_user_is_dropped():
+    plan = plan_correction(
+        [FixOp(9, "Friday likes mornings with the user, Jenna."), FixOp(9, "Friday likes evenings.")],
+        1, OFFERED, PEOPLE, {},
+    )
+    assert plan.fixes == [FactUpdate(9, "Friday likes evenings.")]
+
+
+def test_moves_map_to_store_layers():
+    plan = plan_correction([MoveOp(7, "household"), MoveOp(8, "private"), MoveOp(9, "household")],
+                           1, OFFERED, PEOPLE, {})
+    assert plan.moves == [Move(7, "household"), Move(8, "person")]
+
+
+def test_forget_ops_are_merged():
+    plan = plan_correction(
+        [ForgetOp((4,), ("job",)), ForgetOp((7, 4), ("Job", "offer"))], 1, OFFERED, PEOPLE, {}
+    )
+    assert plan.forget == ForgetOp((4, 7), ("job", "offer"))
+    assert plan_correction([], 1, OFFERED, PEOPLE, {}).forget is None
+
+
+def test_build_request_strips_code_and_lists_facts():
+    text = build_correction_request(
+        "forget that",
+        [{"role": "user", "content": "hi ```x=1``` " + "a" * 700}, {"role": "assistant", "content": "ok"}],
+        [OFFERED[7], OFFERED[8]],
+        PEOPLE,
+    )
+    assert "x=1" not in text
+    assert "[7] (private) The user likes tea." in text
+    assert "[8] (household) The family eats at six." in text
+    assert "- Jenna (sister)" in text
+    assert text.endswith("The user's request: forget that")
+    assert "a" * 601 not in text
+
+
+HEADER = "Memory change for the user's last request (confirm it briefly in your reply):"
+
+
+def test_describe_each_kind():
+    assert describe(CorrectionOutcome(False)) is None
+    assert describe(CorrectionOutcome(True)) is None
+    assert describe(CorrectionOutcome(True, forget_requested=True, forgot_facts=2, forgot_exchanges=3)) == (
+        HEADER + "\n- Forgotten: 2 saved facts and 3 past exchanges. "
+        "Do not repeat or describe what was forgotten."
+    )
+    assert describe(CorrectionOutcome(True, forget_requested=True)) == (
+        HEADER + "\n- Nothing matching was found to forget; say so."
+    )
+    assert describe(CorrectionOutcome(True, fixed=["A."], remembered=["B."],
+                                      moved=[("C.", "household"), ("D.", "private")])) == "\n".join(
+        [HEADER, "- Corrected: A.", "- Now shared with the household: C.",
+         "- Now private to the user: D.", "- Saved: B."]
+    )
+
+
+def test_describe_failure():
+    assert describe(CorrectionOutcome(True, failed=True)) == (
+        "Memory change for the user's last request: it could not be made right now "
+        "(memory unavailable). Tell the user you couldn't change your memory this time."
+    )
+
+
+def test_outcome_properties():
+    assert not CorrectionOutcome(True).changed and not CorrectionOutcome(True).forgot
+    assert CorrectionOutcome(True, forget_requested=True).forgot
+    assert CorrectionOutcome(True, remembered=["x"]).changed
+
+
+def test_drop_exchanges_mentioning_removes_pairs():
+    h = [
+        {"role": "user", "content": "I got a job offer!"},
+        {"role": "assistant", "content": "Congrats"},
+        {"role": "user", "content": "unrelated"},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": "about the JOB, again"},
+        {"role": "user", "content": "jobless is not the word"},
+    ]
+    drop_exchanges_mentioning(h, ("job", "ab"))
+    assert [m["content"] for m in h] == ["unrelated", "ok", "jobless is not the word"]
