@@ -394,3 +394,20 @@ def test_send_and_report_cut_off_before_an_answer_is_a_failure(monkeypatch):
     app._send_and_report(b"\x00\x00")
 
     assert outcomes == ["failed"]
+
+
+def test_send_and_report_survives_wait_done_raising(monkeypatch):
+    class _StuckPlayer(RecordingPlayer):
+        def wait_done(self, timeout):
+            raise RuntimeError("audio output stalled")
+
+    RecordingPlayer.instances = []
+    monkeypatch.setattr("app.Player", _StuckPlayer)
+    app = FridayApp(server_url="ws://test", wake_models=[])
+    app._client = FakeClient([("response_text", "Hey."), ("sample_rate", 16000), ("audio", b"\x01\x00")])
+    outcomes = _record_outcomes(monkeypatch, app)
+
+    app._send_and_report(b"\x00\x00")
+
+    assert outcomes == ["answered"]
+    assert RecordingPlayer.instances[0].closed

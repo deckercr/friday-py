@@ -109,8 +109,10 @@ class FridayApp:
                 self._discard_client()
             finally:
                 try:
-                    player.wait_done(None)  # lets the last piece finish playing
-                    player.close()
+                    try:
+                        player.wait_done(None)  # lets the last piece finish playing
+                    finally:
+                        player.close()
                 except Exception as exc:  # noqa: BLE001 - a broken device mustn't block listening
                     print(f"Speaker error ({exc})")
         finally:

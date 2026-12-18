@@ -83,9 +83,12 @@ class Player:
     sample rate (the voice server's 32kHz vs Piper's 16kHz fallback), and only
     after the audio queued at the old rate has drained."""
 
-    def __init__(self, channels: int = CHANNELS, *, open_stream=_open_output_stream):
+    def __init__(self, channels: int = CHANNELS, *, open_stream=_open_output_stream, stall_timeout: float = 3.0):
         self._channels = channels
         self._open_stream = open_stream
+        self._stall_timeout = stall_timeout
+        self._error = None
+        self._last_progress = time.monotonic()
         self._lock = threading.Lock()
         self._segments: "collections.deque[_Segment]" = collections.deque()
         self._stream = None
@@ -135,20 +138,32 @@ class Player:
             return self._started
 
     def wait_done(self, timeout: "float | None") -> bool:
-        """True once everything queued has played. Time spent paused does not
-        count against the timeout."""
+        """True once everything queued has played; False if the timeout ran
+        out. Time spent paused does not count against the timeout. Raises
+        RuntimeError if the output device failed to open or stopped pulling
+        audio, so a broken device can't hang the caller."""
         step = 0.005
         waited = 0.0
+        last = time.monotonic()
         while True:
+            now = time.monotonic()
             with self._lock:
                 if not any(seg.data for seg in self._segments):
                     return True
                 paused = self._paused
+                if self._error is not None:
+                    raise RuntimeError(f"audio output failed: {self._error}") from self._error
+                if not paused and not self._reopening:
+                    if self._stream is None:
+                        raise RuntimeError("audio output stream is not open")
+                    if now - self._last_progress > self._stall_timeout:
+                        raise RuntimeError("audio output stalled: device stopped playing")
+            if not paused:
+                waited += now - last
+            last = now
             if timeout is not None and waited >= timeout:
                 return False
             time.sleep(step)
-            if not paused:
-                waited += step
 
     def close(self) -> None:
         """Release the device. Call wait_done first to let queued audio finish."""
@@ -173,11 +188,26 @@ class Player:
                 old.close()
             stream = self._open_stream(rate, self._channels, self._callback)
             stream.start()
+        except Exception as exc:
             with self._lock:
-                self._stream, self._rate = stream, rate
+                self._error = exc
+            raise
         finally:
             with self._lock:
                 self._reopening = False
+        with self._lock:
+            if not self._closed:
+                self._stream, self._rate = stream, rate
+                self._last_progress = time.monotonic()
+                return
+        stream.stop()  # close() ran while we were opening
+        stream.close()
+
+    def _reopen_in_background(self, rate: int) -> None:
+        try:
+            self._reopen(rate)
+        except Exception:  # noqa: BLE001 - recorded in self._error; wait_done raises it
+            pass
 
     # -- audio thread --
 
@@ -208,6 +238,7 @@ class Player:
                         seg.started = True
                         self._started += 1
         out += bytes(want - len(out))
+        self._last_progress = time.monotonic()
         outdata[:] = np.frombuffer(bytes(out), dtype="int16").reshape(frames, self._channels)
         if reopen_rate is not None:
-            threading.Thread(target=self._reopen, args=(reopen_rate,), daemon=True).start()
+            threading.Thread(target=self._reopen_in_background, args=(reopen_rate,), daemon=True).start()

@@ -109,3 +109,49 @@ def test_rate_change_reopens_after_drain():
     assert len(streams) == 2 and streams[1].rate == 32000
     assert streams[0].closed
     assert (streams[1].pull(100) == ramp(100, 500)).all()
+
+
+def test_wait_done_raises_when_initial_open_fails():
+    def broken(rate, channels, callback):
+        raise OSError("no device")
+
+    player = Player(open_stream=broken)
+    import pytest
+
+    with pytest.raises(OSError):
+        player.start_sentence(0, RATE)
+    with pytest.raises(OSError):
+        player.write(ramp(10).tobytes())
+    with pytest.raises(RuntimeError):
+        player.wait_done(None)
+
+
+def test_wait_done_raises_when_reopen_fails():
+    import pytest
+
+    streams = []
+
+    def open_stream(rate, channels, callback):
+        if streams:
+            raise OSError("device gone")
+        streams.append(FakeStream(rate, callback))
+        return streams[0]
+
+    player = Player(open_stream=open_stream)
+    player.start_sentence(0, 16000)
+    player.write(ramp(10).tobytes())
+    player.start_sentence(1, 32000)
+    player.write(ramp(10).tobytes())
+    streams[0].pull(50)  # drains old rate, triggers the failing reopen
+    with pytest.raises(RuntimeError):
+        player.wait_done(5)
+
+
+def test_wait_done_raises_when_device_stops_calling_back():
+    import pytest
+
+    player = Player(open_stream=lambda r, c, cb: FakeStream(r, cb), stall_timeout=0.05)
+    player.start_sentence(0, RATE)
+    player.write(ramp(10).tobytes())
+    with pytest.raises(RuntimeError):
+        player.wait_done(None)  # nobody ever pulls
