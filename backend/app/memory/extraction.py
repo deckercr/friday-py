@@ -121,26 +121,43 @@ def _clean(text: str) -> str:
     return text.replace("\x00", "").strip()
 
 
+def _text_of(raw: dict) -> str:
+    """The cleaned text of an operation, or a dropped-reason prefixed with "!"."""
+    text = raw.get("text")
+    if not isinstance(text, str):
+        return "!no text"
+    text = _clean(text)
+    if not text:
+        return "!empty text"
+    if len(text) > FACT_MAX_CHARS:
+        return "!text too long"
+    return text
+
+
 def _parse_one(raw, offered_ids: set[int]) -> AddOp | UpdateOp | str:
     """The operation, or the reason it was dropped."""
     if not isinstance(raw, dict):
         return "not an object"
     kind = raw.get("op")
-    text = raw.get("text")
     if kind not in ("add", "update"):
         return "unknown op"
-    if not isinstance(text, str):
-        return "no text"
-    text = _clean(text)
-    if not text:
-        return "empty text"
-    if len(text) > FACT_MAX_CHARS:
-        return "text too long"
-    if kind == "update":
-        fid = raw.get("id")
-        if isinstance(fid, bool) or not isinstance(fid, int) or fid not in offered_ids:
-            return "id was not offered"
-        return UpdateOp(fid, text)
+    if kind == "add":
+        return parse_add(raw)
+    text = _text_of(raw)
+    if text.startswith("!"):
+        return text[1:]
+    fid = raw.get("id")
+    if isinstance(fid, bool) or not isinstance(fid, int) or fid not in offered_ids:
+        return "id was not offered"
+    return UpdateOp(fid, text)
+
+
+def parse_add(raw: dict) -> AddOp | str:
+    """The add operation in `raw` (its "op" is not looked at), or the reason it
+    was dropped."""
+    text = _text_of(raw)
+    if text.startswith("!"):
+        return text[1:]
     subject = raw.get("subject")
     if subject == "user":
         ref = SubjectRef("user")
@@ -191,7 +208,10 @@ def _salvage(body: str) -> list | None:
     return items or None
 
 
-def parse_operations(text: str, offered_ids: set[int]) -> list[AddOp | UpdateOp]:
+def load_operations(text: str) -> list:
+    """The raw operations of a model reply: code fences and surrounding prose are
+    tolerated, and a cut-off array keeps its complete elements. Raises
+    ExtractionOutputInvalid when there is no operations list."""
     body = text.strip()
     body = re.sub(r"^```[a-zA-Z]*\s*", "", body)
     body = re.sub(r"\s*```$", "", body)
@@ -212,9 +232,14 @@ def parse_operations(text: str, offered_ids: set[int]) -> list[AddOp | UpdateOp]
         if raw_ops is None:
             raise ExtractionOutputInvalid(error)
         logger.warning(
-            "Extraction reply was cut off or malformed; keeping its %d complete operations",
+            "Model reply was cut off or malformed; keeping its %d complete operations",
             len(raw_ops),
         )
+    return raw_ops
+
+
+def parse_operations(text: str, offered_ids: set[int]) -> list[AddOp | UpdateOp]:
+    raw_ops = load_operations(text)
     kept: list[AddOp | UpdateOp] = []
     for raw in raw_ops:
         op = _parse_one(raw, offered_ids)

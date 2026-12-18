@@ -8,9 +8,12 @@
 #   2. stops friday-backend, so no new forget can land after the next step;
 #   3. saves the live forget log (row ids and timestamps, never text) to a snapshot file;
 #   4. restores the dump in a single transaction (a failed restore changes nothing);
-#   5. puts the saved entries back (this also moves the message id sequence past every
-#      forgotten id, so new messages never reuse one) and replays the log;
-#   6. starts friday-backend and deletes the snapshot.
+#   5. runs the database migrations (the dump may predate the current schema, and the
+#      replay below needs it);
+#   6. puts the saved entries back (this also moves the message and fact id sequences
+#      past every forgotten id, so new rows never reuse one) and replays the log,
+#      which blanks forgotten messages and deletes forgotten facts;
+#   7. starts friday-backend and deletes the snapshot.
 # If any step fails, friday-backend is left stopped, the snapshot is kept, and the
 # script prints what to run to finish by hand.
 #
@@ -29,6 +32,7 @@ dump="$(realpath "$1")"
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 export FRIDAY_DATABASE_URL="${FRIDAY_DATABASE_URL:-postgresql:///friday}"
 uv="$HOME/.local/bin/uv"
+migrate() { (cd "$repo/backend" && "$uv" run python -m app.memory.migrate); }
 forget() { (cd "$repo/backend" && "$uv" run python -m app.memory.forget_log "$@"); }
 
 if ! pg_restore -l "$dump" >/dev/null; then
@@ -63,6 +67,7 @@ on_exit() {
     else
       echo "The dump WAS restored, but the forget log was not fully re-applied."
       echo "Do NOT re-run restore.sh (the live log is now the dump's). Finish by hand:"
+      echo "  (cd $repo/backend && FRIDAY_DATABASE_URL=$FRIDAY_DATABASE_URL $uv run python -m app.memory.migrate)"
       if [[ -n "$snapshot" ]]; then echo "  ($fl --import $snapshot)"; fi
       echo "  ($fl)"
       echo "  systemctl --user start friday-backend"
@@ -89,6 +94,7 @@ fi
 
 pg_restore --clean --if-exists --exit-on-error --single-transaction -d friday "$dump"
 restored=1
+migrate
 if [[ -n "$snapshot" ]]; then forget --import "$snapshot"; fi
 forget
 systemctl --user start friday-backend

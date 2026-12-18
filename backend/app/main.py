@@ -44,6 +44,7 @@ def build_app():
         archive=memory.archive if memory is not None else None,
         recall=memory.recall if memory is not None else None,
         activity=activity,
+        corrector=memory.corrector if memory is not None else None,
     )
     app.mount("/", StaticFiles(directory=str(BASE_DIR.parent / "frontend"), html=True), name="frontend")
     return app

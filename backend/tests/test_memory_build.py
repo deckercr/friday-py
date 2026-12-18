@@ -57,3 +57,18 @@ def test_build_memory_builds_extractor_only_with_llm_and_activity(db_url):
         assert full.extractor._thread is None  # built, not started
     finally:
         full.pool.close()
+
+
+def test_build_memory_includes_corrector_when_llm_given(db_url):
+    from app.memory.corrector import Corrector
+
+    plain = build_memory(db_url, "http://127.0.0.1:1")
+    try:
+        assert plain.corrector is None
+    finally:
+        plain.pool.close()
+    with_llm = build_memory(db_url, "http://127.0.0.1:1", llm=object())
+    try:
+        assert isinstance(with_llm.corrector, Corrector)
+    finally:
+        with_llm.pool.close()

@@ -37,7 +37,7 @@ def test_reapply_blanks_forgotten_messages(db_url):
         conn.execute("insert into forget_log (table_name, row_id) values ('messages', %s)", (forgotten,))
         conn.commit()
 
-        assert reapply_forget_log(conn) == 1
+        assert reapply_forget_log(conn).messages == 1
 
         assert _row(conn, forgotten)[:3] == (None, None, None)
         assert _row(conn, forgotten)[3] is not None
@@ -50,16 +50,16 @@ def test_reapply_is_idempotent(db_url):
         conn.execute("insert into forget_log (table_name, row_id) values ('messages', %s)", (msg_id,))
         conn.commit()
 
-        assert reapply_forget_log(conn) == 1
+        assert reapply_forget_log(conn).messages == 1
         first = _row(conn, msg_id)
-        assert reapply_forget_log(conn) == 0
+        assert reapply_forget_log(conn).messages == 0
         assert _row(conn, msg_id) == first
         assert first[0] is None
 
 
 def test_reapply_rejects_unknown_table(db_url):
     with psycopg.connect(db_url) as conn:
-        conn.execute("insert into forget_log (table_name, row_id) values ('nope', 1)")
+        conn.execute("insert into forget_log (table_name, row_id) values ('people', 1)")
         conn.commit()
         with pytest.raises(ValueError):
             reapply_forget_log(conn)
@@ -100,12 +100,12 @@ def test_restore_of_old_dump_keeps_later_forgets_forgotten(db_url, tmp_path):
         conn.execute("select setval('messages_id_seq', %s)", (msg_id,))
         conn.execute("update messages set content = 'secret', forgotten_at = null where id = %s", (msg_id,))
         conn.commit()
-        assert reapply_forget_log(conn) == 0
+        assert reapply_forget_log(conn).messages == 0
         assert _row(conn, msg_id)[0] == "secret"
 
         # Re-insert the snapshot, then replay.
         import_forget_log(conn, _read_csv(str(snapshot)))
-        assert reapply_forget_log(conn) == 1
+        assert reapply_forget_log(conn).messages == 1
         assert _row(conn, msg_id)[:3] == (None, None, None)
         assert _row(conn, msg_id)[3] is not None
 
@@ -113,7 +113,7 @@ def test_restore_of_old_dump_keeps_later_forgets_forgotten(db_url, tmp_path):
         new_id = _add_message(conn, content="new after restore")
         conn.commit()
         assert new_id > later_id
-        assert reapply_forget_log(conn) == 0
+        assert reapply_forget_log(conn).messages == 0
         assert _row(conn, new_id)[0] == "new after restore"
         assert _row(conn, new_id)[1] is not None
 
@@ -126,5 +126,59 @@ def test_reapply_clears_a_vector_left_on_a_forgotten_message(db_url):
         conn.execute("update messages set content = null, forgotten_at = now() where id = %s", (msg_id,))
         conn.commit()
 
-        assert reapply_forget_log(conn) == 1
+        assert reapply_forget_log(conn).messages == 1
         assert _row(conn, msg_id)[:3] == (None, None, None)
+
+
+def _add_fact(conn, text, replaced_by=None):
+    return conn.execute(
+        "insert into memories (owner_layer, owner_person_id, text, replaced_by)"
+        " values ('person', 1, %s, %s) returning id",
+        (text, replaced_by),
+    ).fetchone()[0]
+
+
+def test_reapply_deletes_forgotten_facts_and_older_versions(db_url):
+    with psycopg.connect(db_url) as conn:
+        newest = _add_fact(conn, "newest")
+        old = _add_fact(conn, "old", replaced_by=newest)
+        oldest = _add_fact(conn, "oldest", replaced_by=old)
+        unrelated = _add_fact(conn, "unrelated")
+        conn.execute("insert into forget_log (table_name, row_id) values ('memories', %s)", (newest,))
+        conn.commit()
+
+        result = reapply_forget_log(conn)
+
+        assert result.facts == 3
+        ids = {r[0] for r in conn.execute("select id from memories")}
+        assert ids.isdisjoint({newest, old, oldest})
+        assert unrelated in ids
+        logged = {r[0] for r in conn.execute(
+            "select row_id from forget_log where table_name = 'memories'")}
+        assert logged == {newest, old, oldest}
+        again = reapply_forget_log(conn)
+        assert (again.messages, again.facts) == (0, 0)
+
+
+def test_reapply_keeps_newer_versions_of_a_forgotten_older_one(db_url):
+    with psycopg.connect(db_url) as conn:
+        newest = _add_fact(conn, "newest")
+        old = _add_fact(conn, "old", replaced_by=newest)
+        conn.execute("insert into forget_log (table_name, row_id) values ('memories', %s)", (old,))
+        conn.commit()
+        assert reapply_forget_log(conn).facts == 1
+        assert {r[0] for r in conn.execute("select id from memories")} >= {newest}
+
+
+def test_import_moves_the_memories_id_sequence_past_forgotten_ids(db_url):
+    from datetime import datetime, timezone
+
+    from app.memory.forget_log import import_forget_log
+
+    with psycopg.connect(db_url) as conn:
+        existing = _add_fact(conn, "existing")
+        conn.commit()
+        high = existing + 50
+        import_forget_log(conn, [("memories", high, datetime.now(timezone.utc))])
+        new_id = _add_fact(conn, "new")
+        assert new_id > high

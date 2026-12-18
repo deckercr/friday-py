@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 import psycopg
@@ -21,3 +22,9 @@ def apply_migrations(conn: psycopg.Connection) -> list[str]:
             conn.execute("INSERT INTO schema_migrations (version) VALUES (%s)", (path.stem,))
         applied.append(path.stem)
     return applied
+
+
+if __name__ == "__main__":
+    with psycopg.connect(os.environ["FRIDAY_DATABASE_URL"], autocommit=True) as conn:
+        for version in apply_migrations(conn):
+            print(version)

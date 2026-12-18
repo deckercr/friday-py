@@ -1,6 +1,8 @@
+import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+import re
 from datetime import datetime
 
 import psycopg
@@ -11,6 +13,9 @@ from app.memory.visibility import Visibility
 # Recall runs on the reply path's own threads; a database that stops answering
 # must give them back rather than hold them until the connection dies.
 RECALL_STATEMENT_TIMEOUT = "1s"
+
+logger = logging.getLogger(__name__)
+FORGET_WARN_MESSAGES = 20
 
 
 @dataclass
@@ -55,6 +60,15 @@ class Person:
 
 
 @dataclass
+class ForgetResult:
+    """Every memories row deleted and every messages row blanked, ids ascending."""
+
+    fact_ids: list[int]
+    message_ids: list[int]
+    last_exchange_blanked: bool = False
+
+
+@dataclass
 class NewFact:
     owner_layer: str
     owner_person_id: int | None
@@ -67,6 +81,56 @@ class NewFact:
 class FactUpdate:
     fact_id: int
     text: str
+
+
+@dataclass
+class Move:
+    fact_id: int
+    to_layer: str  # "person" (the speaker's private layer) or "household"
+
+
+@dataclass
+class CorrectionCounts:
+    added: int
+    fixed: int
+    moved: int
+
+
+# How many times forget re-resolves its facts when one is replaced while it waits.
+_FORGET_LOCK_ROUNDS = 5
+
+_INSERT_FACT = (
+    "INSERT INTO memories (owner_layer, owner_person_id, subject_person_id, text, core, "
+    "source_conversation_id) VALUES (%s, %s, %s, %s, %s, %s) RETURNING id"
+)
+
+
+def _insert_fact(conn: psycopg.Connection, fact: NewFact, conversation_id: int | None) -> int:
+    return conn.execute(
+        _INSERT_FACT,
+        (fact.owner_layer, fact.owner_person_id, fact.subject_person_id, fact.text, fact.core,
+         conversation_id),
+    ).fetchone()[0]
+
+
+def _replace_fact(conn: psycopg.Connection, update: FactUpdate, conversation_id: int | None) -> bool:
+    """Copy the fact with new text and point the old row at the copy. A missing fact,
+    or one already replaced, is left alone (False)."""
+    old = conn.execute(
+        "SELECT owner_layer, owner_person_id, subject_person_id, core, replaced_by "
+        "FROM memories WHERE id = %s FOR UPDATE",
+        (update.fact_id,),
+    ).fetchone()
+    if old is None or old[4] is not None:
+        return False
+    new_id = conn.execute(
+        _INSERT_FACT, (old[0], old[1], old[2], update.text, old[3], conversation_id)
+    ).fetchone()[0]
+    conn.execute(
+        "UPDATE memories SET replaced_by = %s, updated_at = now() WHERE id = %s",
+        (new_id, update.fact_id),
+    )
+    return True
 
 
 class Store:
@@ -114,21 +178,168 @@ class Store:
         return row[0]
 
     def add_turn(
-        self, conversation_id: int, speaker_id: int, user_text: str, assistant_text: str, at: datetime
+        self,
+        conversation_id: int,
+        speaker_id: int,
+        user_text: str,
+        assistant_text: str,
+        at: datetime,
+        forgotten: bool = False,
     ) -> tuple[int, int]:
-        """Insert the user and assistant messages of one turn in a single transaction."""
+        """Insert the user and assistant messages of one turn in a single transaction.
+        With forgotten=True the rows are stubs: no text, forgotten_at = at, both ids
+        in the forget log."""
         sql = (
-            "INSERT INTO messages (conversation_id, speaker_id, role, content, created_at) "
-            "VALUES (%s, %s, %s, %s, %s) RETURNING id"
+            "INSERT INTO messages (conversation_id, speaker_id, role, content, created_at, "
+            "forgotten_at) VALUES (%s, %s, %s, %s, %s, %s) RETURNING id"
         )
-        with self._pool.connection() as conn:
+        stamp = at if forgotten else None
+        with self._pool.connection() as conn, conn.transaction():
             user_id = conn.execute(
-                sql, (conversation_id, speaker_id, "user", user_text, at)
+                sql,
+                (conversation_id, speaker_id, "user", None if forgotten else user_text, at, stamp),
             ).fetchone()[0]
             assistant_id = conn.execute(
-                sql, (conversation_id, speaker_id, "assistant", assistant_text, at)
+                sql,
+                (conversation_id, speaker_id, "assistant",
+                 None if forgotten else assistant_text, at, stamp),
             ).fetchone()[0]
+            if forgotten:
+                with conn.cursor() as cur:
+                    cur.executemany(
+                        "INSERT INTO forget_log (table_name, row_id, forgotten_at) "
+                        "VALUES ('messages', %s, %s)",
+                        [(user_id, at), (assistant_id, at)],
+                    )
         return user_id, assistant_id
+
+    def forget(
+        self,
+        speaker_id: int,
+        vis: Visibility,
+        fact_ids: list[int],
+        terms: list[str],
+        at: datetime,
+        min_similarity: float,
+        last_exchange_of: int | None = None,
+    ) -> ForgetResult:
+        """Delete the given facts (a replaced id means its current version, which must be
+        visible to `vis`; missing or invisible ones are ignored) with their whole
+        replaced_by history, and blank every exchange of the speaker in which either
+        message (the user's or Friday's reply) mentions a term as a whole word or
+        phrase or resembles a deleted fact, both messages of it. With last_exchange_of
+        (a conversation id) the latest exchange of that conversation is blanked too.
+        Every deleted id goes into forget_log. One transaction.
+        Facts without an embedding contribute to message matching only through terms.
+        The requested facts are row-locked before their history is read, so a
+        concurrent extraction update cannot add a version the delete would miss."""
+        patterns = [p for t in terms if (p := _term_pattern(t))]
+        with self._pool.connection() as conn, conn.transaction():
+            # An id that was replaced resolves forward to its current version. Lock
+            # the visible current versions (re-checked against the latest committed
+            # row once the lock is held; if one was replaced while we waited, resolve
+            # again), then walk the chain in a fresh statement so it sees what a
+            # concurrent writer committed meanwhile.
+            params = _visibility_params(vis, ids=list(fact_ids))
+            for _ in range(_FORGET_LOCK_ROUNDS):
+                heads = [
+                    r[0]
+                    for r in conn.execute(
+                        "WITH RECURSIVE fwd(id, replaced_by) AS ("
+                        "  SELECT id, replaced_by FROM memories WHERE id = ANY(%(ids)s) "
+                        "  UNION "
+                        "  SELECT m.id, m.replaced_by FROM memories m JOIN fwd f ON m.id = f.replaced_by"
+                        f") SELECT id FROM memories WHERE id IN (SELECT id FROM fwd) AND {self._VISIBLE} "
+                        "ORDER BY id",
+                        params,
+                    )
+                ]
+                seeds = [
+                    r[0]
+                    for r in conn.execute(
+                        f"SELECT id FROM memories WHERE id = ANY(%(heads)s) AND {self._VISIBLE} "
+                        "ORDER BY id FOR UPDATE",
+                        {**params, "heads": heads},
+                    )
+                ]
+                if len(seeds) == len(heads):
+                    break
+            else:
+                # Facts kept being replaced under us; a partial delete would leave
+                # some of what was asked to be forgotten behind.
+                raise RuntimeError(
+                    f"forget could not settle {len(fact_ids)} requested facts "
+                    f"in {_FORGET_LOCK_ROUNDS} rounds"
+                )
+            doomed = [
+                r[0]
+                for r in conn.execute(
+                    "WITH RECURSIVE chain(id) AS ("
+                    "  SELECT id FROM memories WHERE id = ANY(%(seeds)s) "
+                    "  UNION "
+                    "  SELECT m.id FROM memories m JOIN chain c ON m.replaced_by = c.id"
+                    ") SELECT id FROM chain ORDER BY id",
+                    {"seeds": seeds},
+                )
+            ]
+            hit_ids = [
+                r[0]
+                for r in conn.execute(
+                    "SELECT m.id FROM messages m "
+                    "WHERE m.speaker_id = %(speaker)s "
+                    "AND m.forgotten_at IS NULL AND ("
+                    "  (m.content IS NOT NULL AND m.content ~* ANY(%(patterns)s)) "
+                    "  OR (m.embedding IS NOT NULL AND EXISTS ("
+                    "    SELECT 1 FROM memories f WHERE f.id = ANY(%(doomed)s) "
+                    "    AND f.embedding IS NOT NULL "
+                    "    AND 1 - (f.embedding <=> m.embedding) >= %(floor)s))) ",
+                    {"speaker": speaker_id, "patterns": patterns, "doomed": doomed,
+                     "floor": min_similarity},
+                )
+            ]
+            last_id = None
+            if last_exchange_of is not None:
+                # The latest user message of the conversation, whatever its state:
+                # if that turn is already a stub there is nothing before it to take.
+                latest = conn.execute(
+                    "SELECT id FROM messages WHERE conversation_id = %s AND speaker_id = %s "
+                    "AND role = 'user' ORDER BY created_at DESC, id DESC LIMIT 1",
+                    (last_exchange_of, speaker_id),
+                ).fetchone()
+                if latest is not None:
+                    last_id = latest[0]
+                    hit_ids.append(last_id)
+            message_ids = []
+            if hit_ids:
+                message_ids = sorted(
+                    r[0]
+                    for r in conn.execute(
+                        "UPDATE messages SET content = NULL, embedding = NULL, "
+                        "embedding_model = NULL, forgotten_at = %(at)s "
+                        "WHERE forgotten_at IS NULL AND (id = ANY(%(hits)s) OR ("
+                        "  (conversation_id, created_at) IN ("
+                        "    SELECT conversation_id, created_at FROM messages "
+                        "    WHERE id = ANY(%(hits)s)))) RETURNING id",
+                        {"at": at, "hits": hit_ids},
+                    )
+                )
+            if doomed:
+                conn.execute("DELETE FROM memories WHERE id = ANY(%s)", (doomed,))
+            with conn.cursor() as cur:
+                cur.executemany(
+                    "INSERT INTO forget_log (table_name, row_id, forgotten_at) "
+                    "VALUES (%s, %s, %s)",
+                    [("memories", i, at) for i in doomed]
+                    + [("messages", i, at) for i in message_ids],
+                )
+        if len(message_ids) > FORGET_WARN_MESSAGES:
+            logger.warning(
+                "forget blanked %d messages and deleted %d facts", len(message_ids), len(doomed)
+            )
+        return ForgetResult(
+            fact_ids=doomed, message_ids=message_ids,
+            last_exchange_blanked=last_id is not None and last_id in message_ids,
+        )
 
     def end_conversation(self, conversation_id: int) -> None:
         with self._pool.connection() as conn:
@@ -314,16 +525,16 @@ class Store:
         return [Person(*row) for row in rows]
 
     def find_or_create_person(self, name: str, relationship: str) -> int:
-        """The person with this name (case-insensitive), created if there is none."""
-        with self._pool.connection() as conn:
-            row = conn.execute(
-                "SELECT id FROM people WHERE lower(name) = lower(%s) ORDER BY id LIMIT 1", (name,)
-            ).fetchone()
-            if row:
-                return row[0]
-            return conn.execute(
-                "INSERT INTO people (name, relationship) VALUES (%s, %s) RETURNING id",
+        """The person with this name (case-insensitive), created if there is none.
+        The unique index on lower(name) settles a race between two creators."""
+        with self._pool.connection() as conn, conn.transaction():
+            conn.execute(
+                "INSERT INTO people (name, relationship) VALUES (%s, %s) "
+                "ON CONFLICT (lower(name)) WHERE name IS NOT NULL DO NOTHING",
                 (name, relationship),
+            )
+            return conn.execute(
+                "SELECT id FROM people WHERE lower(name) = lower(%s)", (name,)
             ).fetchone()[0]
 
     def apply_extraction(
@@ -337,34 +548,12 @@ class Store:
         """Store extracted facts and advance the conversation's cursor in one
         transaction. An update copies the old fact with new text and points the old
         one at the copy; one already replaced is skipped. Returns (added, updated)."""
-        insert = (
-            "INSERT INTO memories (owner_layer, owner_person_id, subject_person_id, text, core, "
-            "source_conversation_id) VALUES (%s, %s, %s, %s, %s, %s) RETURNING id"
-        )
         updated = 0
         with self._pool.connection() as conn, conn.transaction():
             for fact in adds:
-                conn.execute(
-                    insert,
-                    (fact.owner_layer, fact.owner_person_id, fact.subject_person_id,
-                     fact.text, fact.core, conversation_id),
-                )
+                _insert_fact(conn, fact, conversation_id)
             for update in updates:
-                old = conn.execute(
-                    "SELECT owner_layer, owner_person_id, subject_person_id, core, replaced_by "
-                    "FROM memories WHERE id = %s FOR UPDATE",
-                    (update.fact_id,),
-                ).fetchone()
-                if old is None or old[4] is not None:
-                    continue
-                new_id = conn.execute(
-                    insert, (old[0], old[1], old[2], update.text, old[3], conversation_id)
-                ).fetchone()[0]
-                conn.execute(
-                    "UPDATE memories SET replaced_by = %s, updated_at = now() WHERE id = %s",
-                    (new_id, update.fact_id),
-                )
-                updated += 1
+                updated += _replace_fact(conn, update, conversation_id)
             conn.execute(
                 "UPDATE conversations SET "
                 "extracted_through = COALESCE(%s, extracted_through), "
@@ -374,6 +563,55 @@ class Store:
                 (through_message_id, finished, conversation_id),
             )
         return len(adds), updated
+
+    def apply_correction(
+        self,
+        speaker_id: int,
+        conversation_id: int | None,
+        adds: list[NewFact],
+        fixes: list[FactUpdate],
+        moves: list[Move],
+    ) -> CorrectionCounts:
+        """Apply what the speaker asked Friday to change in one transaction: moves,
+        then fixes (a fix works like an extraction update), then adds. Anything
+        that fails rolls the whole call back."""
+        moved = fixed = 0
+        with self._pool.connection() as conn, conn.transaction():
+            for move in moves:
+                moved += self._move_fact(conn, speaker_id, move)
+            for fix in fixes:
+                fixed += _replace_fact(conn, fix, conversation_id)
+            for fact in adds:
+                _insert_fact(conn, fact, conversation_id)
+        return CorrectionCounts(added=len(adds), fixed=fixed, moved=moved)
+
+    @staticmethod
+    def _move_fact(conn: psycopg.Connection, speaker_id: int, move: Move) -> int:
+        """Re-layer a current fact and every older version of it, so no version stays
+        behind in the old layer. Only the speaker's own private facts and household
+        facts move, and only to the other of the two."""
+        if move.to_layer not in ("person", "household"):
+            return 0
+        row = conn.execute(
+            "SELECT owner_layer, owner_person_id, replaced_by FROM memories "
+            "WHERE id = %s FOR UPDATE",
+            (move.fact_id,),
+        ).fetchone()
+        if row is None or row[2] is not None or row[0] == move.to_layer:
+            return 0
+        if not (row[0] == "household" or (row[0] == "person" and row[1] == speaker_id)):
+            return 0
+        owner = speaker_id if move.to_layer == "person" else None
+        conn.execute(
+            "WITH RECURSIVE chain(id) AS ("
+            "  SELECT id FROM memories WHERE id = %(id)s "
+            "  UNION "
+            "  SELECT m.id FROM memories m JOIN chain c ON m.replaced_by = c.id"
+            ") UPDATE memories SET owner_layer = %(layer)s, owner_person_id = %(owner)s, "
+            "updated_at = now() WHERE id IN (SELECT id FROM chain)",
+            {"id": move.fact_id, "layer": move.to_layer, "owner": owner},
+        )
+        return 1
 
     def defer_extraction(self, conversation_id: int, retry_at: datetime) -> None:
         with self._pool.connection() as conn:
@@ -423,3 +661,17 @@ def _visibility_params(vis: Visibility, **extra) -> dict:
         "people": list(vis.person_ids),
         **extra,
     }
+
+
+def _term_pattern(term: str) -> str | None:
+    """A Postgres regex matching `term` as a whole word or phrase; None if too short.
+    Every character that is not a letter, digit, underscore or space is escaped, and
+    the word anchors \\m / \\M are used only where the term starts / ends with a word
+    character (an anchor next to punctuation would never match)."""
+    term = term.strip()
+    if len(term) < 3:
+        return None
+    body = re.sub(r"[^\w\s]", lambda m: "\\" + m.group(0), term)
+    start = r"\m" if re.match(r"\w", term[0]) else ""
+    end = r"\M" if re.match(r"\w", term[-1]) else ""
+    return start + body + end

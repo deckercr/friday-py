@@ -216,6 +216,28 @@ and for the warnings `Extraction of conversation <id> ...` (deferred or failed):
 journalctl --user -u friday-backend --since today | grep -iE "extract|gave up"
 ```
 
+### Corrections
+
+The user can change her memory by talking: "forget that", "forget about the new job", "that's wrong,
+it's Tuesday", "remember that Jenna lives in Ohio", "keep that between us", "everyone can know that".
+Only a request that matches a phrase list (`wants_correction`) costs a model call, so ordinary turns
+pay nothing. The model sees only facts the speaker may see, and its answer is checked before anything
+changes: moves go only between private and household, and nothing about Friday herself moves.
+
+"Forget" deletes the matching facts with their whole history of earlier versions, and every past
+exchange that mentions the thing (the user's message and Friday's reply; the rows stay as empty
+stubs). Only ids go into `forget_log`, which is re-applied after a restore, so a backup never brings a
+forgotten thing back. A forget turn is not kept in the session history and is archived as a stub. If a
+correction fails or takes longer than 20 s, Friday answers and says she couldn't change her memory,
+and that turn is archived as a stub too.
+
+```bash
+journalctl --user -u friday-backend --since today | grep -i correction
+```
+
+Each line reads `correction: forgot <n> facts, <n> messages; fixed <n>; moved <n>; saved <n> in <ms> ms`
+(counts only, never text), or `correction failed after <ms> ms (<ExceptionType>)`.
+
 ### Backups and restore
 
 `friday-backup.timer` runs `backup.sh` nightly. To run one now:
