@@ -80,7 +80,7 @@ class FridayApp:
                 return
 
             player = Player()
-            sample_rate = 16000
+            sentence = 0
             try:
                 for kind, payload in events:
                     if kind == "transcript":
@@ -89,10 +89,11 @@ class FridayApp:
                         answered = True
                         print(f"Response: {payload}")
                     elif kind == "sample_rate":
-                        sample_rate = payload
+                        player.start_sentence(sentence, payload)
+                        sentence += 1
                     elif kind == "audio":
                         answered = True
-                        player.write(payload, sample_rate)
+                        player.write(payload)
                     elif kind == "error":
                         failed = True
                         print(f"Error: {payload}")
@@ -108,7 +109,8 @@ class FridayApp:
                 self._discard_client()
             finally:
                 try:
-                    player.close()  # lets the last piece finish playing
+                    player.wait_done(None)  # lets the last piece finish playing
+                    player.close()
                 except Exception as exc:  # noqa: BLE001 - a broken device mustn't block listening
                     print(f"Speaker error ({exc})")
         finally:

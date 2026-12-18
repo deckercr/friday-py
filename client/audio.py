@@ -2,7 +2,10 @@
 Microphone capture and speaker playback, at the sample format this project
 uses everywhere: 16kHz mono int16 PCM.
 """
+import collections
 import queue
+import threading
+import time
 
 import numpy as np
 import sounddevice as sd
@@ -57,30 +60,154 @@ def listen_chunks(chunk_samples: int = CHUNK_SIZE, sample_rate: int = SAMPLE_RAT
             yield chunk_queue.get()
 
 
-class Player:
-    """Plays a response's speech through one open output stream, so pieces
-    that arrive one after another play back to back with no gaps. The stream
-    is reopened only when a sentence comes at a different sample rate (the
-    voice server's 32kHz vs Piper's 16kHz fallback)."""
+class _Segment:
+    """One sentence's queued audio."""
 
-    def __init__(self, channels: int = CHANNELS):
+    def __init__(self, index: int, rate: int):
+        self.index = index
+        self.rate = rate
+        self.data = bytearray()
+        self.started = False
+
+
+def _open_output_stream(rate: int, channels: int, callback):
+    return sd.OutputStream(samplerate=rate, channels=channels, dtype="int16", callback=callback)
+
+
+class Player:
+    """Plays a response's speech through one output stream whose callback
+    pulls from an internal buffer, so writing never blocks on playback and
+    playback can be paused or dropped mid-sentence. Each sentence's audio is
+    tagged with its index so a caller can tell how many sentences were heard.
+    The stream is reopened only when the next sentence is at a different
+    sample rate (the voice server's 32kHz vs Piper's 16kHz fallback), and only
+    after the audio queued at the old rate has drained."""
+
+    def __init__(self, channels: int = CHANNELS, *, open_stream=_open_output_stream):
         self._channels = channels
+        self._open_stream = open_stream
+        self._lock = threading.Lock()
+        self._segments: "collections.deque[_Segment]" = collections.deque()
         self._stream = None
         self._rate = None
+        self._paused = False
+        self._reopening = False
+        self._closed = False
+        self._started = 0
 
-    def write(self, pcm: bytes, sample_rate: int) -> None:
-        if self._stream is not None and sample_rate != self._rate:
-            self.close()
-        if self._stream is None:
-            self._stream = sd.OutputStream(samplerate=sample_rate, channels=self._channels, dtype="int16")
-            self._stream.start()
-            self._rate = sample_rate
-        self._stream.write(np.frombuffer(pcm, dtype="int16").reshape(-1, self._channels))
+    # -- producer side (any thread except the audio callback) --
+
+    def start_sentence(self, index: int, sample_rate: int) -> None:
+        with self._lock:
+            self._segments.append(_Segment(index, sample_rate))
+            need_open = self._stream is None and not self._reopening
+        if need_open:
+            self._reopen(sample_rate)
+
+    def write(self, pcm: bytes) -> None:
+        with self._lock:
+            if not self._segments:
+                self._segments.append(_Segment(0, self._rate or SAMPLE_RATE))
+            self._segments[-1].data += pcm
+            need_open = self._stream is None and not self._reopening
+            rate = self._segments[0].rate
+        if need_open:
+            self._reopen(rate)
+
+    def pause(self) -> None:
+        with self._lock:
+            self._paused = True
+
+    def resume(self) -> None:
+        with self._lock:
+            self._paused = False
+
+    def drop(self) -> int:
+        """Discard everything queued; returns how many sentences had started
+        playing since the last drop."""
+        with self._lock:
+            self._segments.clear()
+            started, self._started = self._started, 0
+            return started
+
+    def sentences_started(self) -> int:
+        with self._lock:
+            return self._started
+
+    def wait_done(self, timeout: "float | None") -> bool:
+        """True once everything queued has played. Time spent paused does not
+        count against the timeout."""
+        step = 0.005
+        waited = 0.0
+        while True:
+            with self._lock:
+                if not any(seg.data for seg in self._segments):
+                    return True
+                paused = self._paused
+            if timeout is not None and waited >= timeout:
+                return False
+            time.sleep(step)
+            if not paused:
+                waited += step
 
     def close(self) -> None:
-        """Let queued audio finish playing, then release the device."""
-        if self._stream is None:
-            return
-        stream, self._stream, self._rate = self._stream, None, None
-        stream.stop()
-        stream.close()
+        """Release the device. Call wait_done first to let queued audio finish."""
+        with self._lock:
+            self._closed = True
+            stream, self._stream, self._rate = self._stream, None, None
+        if stream is not None:
+            stream.stop()
+            stream.close()
+
+    # -- stream management --
+
+    def _reopen(self, rate: int) -> None:
+        with self._lock:
+            if self._reopening or self._closed:
+                return
+            self._reopening = True
+            old, self._stream = self._stream, None
+        try:
+            if old is not None:
+                old.stop()
+                old.close()
+            stream = self._open_stream(rate, self._channels, self._callback)
+            stream.start()
+            with self._lock:
+                self._stream, self._rate = stream, rate
+        finally:
+            with self._lock:
+                self._reopening = False
+
+    # -- audio thread --
+
+    def _callback(self, outdata, frames, time_info, status) -> None:
+        width = 2 * self._channels
+        want = frames * width
+        out = bytearray()
+        reopen_rate = None
+        with self._lock:
+            if not self._paused:
+                while len(out) < want and self._segments:
+                    seg = self._segments[0]
+                    if seg.rate != self._rate:
+                        # Old-rate audio has fully drained; swap streams off
+                        # this thread.
+                        if not self._reopening:
+                            reopen_rate = seg.rate
+                        break
+                    if not seg.data:
+                        if len(self._segments) > 1:
+                            self._segments.popleft()
+                            continue
+                        break
+                    take = seg.data[: want - len(out)]
+                    del seg.data[: len(take)]
+                    out += take
+                    if not seg.started:
+                        seg.started = True
+                        self._started += 1
+        out += bytes(want - len(out))
+        outdata[:] = np.frombuffer(bytes(out), dtype="int16").reshape(frames, self._channels)
+        if reopen_rate is not None:
+            threading.Thread(target=self._reopen, args=(reopen_rate,), daemon=True).start()

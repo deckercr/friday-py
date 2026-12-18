@@ -47,38 +47,19 @@ def test_listen_chunks_drops_oldest_when_queue_is_full(mock_input_stream_cls):
 
 
 @patch("audio.sd")
-def test_player_reuses_one_stream(mock_sd):
+def test_player_opens_an_int16_callback_stream_and_closes_once(mock_sd):
     player = Player()
-    for value in (1, 2, 3):
-        player.write(np.array([value], dtype="int16").tobytes(), 32000)
+    player.start_sentence(0, 32000)
+    player.write(b"\x01\x00")
 
     mock_sd.OutputStream.assert_called_once()
-    assert mock_sd.OutputStream.call_args.kwargs["samplerate"] == 32000
+    kwargs = mock_sd.OutputStream.call_args.kwargs
+    assert kwargs["samplerate"] == 32000
+    assert kwargs["dtype"] == "int16"
+    assert callable(kwargs["callback"])
     stream = mock_sd.OutputStream.return_value
-    assert stream.write.call_count == 3
-    np.testing.assert_array_equal(stream.write.call_args_list[2][0][0], np.array([[3]], dtype="int16"))
-
-
-@patch("audio.sd")
-def test_player_reopens_on_rate_change(mock_sd):
-    first, second = MagicMock(), MagicMock()
-    mock_sd.OutputStream.side_effect = [first, second]
-    player = Player()
-    player.write(b"\x01\x00", 32000)
-    player.write(b"\x02\x00", 16000)
-
-    assert [c.kwargs["samplerate"] for c in mock_sd.OutputStream.call_args_list] == [32000, 16000]
-    first.stop.assert_called_once()
-    first.close.assert_called_once()
-    second.write.assert_called_once()
-
-
-@patch("audio.sd")
-def test_player_close_drains_and_closes(mock_sd):
-    player = Player()
-    player.write(b"\x01\x00", 32000)
+    stream.start.assert_called_once()
     player.close()
-    stream = mock_sd.OutputStream.return_value
     stream.stop.assert_called_once()
     stream.close.assert_called_once()
     player.close()  # closing twice is harmless

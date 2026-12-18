@@ -1,0 +1,111 @@
+import threading
+import time
+
+import numpy as np
+
+from audio import Player
+
+RATE = 1000  # small rate keeps the test buffers tiny
+
+
+class FakeStream:
+    def __init__(self, rate, callback):
+        self.rate = rate
+        self.callback = callback
+        self.started = False
+        self.closed = False
+
+    def start(self):
+        self.started = True
+
+    def stop(self):
+        self.started = False
+
+    def close(self):
+        self.closed = True
+
+    def pull(self, frames):
+        out = np.zeros((frames, 1), dtype="int16")
+        self.callback(out, frames, None, None)
+        return out[:, 0]
+
+
+def make_player():
+    streams = []
+
+    def open_stream(rate, channels, callback):
+        stream = FakeStream(rate, callback)
+        streams.append(stream)
+        return stream
+
+    return Player(open_stream=open_stream), streams
+
+
+def pcm(values):
+    return np.array(values, dtype="int16").tobytes()
+
+
+def ramp(n, start=1):
+    return np.arange(start, start + n, dtype="int16")
+
+
+def test_pause_keeps_samples():
+    player, streams = make_player()
+    data = ramp(RATE)
+    player.start_sentence(0, RATE)
+    player.write(data.tobytes())
+    stream = streams[0]
+    first = stream.pull(RATE // 4)
+    player.pause()
+    silence = stream.pull(RATE // 2)
+    player.resume()
+    rest = stream.pull(RATE * 3 // 4)
+    assert (first == data[: RATE // 4]).all()
+    assert not silence.any()
+    assert (rest == data[RATE // 4 :]).all()
+
+
+def test_drop_counts_started_sentences():
+    player, streams = make_player()
+    for i in range(3):
+        player.start_sentence(i, RATE)
+        player.write(ramp(100).tobytes())
+    stream = streams[0]
+    stream.pull(150)  # into sentence 1
+    assert player.sentences_started() == 2
+    assert player.drop() == 2
+    assert not stream.pull(100).any()
+
+
+def test_wait_done_ignores_paused_time():
+    player, streams = make_player()
+    player.start_sentence(0, RATE)
+    player.write(ramp(100).tobytes())
+    player.pause()
+    # paused: the clock does not advance, so a short timeout never expires
+    # before we resume and drain from another thread.
+    def later():
+        time.sleep(0.2)
+        player.resume()
+        streams[0].pull(100)
+
+    threading.Thread(target=later).start()
+    assert player.wait_done(0.05) is True
+
+
+def test_rate_change_reopens_after_drain():
+    player, streams = make_player()
+    player.start_sentence(0, 16000)
+    player.write(ramp(100).tobytes())
+    player.start_sentence(1, 32000)
+    player.write(ramp(100, 500).tobytes())
+    assert len(streams) == 1
+    out = streams[0].pull(150)  # drains the 16k audio, hits the 32k one
+    assert (out[:100] == ramp(100)).all()
+    assert not out[100:].any()
+    deadline = time.time() + 2
+    while len(streams) < 2 and time.time() < deadline:
+        time.sleep(0.01)
+    assert len(streams) == 2 and streams[1].rate == 32000
+    assert streams[0].closed
+    assert (streams[1].pull(100) == ramp(100, 500)).all()

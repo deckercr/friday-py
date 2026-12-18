@@ -9,8 +9,14 @@ def _player_from(write):
     """A stand-in for audio.Player that hands each written piece to `write`."""
 
     class _Player:
-        def write(self, pcm, sample_rate):
+        def start_sentence(self, index, sample_rate):
+            pass
+
+        def write(self, pcm):
             write(pcm)
+
+        def wait_done(self, timeout):
+            return True
 
         def close(self):
             pass
@@ -302,8 +308,14 @@ class RecordingPlayer:
         self.closed = False
         RecordingPlayer.instances.append(self)
 
-    def write(self, pcm, sample_rate):
-        self.writes.append((pcm, sample_rate))
+    def start_sentence(self, index, sample_rate):
+        self.rate = sample_rate
+
+    def write(self, pcm):
+        self.writes.append((pcm, self.rate))
+
+    def wait_done(self, timeout):
+        return True
 
     def close(self):
         self.closed = True
