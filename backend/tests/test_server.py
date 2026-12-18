@@ -1032,3 +1032,213 @@ def test_failed_turn_still_ends_the_activity():
         ws.receive_text()
         ws.receive_text()
     assert not activity.busy()
+
+
+# --- spoken memory corrections ---
+
+
+class FakeCorrector:
+    """Stands in for app.memory.corrector.Corrector."""
+
+    def __init__(self, outcome=None, error=None, delay=0.0):
+        from app.memory.corrections import CorrectionOutcome
+
+        self.outcome = outcome or CorrectionOutcome(attempted=True)
+        self.error = error
+        self.delay = delay
+        self.calls = []
+
+    def correct(self, speaker_id, conversation_id, request, recent):
+        self.calls.append((speaker_id, conversation_id, request, list(recent)))
+        if self.delay:
+            time.sleep(self.delay)
+        if self.error:
+            raise self.error
+        return self.outcome
+
+
+class FormArchive:
+    """Records the forgotten flag too, in order, and can be slow on the first write."""
+
+    def __init__(self, first_delay=0.0):
+        self.first_delay = first_delay
+        self.calls = []
+
+    def record_turn(self, session, user_text, assistant_text, forgotten=False):
+        if self.first_delay and not self.calls:
+            time.sleep(self.first_delay)
+        self.calls.append(("record", user_text, forgotten))
+
+    def end_session(self, session):
+        self.calls.append(("end",))
+
+
+class ScriptedStt:
+    def __init__(self, *texts):
+        self.texts = list(texts)
+
+    def transcribe(self, audio):
+        return self.texts.pop(0)
+
+
+def _outcome(**kw):
+    from app.memory.corrections import CorrectionOutcome
+
+    return CorrectionOutcome(attempted=True, **kw)
+
+
+def _correction_app(stt, llm, corrector, archive=None, recall=None):
+    archive = archive if archive is not None else FormArchive()
+    return TestClient(create_app(stt, FakeTts(), llm, archive, recall=recall, corrector=corrector))
+
+
+def _notes(call):
+    return [m["content"] for m in call if m["role"] == "system" and "Memory change" in m["content"]]
+
+
+def test_ordinary_turn_never_calls_the_corrector():
+    corrector = FakeCorrector()
+    client = _correction_app(ScriptedStt("what is the weather"), FakeLlm(["Sunny."]), corrector)
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _one_turn(ws)
+    assert corrector.calls == []
+
+
+def test_no_operations_means_no_note():
+    corrector = FakeCorrector(_outcome())
+    llm = FakeLlm(["Okay."])
+    archive = FormArchive()
+    client = _correction_app(ScriptedStt("forget I said that"), llm, corrector, archive)
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _one_turn(ws)
+    assert len(corrector.calls) == 1
+    assert _notes(llm.calls[0]) == []
+    assert _wait_until(lambda: ("record", "forget I said that", False) in archive.calls)
+
+
+def test_correction_note_reaches_the_model():
+    corrector = FakeCorrector(_outcome(remembered=["The user likes tea."]))
+    llm = FakeLlm(["Noted."])
+    client = _correction_app(
+        ScriptedStt("remember that I like tea"), llm, corrector, recall=FakeRecall()
+    )
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _one_turn(ws)
+    call = llm.calls[0]
+    assert [m["role"] for m in call] == ["system", "system", "user"]
+    assert "remembered 1" in call[0]["content"]  # the memory block comes first
+    assert "Saved: The user likes tea." in call[1]["content"]
+
+
+def test_failed_correction_tells_friday():
+    corrector = FakeCorrector(error=RuntimeError("boom"))
+    llm = FakeLlm(["Sorry."])
+    client = _correction_app(ScriptedStt("forget my secret"), llm, corrector)
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        kinds = [k for k, _ in _one_turn(ws)]
+    assert kinds[-1] == "response_complete"
+    assert "couldn't change your memory" in _notes(llm.calls[0])[0]
+
+
+def test_failed_correction_turn_is_archived_as_a_stub():
+    corrector = FakeCorrector(error=RuntimeError("boom"))
+    archive = FormArchive()
+    stt = ScriptedStt("forget my secret", "what now")
+    llm = FakeLlm(["Sorry."])
+    client = _correction_app(stt, llm, corrector, archive)
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _one_turn(ws)
+        _one_turn(ws)
+    assert _wait_until(lambda: ("end",) in archive.calls)
+    assert archive.calls[0] == ("record", "forget my secret", True)
+    # Not kept in the session history either.
+    assert all("secret" not in m["content"] for m in llm.calls[1])
+
+
+def test_correction_timeout_is_a_failed_outcome(monkeypatch):
+    import app.server as server
+
+    monkeypatch.setattr(server, "CORRECTION_TIMEOUT_SECONDS", 0.05)
+    corrector = FakeCorrector(delay=0.5)
+    llm = FakeLlm(["Sorry."])
+    archive = FormArchive()
+    client = _correction_app(ScriptedStt("forget my secret"), llm, corrector, archive)
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _one_turn(ws)
+    assert "couldn't change your memory" in _notes(llm.calls[0])[0]
+    assert _wait_until(lambda: ("record", "forget my secret", True) in archive.calls)
+
+
+def test_forget_purges_session_history():
+    corrector = FakeCorrector(_outcome(forgot_facts=1, forgot_exchanges=1, terms=("new job",),
+                                       forget_requested=True))
+    corrector_ready = {"on": False}
+    original = corrector.correct
+
+    def correct(*a):
+        if not corrector_ready["on"]:
+            raise AssertionError("only called on the forget turn")
+        return original(*a)
+
+    corrector.correct = correct
+    llm = FakeLlm(["Okay."])
+    stt = ScriptedStt("I might take a new job", "forget the new job", "what's up")
+    client = _correction_app(stt, llm, corrector)
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _one_turn(ws)
+        corrector_ready["on"] = True
+        _one_turn(ws)
+        _one_turn(ws)
+    third = [m["content"] for m in llm.calls[2] if m["role"] != "system"]
+    assert third == ["what's up"]
+    assert "Forgotten: 1 saved facts" in _notes(llm.calls[1])[0]
+
+
+def test_forget_turn_is_archived_as_a_forgotten_stub():
+    corrector = FakeCorrector(_outcome(forgot_facts=1, forget_requested=True, terms=("tea",)))
+    archive = FormArchive()
+    client = _correction_app(ScriptedStt("forget the tea"), FakeLlm(["Done."]), corrector, archive)
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _one_turn(ws)
+    assert _wait_until(lambda: ("record", "forget the tea", True) in archive.calls)
+
+
+def test_forget_waits_for_earlier_archive_writes():
+    order = []
+    corrector = FakeCorrector(_outcome(forget_requested=True))
+    original = corrector.correct
+
+    def correct(*a):
+        order.append("correct")
+        return original(*a)
+
+    corrector.correct = correct
+
+    class OrderedArchive(FormArchive):
+        def record_turn(self, session, user_text, assistant_text, forgotten=False):
+            super().record_turn(session, user_text, assistant_text, forgotten)
+            order.append(("record", user_text))
+
+    archive = OrderedArchive(first_delay=0.3)
+    client = _correction_app(
+        ScriptedStt("hello there", "forget that"), FakeLlm(["Hi."]), corrector, archive
+    )
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _one_turn(ws)
+        _one_turn(ws)
+    assert order[:2] == [("record", "hello there"), "correct"]
+
+
+def test_correction_clears_cached_core_facts():
+    recall = RecallThatBreaks("fail")
+    corrector = FakeCorrector(_outcome(fixed=["Sam likes coffee."]))
+    llm = FakeLlm(["Okay."])
+    stt = ScriptedStt("hello", "that's wrong, Sam likes coffee")
+    client = _correction_app(stt, llm, corrector, recall=recall)
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _one_turn(ws)
+        _one_turn(ws)
+    # The first turn cached Friday's identity; the correction dropped it, so the
+    # failing recall on turn two leaves no memory block, only the note.
+    assert not any(IDENTITY in m["content"] for m in llm.calls[1] if m["role"] == "system")
+    assert any(IDENTITY in m["content"] for m in llm.calls[0] if m["role"] == "system")

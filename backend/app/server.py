@@ -22,6 +22,13 @@ from app.protocol import (
 )
 from app.llm import LlmUnavailable
 from app.memory.archive import PRIMARY_PERSON_ID, Archive, SessionInfo, client_type
+from app.memory.corrections import (
+    CorrectionOutcome,
+    describe,
+    drop_exchanges_mentioning,
+    wants_correction,
+)
+from app.memory.corrector import CORRECTION_TIMEOUT_SECONDS, RECENT_EXCHANGES
 from app.memory.prompt import format_memory_block
 from app.memory.recall import RecallResult
 from app.sentence_chunker import SentenceChunker
@@ -86,6 +93,11 @@ class RecallGate:
         )
         return block
 
+    def forget_cached(self, speaker_id: int | None) -> None:
+        """Drop the speaker's cached core facts, so a fallback never brings back
+        something a correction just changed or deleted."""
+        self._last_core.pop(speaker_id, None)
+
     def _fallback(self, speaker_id: int | None, started: float, exc: Exception) -> str | None:
         reason = str(exc) or repr(exc)
         core = self._last_core.get(speaker_id)
@@ -131,11 +143,18 @@ class TurnRecorder:
         echoing the conversation back to itself."""
         return self._info.conversation_id
 
-    def record(self, user_text: str, assistant_text: str) -> None:
+    def record(self, user_text: str, assistant_text: str, forgotten: bool = False) -> None:
+        args = (self._info, user_text, assistant_text)
+        if forgotten:
+            args += (True,)
         self._submit(
-            "Failed to record the turn in the archive",
-            self._archive.record_turn, self._info, user_text, assistant_text,
+            "Failed to record the turn in the archive", self._archive.record_turn, *args
         )
+
+    def run(self, fn, *args):
+        """Run fn(*args) on the archive thread, after every earlier write of the
+        session, and return an awaitable for its result (or exception)."""
+        return asyncio.wrap_future(self._executor.submit(fn, *args))
 
     async def close(self) -> None:
         """Queue the conversation end behind any pending turns and wait for it, bounded."""
@@ -171,7 +190,7 @@ def pcm16_bytes_to_float32(raw: bytes) -> np.ndarray:
 
 
 def create_app(stt, tts, llm, archive: Archive | None = None, recall=None,
-               activity: TurnActivity | None = None) -> FastAPI:
+               activity: TurnActivity | None = None, corrector=None) -> FastAPI:
     app = FastAPI()
     llm_lock = asyncio.Lock()
     gate = RecallGate(recall) if recall is not None else None
@@ -206,7 +225,7 @@ def create_app(stt, tts, llm, archive: Archive | None = None, recall=None,
                             await _handle_utterance(
                                 websocket, bytes(buffer), stt, tts, llm, llm_lock, history,
                                 follow_up=parsed.get("follow_up") is True, recorder=recorder,
-                                gate=gate,
+                                gate=gate, corrector=corrector,
                             )
                         buffer = bytearray()
         except WebSocketDisconnect:
@@ -282,10 +301,23 @@ async def _speak_fixed(websocket: WebSocket, tts, text: str) -> None:
     await websocket.send_text(encode(ResponseCompleteMessage()))
 
 
+async def _run_correction(corrector, recorder, transcript: str, recent: list) -> CorrectionOutcome:
+    try:
+        return await asyncio.wait_for(
+            recorder.run(
+                corrector.correct, PRIMARY_PERSON_ID, recorder.conversation_id, transcript, recent
+            ),
+            CORRECTION_TIMEOUT_SECONDS,
+        )
+    except Exception as exc:
+        logger.warning("correction did not finish (%s)", type(exc).__name__)
+        return CorrectionOutcome(attempted=True, failed=True)
+
+
 async def _handle_utterance(
     websocket: WebSocket, raw_audio: bytes, stt, tts, llm, llm_lock: asyncio.Lock, history: list,
     follow_up: bool = False, recorder: TurnRecorder | None = None,
-    gate: RecallGate | None = None,
+    gate: RecallGate | None = None, corrector=None,
 ) -> None:
     user_turn_appended = False
     try:
@@ -302,6 +334,20 @@ async def _handle_utterance(
                 await _speak_fixed(websocket, tts, NOT_CAUGHT_TEXT)
             return
 
+        outcome = None
+        if corrector is not None and recorder is not None and wants_correction(transcript):
+            outcome = await _run_correction(
+                corrector, recorder, transcript, history[-2 * RECENT_EXCHANGES:]
+            )
+            if outcome.changed and gate is not None:
+                gate.forget_cached(PRIMARY_PERSON_ID)
+            if outcome.forgot:
+                drop_exchanges_mentioning(history, outcome.terms)
+        # A turn that deleted something, or whose correction failed (it may have
+        # been a forget, and a timed-out one may still finish), leaves no trace:
+        # not in the history and only a stub in the archive.
+        leave_no_trace = outcome is not None and (outcome.forgot or outcome.failed)
+
         block = None
         if gate is not None:
             block = await gate.memory_block(
@@ -309,12 +355,20 @@ async def _handle_utterance(
                 recorder.conversation_id if recorder is not None else None,
             )
 
-        history.append({"role": "user", "content": transcript})
-        user_turn_appended = True
-        # The model sees the memories for this turn only; history never keeps them.
-        messages = list(history)
-        if block is not None:
-            messages.insert(0, {"role": "system", "content": block})
+        user_message = {"role": "user", "content": transcript}
+        if leave_no_trace:
+            messages = [*history, user_message]
+        else:
+            history.append(user_message)
+            user_turn_appended = True
+            messages = list(history)
+        # The model sees the memories and the correction note for this turn
+        # only; history never keeps them.
+        note = describe(outcome) if outcome is not None else None
+        leading = [
+            {"role": "system", "content": text} for text in (block, note) if text is not None
+        ]
+        messages = [*leading, *messages]
 
         async with llm_lock:
             result_queue: queue.Queue = queue.Queue()
@@ -350,15 +404,16 @@ async def _handle_utterance(
                         WORKER_JOIN_TIMEOUT_SECONDS,
                     )
 
-            history.append({"role": "assistant", "content": full_response})
-            user_turn_appended = False
-            _trim_history(history)
+            if not leave_no_trace:
+                history.append({"role": "assistant", "content": full_response})
+                user_turn_appended = False
+                _trim_history(history)
 
         await websocket.send_text(encode(ResponseCompleteMessage()))
         if recorder is not None:
             # The archive keeps everything she wrote (code included); the
             # session history keeps what she said aloud.
-            recorder.record(transcript, written_response)
+            recorder.record(transcript, written_response, forgotten=leave_no_trace)
     except Exception as exc:
         logger.exception("Failed to handle utterance")
         if user_turn_appended:

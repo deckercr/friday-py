@@ -6,6 +6,7 @@ from pgvector.psycopg import register_vector
 from psycopg_pool import ConnectionPool
 
 from app.memory.archive import Archive
+from app.memory.corrector import Corrector
 from app.memory.embedder import EmbeddingClient
 from app.memory.extractor import ExtractionWorker
 from app.memory.migrate import apply_migrations
@@ -29,6 +30,7 @@ class Memory:
     recall: Recall
     pool: ConnectionPool
     extractor: ExtractionWorker | None = None
+    corrector: Corrector | None = None
 
 
 def build_memory(
@@ -65,6 +67,7 @@ def build_memory(
             recall=Recall(store, EmbeddingClient(embed_url)),
             pool=pool,
             extractor=extractor,
+            corrector=Corrector(store, EmbeddingClient(embed_url), llm) if llm is not None else None,
         )
     except Exception as exc:
         logger.warning("Conversation memory is off: %s", exc)

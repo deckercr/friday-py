@@ -156,11 +156,11 @@ def test_failed_first_write_does_not_break_the_session(archive, store, pool, mon
     real = store.add_turn
     calls = []
 
-    def flaky(*args):
+    def flaky(*args, **kwargs):
         calls.append(args)
         if len(calls) == 1:
             raise RuntimeError("db blip")
-        return real(*args)
+        return real(*args, **kwargs)
 
     monkeypatch.setattr(store, "add_turn", flaky)
     with pytest.raises(RuntimeError):
@@ -175,3 +175,15 @@ def test_add_turn_is_atomic(store, pool):
     with pytest.raises(Exception):
         store.add_turn(conv, 1, "user text", object(), T0)
     assert messages(pool) == []
+
+
+def test_record_turn_forgotten_writes_a_stub(archive, pool):
+    archive.record_turn(SessionInfo(client="tray"), "secret", "reply", forgotten=True)
+    with pool.connection() as conn:
+        rows = conn.execute(
+            "SELECT role, content, forgotten_at FROM messages ORDER BY id"
+        ).fetchall()
+        logged = conn.execute("SELECT count(*) FROM forget_log WHERE table_name = 'messages'").fetchone()[0]
+    assert [(r[0], r[1]) for r in rows] == [("user", None), ("assistant", None)]
+    assert all(r[2] is not None for r in rows)
+    assert logged == 2
