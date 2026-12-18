@@ -63,3 +63,36 @@ def test_closing_marks_after_punctuation_end_the_sentence():
         'She said "ok."',
         "Then (fine.)",
     ]
+
+
+def test_short_sentence_is_joined_to_the_next():
+    # The voice garbles a name at the end of a very short sentence ("Sure, Rick.").
+    chunker = SentenceChunker(min_words=4)
+    assert chunker.feed("Sure, Rick. ") == []
+    assert chunker.feed("Jaden is your son. ") == ["Sure, Rick. Jaden is your son."]
+
+
+def test_short_sentences_keep_joining_until_long_enough():
+    chunker = SentenceChunker(min_words=4)
+    assert chunker.feed("Okay. Sure. Let me check that. Done") == ["Okay. Sure. Let me check that."]
+
+
+def test_long_sentences_are_not_joined():
+    chunker = SentenceChunker(min_words=4)
+    assert chunker.feed("This one is long enough. So is this one. ") == [
+        "This one is long enough.",
+        "So is this one.",
+    ]
+
+
+def test_flush_returns_a_held_short_sentence():
+    chunker = SentenceChunker(min_words=4)
+    chunker.feed("Got it, Rick. ")
+    assert chunker.flush() == "Got it, Rick."
+    assert chunker.flush() is None
+
+
+def test_flush_joins_a_held_sentence_to_the_trailing_text():
+    chunker = SentenceChunker(min_words=4)
+    chunker.feed("Hi. there friend")
+    assert chunker.flush() == "Hi. there friend"

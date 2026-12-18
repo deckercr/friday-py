@@ -1,3 +1,4 @@
+import logging
 import asyncio
 import json
 import threading
@@ -155,7 +156,7 @@ def test_full_utterance_round_trip():
 
 
 def test_multiple_sentences_each_get_their_own_response_text_and_audio():
-    llm = FakeLlm(["First sentence. ", "Second sentence."])
+    llm = FakeLlm(["This is the first sentence. ", "And this is the second one."])
     app = create_app(FakeStt(), FakeTts(), llm)
     client = TestClient(app)
 
@@ -165,7 +166,29 @@ def test_multiple_sentences_each_get_their_own_response_text_and_audio():
 
         _, response_texts = _drain_utterance(ws)
 
-    assert response_texts == ["First sentence.", "Second sentence."]
+    assert response_texts == ["This is the first sentence.", "And this is the second one."]
+
+
+def test_a_very_short_sentence_is_spoken_with_the_next():
+    llm = FakeLlm(["Sure, Rick. ", "Jaden is your son."])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm))
+
+    with client.websocket_connect("/ws/session") as ws:
+        _utter(ws)
+        _, response_texts = _drain_utterance(ws)
+
+    assert response_texts == ["Sure, Rick. Jaden is your son."]
+
+
+def test_first_audio_time_is_logged(caplog):
+    caplog.set_level(logging.INFO, logger="app.server")
+    client = TestClient(create_app(FakeStt(), FakeTts(), FakeLlm(["Hello there, Rick."])))
+
+    with client.websocket_connect("/ws/session") as ws:
+        _utter(ws)
+        _drain_utterance(ws)
+
+    assert sum("first audio after" in r.getMessage() for r in caplog.records) == 1
 
 
 def test_second_utterance_includes_prior_turns_in_history():
@@ -469,8 +492,9 @@ def test_markdown_is_cleaned_before_speaking_and_storing():
         _utter(ws)
         _drain_utterance(ws)
 
-    assert response_texts == ["Yes.", "Done."]
-    assert tts.texts[:2] == ["Yes.", "Done."]
+    # Both sentences are short, so they are spoken together.
+    assert response_texts == ["Yes. Done."]
+    assert tts.texts[:1] == ["Yes. Done."]
     assert llm.calls[1][1] == {"role": "assistant", "content": "Yes. Done."}
 
 
