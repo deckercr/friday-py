@@ -7,6 +7,8 @@ from collections.abc import Iterator
 
 import numpy as np
 
+from voice_server import g2p
+
 # Settings chosen in the listening test (variant "C"); see the design doc.
 STREAM_SETTINGS = dict(
     text_language="en",
@@ -27,6 +29,7 @@ class GsvEngine:
         self._tts.load_gpt_model()
         self._tts.load_sovits_model()
         self._tts.init_language_module("en")
+        g2p.install()  # keep apostrophes, add our pronunciations
         self._tts.cache_spk_audio(reference_wav)
         self._tts.cache_prompt_audio(
             prompt_audio_paths=reference_wav, prompt_audio_texts=reference_text,

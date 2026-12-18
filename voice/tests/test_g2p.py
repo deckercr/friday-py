@@ -1,0 +1,49 @@
+import pytest
+
+from voice_server.g2p import PRONUNCIATIONS, load_pronunciations, strip_for_g2p
+
+PAUSES = ",.!?…-"
+# ARPAbet as used by the CMU dictionary, with stress marks on vowels.
+_VOWELS = "AA AE AH AO AW AY EH ER EY IH IY OW OY UH UW".split()
+ARPABET = {v + s for v in _VOWELS for s in "012"} | set(
+    "B CH D DH F G HH JH K L M N NG P R S SH T TH V W Y Z ZH".split())
+
+
+def test_keeps_apostrophes_inside_words():
+    assert strip_for_g2p("he's you'd I'll we're can't", PAUSES) == "he's you'd I'll we're can't"
+
+
+def test_drops_quote_marks_around_words():
+    assert strip_for_g2p("'quoted' and the kids' toys", PAUSES) == "quoted and the kids toys"
+
+
+def test_still_drops_other_symbols_and_keeps_pauses():
+    assert strip_for_g2p("Hi, #Rick (3) - ok?  yes!", PAUSES) == "Hi, Rick - ok? yes!"
+
+
+def test_loads_entries_lowercased(tmp_path):
+    f = tmp_path / "p.txt"
+    f.write_text("# comment\n\nQWEN  K W EH1 N\nMindforge M AY1 N D F AO2 R JH\n")
+    assert load_pronunciations(f, ARPABET) == {
+        "qwen": ["K", "W", "EH1", "N"],
+        "mindforge": ["M", "AY1", "N", "D", "F", "AO2", "R", "JH"],
+    }
+
+
+def test_rejects_unknown_phones(tmp_path):
+    f = tmp_path / "p.txt"
+    f.write_text("QWEN K W EH9 N\n")
+    with pytest.raises(ValueError, match="EH9"):
+        load_pronunciations(f, ARPABET)
+
+
+def test_rejects_a_word_without_phones(tmp_path):
+    f = tmp_path / "p.txt"
+    f.write_text("QWEN\n")
+    with pytest.raises(ValueError, match="QWEN"):
+        load_pronunciations(f, ARPABET)
+
+
+def test_shipped_list_is_valid_and_says_qwen_as_kwen():
+    entries = load_pronunciations(PRONUNCIATIONS, ARPABET)
+    assert entries["qwen"] == ["K", "W", "EH1", "N"]

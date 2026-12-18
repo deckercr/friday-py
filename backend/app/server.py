@@ -36,6 +36,9 @@ UNAVAILABLE_TEXT = "I can't reach my model right now."
 NOT_CAUGHT_TEXT = "I didn't catch that."
 ARCHIVE_CLOSE_TIMEOUT_SECONDS = 5
 RECALL_TIMEOUT_SECONDS = 0.3
+# Sentences shorter than this are joined to the next before they are spoken:
+# the voice garbles a name at the end of a very short one ("Sure, Rick.").
+MIN_SPOKEN_WORDS = 4
 
 
 class RecallGate:
@@ -229,11 +232,14 @@ def _error_text(exc: Exception) -> str:
 
 def _generate_and_synthesize(llm, tts, history, result_queue: queue.Queue) -> None:
     fences = FenceFilter()
-    chunker = SentenceChunker()
+    chunker = SentenceChunker(min_words=MIN_SPOKEN_WORDS)
     spoken: list[str] = []
     raw: list[str] = []  # everything the model wrote, code included, for the archive
+    started = time.monotonic()
+    first_audio_logged = False
 
     def speak(raw_sentences) -> None:
+        nonlocal first_audio_logged
         for raw in raw_sentences:
             sentence = to_speech(raw)
             if not sentence:
@@ -246,6 +252,9 @@ def _generate_and_synthesize(llm, tts, history, result_queue: queue.Queue) -> No
                     result_queue.put(("sentence", sentence, rate))
                     announced = True
                 result_queue.put(("audio", pcm, None))
+                if not first_audio_logged:
+                    first_audio_logged = True
+                    logger.info("first audio after %d ms", (time.monotonic() - started) * 1000)
             if not announced:
                 result_queue.put(("sentence", sentence, SAMPLE_RATE))
             spoken.append(sentence)

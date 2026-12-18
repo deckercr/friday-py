@@ -1,16 +1,13 @@
 from voice_server.text import prepare
 
 
-def test_expands_im():
-    assert prepare("Hi! I'm Friday.") == "Hi! I am Friday."
+def test_keeps_contractions():
+    # The pronunciation step now keeps apostrophes, so "I'm" is said as "I'm".
+    assert prepare("Hi! I'm Friday, and you're Rick.") == "Hi! I'm Friday, and you're Rick."
 
 
-def test_expands_curly_im():
-    assert prepare("I’m here") == "I am here"
-
-
-def test_leaves_other_words():
-    assert prepare("Imagine I'mpossible") == "Imagine I'mpossible"
+def test_keeps_curly_apostrophes():
+    assert prepare("I’m here") == "I’m here"
 
 
 def test_collapses_whitespace():
@@ -36,3 +33,12 @@ def test_leaves_normal_double_letters():
 
 def test_leaves_uppercase_runs():
     assert prepare("Henry III visited WWW.") == "Henry III visited WWW."
+
+
+def test_separates_a_number_after_letters():
+    # "Qwen4" otherwise becomes one unknown word, "Qwenfour".
+    assert prepare("I run on Qwen4 and pg18.") == "I run on Qwen 4 and pg 18."
+
+
+def test_leaves_ordinals_and_decades():
+    assert prepare("The 1st try in the 90s, 3090 card") == "The 1st try in the 90s, 3090 card"

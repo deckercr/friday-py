@@ -3,8 +3,15 @@ _CLOSERS = "*_)]\"'`"
 
 
 class SentenceChunker:
-    def __init__(self):
+    """Cuts streamed text into sentences. A sentence of fewer than min_words
+    words is held and joined to the next one: the voice garbles a name at the
+    end of a very short sentence ("Sure, Rick." heard right 11/18 times alone,
+    16/18 joined to the next)."""
+
+    def __init__(self, min_words: int = 1):
         self._buffer = ""
+        self._held = ""
+        self._min_words = min_words
 
     def feed(self, delta: str) -> list[str]:
         self._buffer += delta
@@ -15,13 +22,20 @@ class SentenceChunker:
                 break
             sentence = self._buffer[:cut].strip()
             self._buffer = self._buffer[cut:]
-            if sentence:
+            if not sentence:
+                continue
+            if self._held:
+                sentence = f"{self._held} {sentence}"
+            if len(sentence.split()) < self._min_words:
+                self._held = sentence
+            else:
+                self._held = ""
                 sentences.append(sentence)
         return sentences
 
     def flush(self) -> str | None:
-        remainder = self._buffer.strip()
-        self._buffer = ""
+        remainder = " ".join(part for part in (self._held, self._buffer.strip()) if part)
+        self._buffer = self._held = ""
         return remainder or None
 
     @staticmethod
