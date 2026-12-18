@@ -640,7 +640,7 @@ class FakeArchive:
     def __init__(self):
         self.calls = []
 
-    def record_turn(self, session, user_text, assistant_text):
+    def record_turn(self, session, user_text, assistant_text, forgotten=False):
         self.calls.append(("record", session.client, user_text, assistant_text))
 
     def end_session(self, session):
@@ -648,7 +648,7 @@ class FakeArchive:
 
 
 class FailingArchive:
-    def record_turn(self, session, user_text, assistant_text):
+    def record_turn(self, session, user_text, assistant_text, forgotten=False):
         raise RuntimeError("database down")
 
     def end_session(self, session):
@@ -754,7 +754,7 @@ class SlowArchive:
         self.delay = delay
         self.calls = []
 
-    def record_turn(self, session, user_text, assistant_text):
+    def record_turn(self, session, user_text, assistant_text, forgotten=False):
         time.sleep(self.delay)
         self.calls.append(("record", user_text))
 
@@ -855,9 +855,9 @@ class RecallThatBreaks:
 class ConversationArchive(FakeArchive):
     """Assigns conversation 42 on the first recorded turn, like the real archive."""
 
-    def record_turn(self, session, user_text, assistant_text):
+    def record_turn(self, session, user_text, assistant_text, forgotten=False):
         session.conversation_id = 42
-        super().record_turn(session, user_text, assistant_text)
+        super().record_turn(session, user_text, assistant_text, forgotten)
 
 
 def _system_entries(call):
@@ -1048,7 +1048,7 @@ class FakeCorrector:
         self.delay = delay
         self.calls = []
 
-    def correct(self, speaker_id, conversation_id, request, recent):
+    def correct(self, speaker_id, conversation_id, request, recent, should_stop=None):
         self.calls.append((speaker_id, conversation_id, request, list(recent)))
         if self.delay:
             time.sleep(self.delay)
@@ -1175,10 +1175,10 @@ def test_forget_purges_session_history():
     corrector_ready = {"on": False}
     original = corrector.correct
 
-    def correct(*a):
+    def correct(*a, **k):
         if not corrector_ready["on"]:
             raise AssertionError("only called on the forget turn")
-        return original(*a)
+        return original(*a, **k)
 
     corrector.correct = correct
     llm = FakeLlm(["Okay."])
@@ -1208,9 +1208,9 @@ def test_forget_waits_for_earlier_archive_writes():
     corrector = FakeCorrector(_outcome(forget_requested=True))
     original = corrector.correct
 
-    def correct(*a):
+    def correct(*a, **k):
         order.append("correct")
-        return original(*a)
+        return original(*a, **k)
 
     corrector.correct = correct
 
@@ -1242,3 +1242,63 @@ def test_correction_clears_cached_core_facts():
     # failing recall on turn two leaves no memory block, only the note.
     assert not any(IDENTITY in m["content"] for m in llm.calls[1] if m["role"] == "system")
     assert any(IDENTITY in m["content"] for m in llm.calls[0] if m["role"] == "system")
+
+
+class StoppableCorrector:
+    """Waits for the stop signal, like a model request that should be abandoned."""
+
+    def __init__(self):
+        self.stopped = threading.Event()
+        self.applied = False
+
+    def correct(self, speaker_id, conversation_id, request, recent, should_stop=None):
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            if should_stop():
+                self.stopped.set()
+                raise RuntimeError("stopped")
+            time.sleep(0.01)
+        self.applied = True
+        return _outcome()
+
+
+def test_correction_timeout_stops_the_request(monkeypatch):
+    import app.server as server
+
+    monkeypatch.setattr(server, "CORRECTION_TIMEOUT_SECONDS", 0.1)
+    corrector = StoppableCorrector()
+    client = _correction_app(ScriptedStt("forget my secret"), FakeLlm(["Sorry."]), corrector)
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _one_turn(ws)
+    assert corrector.stopped.wait(2)
+    assert not corrector.applied
+
+
+def test_failed_correction_clears_cached_core_facts():
+    recall = RecallThatBreaks("fail")
+    corrector = FakeCorrector(error=RuntimeError("boom"))
+    llm = FakeLlm(["Okay."])
+    client = _correction_app(
+        ScriptedStt("hello", "forget my secret"), llm, corrector, recall=recall
+    )
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _one_turn(ws)
+        _one_turn(ws)
+    assert not any(IDENTITY in m["content"] for m in llm.calls[1] if m["role"] == "system")
+
+
+def test_corrector_gets_the_conversation_id_of_an_earlier_pending_write():
+    class IdArchive(FormArchive):
+        def record_turn(self, session, user_text, assistant_text, forgotten=False):
+            time.sleep(0.2)
+            session.conversation_id = 42
+            super().record_turn(session, user_text, assistant_text, forgotten)
+
+    corrector = FakeCorrector()
+    client = _correction_app(
+        ScriptedStt("hello there", "forget that"), FakeLlm(["Hi."]), corrector, IdArchive()
+    )
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _one_turn(ws)
+        _one_turn(ws)
+    assert corrector.calls[0][1] == 42

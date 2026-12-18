@@ -7,6 +7,7 @@ import time
 from collections.abc import Callable
 from datetime import datetime, timezone
 
+from app.llm import LlmInterrupted
 from app.memory.corrections import (
     CORRECTION_MAX_TOKENS,
     CORRECTION_SYSTEM_PROMPT,
@@ -46,13 +47,18 @@ class Corrector:
         self._clock = clock
 
     def correct(
-        self, speaker_id: int, conversation_id: int | None, request: str, recent: list[dict]
+        self, speaker_id: int, conversation_id: int | None, request: str, recent: list[dict],
+        should_stop: Callable[[], bool] = lambda: False,
     ) -> CorrectionOutcome:
-        """Never raises: any failure gives CorrectionOutcome(attempted=True, failed=True).
+        """should_stop is passed to the model request and checked before anything is
+        applied: a stopped correction fails without touching the store.
+        Never raises: any failure gives CorrectionOutcome(attempted=True, failed=True).
         Only counts and exception types are logged, never what was said."""
         started = time.monotonic()
         try:
-            return self._correct(speaker_id, conversation_id, request, recent, started)
+            return self._correct(
+                speaker_id, conversation_id, request, recent, started, should_stop
+            )
         except Exception as exc:
             logger.warning(
                 "correction failed after %d ms (%s)",
@@ -62,7 +68,7 @@ class Corrector:
 
     def _correct(
         self, speaker_id: int, conversation_id: int | None, request: str, recent: list[dict],
-        started: float,
+        started: float, should_stop: Callable[[], bool],
     ) -> CorrectionOutcome:
         vis = visible_layers(speaker_id)
         offered: dict[int, Fact] = {}
@@ -83,7 +89,10 @@ class Corrector:
                 "content": build_correction_request(request, recent, list(offered.values()), people),
             }],
             CORRECTION_MAX_TOKENS,
+            should_stop=should_stop,
         )
+        if should_stop():
+            raise LlmInterrupted("stopped before the correction was applied")
         ops = parse_correction(text, offered)
         if not ops:
             logger.info("correction: no operations in %d ms", (time.monotonic() - started) * 1000)
@@ -98,6 +107,8 @@ class Corrector:
         plan = plan_correction(ops, speaker_id, offered, people, subject_ids)
 
         outcome = CorrectionOutcome(attempted=True)
+        if should_stop():
+            raise LlmInterrupted("stopped before the correction was applied")
         if plan.forget is not None:
             result = self._store.forget(
                 speaker_id, vis, list(plan.forget.fact_ids), list(plan.forget.terms),
@@ -106,6 +117,7 @@ class Corrector:
             outcome.forget_requested = True
             outcome.terms = plan.forget.terms
             outcome.forgot_facts = len(result.fact_ids)
+            outcome.forgot_messages = len(result.message_ids)
             outcome.forgot_exchanges = (len(result.message_ids) + 1) // 2
         if plan.adds or plan.fixes or plan.moves:
             counts = self._store.apply_correction(
@@ -119,7 +131,7 @@ class Corrector:
             outcome.remembered = [a.text for a in plan.adds][: counts.added]
         logger.info(
             "correction: forgot %d facts, %d messages; fixed %d; moved %d; saved %d in %d ms",
-            outcome.forgot_facts, outcome.forgot_exchanges * 2, len(outcome.fixed),
+            outcome.forgot_facts, outcome.forgot_messages, len(outcome.fixed),
             len(outcome.moved), len(outcome.remembered), (time.monotonic() - started) * 1000,
         )
         return outcome

@@ -144,11 +144,9 @@ class TurnRecorder:
         return self._info.conversation_id
 
     def record(self, user_text: str, assistant_text: str, forgotten: bool = False) -> None:
-        args = (self._info, user_text, assistant_text)
-        if forgotten:
-            args += (True,)
         self._submit(
-            "Failed to record the turn in the archive", self._archive.record_turn, *args
+            "Failed to record the turn in the archive",
+            self._archive.record_turn, self._info, user_text, assistant_text, forgotten,
         )
 
     def run(self, fn, *args):
@@ -302,14 +300,19 @@ async def _speak_fixed(websocket: WebSocket, tts, text: str) -> None:
 
 
 async def _run_correction(corrector, recorder, transcript: str, recent: list) -> CorrectionOutcome:
-    try:
-        return await asyncio.wait_for(
-            recorder.run(
-                corrector.correct, PRIMARY_PERSON_ID, recorder.conversation_id, transcript, recent
-            ),
-            CORRECTION_TIMEOUT_SECONDS,
+    stop = threading.Event()
+
+    def job() -> CorrectionOutcome:
+        # Read the conversation id here, on the archive thread, after every
+        # earlier write has set it.
+        return corrector.correct(
+            PRIMARY_PERSON_ID, recorder.conversation_id, transcript, recent, stop.is_set
         )
+
+    try:
+        return await asyncio.wait_for(recorder.run(job), CORRECTION_TIMEOUT_SECONDS)
     except Exception as exc:
+        stop.set()  # a timed-out request is abandoned, not left to finish
         logger.warning("correction did not finish (%s)", type(exc).__name__)
         return CorrectionOutcome(attempted=True, failed=True)
 
@@ -339,7 +342,7 @@ async def _handle_utterance(
             outcome = await _run_correction(
                 corrector, recorder, transcript, history[-2 * RECENT_EXCHANGES:]
             )
-            if outcome.changed and gate is not None:
+            if (outcome.changed or outcome.failed) and gate is not None:
                 gate.forget_cached(PRIMARY_PERSON_ID)
             if outcome.forgot:
                 drop_exchanges_mentioning(history, outcome.terms)

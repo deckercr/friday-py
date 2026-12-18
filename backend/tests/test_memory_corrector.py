@@ -27,6 +27,7 @@ class FakeLlm:
 
     def complete(self, system, messages, max_tokens, should_stop=None):
         self.calls.append((system, messages, max_tokens))
+        self.should_stop = should_stop
         if self.error:
             raise self.error
         return self.reply
@@ -160,3 +161,31 @@ def test_named_person_subject_is_created(store, pool):
     outcome = corrector(store, llm).correct(1, None, "remember that Jenna lives in Ohio", [])
     assert len(outcome.remembered) == 1
     assert any(p.name == "Jenna" for p in store.list_people())
+
+
+def test_stop_signal_reaches_the_model_and_nothing_is_applied(store, pool):
+    fid = add_fact(pool, "The user likes tea.")
+    stop = {"on": False}
+    llm = FakeLlm(ops({"op": "forget", "ids": [fid], "terms": []}))
+    original = llm.complete
+
+    def complete(*a, **k):
+        reply = original(*a, **k)
+        stop["on"] = True  # the timeout fires while the model answers
+        return reply
+
+    llm.complete = complete
+    outcome = corrector(store, llm).correct(1, None, "forget that", [], should_stop=lambda: stop["on"])
+    assert outcome.failed
+    assert llm.should_stop() is True
+    assert fact_row(pool, fid) is not None
+
+
+def test_log_counts_exact_blanked_messages(store, pool, caplog):
+    fid = add_fact(pool, "The user likes tea.")
+    cid = store.start_conversation(1, "tray", NOW)
+    store.add_turn(cid, 1, "I like tea", "Nice.", NOW)
+    llm = FakeLlm(ops({"op": "forget", "ids": [fid], "terms": ["tea"]}))
+    with caplog.at_level(logging.INFO):
+        corrector(store, llm).correct(1, cid, "forget tea", [])
+    assert "forgot 1 facts, 2 messages" in caplog.text

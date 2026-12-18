@@ -277,6 +277,7 @@ class CorrectionOutcome:
     failed: bool = False
     forgot_facts: int = 0
     forgot_exchanges: int = 0
+    forgot_messages: int = 0
     terms: tuple[str, ...] = ()
     forget_requested: bool = False
     fixed: list[str] = field(default_factory=list)
