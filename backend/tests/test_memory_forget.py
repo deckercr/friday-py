@@ -81,18 +81,25 @@ def test_forget_deletes_fact_and_its_history(store, pool):
     assert logged(pool, "memories") == sorted([a, b, c])
 
 
-def test_forget_ignores_invisible_and_replaced_facts(store, pool):
+def test_forget_ignores_invisible_and_missing_facts(store, pool):
     with pool.connection() as conn:
         other = conn.execute(
             "INSERT INTO people (relationship) VALUES ('guest') RETURNING id"
         ).fetchone()[0]
     private = add_fact(pool, "secret", owner=other)
+    old_private = add_fact(pool, "old secret", owner=other, replaced_by=private)
+    result = store.forget(1, VIS, [private, old_private, 9999], [], T0, 0.75)
+    assert result.fact_ids == []
+    assert {private, old_private} <= fact_ids(pool)
+    assert logged(pool, "memories") == []
+
+
+def test_forget_of_a_replaced_id_resolves_to_the_current_version(store, pool):
     new = add_fact(pool, "new")
     old = add_fact(pool, "old", replaced_by=new)
-    result = store.forget(1, VIS, [private, old, 9999], [], T0, 0.75)
-    assert result.fact_ids == []
-    assert {private, new, old} <= fact_ids(pool)
-    assert logged(pool, "memories") == []
+    result = store.forget(1, VIS, [old], [], T0, 0.75)
+    assert result.fact_ids == sorted([old, new])
+    assert not ({old, new} & fact_ids(pool))
 
 
 def test_forget_blanks_exchanges_matching_terms(store, pool):
@@ -210,7 +217,6 @@ def test_forget_follows_a_version_added_before_it_took_the_lock(store, pool, db_
     holder.commit()
     holder.close()
     thread.join(5)
-    # The fact was replaced while forget waited: it is no longer current, so it is
-    # ignored (never half-deleted, never leaving the chain dangling).
-    assert out[0].fact_ids == []
-    assert {fact, newer} <= fact_ids(pool)
+    # The fact was replaced while forget waited: the newer version is forgotten too.
+    assert out[0].fact_ids == sorted([fact, newer])
+    assert not ({fact, newer} & fact_ids(pool))

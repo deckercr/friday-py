@@ -167,7 +167,8 @@ class Store:
         at: datetime,
         min_similarity: float,
     ) -> ForgetResult:
-        """Delete the given facts (current and visible to `vis`) with their whole
+        """Delete the given facts (a replaced id means its current version, which must be
+        visible to `vis`; missing or invisible ones are ignored) with their whole
         replaced_by history, and blank the speaker's user messages that mention a term
         as a whole word or phrase or resemble a deleted fact, with Friday's reply in the
         same exchange. Every deleted id goes into forget_log. One transaction.
@@ -176,17 +177,35 @@ class Store:
         concurrent extraction update cannot add a version the delete would miss."""
         patterns = [p for t in terms if (p := _term_pattern(t))]
         with self._pool.connection() as conn, conn.transaction():
-            # Lock first (re-checked against the latest committed row once the lock is
-            # held), then walk the chain in a fresh statement so it sees what a
+            # An id that was replaced resolves forward to its current version. Lock
+            # the visible current versions (re-checked against the latest committed
+            # row once the lock is held; if one was replaced while we waited, resolve
+            # again), then walk the chain in a fresh statement so it sees what a
             # concurrent writer committed meanwhile.
-            seeds = [
-                r[0]
-                for r in conn.execute(
-                    f"SELECT id FROM memories WHERE id = ANY(%(ids)s) AND {self._VISIBLE} "
-                    "ORDER BY id FOR UPDATE",
-                    _visibility_params(vis, ids=list(fact_ids)),
-                )
-            ]
+            params = _visibility_params(vis, ids=list(fact_ids))
+            for _ in range(5):
+                heads = [
+                    r[0]
+                    for r in conn.execute(
+                        "WITH RECURSIVE fwd(id, replaced_by) AS ("
+                        "  SELECT id, replaced_by FROM memories WHERE id = ANY(%(ids)s) "
+                        "  UNION "
+                        "  SELECT m.id, m.replaced_by FROM memories m JOIN fwd f ON m.id = f.replaced_by"
+                        f") SELECT id FROM memories WHERE id IN (SELECT id FROM fwd) AND {self._VISIBLE} "
+                        "ORDER BY id",
+                        params,
+                    )
+                ]
+                seeds = [
+                    r[0]
+                    for r in conn.execute(
+                        f"SELECT id FROM memories WHERE id = ANY(%(heads)s) AND {self._VISIBLE} "
+                        "ORDER BY id FOR UPDATE",
+                        {**params, "heads": heads},
+                    )
+                ]
+                if len(seeds) == len(heads):
+                    break
             doomed = [
                 r[0]
                 for r in conn.execute(
