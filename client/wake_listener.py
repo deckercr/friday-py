@@ -6,6 +6,13 @@ After each answer the listener stays in CONVERSATION for a window, where
 sustained speech starts a recording without the wake word; when the window
 runs out it goes back to LISTENING, which needs the wake word again.
 
+While SENDING and her reply is playing (set_playing(True)), sustained speech
+above a higher threshold is a barge-in: on_barge_in() fires and a follow-up
+recording starts. Once it holds probe_seconds of audio, on_probe_ready()
+gets that audio so the backend can say whether it held words. The caller
+then either cancel_barge_in() (no words: back to SENDING, she carries on) or
+confirm_barge_in() (she stopped: the recording ends like any follow-up).
+
 Pure logic, no audio hardware or network access - process_chunk() is fed
 raw int16 mono PCM chunks by the caller (a real microphone stream in
 production, synthetic chunks in tests). wake_models are objects exposing
@@ -29,6 +36,11 @@ CHUNK_SAMPLES = 1280  # ~80ms at 16kHz - openWakeWord's expected chunk size
 
 WAKE_THRESHOLD = 0.5
 SILENCE_RMS_THRESHOLD = 300
+# Speech over her reply, measured on the echo-cancelled mic (deploy/laptop/README.md):
+# leftover echo stays under ~120 except brief bursts while the canceller re-locks.
+BARGE_IN_RMS_THRESHOLD = 300
+BARGE_IN_ONSET_SECONDS = 0.3  # 4 chunks: longer than those bursts
+INTERRUPT_PROBE_SECONDS = 1.0  # recorded audio sent to the backend to check for words
 SILENCE_HANGOVER_SECONDS = 2.0  # 1.0 cut off the pause after the wake word; 1.5 still cut mid-thought pauses (2026-12-15 log); each extra second also delays every reply
 MAX_UTTERANCE_SECONDS = 45.0  # 20 cut off longer turns (2026-12-15 log); backend accepts up to 60
 MIN_UTTERANCE_SECONDS = 0.5
@@ -44,6 +56,8 @@ class WakeWordListener:
         on_utterance_ready,
         on_state_change=None,
         on_event=None,
+        on_barge_in=None,
+        on_probe_ready=None,
         wake_threshold: float = WAKE_THRESHOLD,
         silence_rms_threshold: float = SILENCE_RMS_THRESHOLD,
         silence_hangover_seconds: float = SILENCE_HANGOVER_SECONDS,
@@ -52,6 +66,9 @@ class WakeWordListener:
         pre_roll_seconds: float = PRE_ROLL_SECONDS,
         conversation_window_seconds: float = CONVERSATION_WINDOW_SECONDS,
         follow_up_onset_seconds: float = FOLLOW_UP_ONSET_SECONDS,
+        barge_in_rms_threshold: float = BARGE_IN_RMS_THRESHOLD,
+        barge_in_onset_seconds: float = BARGE_IN_ONSET_SECONDS,
+        probe_seconds: float = INTERRUPT_PROBE_SECONDS,
         clock=time.monotonic,
         sample_rate: int = SAMPLE_RATE,
         chunk_samples: int = CHUNK_SAMPLES,
@@ -71,6 +88,11 @@ class WakeWordListener:
         self._chunk_seconds = chunk_samples / sample_rate
         self._conversation_window_seconds = conversation_window_seconds
         self._follow_up_onset_seconds = follow_up_onset_seconds
+        self._on_barge_in = on_barge_in or (lambda: None)
+        self._on_probe_ready = on_probe_ready or (lambda audio: None)
+        self._barge_in_rms_threshold = barge_in_rms_threshold
+        self._barge_in_onset_seconds = barge_in_onset_seconds
+        self._probe_seconds = probe_seconds
         self._clock = clock
         # Chunks arrive on the mic thread; mark_sending_finished and
         # end_conversation come from the send thread and the tray menu.
@@ -78,6 +100,10 @@ class WakeWordListener:
         self._conversation_deadline = None  # set while a conversation window is open
         self._onset_seconds = 0.0
         self._follow_up = False
+        self._playing = False       # her reply is audible: speech may be a barge-in
+        self._barge_in = False      # recording a barge-in that is not yet settled
+        self._barge_in_sent = False  # that recording finished and went out before it was settled
+        self._probe_sent = False
 
         pre_roll_len = max(1, round(pre_roll_seconds / self._chunk_seconds))
         self._pre_roll = collections.deque(maxlen=pre_roll_len)
@@ -93,11 +119,52 @@ class WakeWordListener:
     def state(self) -> str:
         return self._state
 
+    def set_playing(self, playing: bool) -> None:
+        """Her reply started (True) or stopped (False) being audible. Only
+        while it plays can speech during SENDING become a barge-in."""
+        with self._lock:
+            self._playing = playing
+            self._onset_seconds = 0.0
+            self._pre_roll.clear()
+
+    def cancel_barge_in(self) -> bool:
+        """The barge-in was not speech: drop its recording and go back to
+        SENDING with her reply playing. Returns False only when the recording
+        had already finished and gone out as the next turn (then nothing is
+        dropped, and the caller should treat the barge-in as confirmed)."""
+        with self._lock:
+            if self._barge_in and self._state == RECORDING:
+                self._barge_in = False
+                self._utterance_chunks = []
+                self._onset_seconds = 0.0
+                self._pre_roll.clear()
+                self._playing = True
+                self._on_event("barge-in cancelled (no words); she carries on")
+                self._set_state(SENDING)
+                return True
+            if self._barge_in_sent:
+                self._barge_in_sent = False
+                return False
+            self._barge_in = False
+            return True
+
+    def confirm_barge_in(self) -> None:
+        """She stopped for the barge-in: its recording continues as an
+        ordinary follow-up in a fresh conversation window (she did answer)."""
+        with self._lock:
+            self._playing = False
+            self._barge_in_sent = False
+            if self._barge_in:
+                self._barge_in = False
+                self._conversation_deadline = self._clock() + self._conversation_window_seconds
+                self._on_event("barge-in confirmed; recording continues as a follow-up")
+
     def mark_sending_finished(self, answered: bool = True) -> None:
         """The turn is done. An answer opens (or restarts) the conversation
         window; a turn with no answer (a blank follow-up) keeps the window it
         had, so background noise cannot hold conversation mode open."""
         with self._lock:
+            self._clear_barge_in()
             self._reset_wake_models()
             self._onset_seconds = 0.0
             if not answered:
@@ -110,6 +177,7 @@ class WakeWordListener:
     def mark_sending_failed(self) -> None:
         """No answer came (server unreachable or errored): back to needing the wake word."""
         with self._lock:
+            self._clear_barge_in()
             self._reset_wake_models()
             self._onset_seconds = 0.0
             if self._conversation_deadline is not None:
@@ -129,6 +197,8 @@ class WakeWordListener:
     def process_chunk(self, chunk: bytes) -> None:
         with self._lock:
             if self._state == SENDING:
+                if self._playing:
+                    self._check_barge_in_onset(chunk)
                 return
             if self._state == CONVERSATION and self._clock() >= self._conversation_deadline:
                 self._conversation_deadline = None
@@ -156,6 +226,34 @@ class WakeWordListener:
             self._on_event("follow-up speech started (no wake word)")
             self._start_recording(follow_up=True)
 
+    def _check_barge_in_onset(self, chunk: bytes) -> None:
+        self._pre_roll.append(chunk)
+        if _rms(chunk) >= self._barge_in_rms_threshold:
+            self._onset_seconds += self._chunk_seconds
+        else:
+            self._onset_seconds = 0.0
+        if self._onset_seconds >= self._barge_in_onset_seconds - 1e-9:
+            self._on_event("barge-in: speech over her reply")
+            self._barge_in = True
+            self._barge_in_sent = False
+            self._probe_sent = False
+            self._on_barge_in()
+            self._start_recording(follow_up=True)
+
+    def _clear_barge_in(self) -> None:
+        self._playing = False
+        self._barge_in = False
+        self._barge_in_sent = False
+
+    def _maybe_send_probe(self) -> None:
+        if (
+            self._barge_in
+            and not self._probe_sent
+            and self._recording_seconds >= self._probe_seconds - 1e-9
+        ):
+            self._probe_sent = True
+            self._on_probe_ready(b"".join(self._utterance_chunks))
+
     def _start_recording(self, follow_up: bool) -> None:
         self._utterance_chunks = list(self._pre_roll)
         self._pre_roll.clear()
@@ -175,6 +273,7 @@ class WakeWordListener:
             self._voiced_seconds = self._onset_seconds
         self._onset_seconds = 0.0
         self._set_state(RECORDING)
+        self._maybe_send_probe()
         if self._recording_seconds >= self._max_utterance_seconds:
             self._finish_utterance()
 
@@ -190,6 +289,7 @@ class WakeWordListener:
             self._silence_seconds = 0.0
             self._voiced_seconds += self._chunk_seconds
 
+        self._maybe_send_probe()
         if (
             self._silence_seconds >= self._silence_hangover_seconds
             or self._recording_seconds >= self._max_utterance_seconds
@@ -206,9 +306,22 @@ class WakeWordListener:
         if self._voiced_seconds < self._min_utterance_seconds:
             self._on_event(f"recording dropped: too little speech - {measurements}")
             self._reset_wake_models()
+            if self._barge_in:
+                # Not settled yet: her reply is still paused or playing.
+                self._barge_in = False
+                self._onset_seconds = 0.0
+                self._pre_roll.clear()
+                self._set_state(SENDING)
+                return
             self._resume_window_or_listen()
             return
         self._on_event(f"recording sent: {measurements}")
+        if self._barge_in:
+            # Went out before the probe was answered; the caller stops her
+            # when it learns this from cancel_barge_in().
+            self._barge_in = False
+            self._barge_in_sent = True
+            self._playing = False
         self._set_state(SENDING)
         try:
             self._on_utterance_ready(audio_bytes, self._follow_up)
