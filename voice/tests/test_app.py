@@ -30,8 +30,8 @@ def test_speak_streams_pcm_with_rate():
 
 def test_speak_prepares_text():
     engine = FakeEngine()
-    TestClient(create_app(engine)).post("/speak", json={"text": "I'm Friday."})
-    assert engine.texts == ["I am Friday."]
+    TestClient(create_app(engine)).post("/speak", json={"text": "Awww,  I'm Friday."})
+    assert engine.texts == ["Aw, I'm Friday."]
 
 
 def test_speak_rejects_empty_text():
