@@ -973,3 +973,48 @@ def test_normal_end_reports_sentences_that_started_playing(monkeypatch):
     app._send_and_report(b"\x00\x00")
 
     assert client.played() == [{"type": "played", "sentences": 1, "complete": True}]
+
+
+def test_resume_after_sent_with_the_real_listener_keeps_it_sending(monkeypatch):
+    from wake_listener import WakeWordListener
+
+    loud = np.full(1280, 1000, dtype=np.int16).tobytes()
+    quiet = bytes(2560)
+    app, client, player, _ = _idle_app(monkeypatch)
+    listener = WakeWordListener(
+        wake_models=[],
+        on_utterance_ready=lambda audio, follow_up: None,
+        on_barge_in=app._on_barge_in,
+        on_probe_ready=app._on_probe_ready,
+        silence_hangover_seconds=0.24,
+    )
+    app._listener = listener
+    listener._set_state("sending")
+    listener.set_playing(True)
+    for _ in range(15):                    # barge-in, probe, real speech
+        listener.process_chunk(loud)
+    for _ in range(3):                     # finished: sent as the next turn
+        listener.process_chunk(quiet)
+    app._settle_barge_in("resume")         # the probe's answer arrives late
+
+    assert "drop" in player.history
+    assert listener.state == "sending"
+
+
+def test_backend_confirm_still_stops_her_if_a_new_onset_lands_meanwhile(monkeypatch):
+    app, client, player, listener = _idle_app(monkeypatch)
+    app._on_barge_in()
+    app._on_probe_ready(b"\x05\x00")
+
+    class OnsetDuringSettle:
+        def cancel(self):
+            app._on_barge_in()             # the mic thread starts a new barge-in here
+
+    app._probe_timer.cancel()
+    app._probe_timer = OnsetDuringSettle()
+    app._settle_barge_in("interrupt_confirmed")
+
+    assert app._barge == "confirmed"
+    assert player.history[-1] == "drop"
+    assert client.played() == [{"type": "played", "sentences": 0, "complete": False}]
+    assert "confirm" in listener.calls

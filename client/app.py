@@ -317,7 +317,14 @@ class FridayApp:
         # Stop her. (Without a confirm this happens only when the user's words
         # have already gone out as the next turn.)
         with self._barge_lock:
-            if self._barge != "resolving":
+            if self._barge == "pending" and confirmed_by_backend:
+                # A new barge-in began meanwhile, but the backend has stopped
+                # generating: stop anyway; confirm_barge_in below turns that
+                # recording into a follow-up, and its probe timer is dropped.
+                timer, self._probe_timer = self._probe_timer, None
+                if timer is not None:
+                    timer.cancel()
+            elif self._barge != "resolving":
                 return  # the reply ended meanwhile
             self._barge = "confirmed"
             heard = player.drop()

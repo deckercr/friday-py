@@ -681,3 +681,21 @@ def test_stale_cancel_leaves_a_newer_barge_in_alone():
     assert listener.state == "recording"
     assert listener.cancel_barge_in(2) is True
     assert listener.state == "sending"
+
+
+def test_late_confirm_after_a_false_cancel_keeps_the_sent_turn_sending():
+    # The barge-in recording went out as the next turn; then a resume (or the
+    # probe timeout) cancels -> False, and the app stops her with a confirm.
+    # The user's turn is still queued, so the listener must stay in SENDING.
+    listener, _, calls = _playing_listener()
+    _talk(listener, 1.2)
+    _talk(listener, 0.24, amplitude=0)
+    assert len(calls["delivered"]) == 1
+    assert listener.cancel_barge_in(1) is False
+    listener.confirm_barge_in()
+    assert listener.state == "sending"
+    assert listener.cancel_barge_in(1) is False  # still known as sent
+    _talk(listener, 0.4)                          # nothing starts while the turn is queued
+    assert listener.state == "sending"
+    listener.mark_sending_finished()
+    assert listener.state == "conversation"

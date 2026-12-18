@@ -148,7 +148,8 @@ class WakeWordListener:
                 self._set_state(SENDING)
                 return True
             if self._barge_in_sent:
-                self._barge_in_sent = False
+                # Kept until that turn is finished (mark_sending_*), so a
+                # later confirm still knows a turn is queued.
                 return False
             self._barge_in = False
             return True
@@ -163,7 +164,7 @@ class WakeWordListener:
                 self._conversation_deadline = self._clock() + self._conversation_window_seconds
                 self._on_event("barge-in confirmed; recording continues as a follow-up")
             elif self._barge_in_sent:
-                self._barge_in_sent = False  # the user's words are already on their way
+                pass  # the user's words are queued as the next turn: stay SENDING
             elif self._state == SENDING:
                 # The confirm came after the recording was dropped (or after
                 # a timeout cancelled it): nothing is in flight, so listen for
