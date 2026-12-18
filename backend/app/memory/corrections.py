@@ -39,6 +39,10 @@ _TRIGGERS = re.compile(
             r"\bnot (true|right) anymore\b",
             r"\bupdate that\b",
             r"\bcorrect that\b",
+            r"\bchange (that|it|my)\b",
+            r"\bupdate my\b",
+            r"\bbetween (me and you|you and me)\b",
+            r"\bkeep\b.{0,40}\bprivate\b",
         ]
     ),
     re.IGNORECASE,
@@ -74,6 +78,7 @@ Rules:
 - forget: ids are the remembered facts to delete; terms are the words and names that identify
   the thing in conversation (include variants, for example "new job" and "job offer"), so past
   conversations that mention it can be deleted too.
+- Forgetting something that was only talked about, with no remembered fact, is still a forget: give "ids": [] and the terms.
 - fix: use it when a remembered fact is wrong or out of date; give the whole corrected fact.
 - move: "household" shares a private fact with the family; "private" makes a household fact
   private to the user. Never move facts about Friday herself.
@@ -315,6 +320,12 @@ _FAILED = (
 )
 
 
+_UNCHANGED = (
+    "No change was made to your memory for this request. "
+    "Do not say that anything was saved, changed, moved or forgotten."
+)
+
+
 def describe(outcome: CorrectionOutcome) -> str | None:
     if not outcome.attempted:
         return None
@@ -336,7 +347,7 @@ def describe(outcome: CorrectionOutcome) -> str | None:
         lines.append(f"- Now {where}: {text}")
     lines += [f"- Saved: {t}" for t in outcome.remembered]
     if not lines:
-        return None
+        return _UNCHANGED
     return "\n".join([_HEADER, *lines])
 
 

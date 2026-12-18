@@ -205,7 +205,10 @@ HEADER = "Memory change for the user's last request (confirm it briefly in your 
 
 def test_describe_each_kind():
     assert describe(CorrectionOutcome(False)) is None
-    assert describe(CorrectionOutcome(True)) is None
+    assert describe(CorrectionOutcome(True)) == (
+        "No change was made to your memory for this request. "
+        "Do not say that anything was saved, changed, moved or forgotten."
+    )
     assert describe(CorrectionOutcome(True, forget_requested=True, forgot_facts=2, forgot_exchanges=3)) == (
         HEADER + "\n- Forgotten: 2 saved facts and 3 past exchanges. "
         "Do not repeat or describe what was forgotten."
@@ -313,3 +316,27 @@ def test_is_deictic_forget_ignores_do_not_forget():
     assert not is_deictic_forget("do not forget that")
     assert not is_deictic_forget("never forget that")
     assert is_deictic_forget("ok, forget that")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Actually, I'm sorry, can you change that? My favorite color is blue.",
+        "Actually, can we keep my favorite color between me and you?",
+        "update my address",
+        "change it please",
+        "keep that private",
+        "between you and me",
+    ],
+)
+def test_wants_correction_matches_live_phrasings(text):
+    assert wants_correction(text)
+
+
+def test_prompt_covers_forgetting_what_was_only_talked_about():
+    from app.memory.corrections import CORRECTION_SYSTEM_PROMPT as p
+
+    assert (
+        '- Forgetting something that was only talked about, with no remembered fact, '
+        'is still a forget: give "ids": [] and the terms.'
+    ) in p

@@ -174,3 +174,10 @@ def test_complete_without_done_marker_is_unavailable():
 def test_malformed_chunk_is_unavailable(chunk):
     with pytest.raises(LlmUnavailable):
         _chat(_sse(chunk, "[DONE]")).complete("S", [], 50)
+
+
+def test_system_prompt_forbids_claiming_unconfirmed_memory_changes():
+    from app.llm import SYSTEM_PROMPT
+
+    assert "Memory change" in SYSTEM_PROMPT
+    assert "Never say you saved, updated, moved or forgot" in SYSTEM_PROMPT

@@ -1395,3 +1395,13 @@ def test_forget_without_last_exchange_or_matching_terms_leaves_history():
         _one_turn(ws)
     last = [m["content"] for m in llm.calls[2] if m["role"] != "system"]
     assert last == ["hello", "Hi.", "what's up"]
+
+
+def test_unchanged_correction_tells_friday_nothing_changed():
+    corrector = FakeCorrector(_outcome())
+    llm = FakeLlm(["Okay."])
+    client = _correction_app(ScriptedStt("can you change that"), llm, corrector)
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _one_turn(ws)
+    systems = [m["content"] for m in llm.calls[0] if m["role"] == "system"]
+    assert any("No change was made to your memory" in s for s in systems)
