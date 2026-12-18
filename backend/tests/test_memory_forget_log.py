@@ -59,7 +59,7 @@ def test_reapply_is_idempotent(db_url):
 
 def test_reapply_rejects_unknown_table(db_url):
     with psycopg.connect(db_url) as conn:
-        conn.execute("insert into forget_log (table_name, row_id) values ('nope', 1)")
+        conn.execute("insert into forget_log (table_name, row_id) values ('people', 1)")
         conn.commit()
         with pytest.raises(ValueError):
             reapply_forget_log(conn)
@@ -128,3 +128,46 @@ def test_reapply_clears_a_vector_left_on_a_forgotten_message(db_url):
 
         assert reapply_forget_log(conn) == 1
         assert _row(conn, msg_id)[:3] == (None, None, None)
+
+
+def _add_fact(conn, text, replaced_by=None):
+    return conn.execute(
+        "insert into memories (owner_layer, owner_person_id, text, replaced_by)"
+        " values ('person', 1, %s, %s) returning id",
+        (text, replaced_by),
+    ).fetchone()[0]
+
+
+def test_reapply_deletes_forgotten_facts(db_url):
+    with psycopg.connect(db_url) as conn:
+        newest = _add_fact(conn, "newest")
+        old = _add_fact(conn, "old", replaced_by=newest)
+        survivor = _add_fact(conn, "survivor", replaced_by=old)
+        kept = _add_fact(conn, "kept")
+        conn.execute("insert into forget_log (table_name, row_id) values ('memories', %s)", (old,))
+        conn.execute("insert into forget_log (table_name, row_id) values ('memories', %s)", (newest,))
+        conn.commit()
+
+        reapply_forget_log(conn)
+
+        ids = {r[0] for r in conn.execute("select id from memories")}
+        assert old not in ids and newest not in ids
+        assert {survivor, kept} <= ids
+        assert conn.execute(
+            "select replaced_by from memories where id = %s", (survivor,)
+        ).fetchone()[0] is None
+        reapply_forget_log(conn)
+
+
+def test_import_moves_the_memories_id_sequence_past_forgotten_ids(db_url):
+    from datetime import datetime, timezone
+
+    from app.memory.forget_log import import_forget_log
+
+    with psycopg.connect(db_url) as conn:
+        existing = _add_fact(conn, "existing")
+        conn.commit()
+        high = existing + 50
+        import_forget_log(conn, [("memories", high, datetime.now(timezone.utc))])
+        new_id = _add_fact(conn, "new")
+        assert new_id > high

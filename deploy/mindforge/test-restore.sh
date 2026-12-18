@@ -36,7 +36,11 @@ exit 0
 EOF
   cat > "$d/home/.local/bin/uv" <<'EOF'
 #!/usr/bin/env bash
-shift 4  # run python -m app.memory.forget_log
+module="$4"  # uv run python -m <module> [args]
+shift 4
+if [[ "$module" == "app.memory.migrate" ]]; then
+  echo "migrate" >> "$LOG"; [[ "${FAIL_MIGRATE:-0}" == 1 ]] && exit 1; exit 0
+fi
 case "${1:-}" in
   --export) echo "export" >> "$LOG"; [[ "${FAIL_EXPORT:-0}" == 1 ]] && exit 1; echo "messages,7,2026-12-16T00:00:00+00:00" > "$2" ;;
   --import) echo "import" >> "$LOG"; [[ "${FAIL_IMPORT:-0}" == 1 ]] && exit 1 ;;
@@ -62,7 +66,7 @@ test_successful_restore_runs_steps_in_order() {
   local d="$TMP/ok"; setup "$d"
   check "ok exit" 0 "$(run "$d" "$d/friday.dump")"
   check "ok order" \
-    "pg_restore -l|systemctl --user stop friday-backend|export|pg_restore --clean --if-exists --exit-on-error --single-transaction -d friday $d/friday.dump|import|replay|systemctl --user start friday-backend" \
+    "pg_restore -l|systemctl --user stop friday-backend|export|pg_restore --clean --if-exists --exit-on-error --single-transaction -d friday $d/friday.dump|migrate|import|replay|systemctl --user start friday-backend" \
     "$(steps "$d")"
   check "ok snapshot deleted" 0 "$(snapshots "$d")"
 }
@@ -92,6 +96,17 @@ test_failed_import_after_restore_says_finish_by_hand() {
   check "import_fails gives import command" 1 "$(grep -c -- "--import $d/state/friday/forget-log-snapshot" "$d/out" || true)"
 }
 
+test_failed_migrate_after_restore_says_finish_by_hand() {
+  local d="$TMP/migrate-fails"; setup "$d"
+  check "migrate_fails exit" 1 "$(FAIL_MIGRATE=1 run "$d" "$d/friday.dump")"
+  check "migrate_fails steps" \
+    "pg_restore -l|systemctl --user stop friday-backend|export|pg_restore --clean --if-exists --exit-on-error --single-transaction -d friday $d/friday.dump|migrate" \
+    "$(steps "$d")"
+  check "migrate_fails no start" 0 "$(grep -c 'start friday-backend' "$d/log" || true)"
+  check "migrate_fails snapshot kept" 1 "$(snapshots "$d")"
+  check "migrate_fails gives migrate command" 1 "$(grep -c -- 'python -m app.memory.migrate' "$d/out" || true)"
+}
+
 test_unreadable_live_log_refuses_without_flag() {
   local d="$TMP/no-log"; setup "$d"
   check "no_log exit" 1 "$(FAIL_EXPORT=1 run "$d" "$d/friday.dump")"
@@ -103,7 +118,7 @@ test_unreadable_live_log_with_flag_restores_without_import() {
   local d="$TMP/no-log-flag"; setup "$d"
   check "no_log_flag exit" 0 "$(FAIL_EXPORT=1 run "$d" --no-live-log "$d/friday.dump")"
   check "no_log_flag steps" \
-    "pg_restore -l|systemctl --user stop friday-backend|export|pg_restore --clean --if-exists --exit-on-error --single-transaction -d friday $d/friday.dump|replay|systemctl --user start friday-backend" \
+    "pg_restore -l|systemctl --user stop friday-backend|export|pg_restore --clean --if-exists --exit-on-error --single-transaction -d friday $d/friday.dump|migrate|replay|systemctl --user start friday-backend" \
     "$(steps "$d")"
 }
 
@@ -111,6 +126,7 @@ test_successful_restore_runs_steps_in_order
 test_unreadable_dump_changes_nothing
 test_failed_restore_keeps_backend_stopped_and_snapshot
 test_failed_import_after_restore_says_finish_by_hand
+test_failed_migrate_after_restore_says_finish_by_hand
 test_unreadable_live_log_refuses_without_flag
 test_unreadable_live_log_with_flag_restores_without_import
 exit $((failures > 0))

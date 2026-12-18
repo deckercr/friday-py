@@ -18,30 +18,43 @@ _BLANK_MESSAGES = """
     WHERE m.id = l.row_id AND (m.content IS NOT NULL OR m.embedding IS NOT NULL)
 """
 
-# After a restore the id sequence is back at the dump's value, so ids forgotten
-# since the dump would be handed to new messages, and the next replay would blank
-# them. Move the sequence past every forgotten id. Only messages are forgettable
-# today (reapply_forget_log rejects any other table name).
-_ADVANCE_MESSAGE_IDS = """
-    SELECT setval('messages_id_seq', greatest(
-        (SELECT coalesce(max(id), 1) FROM messages),
-        (SELECT coalesce(max(row_id), 1) FROM forget_log WHERE table_name = 'messages')
+# Facts come back with a restore. Detach survivors that point at a forgotten fact
+# (an older version of something still kept), then delete the forgotten ones.
+_CLEAR_POINTERS = """
+    UPDATE memories SET replaced_by = NULL
+    WHERE replaced_by IN (SELECT row_id FROM forget_log WHERE table_name = 'memories')
+      AND id NOT IN (SELECT row_id FROM forget_log WHERE table_name = 'memories')
+"""
+_DELETE_FACTS = """
+    DELETE FROM memories WHERE id IN (SELECT row_id FROM forget_log WHERE table_name = 'memories')
+"""
+
+# After a restore the id sequences are back at the dump's values, so ids forgotten
+# since the dump would be handed to new rows, and the next replay would blank or
+# delete them. Move each sequence past every forgotten id of its table.
+_ADVANCE_IDS = """
+    SELECT setval('{table}_id_seq', greatest(
+        (SELECT coalesce(max(id), 1) FROM {table}),
+        (SELECT coalesce(max(row_id), 1) FROM forget_log WHERE table_name = '{table}')
     ))
 """
 
 
 def reapply_forget_log(conn: psycopg.Connection) -> int:
-    """Blank every row the forget log names; return how many message rows still held
-    text or a vector (a vector can outlive its text if it was written mid-forget).
+    """Blank every message and delete every fact the forget log names; return how many
+    message rows still held text or a vector (a vector can outlive its text if it was
+    written mid-forget).
 
     Run after restoring a backup so text forgotten since the dump cannot come back.
     Safe to repeat: a second run finds nothing left to blank and returns 0.
     """
     with conn.transaction():
         tables = {r[0] for r in conn.execute("SELECT DISTINCT table_name FROM forget_log")}
-        unknown = tables - {"messages"}
+        unknown = tables - {"messages", "memories"}
         if unknown:
             raise ValueError(f"forget_log names unknown tables: {sorted(unknown)}")
+        conn.execute(_CLEAR_POINTERS)
+        conn.execute(_DELETE_FACTS)
         return conn.execute(_BLANK_MESSAGES).rowcount
 
 
@@ -53,15 +66,16 @@ def export_forget_log(conn: psycopg.Connection) -> list[tuple[str, int, datetime
 
 
 def import_forget_log(conn: psycopg.Connection, rows: list[tuple[str, int, datetime]]) -> int:
-    """Append saved entries to forget_log, then move the message id sequence past every
-    forgotten id so no new message can reuse one. Duplicates are fine; replay aggregates them."""
+    """Append saved entries to forget_log, then move the message and fact id
+    sequences past every forgotten id so no new row can reuse one. Duplicates are fine; replay aggregates them."""
     with conn.transaction():
         with conn.cursor() as cur:
             cur.executemany(
                 "INSERT INTO forget_log (table_name, row_id, forgotten_at) VALUES (%s, %s, %s)",
                 rows,
             )
-        conn.execute(_ADVANCE_MESSAGE_IDS)
+        for table in ("messages", "memories"):
+            conn.execute(_ADVANCE_IDS.format(table=table))
     return len(rows)
 
 

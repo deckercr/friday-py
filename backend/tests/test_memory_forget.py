@@ -1,0 +1,169 @@
+from datetime import datetime, timedelta, timezone
+
+import pytest
+from pgvector.psycopg import register_vector
+from psycopg_pool import ConnectionPool
+
+from app.memory.store import Store
+from app.memory.visibility import visible_layers
+
+T0 = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
+VIS = visible_layers(1)
+
+
+@pytest.fixture
+def pool(db_url):
+    pool = ConnectionPool(db_url, configure=register_vector, open=True)
+    yield pool
+    pool.close()
+
+
+@pytest.fixture
+def store(pool):
+    return Store(pool)
+
+
+def vec(*head):
+    return [float(x) for x in head] + [0.0] * (1024 - len(head))
+
+
+def add_fact(pool, text, layer="person", owner=1, replaced_by=None, embedding=None):
+    with pool.connection() as conn:
+        return conn.execute(
+            "INSERT INTO memories (owner_layer, owner_person_id, text, replaced_by, embedding, "
+            "embedding_model) VALUES (%s, %s, %s, %s, %s, %s) RETURNING id",
+            (layer, owner if layer == "person" else None, text, replaced_by, embedding,
+             "m" if embedding is not None else None),
+        ).fetchone()[0]
+
+
+def add_exchange(store, pool, user_text, cid=None, at=T0, embedding=None):
+    cid = cid or store.start_conversation(1, "tray", at)
+    u, a = store.add_turn(cid, 1, user_text, "reply to " + user_text, at)
+    if embedding is not None:
+        with pool.connection() as conn:
+            conn.execute(
+                "UPDATE messages SET embedding = %s, embedding_model = 'm' WHERE id = %s",
+                (embedding, u),
+            )
+    return cid, u, a
+
+
+def message(pool, mid):
+    with pool.connection() as conn:
+        return conn.execute(
+            "SELECT content, embedding, embedding_model, forgotten_at FROM messages WHERE id = %s",
+            (mid,),
+        ).fetchone()
+
+
+def logged(pool, table):
+    with pool.connection() as conn:
+        return sorted(
+            r[0] for r in conn.execute("SELECT row_id FROM forget_log WHERE table_name = %s", (table,))
+        )
+
+
+def fact_ids(pool):
+    with pool.connection() as conn:
+        return {r[0] for r in conn.execute("SELECT id FROM memories")}
+
+
+def test_forget_deletes_fact_and_its_history(store, pool):
+    a = add_fact(pool, "likes tea")
+    c = add_fact(pool, "likes coffee")
+    b = add_fact(pool, "likes cocoa", replaced_by=c)
+    with pool.connection() as conn:
+        conn.execute("UPDATE memories SET replaced_by = %s WHERE id = %s", (b, a))
+    result = store.forget(1, VIS, [c], [], T0, 0.75)
+    assert result.fact_ids == sorted([a, b, c])
+    assert not ({a, b, c} & fact_ids(pool))
+    assert logged(pool, "memories") == sorted([a, b, c])
+
+
+def test_forget_ignores_invisible_and_replaced_facts(store, pool):
+    with pool.connection() as conn:
+        other = conn.execute(
+            "INSERT INTO people (relationship) VALUES ('guest') RETURNING id"
+        ).fetchone()[0]
+    private = add_fact(pool, "secret", owner=other)
+    new = add_fact(pool, "new")
+    old = add_fact(pool, "old", replaced_by=new)
+    result = store.forget(1, VIS, [private, old, 9999], [], T0, 0.75)
+    assert result.fact_ids == []
+    assert {private, new, old} <= fact_ids(pool)
+    assert logged(pool, "memories") == []
+
+
+def test_forget_blanks_exchanges_matching_terms(store, pool):
+    cid, u1, a1 = add_exchange(store, pool, "I'm thinking about a new job", embedding=vec(1))
+    _, u2, a2 = add_exchange(store, pool, "what is the weather", cid=cid, at=T0 + timedelta(minutes=1))
+    result = store.forget(1, VIS, [], ["new job"], T0, 0.75)
+    assert result.message_ids == sorted([u1, a1])
+    for mid in (u1, a1):
+        content, emb, model, at = message(pool, mid)
+        assert content is None and emb is None and model is None and at is not None
+    assert message(pool, u2)[0] == "what is the weather"
+    assert message(pool, a2)[0] == "reply to what is the weather"
+    assert message(pool, u2)[3] is None
+    assert logged(pool, "messages") == sorted([u1, a1])
+
+
+def test_terms_match_whole_words_only(store, pool):
+    _, u, a = add_exchange(store, pool, "Jenna came over")
+    assert store.forget(1, VIS, [], ["Jen"], T0, 0.75).message_ids == []
+    assert message(pool, u)[0] == "Jenna came over"
+    assert store.forget(1, VIS, [], ["Jenna"], T0, 0.75).message_ids == sorted([u, a])
+
+
+def test_terms_are_regex_escaped_and_short_terms_ignored(store, pool):
+    _, u1, a1 = add_exchange(store, pool, "call me at (555) 1.2")
+    _, u2, _ = add_exchange(store, pool, "call me at x555y 1x2")
+    assert store.forget(1, VIS, [], ["ab"], T0, 0.75).message_ids == []
+    result = store.forget(1, VIS, [], ["1.2", "(555"], T0, 0.75)
+    assert u1 in result.message_ids and a1 in result.message_ids
+    assert u2 not in result.message_ids
+    assert message(pool, u2)[0] is not None
+
+
+def test_forget_blanks_messages_similar_to_forgotten_facts(store, pool):
+    fact = add_fact(pool, "has a new job", embedding=vec(1))
+    _, similar, _ = add_exchange(store, pool, "something unrelated in words", embedding=vec(1))
+    _, other, _ = add_exchange(store, pool, "another thing", embedding=vec(0, 1))
+    _, bare, _ = add_exchange(store, pool, "no vector here")
+    result = store.forget(1, VIS, [fact], [], T0, 0.75)
+    assert similar in result.message_ids
+    assert other not in result.message_ids and bare not in result.message_ids
+    assert message(pool, similar)[0] is None
+    assert message(pool, other)[0] is not None
+
+
+def test_forget_reaches_the_current_conversation(store, pool):
+    cid, u, a = add_exchange(store, pool, "my new job starts monday")
+    with pool.connection() as conn:
+        assert conn.execute(
+            "SELECT ended_at FROM conversations WHERE id = %s", (cid,)
+        ).fetchone()[0] is None
+    assert store.forget(1, VIS, [], ["new job"], T0, 0.75).message_ids == sorted([u, a])
+    assert message(pool, u)[0] is None
+
+
+def test_forget_only_touches_the_speakers_messages(store, pool):
+    with pool.connection() as conn:
+        other = conn.execute(
+            "INSERT INTO people (relationship) VALUES ('guest') RETURNING id"
+        ).fetchone()[0]
+    cid = store.start_conversation(other, "tray", T0)
+    u, _ = store.add_turn(cid, other, "my new job", "ok", T0)
+    assert store.forget(1, VIS, [], ["new job"], T0, 0.75).message_ids == []
+    assert message(pool, u)[0] == "my new job"
+
+
+def test_forgotten_turn_is_stored_as_a_stub(store, pool):
+    cid = store.start_conversation(1, "tray", T0)
+    u, a = store.add_turn(cid, 1, "secret", "reply", T0 + timedelta(seconds=1), forgotten=True)
+    for mid in (u, a):
+        content, emb, _, at = message(pool, mid)
+        assert content is None and emb is None
+        assert at == T0 + timedelta(seconds=1)
+    assert logged(pool, "messages") == sorted([u, a])

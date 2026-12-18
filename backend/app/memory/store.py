@@ -1,6 +1,7 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+import re
 from datetime import datetime
 
 import psycopg
@@ -52,6 +53,14 @@ class Person:
     id: int
     name: str | None
     relationship: str
+
+
+@dataclass
+class ForgetResult:
+    """Every memories row deleted and every messages row blanked, ids ascending."""
+
+    fact_ids: list[int]
+    message_ids: list[int]
 
 
 @dataclass
@@ -114,21 +123,106 @@ class Store:
         return row[0]
 
     def add_turn(
-        self, conversation_id: int, speaker_id: int, user_text: str, assistant_text: str, at: datetime
+        self,
+        conversation_id: int,
+        speaker_id: int,
+        user_text: str,
+        assistant_text: str,
+        at: datetime,
+        forgotten: bool = False,
     ) -> tuple[int, int]:
-        """Insert the user and assistant messages of one turn in a single transaction."""
+        """Insert the user and assistant messages of one turn in a single transaction.
+        With forgotten=True the rows are stubs: no text, forgotten_at = at, both ids
+        in the forget log."""
         sql = (
-            "INSERT INTO messages (conversation_id, speaker_id, role, content, created_at) "
-            "VALUES (%s, %s, %s, %s, %s) RETURNING id"
+            "INSERT INTO messages (conversation_id, speaker_id, role, content, created_at, "
+            "forgotten_at) VALUES (%s, %s, %s, %s, %s, %s) RETURNING id"
         )
-        with self._pool.connection() as conn:
+        stamp = at if forgotten else None
+        with self._pool.connection() as conn, conn.transaction():
             user_id = conn.execute(
-                sql, (conversation_id, speaker_id, "user", user_text, at)
+                sql,
+                (conversation_id, speaker_id, "user", None if forgotten else user_text, at, stamp),
             ).fetchone()[0]
             assistant_id = conn.execute(
-                sql, (conversation_id, speaker_id, "assistant", assistant_text, at)
+                sql,
+                (conversation_id, speaker_id, "assistant",
+                 None if forgotten else assistant_text, at, stamp),
             ).fetchone()[0]
+            if forgotten:
+                with conn.cursor() as cur:
+                    cur.executemany(
+                        "INSERT INTO forget_log (table_name, row_id, forgotten_at) "
+                        "VALUES ('messages', %s, %s)",
+                        [(user_id, at), (assistant_id, at)],
+                    )
         return user_id, assistant_id
+
+    def forget(
+        self,
+        speaker_id: int,
+        vis: Visibility,
+        fact_ids: list[int],
+        terms: list[str],
+        at: datetime,
+        min_similarity: float,
+    ) -> ForgetResult:
+        """Delete the given facts (current and visible to `vis`) with their whole
+        replaced_by history, and blank the speaker's user messages that mention a term
+        as a whole word or phrase or resemble a deleted fact, with Friday's reply in the
+        same exchange. Every deleted id goes into forget_log. One transaction."""
+        patterns = [p for t in terms if (p := _term_pattern(t))]
+        with self._pool.connection() as conn, conn.transaction():
+            doomed = [
+                r[0]
+                for r in conn.execute(
+                    "WITH RECURSIVE chain(id) AS ("
+                    f"  SELECT id FROM memories WHERE id = ANY(%(ids)s) AND {self._VISIBLE} "
+                    "  UNION "
+                    "  SELECT m.id FROM memories m JOIN chain c ON m.replaced_by = c.id"
+                    ") SELECT id FROM chain ORDER BY id",
+                    _visibility_params(vis, ids=list(fact_ids)),
+                )
+            ]
+            hit_ids = [
+                r[0]
+                for r in conn.execute(
+                    "SELECT m.id FROM messages m "
+                    "WHERE m.role = 'user' AND m.speaker_id = %(speaker)s "
+                    "AND m.forgotten_at IS NULL AND ("
+                    "  (m.content IS NOT NULL AND m.content ~* ANY(%(patterns)s)) "
+                    "  OR (m.embedding IS NOT NULL AND EXISTS ("
+                    "    SELECT 1 FROM memories f WHERE f.id = ANY(%(doomed)s) "
+                    "    AND f.embedding IS NOT NULL "
+                    "    AND 1 - (f.embedding <=> m.embedding) >= %(floor)s))) ",
+                    {"speaker": speaker_id, "patterns": patterns, "doomed": doomed,
+                     "floor": min_similarity},
+                )
+            ]
+            message_ids = []
+            if hit_ids:
+                message_ids = sorted(
+                    r[0]
+                    for r in conn.execute(
+                        "UPDATE messages SET content = NULL, embedding = NULL, "
+                        "embedding_model = NULL, forgotten_at = %(at)s "
+                        "WHERE forgotten_at IS NULL AND (id = ANY(%(hits)s) OR ("
+                        "  role = 'assistant' AND (conversation_id, created_at) IN ("
+                        "    SELECT conversation_id, created_at FROM messages "
+                        "    WHERE id = ANY(%(hits)s)))) RETURNING id",
+                        {"at": at, "hits": hit_ids},
+                    )
+                )
+            if doomed:
+                conn.execute("DELETE FROM memories WHERE id = ANY(%s)", (doomed,))
+            with conn.cursor() as cur:
+                cur.executemany(
+                    "INSERT INTO forget_log (table_name, row_id, forgotten_at) "
+                    "VALUES (%s, %s, %s)",
+                    [("memories", i, at) for i in doomed]
+                    + [("messages", i, at) for i in message_ids],
+                )
+        return ForgetResult(fact_ids=doomed, message_ids=message_ids)
 
     def end_conversation(self, conversation_id: int) -> None:
         with self._pool.connection() as conn:
@@ -423,3 +517,17 @@ def _visibility_params(vis: Visibility, **extra) -> dict:
         "people": list(vis.person_ids),
         **extra,
     }
+
+
+def _term_pattern(term: str) -> str | None:
+    """A Postgres regex matching `term` as a whole word or phrase; None if too short.
+    Every character that is not a letter, digit, underscore or space is escaped, and
+    the word anchors \\m / \\M are used only where the term starts / ends with a word
+    character (an anchor next to punctuation would never match)."""
+    term = term.strip()
+    if len(term) < 3:
+        return None
+    body = re.sub(r"[^\w\s]", lambda m: "\\" + m.group(0), term)
+    start = r"\m" if re.match(r"\w", term[0]) else ""
+    end = r"\M" if re.match(r"\w", term[-1]) else ""
+    return start + body + end
