@@ -70,6 +70,8 @@ measures it):
 Leftover echo never stayed above 120 for more than one chunk, except in the
 first ~3.5 s of a reply while the canceller re-locks (up to 3 chunks above 150,
 2 chunks up to ~700). The tray app's in-playback barge-in threshold is
-`BARGE_IN_RMS_THRESHOLD = 300` with 0.3 s (4 chunks) required, so those
-start-of-reply bursts are too short to stop her; at worst a false pause is
-resumed by the backend.
+`BARGE_IN_RMS_THRESHOLD = 300` with 0.24 s (3 chunks) required: a quick
+"Stop." lasts about that long, and no burst stayed above 300 for more than 2
+chunks. A cough or clap can still pause her; the backend then checks the
+1-second sample and counts only text Whisper rates under 0.15 "no speech"
+(words scored 0.00-0.02, coughs and claps 0.27-0.79), so she resumes.

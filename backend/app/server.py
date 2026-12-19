@@ -52,6 +52,9 @@ RECALL_TIMEOUT_SECONDS = 0.3
 # Sentences shorter than this are joined to the next before they are spoken:
 # the voice garbles a name at the end of a very short one ("Sure, Rick.").
 MIN_SPOKEN_WORDS = 4
+# A probe counts only text Whisper is sure is speech. Measured on the echo-cancelled
+# Yeti (2026-12-19): words scored 0.00-0.02, coughs and claps 0.27-0.79.
+PROBE_MAX_NO_SPEECH_PROB = 0.15
 # The client sends a 1 s barge-in probe; anything longer than this is refused.
 MAX_PROBE_BYTES = SAMPLE_RATE * 2 * 5
 # Ends a cut-off reply in the session history, so the model knows it wasn't heard out.
@@ -319,7 +322,10 @@ class _Session:
             raw = base64.b64decode(audio_b64, validate=True)
             if len(raw) > MAX_PROBE_BYTES:
                 raise ValueError(f"probe of {len(raw)} bytes is too long")
-            text = await asyncio.to_thread(self._stt.transcribe, pcm16_bytes_to_float32(raw))
+            text = await asyncio.to_thread(
+                self._stt.transcribe, pcm16_bytes_to_float32(raw),
+                max_no_speech_prob=PROBE_MAX_NO_SPEECH_PROB,
+            )
             confirmed = _has_words(text)
         except (TypeError, ValueError, binascii.Error) as exc:
             logger.warning("barge-in probe unreadable (%s); resuming", exc)

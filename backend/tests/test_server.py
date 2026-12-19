@@ -1082,8 +1082,10 @@ class FormArchive:
 class ScriptedStt:
     def __init__(self, *texts):
         self.texts = list(texts)
+        self.limits = []
 
-    def transcribe(self, audio):
+    def transcribe(self, audio, max_no_speech_prob=None):
+        self.limits.append(max_no_speech_prob)
         return self.texts.pop(0)
 
 
@@ -1523,6 +1525,22 @@ def test_probe_with_words_confirms_and_cancels_generation():
     assert not llm.finished
 
 
+def test_probe_only_counts_text_whisper_is_sure_is_speech():
+    from app import server
+
+    stt = ScriptedStt("hello world", "wait")
+    client = TestClient(create_app(stt, FakeTts(), GatedLlm()))
+    with client.websocket_connect("/ws/session") as ws:
+        _utter(ws)
+        _first_sentence(ws)
+        ws.send_text(json.dumps(PROBE))
+        _receive_until_complete(ws)
+    # The turn itself is transcribed as before; the probe drops anything Whisper
+    # rates as likely noise (a cough heard as "Thank you." on 2026-12-19).
+    assert stt.limits == [None, server.PROBE_MAX_NO_SPEECH_PROB]
+    assert server.PROBE_MAX_NO_SPEECH_PROB == 0.15
+
+
 def test_probe_without_words_resumes():
     llm = GatedLlm()
     client = TestClient(create_app(ScriptedStt("hello world", ""), FakeTts(), llm))
@@ -1816,7 +1834,7 @@ def test_server_shutdown_mid_turn_still_closes_the_conversation():
     release = threading.Event()
 
     class BlockingStt:
-        def transcribe(self, audio):
+        def transcribe(self, audio, max_no_speech_prob=None):
             release.wait(5)
             return "hello world"
 

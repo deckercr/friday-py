@@ -538,15 +538,17 @@ def test_barge_in_defaults_match_the_measured_values():
     import wake_listener
 
     assert wake_listener.BARGE_IN_RMS_THRESHOLD == 300
-    assert wake_listener.BARGE_IN_ONSET_SECONDS == 0.3
+    assert wake_listener.BARGE_IN_ONSET_SECONDS == 0.24
     assert wake_listener.INTERRUPT_PROBE_SECONDS == 1.0
 
 
 def test_onset_while_playing_triggers_barge_in():
+    # A quick "Stop." measured 3 loud chunks (0.24 s) on the echo-cancelled Yeti
+    # (2026-12-19); leftover echo never stayed loud for more than 2 in a row.
     listener, _, calls = _playing_listener()
-    _talk(listener, 0.24, amplitude=1000)  # 3 chunks: not yet
+    _talk(listener, 0.16, amplitude=1000)  # 2 chunks: an echo burst, not yet
     assert calls["barge_in"] == 0 and listener.state == "sending"
-    listener.process_chunk(_chunk(1000))   # 4th chunk: 0.32 s >= 0.3 s
+    listener.process_chunk(_chunk(1000))   # 3rd chunk: 0.24 s
     assert calls["barge_in"] == 1
     assert listener.state == "recording"
 

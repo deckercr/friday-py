@@ -39,7 +39,7 @@ SILENCE_RMS_THRESHOLD = 300
 # Speech over her reply, measured on the echo-cancelled mic (deploy/laptop/README.md):
 # leftover echo stays under ~120 except brief bursts while the canceller re-locks.
 BARGE_IN_RMS_THRESHOLD = 300
-BARGE_IN_ONSET_SECONDS = 0.3  # 4 chunks: longer than those bursts
+BARGE_IN_ONSET_SECONDS = 0.24  # 3 chunks: a quick "Stop." (0.24 s); echo bursts never ran past 2
 INTERRUPT_PROBE_SECONDS = 1.0  # recorded audio sent to the backend to check for words
 SILENCE_HANGOVER_SECONDS = 2.0  # 1.0 cut off the pause after the wake word; 1.5 still cut mid-thought pauses (2026-12-15 log); each extra second also delays every reply
 MAX_UTTERANCE_SECONDS = 45.0  # 20 cut off longer turns (2026-12-15 log); backend accepts up to 60
