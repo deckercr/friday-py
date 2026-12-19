@@ -503,3 +503,201 @@ def test_failed_wake_word_turn_stays_listening():
     _talk(listener, 0.24, amplitude=0)
     listener.mark_sending_failed()
     assert listener.state == "listening"
+
+
+# --- barge-in while she speaks ------------------------------------------------
+
+
+def _playing_listener(**kwargs):
+    """A listener whose turn was sent and whose reply is now playing."""
+    clock = FakeClock()
+    calls = {"barge_in": 0, "probes": [], "delivered": []}
+
+    def on_barge_in():
+        calls["barge_in"] += 1
+
+    listener = WakeWordListener(
+        wake_models=[FakeWakeModel(trigger_on_call=1)],
+        on_utterance_ready=lambda audio, follow_up: calls["delivered"].append((audio, follow_up)),
+        on_barge_in=on_barge_in,
+        on_probe_ready=calls["probes"].append,
+        silence_hangover_seconds=0.24,
+        clock=clock,
+        **kwargs,
+    )
+    listener.process_chunk(_chunk(0))  # wake word
+    _talk(listener, 2.4)               # long enough for any minimum used below
+    _talk(listener, 0.24, amplitude=0)
+    assert listener.state == "sending"
+    calls["delivered"].clear()
+    listener.set_playing(True)
+    return listener, clock, calls
+
+
+def test_barge_in_defaults_match_the_measured_values():
+    import wake_listener
+
+    assert wake_listener.BARGE_IN_RMS_THRESHOLD == 300
+    assert wake_listener.BARGE_IN_ONSET_SECONDS == 0.24
+    assert wake_listener.INTERRUPT_PROBE_SECONDS == 1.0
+
+
+def test_onset_while_playing_triggers_barge_in():
+    # A quick "Stop." measured 3 loud chunks (0.24 s) on the echo-cancelled Yeti
+    # (2026-12-19); leftover echo never stayed loud for more than 2 in a row.
+    listener, _, calls = _playing_listener()
+    _talk(listener, 0.16, amplitude=1000)  # 2 chunks: an echo burst, not yet
+    assert calls["barge_in"] == 0 and listener.state == "sending"
+    listener.process_chunk(_chunk(1000))   # 3rd chunk: 0.24 s
+    assert calls["barge_in"] == 1
+    assert listener.state == "recording"
+
+
+def test_no_barge_in_when_not_playing():
+    listener, _, calls = _playing_listener()
+    listener.set_playing(False)
+    _talk(listener, 1.0, amplitude=1000)
+    assert calls["barge_in"] == 0
+    assert listener.state == "sending"
+
+
+def test_quiet_chunks_below_barge_in_threshold_ignored():
+    listener, _, calls = _playing_listener()
+    _talk(listener, 1.0, amplitude=299)    # leftover echo just under the threshold
+    assert calls["barge_in"] == 0
+    assert listener.state == "sending"
+
+
+def test_barge_in_recording_includes_the_pre_roll():
+    listener, _, calls = _playing_listener()
+    onset = [_chunk(1000 + i) for i in range(4)]
+    for chunk in onset:
+        listener.process_chunk(chunk)
+    _talk(listener, 0.8)                   # past the probe length
+    assert len(calls["probes"]) == 1
+    assert all(chunk in calls["probes"][0] for chunk in onset)
+
+
+def test_probe_ready_after_probe_seconds_once():
+    listener, _, calls = _playing_listener(pre_roll_seconds=0.32, probe_seconds=1.0)
+    _talk(listener, 0.32)                  # onset: 4 chunks, all in the pre-roll
+    assert calls["probes"] == []
+    _talk(listener, 0.56)                  # 0.88 s recorded
+    assert calls["probes"] == []
+    _talk(listener, 0.16)                  # 1.04 s recorded
+    assert len(calls["probes"]) == 1
+    assert len(calls["probes"][0]) == 13 * CHUNK_SAMPLES * 2
+    _talk(listener, 1.0)
+    assert len(calls["probes"]) == 1
+
+
+def test_cancel_barge_in_returns_to_sending():
+    listener, _, calls = _playing_listener()
+    _talk(listener, 1.2)
+    assert listener.state == "recording"
+    assert listener.cancel_barge_in() is True
+    assert listener.state == "sending"
+    _talk(listener, 0.24, amplitude=0)     # the dropped recording never finishes
+    assert calls["delivered"] == []
+    _talk(listener, 0.32)                  # still playing: a new barge-in can start
+    assert calls["barge_in"] == 2
+
+
+def test_confirmed_barge_in_finishes_as_follow_up():
+    listener, _, calls = _playing_listener()
+    _talk(listener, 1.2)
+    listener.confirm_barge_in()
+    listener.set_playing(False)
+    _talk(listener, 0.4)
+    _talk(listener, 0.24, amplitude=0)     # silence hangover ends it
+    assert len(calls["delivered"]) == 1
+    assert calls["delivered"][0][1] is True
+    assert listener.state == "sending"
+
+
+def test_cancel_after_the_recording_was_already_sent_reports_false():
+    listener, _, calls = _playing_listener()
+    _talk(listener, 1.2)
+    _talk(listener, 0.24, amplitude=0)     # finished before the probe was answered
+    assert len(calls["delivered"]) == 1
+    assert listener.cancel_barge_in() is False
+    assert listener.state == "sending"
+    _talk(listener, 0.4)                   # the new turn is sending: no barge-in now
+    assert calls["barge_in"] == 1
+
+
+def test_unconfirmed_barge_in_with_too_little_speech_goes_back_to_playing():
+    listener, _, calls = _playing_listener(min_utterance_seconds=2.0)
+    _talk(listener, 1.2)
+    _talk(listener, 0.24, amplitude=0)
+    assert calls["delivered"] == []
+    assert listener.state == "sending"
+    assert listener.cancel_barge_in() is True
+
+
+def test_confirmed_barge_in_with_too_little_speech_opens_a_conversation():
+    listener, _, calls = _playing_listener(min_utterance_seconds=2.0)
+    _talk(listener, 1.2)
+    listener.confirm_barge_in()
+    _talk(listener, 0.24, amplitude=0)
+    assert calls["delivered"] == []
+    assert listener.state == "conversation"
+
+
+def test_confirm_after_a_dropped_barge_in_opens_a_conversation():
+    # A late interrupt_confirmed after the short recording was already dropped
+    # must not leave the listener deaf in SENDING.
+    listener, _, calls = _playing_listener(min_utterance_seconds=2.0)
+    _talk(listener, 1.2)
+    _talk(listener, 0.24, amplitude=0)     # dropped: too little speech
+    assert listener.state == "sending"
+    listener.confirm_barge_in()
+    assert listener.state == "conversation"
+    _talk(listener, 0.32)                  # the user can simply speak again
+    assert listener.state == "recording"
+
+
+def test_confirm_after_a_cancelled_barge_in_opens_a_conversation():
+    listener, _, _ = _playing_listener()
+    _talk(listener, 1.2)
+    listener.cancel_barge_in()             # e.g. the probe timed out
+    listener.confirm_barge_in()            # then the backend said words after all
+    assert listener.state == "conversation"
+
+
+def test_confirm_while_the_recording_is_in_flight_stays_sending():
+    listener, _, calls = _playing_listener()
+    _talk(listener, 1.2)
+    _talk(listener, 0.24, amplitude=0)     # went out as the next turn
+    listener.confirm_barge_in()
+    assert listener.state == "sending"
+
+
+def test_stale_cancel_leaves_a_newer_barge_in_alone():
+    listener, _, calls = _playing_listener()
+    _talk(listener, 1.2)                   # barge-in 1
+    assert listener.cancel_barge_in(1) is True
+    _talk(listener, 0.32)                  # barge-in 2 starts
+    assert calls["barge_in"] == 2
+    assert listener.cancel_barge_in(1) is True  # an answer meant for barge-in 1
+    assert listener.state == "recording"
+    assert listener.cancel_barge_in(2) is True
+    assert listener.state == "sending"
+
+
+def test_late_confirm_after_a_false_cancel_keeps_the_sent_turn_sending():
+    # The barge-in recording went out as the next turn; then a resume (or the
+    # probe timeout) cancels -> False, and the app stops her with a confirm.
+    # The user's turn is still queued, so the listener must stay in SENDING.
+    listener, _, calls = _playing_listener()
+    _talk(listener, 1.2)
+    _talk(listener, 0.24, amplitude=0)
+    assert len(calls["delivered"]) == 1
+    assert listener.cancel_barge_in(1) is False
+    listener.confirm_barge_in()
+    assert listener.state == "sending"
+    assert listener.cancel_barge_in(1) is False  # still known as sent
+    _talk(listener, 0.4)                          # nothing starts while the turn is queued
+    assert listener.state == "sending"
+    listener.mark_sending_finished()
+    assert listener.state == "conversation"

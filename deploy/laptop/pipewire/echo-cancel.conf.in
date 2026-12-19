@@ -1,0 +1,40 @@
+# Friday: whole-laptop echo cancellation (PipeWire WebRTC canceller).
+# Installed by deploy/laptop/echo-cancel.sh, which fills in the two devices
+# below from the defaults in use when it is switched on. Do not edit the copy
+# in ~/.config/pipewire/pipewire.conf.d/; edit this template instead.
+context.modules = [
+  { name = libpipewire-module-echo-cancel
+    args = {
+      library.name = aec/libspa-aec-webrtc
+      node.latency = 1024/48000
+      # Echo cancellation only: no noise suppression or automatic gain, so the
+      # mic sounds as close to the raw microphone as possible in other apps.
+      aec.args = {
+        webrtc.extended_filter = true
+        webrtc.delay_agnostic = true
+        webrtc.high_pass_filter = true
+        webrtc.noise_suppression = false
+        webrtc.gain_control = false
+        webrtc.voice_detection = false
+      }
+      capture.props = {
+        node.name = "friday-ec-capture"
+        target.object = "@MIC@"
+        node.passive = true
+      }
+      source.props = {
+        node.name = "friday-ec-source"
+        node.description = "Echo-cancelled mic"
+      }
+      sink.props = {
+        node.name = "friday-ec-sink"
+        node.description = "Echo-cancelled speakers"
+      }
+      playback.props = {
+        node.name = "friday-ec-playback"
+        target.object = "@SPEAKERS@"
+        node.passive = true
+      }
+    }
+  }
+]

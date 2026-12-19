@@ -130,7 +130,7 @@ def test_connect_uses_an_ipv4_socket_when_the_name_has_one():
     ws_client.connect_to_server("ws://mindForge.local:8000/ws/session", open_ipv4=open_ipv4, connector=connector)
 
     assert seen["target"] == ("mindforge.local", 8000)  # host names are case-insensitive
-    assert seen["url"] == "ws://mindForge.local:8000/ws/session?client=tray"
+    assert seen["url"] == "ws://mindForge.local:8000/ws/session?client=tray&played=1"
     assert seen["kwargs"] == {"sock": sentinel, "max_queue": None}
 
 
@@ -253,7 +253,7 @@ def test_connect_adds_client_tray():
 
     ws_client.connect_to_server("ws://h:8000/ws/session", open_ipv4=lambda h, p, t: None, connector=connector)
 
-    assert seen["url"] == "ws://h:8000/ws/session?client=tray"
+    assert seen["url"] == "ws://h:8000/ws/session?client=tray&played=1"
 
 
 def test_connect_keeps_existing_client_param():
@@ -269,7 +269,7 @@ def test_connect_keeps_existing_client_param():
         "ws://h:8000/ws/session?client=x", open_ipv4=lambda h, p, t: None, connector=connector
     )
 
-    assert seen["url"] == "ws://h:8000/ws/session?client=x"
+    assert seen["url"] == "ws://h:8000/ws/session?client=x&played=1"
 
 
 def test_keepalive_still_answered_while_a_long_reply_waits_unread():
@@ -298,3 +298,102 @@ def test_keepalive_still_answered_while_a_long_reply_waits_unread():
         finally:
             client.close()
             server.shutdown()
+
+
+def test_send_message_is_json():
+    connection = FakeConnection([])
+    client = FridayClient(connection)
+
+    client.send_message({"type": "played", "sentences": 2, "complete": False})
+
+    assert json.loads(connection.sent[0]) == {"type": "played", "sentences": 2, "complete": False}
+
+
+def test_interrupt_events_are_yielded():
+    connection = FakeConnection(
+        [
+            json.dumps({"type": "response_text", "text": "Hi."}),
+            json.dumps({"type": "resume"}),
+            b"\x01",
+            json.dumps({"type": "interrupt_confirmed"}),
+            json.dumps({"type": "response_complete"}),
+        ]
+    )
+
+    events = list(FridayClient(connection).send_utterance(b"\x00\x00"))
+
+    assert events == [
+        ("response_text", "Hi."),
+        ("sample_rate", 16000),
+        ("resume", None),
+        ("audio", b"\x01"),
+        ("interrupt_confirmed", None),
+    ]
+
+
+def test_receive_control_returns_probe_answers_after_the_reply():
+    connection = FakeConnection([json.dumps({"type": "interrupt_confirmed"}), json.dumps({"type": "resume"})])
+    client = FridayClient(connection)
+
+    assert client.receive_control(0.1) == "interrupt_confirmed"
+    assert client.receive_control(0.1) == "resume"
+
+
+def test_receive_control_returns_none_when_nothing_arrives():
+    client = FridayClient(TimingOutConnection())
+
+    assert client.receive_control(0.01) is None
+
+
+def test_sends_from_two_threads_never_interleave():
+    import threading
+
+    class SlowConnection(FakeConnection):
+        def __init__(self):
+            super().__init__([json.dumps({"type": "response_complete"})])
+            self.active = 0
+            self.overlapped = False
+
+        def send(self, data):
+            self.active += 1
+            if self.active > 1:
+                self.overlapped = True
+            time.sleep(0.01)
+            self.sent.append(data)
+            self.active -= 1
+
+    connection = SlowConnection()
+    client = FridayClient(connection)
+    errors = []
+
+    def probes():
+        try:
+            for _ in range(5):
+                client.send_message({"type": "maybe_interrupt", "audio": ""})
+        except Exception as exc:  # noqa: BLE001 - reported by the assert below
+            errors.append(exc)
+
+    probe = threading.Thread(target=probes)
+    probe.start()
+    list(client.send_utterance(b"\x00\x00"))
+    probe.join()
+
+    assert errors == []
+    assert len(connection.sent) == 7
+    assert not connection.overlapped
+
+
+def test_connect_adds_played_opt_in_to_an_existing_query():
+    import ws_client
+
+    seen = {}
+
+    def connector(url, **kwargs):
+        seen["url"] = url
+        return FakeConnection([])
+
+    ws_client.connect_to_server(
+        "ws://h:8000/ws/session?client=x&played=1", open_ipv4=lambda h, p, t: None, connector=connector
+    )
+
+    assert seen["url"] == "ws://h:8000/ws/session?client=x&played=1"

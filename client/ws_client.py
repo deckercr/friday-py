@@ -1,6 +1,7 @@
 # client/ws_client.py
 import json
 import socket
+import threading
 from collections.abc import Iterator
 from urllib.parse import parse_qs, urlsplit
 
@@ -13,22 +14,48 @@ RECV_TIMEOUT_SECONDS = 90  # above the backend's 60 s model timeout, so its answ
 CONNECT_TIMEOUT_SECONDS = 10
 
 
+_PROBE_ANSWERS = ("interrupt_confirmed", "resume")
+
+
 class FridayClient:
     def __init__(self, connection):
         self._connection = connection
+        # The reply thread sends turns and playback reports while the mic
+        # thread sends barge-in probes; one lock keeps a turn's audio and its
+        # end_utterance together.
+        self._send_lock = threading.Lock()
 
     def close(self) -> None:
         self._connection.close()
 
+    def send_message(self, message: dict) -> None:
+        """Send one JSON control message; safe from any thread."""
+        with self._send_lock:
+            self._connection.send(json.dumps(message))
+
+    def receive_control(self, timeout: float) -> str | None:
+        """After a reply's stream has ended, wait up to `timeout` seconds for
+        the answer to a barge-in probe: "interrupt_confirmed", "resume", or
+        None when nothing (or anything else) arrived."""
+        try:
+            message = self._connection.recv(timeout=timeout)
+        except TimeoutError:
+            return None
+        if isinstance(message, bytes):
+            return None
+        kind = json.loads(message).get("type")
+        return kind if kind in _PROBE_ANSWERS else None
+
     def send_utterance(
         self, audio_bytes: bytes, follow_up: bool = False
-    ) -> Iterator[tuple[str, str | bytes]]:
-        self._connection.send(audio_bytes)
+    ) -> Iterator[tuple[str, str | bytes | None]]:
         end = {"type": "end_utterance"}
         if follow_up:
             # Started without the wake word: the server stays quiet if no words were heard.
             end["follow_up"] = True
-        self._connection.send(json.dumps(end))
+        with self._send_lock:
+            self._connection.send(audio_bytes)
+            self._connection.send(json.dumps(end))
 
         while True:
             message = self._connection.recv(timeout=RECV_TIMEOUT_SECONDS)
@@ -42,6 +69,9 @@ class FridayClient:
                 yield ("response_text", parsed["text"])
                 # Rate of the audio that follows; older servers only sent 16kHz.
                 yield ("sample_rate", int(parsed.get("sample_rate", 16000)))
+            elif parsed["type"] in _PROBE_ANSWERS:
+                # The answer to a barge-in probe; can land mid-reply.
+                yield (parsed["type"], None)
             elif parsed["type"] == "error":
                 yield ("error", parsed["message"])
                 return
@@ -69,9 +99,17 @@ def _ipv4_socket(host: str, port: int, timeout: float) -> socket.socket | None:
 
 def connect_to_server(url: str = SERVER_URL, open_ipv4=_ipv4_socket, connector=connect) -> FridayClient:
     parts = urlsplit(url)
-    if "client" not in parse_qs(parts.query):
+    query = parse_qs(parts.query)
+    extra = []
+    if "client" not in query:
         # Tells the backend which kind of client this is, for the memory archive.
-        url = parts._replace(query="&".join(filter(None, [parts.query, "client=tray"]))).geturl()
+        extra.append("client=tray")
+    if "played" not in query:
+        # This client reports how much of each reply was heard ("played"), so
+        # the backend keeps a cut-off reply only up to where it was cut.
+        extra.append("played=1")
+    if extra:
+        url = parts._replace(query="&".join(filter(None, [parts.query, *extra]))).geturl()
     port = parts.port or (443 if parts.scheme == "wss" else 80)
     sock = open_ipv4(parts.hostname, port, CONNECT_TIMEOUT_SECONDS)
     # The backend sends a reply's audio far faster than it plays, and the app

@@ -181,3 +181,18 @@ def test_system_prompt_forbids_claiming_unconfirmed_memory_changes():
 
     assert "Memory change" in SYSTEM_PROMPT
     assert "Never say you saved, updated, moved or forgot" in SYSTEM_PROMPT
+
+
+def test_generate_does_not_send_when_already_stopped():
+    seen, produced = [], []
+    with pytest.raises(LlmInterrupted):
+        list(_counting_chat(3, seen, produced).generate([], should_stop=lambda: True))
+    assert seen == []
+
+
+def test_generate_stops_mid_stream_when_asked():
+    seen, produced = [], []
+    with pytest.raises(LlmInterrupted):
+        list(_counting_chat(10, seen, produced).generate(
+            [], should_stop=lambda: len(produced) >= 2))
+    assert len(produced) < 10

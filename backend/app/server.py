@@ -1,11 +1,15 @@
 import asyncio
+import base64
+import binascii
 import contextlib
 import logging
 import queue
+import re
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
-from datetime import date
+from dataclasses import dataclass
+from datetime import date, datetime, timezone
 
 import numpy as np
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
@@ -13,14 +17,16 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from app.activity import TurnActivity
 from app.protocol import (
     ErrorMessage,
+    InterruptConfirmedMessage,
     ResponseCompleteMessage,
+    ResumeMessage,
     SAMPLE_RATE,
     ResponseTextMessage,
     TranscriptMessage,
     decode,
     encode,
 )
-from app.llm import LlmUnavailable
+from app.llm import LlmInterrupted, LlmUnavailable
 from app.memory.archive import PRIMARY_PERSON_ID, Archive, SessionInfo, client_type
 from app.memory.corrections import (
     CorrectionOutcome,
@@ -46,6 +52,13 @@ RECALL_TIMEOUT_SECONDS = 0.3
 # Sentences shorter than this are joined to the next before they are spoken:
 # the voice garbles a name at the end of a very short one ("Sure, Rick.").
 MIN_SPOKEN_WORDS = 4
+# A probe counts only text Whisper is sure is speech. Measured on the echo-cancelled
+# Yeti (2026-12-19): words scored 0.00-0.02, coughs and claps 0.27-0.79.
+PROBE_MAX_NO_SPEECH_PROB = 0.15
+# The client sends a 1 s barge-in probe; anything longer than this is refused.
+MAX_PROBE_BYTES = SAMPLE_RATE * 2 * 5
+# Ends a cut-off reply in the session history, so the model knows it wasn't heard out.
+CUT_OFF_MARK = "(cut off)"
 
 
 class RecallGate:
@@ -143,11 +156,16 @@ class TurnRecorder:
         echoing the conversation back to itself."""
         return self._info.conversation_id
 
-    def record(self, user_text: str, assistant_text: str, forgotten: bool = False) -> None:
-        self._submit(
-            "Failed to record the turn in the archive",
-            self._archive.record_turn, self._info, user_text, assistant_text, forgotten,
-        )
+    def record(
+        self, user_text: str, assistant_text: str, forgotten: bool = False,
+        interrupted: bool = False, at: datetime | None = None,
+    ) -> None:
+        def write() -> None:
+            self._archive.record_turn(
+                self._info, user_text, assistant_text, forgotten, interrupted=interrupted, at=at
+            )
+
+        self._submit("Failed to record the turn in the archive", write)
 
     def run(self, fn, *args):
         """Run fn(*args) on the archive thread, after every earlier write of the
@@ -187,6 +205,195 @@ def pcm16_bytes_to_float32(raw: bytes) -> np.ndarray:
     return audio_int16.astype(np.float32) / 32768.0
 
 
+@dataclass
+class PendingTurn:
+    """A finished reply waiting to learn how much of it the user heard."""
+
+    transcript: str
+    sentences: list[str]  # spoken sentences, in the order of their response_text messages
+    written: str  # everything the model wrote, code included
+    leave_no_trace: bool
+    interrupted: bool  # a barge-in was confirmed (or the client left) while it was being made
+    at: datetime  # when the turn ended; the archive files it at this time
+
+
+class _LockedSocket:
+    """Serializes every send of a session: the turn task and probe replies share
+    one socket. A send given `unless` is skipped once that event is set, checked
+    under the lock, so nothing of a reply goes out after interrupt_confirmed."""
+
+    def __init__(self, websocket):
+        self._ws = websocket
+        self._lock = asyncio.Lock()
+
+    async def send_text(self, data: str, unless: threading.Event | None = None) -> bool:
+        """Send, unless `unless` is set; True when it was sent."""
+        async with self._lock:
+            if unless is not None and unless.is_set():
+                return False
+            await self._ws.send_text(data)
+            return True
+
+    async def send_bytes(self, data: bytes, unless: threading.Event | None = None) -> bool:
+        async with self._lock:
+            if unless is not None and unless.is_set():
+                return False
+            await self._ws.send_bytes(data)
+            return True
+
+
+def _has_words(text: str) -> bool:
+    return re.search(r"\w", text or "") is not None
+
+
+class _Session:
+    """One WebSocket session's turns. Each turn runs as a task so the session
+    keeps receiving (barge-in probes, played reports) while Friday answers.
+
+    A client that reports playback (reports_played, the `played=1` query
+    parameter) leaves each finished turn pending until it says how much
+    played, or the next utterance or disconnect finalizes it as heard out.
+    Any other client's turn is finalized as soon as it ends, as before
+    barge-in. Either way a turn reaches the history and the archive exactly
+    once, and the archive files it at the time it ended."""
+
+    def __init__(self, websocket, stt, tts, llm, llm_lock, history, recorder, gate, corrector,
+                 activity, reports_played: bool = False):
+        self.socket = _LockedSocket(websocket)
+        self._reports_played = reports_played
+        self._stt, self._tts, self._llm, self._llm_lock = stt, tts, llm, llm_lock
+        self._history = history
+        self._recorder = recorder
+        self._gate, self._corrector, self._activity = gate, corrector, activity
+        self._task: asyncio.Task | None = None
+        self._cancel: threading.Event | None = None
+        self._pending: PendingTurn | None = None
+        self._early_played: tuple[int, bool] | None = None
+
+    def _turn_running(self) -> bool:
+        return self._task is not None and not self._task.done()
+
+    def start_turn(self, raw_audio: bytes, follow_up: bool) -> None:
+        cancel = threading.Event()
+        self._cancel = cancel
+        self._early_played = None
+
+        async def run() -> None:
+            try:
+                # The whole turn, error paths included, counts as live.
+                with self._activity.turn() if self._activity else contextlib.nullcontext():
+                    pending = await _handle_utterance(
+                        self.socket, raw_audio, self._stt, self._tts, self._llm, self._llm_lock,
+                        self._history, follow_up=follow_up, recorder=self._recorder,
+                        gate=self._gate, corrector=self._corrector, cancel=cancel,
+                    )
+                if pending is not None:
+                    self._pending = pending
+                    if not self._reports_played:
+                        self.finalize()
+                    elif self._early_played is not None:
+                        self.finalize(*self._early_played)
+            except Exception as exc:
+                # A bug outside _handle_utterance's own error handling: tell the
+                # client and keep the session usable.
+                logger.exception("Turn failed")
+                try:
+                    await self.socket.send_text(encode(ErrorMessage(message=_error_text(exc))))
+                except Exception:
+                    logger.exception("Failed to send error message to client")
+
+        self._task = asyncio.create_task(run())
+
+    async def wait_for_turn(self) -> None:
+        if self._task is not None:
+            await self._task
+
+    def cancel_turn(self) -> None:
+        """Stop a reply that is still being made (the client has gone)."""
+        if self._turn_running() and self._cancel is not None:
+            self._cancel.set()
+
+    async def probe(self, audio_b64) -> None:
+        """Transcribe a barge-in probe; words confirm it (stopping the reply if it
+        is still being made), anything else tells the client to resume."""
+        started = time.monotonic()
+        confirmed = False
+        try:
+            raw = base64.b64decode(audio_b64, validate=True)
+            if len(raw) > MAX_PROBE_BYTES:
+                raise ValueError(f"probe of {len(raw)} bytes is too long")
+            text = await asyncio.to_thread(
+                self._stt.transcribe, pcm16_bytes_to_float32(raw),
+                max_no_speech_prob=PROBE_MAX_NO_SPEECH_PROB,
+            )
+            confirmed = _has_words(text)
+        except (TypeError, ValueError, binascii.Error) as exc:
+            logger.warning("barge-in probe unreadable (%s); resuming", exc)
+        except Exception:
+            logger.exception("barge-in probe failed; resuming")
+        if confirmed:
+            if self._turn_running() and self._cancel is not None:
+                self._cancel.set()
+            if self._pending is not None:
+                self._pending.interrupted = True
+        logger.info(
+            "barge-in probe %s after %d ms", "confirmed" if confirmed else "resumed",
+            _elapsed_ms(started),
+        )
+        message = InterruptConfirmedMessage() if confirmed else ResumeMessage()
+        await self.socket.send_text(encode(message))
+
+    def played(self, parsed: dict) -> None:
+        sentences, complete = parsed.get("sentences"), parsed.get("complete")
+        if isinstance(sentences, bool) or not isinstance(sentences, int) or sentences < 0 \
+                or not isinstance(complete, bool):
+            logger.warning("ignoring malformed played report: %r", parsed)
+            return
+        if self._pending is not None:
+            self.finalize(sentences, complete)
+        elif self._turn_running() and self._cancel is not None and self._cancel.is_set() \
+                and self._early_played is None:
+            # After a confirmed barge-in the client stops and may report before
+            # the turn task has finished. Any other report while a turn runs is
+            # a late one for the turn before, and is ignored.
+            self._early_played = (sentences, complete)
+        else:
+            logger.info("ignoring played report with no reply waiting for it")
+
+    def finalize(self, sentences: int | None = None, complete: bool = True) -> None:
+        """Put the pending turn in the history and the archive. With no played
+        report it counts as heard out, unless a barge-in was confirmed or the
+        client left mid-reply: then everything sent counts as heard, and the
+        reply as cut off."""
+        turn, self._pending = self._pending, None
+        if turn is None:
+            return
+        if sentences is None:
+            sentences, complete = len(turn.sentences), not turn.interrupted
+        if complete:
+            said, archived = " ".join(turn.sentences), turn.written
+        else:
+            heard = turn.sentences[:sentences]
+            said, archived = " ".join([*heard, CUT_OFF_MARK]), " ".join(heard)
+            logger.info("reply cut off after %d of %d sentences", len(heard), len(turn.sentences))
+        if turn.leave_no_trace:
+            # A forget, or a correction that failed, stays out of the history
+            # and is only a stub in the archive, however much of it played.
+            if self._recorder is not None:
+                self._recorder.record(turn.transcript, turn.written, forgotten=True, at=turn.at)
+            return
+        self._history.append({"role": "user", "content": turn.transcript})
+        self._history.append({"role": "assistant", "content": said})
+        _trim_history(self._history)
+        if self._recorder is not None:
+            # The archive keeps everything she wrote (code included) for a reply
+            # heard out, and only the sentences that played for one cut off; the
+            # session history keeps what she said aloud.
+            self._recorder.record(
+                turn.transcript, archived, interrupted=not complete, at=turn.at
+            )
+
+
 def create_app(stt, tts, llm, archive: Archive | None = None, recall=None,
                activity: TurnActivity | None = None, corrector=None) -> FastAPI:
     app = FastAPI()
@@ -197,12 +404,15 @@ def create_app(stt, tts, llm, archive: Archive | None = None, recall=None,
     async def session(websocket: WebSocket):
         await websocket.accept()
         buffer = bytearray()
-        history: list[dict] = []
         recorder = None
         if archive is not None:
             recorder = TurnRecorder(
                 archive, SessionInfo(client=client_type(websocket.query_params.get("client")))
             )
+        turns = _Session(
+            websocket, stt, tts, llm, llm_lock, [], recorder, gate, corrector, activity,
+            reports_played=websocket.query_params.get("played") == "1",
+        )
         try:
             while True:
                 message = await websocket.receive()
@@ -217,20 +427,33 @@ def create_app(stt, tts, llm, archive: Archive | None = None, recall=None,
                     continue
                 if message.get("text") is not None:
                     parsed = decode(message["text"])
-                    if parsed.get("type") == "end_utterance":
-                        # The whole turn, error paths included, counts as live.
-                        with activity.turn() if activity else contextlib.nullcontext():
-                            await _handle_utterance(
-                                websocket, bytes(buffer), stt, tts, llm, llm_lock, history,
-                                follow_up=parsed.get("follow_up") is True, recorder=recorder,
-                                gate=gate, corrector=corrector,
-                            )
-                        buffer = bytearray()
+                    kind = parsed.get("type")
+                    if kind == "end_utterance":
+                        # One turn at a time, and the last one is finalized before
+                        # this one's correction or recall reads the history.
+                        await turns.wait_for_turn()
+                        turns.finalize()
+                        raw_audio, buffer = bytes(buffer), bytearray()
+                        turns.start_turn(raw_audio, follow_up=parsed.get("follow_up") is True)
+                    elif kind == "maybe_interrupt":
+                        await turns.probe(parsed.get("audio"))
+                    elif kind == "played":
+                        turns.played(parsed)
         except WebSocketDisconnect:
             return
         finally:
-            if recorder is not None:
-                await recorder.close()
+            # Nobody is listening: free the model (and llm_lock) at once.
+            turns.cancel_turn()
+            try:
+                try:
+                    await turns.wait_for_turn()
+                except Exception:
+                    logger.exception("Turn failed while the session closed")
+            finally:
+                # Also on server shutdown, when waiting raises CancelledError.
+                turns.finalize()
+                if recorder is not None:
+                    await recorder.close()
 
     return app
 
@@ -247,7 +470,14 @@ def _error_text(exc: Exception) -> str:
     return str(exc) or repr(exc)
 
 
-def _generate_and_synthesize(llm, tts, history, result_queue: queue.Queue) -> None:
+def _generate_and_synthesize(
+    llm, tts, history, result_queue: queue.Queue, cancel: threading.Event | None = None
+) -> None:
+    """Stream the model's reply and voice it sentence by sentence onto
+    result_queue. Once cancel is set it stops between deltas (and between
+    pieces of a sentence's audio), closes the model stream, and still reports
+    done with what was produced."""
+    cancel = cancel if cancel is not None else threading.Event()
     fences = FenceFilter()
     chunker = SentenceChunker(min_words=MIN_SPOKEN_WORDS)
     spoken: list[str] = []
@@ -258,6 +488,8 @@ def _generate_and_synthesize(llm, tts, history, result_queue: queue.Queue) -> No
     def speak(raw_sentences) -> None:
         nonlocal first_audio_logged
         for raw in raw_sentences:
+            if cancel.is_set():
+                return
             sentence = to_speech(raw)
             if not sentence:
                 continue
@@ -272,21 +504,42 @@ def _generate_and_synthesize(llm, tts, history, result_queue: queue.Queue) -> No
                 if not first_audio_logged:
                     first_audio_logged = True
                     logger.info("first audio after %d ms", (time.monotonic() - started) * 1000)
+                if cancel.is_set():
+                    break
             if not announced:
                 result_queue.put(("sentence", sentence, SAMPLE_RATE))
             spoken.append(sentence)
 
+    stream = None
     try:
-        for delta in llm.generate(history):
+        stream = llm.generate(history, should_stop=cancel.is_set)
+        for delta in stream:
+            if cancel.is_set():
+                break
             raw.append(delta)
             speak(chunker.feed(fences.feed(delta)))
-        speak(chunker.feed(fences.flush()))
-        remainder = chunker.flush()
-        speak([remainder] if remainder else [])
-        result_queue.put(("done", (" ".join(spoken), "".join(raw)), None))
+            if cancel.is_set():
+                break
+        if cancel.is_set():
+            logger.info("reply stopped by a barge-in after %d sentences", len(spoken))
+        else:
+            speak(chunker.feed(fences.flush()))
+            remainder = chunker.flush()
+            speak([remainder] if remainder else [])
+        result_queue.put(("done", (list(spoken), "".join(raw)), None))
+    except LlmInterrupted:
+        # Stopped by cancel before the next delta (even before the first one).
+        logger.info("reply stopped by a barge-in after %d sentences", len(spoken))
+        result_queue.put(("done", (list(spoken), "".join(raw)), None))
     except Exception as exc:
         logger.exception("LLM generation / synthesis failed")
         result_queue.put(("error", _error_text(exc), None))
+    finally:
+        # Closing the stream drops the model connection, which frees Strata.
+        close = getattr(stream, "close", None)
+        if close is not None:
+            with contextlib.suppress(Exception):
+                close()
 
 
 async def _speak_fixed(websocket: WebSocket, tts, text: str) -> None:
@@ -320,9 +573,15 @@ async def _run_correction(corrector, recorder, transcript: str, recent: list) ->
 async def _handle_utterance(
     websocket: WebSocket, raw_audio: bytes, stt, tts, llm, llm_lock: asyncio.Lock, history: list,
     follow_up: bool = False, recorder: TurnRecorder | None = None,
-    gate: RecallGate | None = None, corrector=None,
-) -> None:
-    user_turn_appended = False
+    gate: RecallGate | None = None, corrector=None, cancel: threading.Event | None = None,
+) -> PendingTurn | None:
+    """Answer one utterance. Returns the finished reply as a PendingTurn for the
+    session to finalize once it knows how much played, or None when there is
+    nothing to keep (blank transcript, fixed reply, error). The history is only
+    read here; the session appends the turn when it finalizes it."""
+    if not isinstance(websocket, _LockedSocket):
+        websocket = _LockedSocket(websocket)
+    cancel = cancel if cancel is not None else threading.Event()
     try:
         audio = pcm16_bytes_to_float32(raw_audio)
         transcript = await asyncio.to_thread(stt.transcribe, audio)
@@ -335,7 +594,7 @@ async def _handle_utterance(
                 await websocket.send_text(encode(ResponseCompleteMessage()))
             else:
                 await _speak_fixed(websocket, tts, NOT_CAUGHT_TEXT)
-            return
+            return None
 
         outcome = None
         if corrector is not None and recorder is not None and wants_correction(transcript):
@@ -362,13 +621,7 @@ async def _handle_utterance(
                 recorder.conversation_id if recorder is not None else None,
             )
 
-        user_message = {"role": "user", "content": transcript}
-        if leave_no_trace:
-            messages = [*history, user_message]
-        else:
-            history.append(user_message)
-            user_turn_appended = True
-            messages = list(history)
+        messages = [*history, {"role": "user", "content": transcript}]
         # The model sees the memories and the correction note for this turn
         # only; history never keeps them.
         note = describe(outcome) if outcome is not None else None
@@ -381,24 +634,30 @@ async def _handle_utterance(
             result_queue: queue.Queue = queue.Queue()
             worker = threading.Thread(
                 target=_generate_and_synthesize,
-                args=(llm, tts, messages, result_queue),
+                args=(llm, tts, messages, result_queue, cancel),
                 daemon=True,
             )
             worker.start()
 
-            full_response = ""
+            sentences: list[str] = []
+            sent = 0  # response_text messages that went out
             written_response = ""
             try:
                 while True:
                     kind, payload, rate = await asyncio.to_thread(result_queue.get)
                     if kind == "sentence":
-                        await websocket.send_text(
-                            encode(ResponseTextMessage(text=payload, sample_rate=rate))
-                        )
+                        if await websocket.send_text(
+                            encode(ResponseTextMessage(text=payload, sample_rate=rate)),
+                            unless=cancel,
+                        ):
+                            sent += 1
                     elif kind == "audio":
-                        await websocket.send_bytes(payload)
+                        await websocket.send_bytes(payload, unless=cancel)
                     elif kind == "done":
-                        full_response, written_response = payload
+                        sentences, written_response = payload
+                        # Sentences held back after a confirmed barge-in were never
+                        # numbered for the client; they are not part of the reply.
+                        del sentences[sent:]
                         break
                     elif kind == "error":
                         raise RuntimeError(payload)
@@ -411,20 +670,14 @@ async def _handle_utterance(
                         WORKER_JOIN_TIMEOUT_SECONDS,
                     )
 
-            if not leave_no_trace:
-                history.append({"role": "assistant", "content": full_response})
-                user_turn_appended = False
-                _trim_history(history)
-
         await websocket.send_text(encode(ResponseCompleteMessage()))
-        if recorder is not None:
-            # The archive keeps everything she wrote (code included); the
-            # session history keeps what she said aloud.
-            recorder.record(transcript, written_response, forgotten=leave_no_trace)
+        return PendingTurn(
+            transcript=transcript, sentences=sentences, written=written_response,
+            leave_no_trace=leave_no_trace, interrupted=cancel.is_set(),
+            at=datetime.now(timezone.utc),
+        )
     except Exception as exc:
         logger.exception("Failed to handle utterance")
-        if user_turn_appended:
-            history.pop()
         error_message = encode(ErrorMessage(message=_error_text(exc)))
         try:
             await websocket.send_text(error_message)
@@ -435,3 +688,4 @@ async def _handle_utterance(
             # dead Starlette/FastAPI WebSocket send varies by transport
             # state, so this is deliberately broad -- log it and move on.
             logger.exception("Failed to send error message to client")
+        return None

@@ -7,7 +7,7 @@ from app.memory.migrate import apply_migrations
 def test_first_run_applies_every_migration(fresh_conn):
     assert apply_migrations(fresh_conn) == [
         "001_archive", "002_embed_failures", "003_memories", "004_extraction",
-        "005_people_unique"]
+        "005_people_unique", "006_messages_interrupted"]
 
 
 def test_second_run_applies_nothing(fresh_conn):

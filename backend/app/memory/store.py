@@ -185,24 +185,27 @@ class Store:
         assistant_text: str,
         at: datetime,
         forgotten: bool = False,
+        interrupted: bool = False,
     ) -> tuple[int, int]:
         """Insert the user and assistant messages of one turn in a single transaction.
         With forgotten=True the rows are stubs: no text, forgotten_at = at, both ids
-        in the forget log."""
+        in the forget log. interrupted=True marks the assistant message as a reply
+        the user cut off."""
         sql = (
             "INSERT INTO messages (conversation_id, speaker_id, role, content, created_at, "
-            "forgotten_at) VALUES (%s, %s, %s, %s, %s, %s) RETURNING id"
+            "forgotten_at, interrupted) VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id"
         )
         stamp = at if forgotten else None
         with self._pool.connection() as conn, conn.transaction():
             user_id = conn.execute(
                 sql,
-                (conversation_id, speaker_id, "user", None if forgotten else user_text, at, stamp),
+                (conversation_id, speaker_id, "user", None if forgotten else user_text, at, stamp,
+                 False),
             ).fetchone()[0]
             assistant_id = conn.execute(
                 sql,
                 (conversation_id, speaker_id, "assistant",
-                 None if forgotten else assistant_text, at, stamp),
+                 None if forgotten else assistant_text, at, stamp, interrupted),
             ).fetchone()[0]
             if forgotten:
                 with conn.cursor() as cur:
