@@ -13,6 +13,14 @@ gets that audio so the backend can say whether it held words. The caller
 then either cancel_barge_in() (no words: back to SENDING, she carries on) or
 confirm_barge_in() (she stopped: the recording ends like any follow-up).
 
+Each recording is streamed as it is recorded: on_turn_start(turn_id,
+follow_up, pre_roll, pre_roll_voiced_seconds) when it starts, then
+on_turn_audio(turn_id, chunk) per chunk. The backend decides where the turn
+ends and turn_ended(turn_id, dropped) brings its verdict; the listener's own
+end (LOCAL_FALLBACK_SILENCE_SECONDS of quiet, or the length cap) is a
+fallback that calls on_turn_end_local(turn_id, send) - send=True asks the
+backend to end the turn now, send=False drops it.
+
 Pure logic, no audio hardware or network access - process_chunk() is fed
 raw int16 mono PCM chunks by the caller (a real microphone stream in
 production, synthetic chunks in tests). wake_models are objects exposing
@@ -41,7 +49,10 @@ SILENCE_RMS_THRESHOLD = 300
 BARGE_IN_RMS_THRESHOLD = 300
 BARGE_IN_ONSET_SECONDS = 0.24  # 3 chunks: a quick "Stop." (0.24 s); echo bursts never ran past 2
 INTERRUPT_PROBE_SECONDS = 1.0  # recorded audio sent to the backend to check for words
-SILENCE_HANGOVER_SECONDS = 2.0  # 1.0 cut off the pause after the wake word; 1.5 still cut mid-thought pauses (2026-12-15 log); each extra second also delays every reply
+# The backend ends a streamed turn (after 2.0 s of quiet: 1.0 cut off the
+# pause after the wake word, 1.5 still cut mid-thought pauses, 2026-12-15 log).
+# The tray's own end only covers a backend verdict that never comes.
+LOCAL_FALLBACK_SILENCE_SECONDS = 4.0
 MAX_UTTERANCE_SECONDS = 45.0  # 20 cut off longer turns (2026-12-15 log); backend accepts up to 60
 MIN_UTTERANCE_SECONDS = 0.5
 PRE_ROLL_SECONDS = 0.5
@@ -53,14 +64,16 @@ class WakeWordListener:
     def __init__(
         self,
         wake_models,
-        on_utterance_ready,
+        on_turn_start,
+        on_turn_audio,
+        on_turn_end_local,
         on_state_change=None,
         on_event=None,
         on_barge_in=None,
         on_probe_ready=None,
         wake_threshold: float = WAKE_THRESHOLD,
         silence_rms_threshold: float = SILENCE_RMS_THRESHOLD,
-        silence_hangover_seconds: float = SILENCE_HANGOVER_SECONDS,
+        silence_hangover_seconds: float = LOCAL_FALLBACK_SILENCE_SECONDS,
         max_utterance_seconds: float = MAX_UTTERANCE_SECONDS,
         min_utterance_seconds: float = MIN_UTTERANCE_SECONDS,
         pre_roll_seconds: float = PRE_ROLL_SECONDS,
@@ -74,7 +87,9 @@ class WakeWordListener:
         chunk_samples: int = CHUNK_SAMPLES,
     ):
         self._wake_models = wake_models
-        self._on_utterance_ready = on_utterance_ready
+        self._on_turn_start = on_turn_start
+        self._on_turn_audio = on_turn_audio
+        self._on_turn_end_local = on_turn_end_local
         self._on_state_change = on_state_change or (lambda state: None)
         # Human-readable diagnostics (wake word heard, recording sent or
         # dropped and why) - the only trace of a turn that never reaches
@@ -99,12 +114,12 @@ class WakeWordListener:
         self._lock = threading.RLock()
         self._conversation_deadline = None  # set while a conversation window is open
         self._onset_seconds = 0.0
-        self._follow_up = False
         self._playing = False       # her reply is audible: speech may be a barge-in
         self._barge_in = False      # recording a barge-in that is not yet settled
         self._barge_in_sent = False  # that recording finished and went out before it was settled
         self._probe_sent = False
         self._barge_in_count = 0    # barge-in N is the Nth on_barge_in() call
+        self._turn_id = 0           # the current (or last) recording's turn; counts up from 1
 
         pre_roll_len = max(1, round(pre_roll_seconds / self._chunk_seconds))
         self._pre_roll = collections.deque(maxlen=pre_roll_len)
@@ -146,6 +161,7 @@ class WakeWordListener:
                 self._playing = True
                 self._on_event("barge-in cancelled (no words); she carries on")
                 self._set_state(SENDING)
+                self._on_turn_end_local(self._turn_id, False)
                 return True
             if self._barge_in_sent:
                 # Kept until that turn is finished (mark_sending_*), so a
@@ -209,6 +225,15 @@ class WakeWordListener:
             self._on_event("conversation mode off (ended)")
             self._set_state(LISTENING)
 
+    def turn_ended(self, turn_id: int, dropped: bool) -> None:
+        """The backend ended turn `turn_id`: dropped (too little speech, no
+        words) or kept as the user's turn. Acts only while that turn is
+        still recording; anything else is a verdict that came too late."""
+        with self._lock:
+            if self._state != RECORDING or turn_id != self._turn_id:
+                return
+            self._end_recording(send=not dropped, source="backend")
+
     def process_chunk(self, chunk: bytes) -> None:
         with self._lock:
             if self._state == SENDING:
@@ -271,6 +296,7 @@ class WakeWordListener:
             self._on_probe_ready(b"".join(self._utterance_chunks))
 
     def _start_recording(self, follow_up: bool) -> None:
+        self._turn_id += 1
         self._utterance_chunks = list(self._pre_roll)
         self._pre_roll.clear()
         self._recording_seconds = len(self._utterance_chunks) * self._chunk_seconds
@@ -283,19 +309,23 @@ class WakeWordListener:
         # _append_and_check_silence.
         self._voiced_seconds = 0.0
         self._peak_rms = 0.0
-        self._follow_up = follow_up
         if follow_up:
             # The onset chunks (already in the pre-roll) were speech.
             self._voiced_seconds = self._onset_seconds
         self._onset_seconds = 0.0
         self._set_state(RECORDING)
+        self._on_turn_start(
+            self._turn_id, follow_up, b"".join(self._utterance_chunks), self._voiced_seconds
+        )
         self._maybe_send_probe()
         if self._recording_seconds >= self._max_utterance_seconds:
             self._finish_utterance()
 
     def _append_and_check_silence(self, chunk: bytes) -> None:
+        # Kept as well as streamed: a barge-in's probe is the recording so far.
         self._utterance_chunks.append(chunk)
         self._recording_seconds += self._chunk_seconds
+        self._on_turn_audio(self._turn_id, chunk)
 
         rms = _rms(chunk)
         self._peak_rms = max(self._peak_rms, rms)
@@ -313,14 +343,22 @@ class WakeWordListener:
             self._finish_utterance()
 
     def _finish_utterance(self) -> None:
-        audio_bytes = b"".join(self._utterance_chunks)
+        """The listener's own end: the local fallback or the length cap."""
+        self._end_recording(send=self._voiced_seconds >= self._min_utterance_seconds, source="local")
+
+    def _end_recording(self, send: bool, source: str) -> None:
+        """End the recording as sent or dropped. `source` "local" is the
+        listener's own end and tells the caller through on_turn_end_local;
+        "backend" is the backend's verdict, which needs no message back."""
+        turn_id = self._turn_id
         self._utterance_chunks = []
         measurements = (
             f"speech {self._voiced_seconds:.2f}s of {self._recording_seconds:.2f}s recorded, "
             f"peak rms {self._peak_rms:.0f} (speech threshold {self._silence_rms_threshold:.0f})"
         )
-        if self._voiced_seconds < self._min_utterance_seconds:
-            self._on_event(f"recording dropped: too little speech - {measurements}")
+        if not send:
+            reason = "too little speech" if source == "local" else "by the backend"
+            self._on_event(f"recording dropped: {reason} - {measurements}")
             self._reset_wake_models()
             if self._barge_in:
                 # Not settled yet: her reply is still paused or playing.
@@ -328,8 +366,10 @@ class WakeWordListener:
                 self._onset_seconds = 0.0
                 self._pre_roll.clear()
                 self._set_state(SENDING)
-                return
-            self._resume_window_or_listen()
+            else:
+                self._resume_window_or_listen()
+            if source == "local":
+                self._on_turn_end_local(turn_id, False)
             return
         self._on_event(f"recording sent: {measurements}")
         if self._barge_in:
@@ -339,8 +379,10 @@ class WakeWordListener:
             self._barge_in_sent = True
             self._playing = False
         self._set_state(SENDING)
+        if source != "local":
+            return
         try:
-            self._on_utterance_ready(audio_bytes, self._follow_up)
+            self._on_turn_end_local(turn_id, True)
         except Exception:
             # The listener already entered SENDING above (before the mic
             # thread could know whether this callback would succeed) - if
