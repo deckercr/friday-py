@@ -95,3 +95,13 @@ def test_not_cancelled_before_start_when_sent_or_still_open():
     sent.end(send=True)
     assert sent.cancelled_before_start() is False
     assert _outbox().cancelled_before_start() is False
+
+
+def test_cancelled_only_after_end_without_send():
+    cancelled, sent, open_ = _outbox(), _outbox(), _outbox()
+    cancelled.end(send=False)
+    cancelled.get(timeout=0)               # cancelled stays true once it is on its way
+    sent.end(send=True)
+    assert cancelled.cancelled is True
+    assert sent.cancelled is False
+    assert open_.cancelled is False

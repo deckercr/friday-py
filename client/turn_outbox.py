@@ -33,6 +33,12 @@ class TurnOutbox:
         with self._cond:
             return self._closed
 
+    @property
+    def cancelled(self) -> bool:
+        """The listener dropped the turn (CANCEL): it has already moved on."""
+        with self._cond:
+            return self._cancelled
+
     def put_audio(self, chunk: bytes) -> None:
         with self._cond:
             if self._ended or self._closed:

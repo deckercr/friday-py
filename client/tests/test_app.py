@@ -1214,9 +1214,31 @@ def test_connection_failure_before_turn_end_discards_outboxes(monkeypatch):
     assert 1 not in app._outboxes
 
 
+def test_failure_on_a_cancelled_turn_leaves_the_next_turn_alone(monkeypatch):
+    # The tray cancelled turn 1 mid-stream and is recording turn 2 when turn
+    # 1's connection fails: turn 2 must still go out.
+    app = FridayApp(server_url="ws://test", wake_models=[])
+    app._client = FailingClient()
+    outcomes = _record_outcomes(monkeypatch, app)
+    cancelled = TurnOutbox(1, False, 0, 0.0)
+    cancelled.end(send=False)
+    cancelled.get(timeout=0)                   # it was already on its way
+    following = TurnOutbox(2, True, 0, 0.0)
+    following.put_audio(b"\x01\x00")
+    app._outboxes = {1: cancelled, 2: following}
+
+    app._stream_and_report(cancelled)
+
+    assert outcomes == []
+    assert app._client is None
+    assert not following.closed and not following.cancelled
+    assert following.get(timeout=0) == b"\x01\x00"
+    assert app._outboxes == {2: following}
+
+
 def test_error_before_turn_end_is_a_failure(monkeypatch):
     app = FridayApp(server_url="ws://test", wake_models=[])
-    client = FakeClient([("error", "boom")])
+    client = StreamClient([])
     client.stream_turn = lambda outbox: iter([("error", "boom")])
     app._client = client
     outcomes = _record_outcomes(monkeypatch, app)
@@ -1224,6 +1246,24 @@ def test_error_before_turn_end_is_a_failure(monkeypatch):
     _send(app)
 
     assert outcomes == ["failed"]
+    # The backend's stream for that turn is still open: don't reuse it.
+    assert app._client is None and client.closed
+
+
+def test_error_before_turn_end_on_a_cancelled_turn_leaves_the_listener(monkeypatch):
+    app = FridayApp(server_url="ws://test", wake_models=[])
+    client = StreamClient([])
+    client.stream_turn = lambda outbox: iter([("error", "boom")])
+    app._client = client
+    outcomes = _record_outcomes(monkeypatch, app)
+    outbox = TurnOutbox(1, False, 0, 0.0)
+    outbox.end(send=False)
+    outbox.get(timeout=0)
+
+    app._stream_and_report(outbox)
+
+    assert outcomes == []
+    assert app._client is None
 
 
 def test_audio_for_an_unknown_turn_is_ignored():

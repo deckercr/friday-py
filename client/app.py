@@ -153,7 +153,9 @@ class FridayApp:
     def _mark_sending_failed(self, outbox: TurnOutbox) -> None:
         """mark_sending_failed abandons any recording without a listener
         callback, so end the outboxes of turns that will now never be sent;
-        their threads would otherwise wait on them forever."""
+        their threads would otherwise wait on them forever. Only called for
+        a turn the listener did not cancel, so it is still recording that
+        turn or SENDING: no new turn can start before the call below."""
         with self._outboxes_lock:
             others = [other for other in self._outboxes.values() if other is not outbox]
         self._listener.mark_sending_failed()
@@ -178,7 +180,12 @@ class FridayApp:
                 failed = True
                 return
             if kept is None:
-                failed = True  # an error (or a stream cut short) before the turn ended
+                # An error (or a stream cut short) before the turn ended. The
+                # backend's errors come only from a turn it has already ended,
+                # so its stream for this one is still open: start afresh.
+                print("The reply ended before the turn did; will reconnect on next utterance")
+                self._discard_client()
+                failed = True
                 return
             if not kept:
                 # Nothing but response_complete follows. The listener has moved
@@ -267,6 +274,10 @@ class FridayApp:
         finally:
             # After a confirmed barge-in the listener has already moved on to
             # the user's new words; resetting it would throw them away.
+            # A turn the listener cancelled is over for it already (it may be
+            # recording the next one), however this one ends here.
+            if failed and outbox.cancelled:
+                dropped = True
             if not stopped and not dropped:
                 # Only an answer opens a conversation window; a failure before
                 # one goes back to needing the wake word, and a turn that ended
