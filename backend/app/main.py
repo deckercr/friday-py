@@ -17,10 +17,13 @@ from app.voice_client import DEFAULT_URL as DEFAULT_VOICE_URL
 from app.voice_client import VoiceServerTTS
 
 BASE_DIR = Path(__file__).resolve().parent.parent
+# In-progress transcripts while a streamed turn is spoken; the final one stays on small.en.
+PARTIAL_STT_MODEL = "tiny.en"
 
 
 def build_app():
     stt = SpeechToText()
+    partial_stt = SpeechToText(PARTIAL_STT_MODEL)
     piper = TextToSpeech(model_path=str(BASE_DIR / "models" / "en_GB-southern_english_female-low.onnx"))
     voice_server = VoiceServerTTS(os.environ.get("FRIDAY_VOICE_URL", DEFAULT_VOICE_URL))
     tts = FallbackVoice(voice_server, piper)
@@ -45,6 +48,7 @@ def build_app():
         recall=memory.recall if memory is not None else None,
         activity=activity,
         corrector=memory.corrector if memory is not None else None,
+        partial_stt=partial_stt,
     )
     app.mount("/", StaticFiles(directory=str(BASE_DIR.parent / "frontend"), html=True), name="frontend")
     return app

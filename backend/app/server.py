@@ -18,11 +18,13 @@ from app.activity import TurnActivity
 from app.protocol import (
     ErrorMessage,
     InterruptConfirmedMessage,
+    PartialTranscriptMessage,
     ResponseCompleteMessage,
     ResumeMessage,
     SAMPLE_RATE,
     ResponseTextMessage,
     TranscriptMessage,
+    TurnEndMessage,
     decode,
     encode,
 )
@@ -39,6 +41,7 @@ from app.memory.prompt import format_memory_block
 from app.memory.recall import RecallResult
 from app.sentence_chunker import SentenceChunker
 from app.speech import FenceFilter, to_speech
+from app.turn_stream import TurnStream
 
 logger = logging.getLogger(__name__)
 
@@ -242,6 +245,10 @@ class _LockedSocket:
             return True
 
 
+def _is_int(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def _has_words(text: str) -> bool:
     return re.search(r"\w", text or "") is not None
 
@@ -258,10 +265,15 @@ class _Session:
     once, and the archive files it at the time it ended."""
 
     def __init__(self, websocket, stt, tts, llm, llm_lock, history, recorder, gate, corrector,
-                 activity, reports_played: bool = False):
+                 activity, reports_played: bool = False, partial_stt=None):
         self.socket = _LockedSocket(websocket)
         self._reports_played = reports_played
         self._stt, self._tts, self._llm, self._llm_lock = stt, tts, llm, llm_lock
+        self._partial_stt = partial_stt if partial_stt is not None else stt
+        # The streamed turn being spoken, if any, and its in-progress transcript.
+        self._stream: TurnStream | None = None
+        self.stream_bytes = 0
+        self._partial_task: asyncio.Task | None = None
         self._history = history
         self._recorder = recorder
         self._gate, self._corrector, self._activity = gate, corrector, activity
@@ -343,6 +355,87 @@ class _Session:
         message = InterruptConfirmedMessage() if confirmed else ResumeMessage()
         await self.socket.send_text(encode(message))
 
+    @property
+    def streaming(self) -> bool:
+        return self._stream is not None
+
+    async def open_stream(self, parsed: dict) -> None:
+        """turn_start: a streamed turn begins. One turn at a time, and the last
+        one is finalized before this one's correction or recall reads the
+        history; a stream still open is dropped."""
+        turn_id = parsed.get("turn_id")
+        pre_roll_bytes = parsed.get("pre_roll_bytes", 0)
+        pre_roll_voiced = parsed.get("pre_roll_voiced_seconds", 0.0)
+        if not _is_int(turn_id) or not _is_int(pre_roll_bytes) or pre_roll_bytes < 0 \
+                or isinstance(pre_roll_voiced, bool) \
+                or not isinstance(pre_roll_voiced, (int, float)) or pre_roll_voiced < 0:
+            logger.warning("ignoring malformed turn_start: %r", parsed)
+            return
+        if self._stream is not None:
+            await self._end_stream("replaced")
+        await self.wait_for_turn()
+        self.finalize()
+        self._stream = TurnStream(
+            turn_id, follow_up=parsed.get("follow_up") is True,
+            pre_roll_bytes=pre_roll_bytes, pre_roll_voiced_seconds=float(pre_roll_voiced),
+        )
+        self.stream_bytes = 0
+
+    async def feed_stream(self, chunk: bytes) -> None:
+        stream = self._stream
+        self.stream_bytes += len(chunk)
+        reason = stream.feed(chunk)
+        if reason is not None:
+            await self._end_stream(reason)
+        elif stream.wants_partial() and not self._partial_running():
+            stream.mark_partial()
+            self._partial_task = asyncio.create_task(self._send_partial(stream))
+
+    async def end_stream_by_client(self, turn_id, reason: str) -> None:
+        """A client's end_utterance or turn_cancel naming a turn. One that is not
+        the open stream (most often a turn the backend already ended) is ignored."""
+        if self._stream is None or not _is_int(turn_id) or turn_id != self._stream.turn_id:
+            logger.info("ignoring %s for turn %r: not the open stream", reason, turn_id)
+            return
+        await self._end_stream(reason)
+
+    def discard_stream(self) -> None:
+        """The client has gone: drop the open stream unanswered."""
+        self._stream = None
+        if self._partial_running():
+            self._partial_task.cancel()
+
+    def _partial_running(self) -> bool:
+        return self._partial_task is not None and not self._partial_task.done()
+
+    async def _send_partial(self, stream: TurnStream) -> None:
+        try:
+            audio = pcm16_bytes_to_float32(stream.audio())
+            text = await asyncio.to_thread(self._partial_stt.transcribe, audio)
+            # A turn that ended meanwhile drops its in-progress transcript.
+            if self._stream is stream:
+                await self.socket.send_text(
+                    encode(PartialTranscriptMessage(turn_id=stream.turn_id, text=text))
+                )
+        except Exception:
+            logger.exception("in-progress transcript failed")
+
+    async def _end_stream(self, reason: str) -> None:
+        """End the open stream: answer it through start_turn, or drop it if it
+        was cancelled, replaced or held too little speech. A running
+        in-progress transcript is left to finish; its result is dropped."""
+        stream, self._stream = self._stream, None
+        dropped = reason in ("cancel", "replaced") or not stream.has_enough_speech()
+        logger.info(
+            "turn %d ended (%s) after %.1f s, %.2f s speech%s", stream.turn_id, reason,
+            stream.recorded_seconds, stream.voiced_seconds, ", dropped" if dropped else "",
+        )
+        await self.socket.send_text(encode(TurnEndMessage(turn_id=stream.turn_id, dropped=dropped)))
+        if dropped:
+            await self.socket.send_text(encode(ResponseCompleteMessage()))
+        else:
+            self.start_turn(stream.audio(), follow_up=stream.follow_up)
+
     def played(self, parsed: dict) -> None:
         sentences, complete = parsed.get("sentences"), parsed.get("complete")
         if isinstance(sentences, bool) or not isinstance(sentences, int) or sentences < 0 \
@@ -395,7 +488,7 @@ class _Session:
 
 
 def create_app(stt, tts, llm, archive: Archive | None = None, recall=None,
-               activity: TurnActivity | None = None, corrector=None) -> FastAPI:
+               activity: TurnActivity | None = None, corrector=None, partial_stt=None) -> FastAPI:
     app = FastAPI()
     llm_lock = asyncio.Lock()
     gate = RecallGate(recall) if recall is not None else None
@@ -412,6 +505,7 @@ def create_app(stt, tts, llm, archive: Archive | None = None, recall=None,
         turns = _Session(
             websocket, stt, tts, llm, llm_lock, [], recorder, gate, corrector, activity,
             reports_played=websocket.query_params.get("played") == "1",
+            partial_stt=partial_stt,
         )
         try:
             while True:
@@ -420,15 +514,28 @@ def create_app(stt, tts, llm, archive: Archive | None = None, recall=None,
                     break
                 if message.get("bytes") is not None:
                     chunk = message["bytes"]
-                    if len(buffer) + len(chunk) > MAX_UTTERANCE_BYTES:
+                    held = turns.stream_bytes if turns.streaming else len(buffer)
+                    if held + len(chunk) > MAX_UTTERANCE_BYTES:
                         await websocket.close(code=1009, reason="utterance too large")
                         return
-                    buffer.extend(chunk)
+                    if turns.streaming:
+                        await turns.feed_stream(chunk)
+                    else:
+                        buffer.extend(chunk)
                     continue
                 if message.get("text") is not None:
                     parsed = decode(message["text"])
                     kind = parsed.get("type")
-                    if kind == "end_utterance":
+                    if kind == "turn_start":
+                        # Audio that reached the old buffer since the last turn
+                        # (frames sent after the backend ended a stream) is stale.
+                        buffer = bytearray()
+                        await turns.open_stream(parsed)
+                    elif kind == "turn_cancel":
+                        await turns.end_stream_by_client(parsed.get("turn_id"), "cancel")
+                    elif kind == "end_utterance" and parsed.get("turn_id") is not None:
+                        await turns.end_stream_by_client(parsed.get("turn_id"), "client")
+                    elif kind == "end_utterance":
                         # One turn at a time, and the last one is finalized before
                         # this one's correction or recall reads the history.
                         await turns.wait_for_turn()
@@ -443,6 +550,7 @@ def create_app(stt, tts, llm, archive: Archive | None = None, recall=None,
             return
         finally:
             # Nobody is listening: free the model (and llm_lock) at once.
+            turns.discard_stream()
             turns.cancel_turn()
             try:
                 try:
@@ -584,7 +692,11 @@ async def _handle_utterance(
     cancel = cancel if cancel is not None else threading.Event()
     try:
         audio = pcm16_bytes_to_float32(raw_audio)
+        started = time.monotonic()
         transcript = await asyncio.to_thread(stt.transcribe, audio)
+        logger.info(
+            "transcribed %.1f s of audio in %d ms", len(audio) / SAMPLE_RATE, _elapsed_ms(started)
+        )
         await websocket.send_text(encode(TranscriptMessage(text=transcript)))
 
         if not transcript.strip():
