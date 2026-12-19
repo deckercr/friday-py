@@ -4,6 +4,34 @@ import time
 import numpy as np
 
 from app import FridayApp, _create_icon_image, _ICON_COLORS
+from turn_outbox import CANCEL, END, TurnOutbox
+
+
+def _outbox_audio(outbox):
+    """The audio a turn's outbox holds, up to its END or CANCEL."""
+    audio = b""
+    while True:
+        item = outbox.get(timeout=0)
+        if item is None or item is END or item is CANCEL:
+            return audio
+        audio += item
+
+
+def _send(app, audio=b"\x00\x00", follow_up=False, turn_id=1):
+    """A whole recording handed over at once, as a turn the listener has ended."""
+    outbox = TurnOutbox(turn_id, follow_up, len(audio), 0.0)
+    outbox.put_audio(audio)
+    outbox.end(send=True)
+    app._stream_and_report(outbox)
+    return outbox
+
+
+def _with_turn_end(events):
+    """The backend ends the turn (kept) before its reply, unless the script says otherwise."""
+    events = list(events)
+    if any(isinstance(e, tuple) and e[0] == "turn_end" for e in events):
+        return events
+    return [("turn_end", False)] + events
 
 
 def _player_from(write):
@@ -33,29 +61,30 @@ class FakeClient:
         self._events = events
         self.sent_audio = None
 
-    def send_utterance(self, audio_bytes, follow_up=False):
-        self.sent_audio = audio_bytes
-        self.follow_up = follow_up
-        return iter(self._events)
+    def stream_turn(self, outbox):
+        self.outbox = outbox
+        self.sent_audio = _outbox_audio(outbox)
+        self.follow_up = outbox.follow_up
+        return iter(_with_turn_end(self._events))
 
     def send_message(self, message):
         pass
 
 
 class FailingClient:
-    def send_utterance(self, audio_bytes, follow_up=False):
+    def stream_turn(self, outbox):
         raise OSError("connection refused")
         yield  # pragma: no cover - unreachable; makes this a generator function
 
 
 class MalformedProtocolClient:
-    def send_utterance(self, audio_bytes, follow_up=False):
+    def stream_turn(self, outbox):
         raise ValueError("Expecting value: line 1 column 1 (char 0)")
         yield  # pragma: no cover - unreachable; makes this a generator function
 
 
 class MissingKeyProtocolClient:
-    def send_utterance(self, audio_bytes, follow_up=False):
+    def stream_turn(self, outbox):
         raise KeyError("type")
         yield  # pragma: no cover - unreachable; makes this a generator function
 
@@ -80,7 +109,7 @@ def test_on_state_change_updates_icon_color():
     np.testing.assert_array_equal(actual, expected)
 
 
-def test_send_and_report_plays_audio_and_resumes_listening(monkeypatch):
+def test_stream_and_report_plays_audio_and_resumes_listening(monkeypatch):
     played = []
     monkeypatch.setattr("app.Player", _player_from(lambda chunk: played.append(chunk)))
     app = FridayApp(server_url="ws://test", wake_models=[])
@@ -95,53 +124,53 @@ def test_send_and_report_plays_audio_and_resumes_listening(monkeypatch):
     resumed = []
     monkeypatch.setattr(app._listener, "mark_sending_finished", lambda: resumed.append(True))
 
-    app._send_and_report(b"\x00\x00")
+    _send(app)
 
     assert played == [b"\x01", b"\x02"]
     assert app._client.sent_audio == b"\x00\x00"
     assert resumed == [True]
 
 
-def test_send_and_report_does_not_play_audio_on_error(monkeypatch):
+def test_stream_and_report_does_not_play_audio_on_error(monkeypatch):
     played = []
     monkeypatch.setattr("app.Player", _player_from(lambda chunk: played.append(chunk)))
     app = FridayApp(server_url="ws://test", wake_models=[])
     app._client = FakeClient([("transcript", "hi"), ("error", "boom")])
     monkeypatch.setattr(app._listener, "mark_sending_finished", lambda: None)
 
-    app._send_and_report(b"\x00\x00")
+    _send(app)
 
     assert played == []
 
 
-def test_send_and_report_recovers_from_connection_error(monkeypatch):
+def test_stream_and_report_recovers_from_connection_error(monkeypatch):
     played = []
     monkeypatch.setattr("app.Player", _player_from(lambda chunk: played.append(chunk)))
     app = FridayApp(server_url="ws://test", wake_models=[])
     app._client = FailingClient()
     outcomes = _record_outcomes(monkeypatch, app)
 
-    app._send_and_report(b"\x00\x00")
+    _send(app)
 
     assert played == []
     assert app._client is None
     assert outcomes == ["failed"]
 
 
-def test_send_and_report_recovers_from_malformed_protocol_response(monkeypatch):
+def test_stream_and_report_recovers_from_malformed_protocol_response(monkeypatch):
     played = []
     monkeypatch.setattr("app.Player", _player_from(lambda chunk: played.append(chunk)))
     app = FridayApp(server_url="ws://test", wake_models=[])
     app._client = MalformedProtocolClient()
     monkeypatch.setattr(app._listener, "mark_sending_finished", lambda: None)
 
-    app._send_and_report(b"\x00\x00")
+    _send(app)
 
     assert played == []
     assert app._client is None
 
 
-def test_send_and_report_resumes_listening_when_playback_raises(monkeypatch):
+def test_stream_and_report_resumes_listening_when_playback_raises(monkeypatch):
     def _raising_play(chunk):
         raise RuntimeError("PortAudio error")
 
@@ -154,21 +183,21 @@ def test_send_and_report_resumes_listening_when_playback_raises(monkeypatch):
     monkeypatch.setattr(app._listener, "mark_sending_finished", lambda: resumed.append(True))
 
     try:
-        app._send_and_report(b"\x00\x00")
+        _send(app)
     except RuntimeError:
         pass
 
     assert resumed == [True]
 
 
-def test_send_and_report_recovers_from_missing_protocol_key(monkeypatch):
+def test_stream_and_report_recovers_from_missing_protocol_key(monkeypatch):
     played = []
     monkeypatch.setattr("app.Player", _player_from(lambda chunk: played.append(chunk)))
     app = FridayApp(server_url="ws://test", wake_models=[])
     app._client = MissingKeyProtocolClient()
     monkeypatch.setattr(app._listener, "mark_sending_finished", lambda: None)
 
-    app._send_and_report(b"\x00\x00")
+    _send(app)
 
     assert played == []
     assert app._client is None
@@ -211,10 +240,10 @@ def test_listen_forever_retries_with_backoff_when_capture_fails(monkeypatch):
     assert call_count == 3
 
 
-def test_on_utterance_ready_dispatches_to_background_thread(monkeypatch):
+def test_turn_start_dispatches_to_background_thread(monkeypatch):
     app = FridayApp(server_url="ws://test", wake_models=[])
     calls = []
-    monkeypatch.setattr(app, "_send_and_report", lambda audio, follow_up: calls.append(audio))
+    monkeypatch.setattr(app, "_stream_and_report", lambda outbox: calls.append(outbox))
 
     class ImmediateThread:
         def __init__(self, target, args, daemon):
@@ -226,9 +255,9 @@ def test_on_utterance_ready_dispatches_to_background_thread(monkeypatch):
 
     monkeypatch.setattr(threading, "Thread", ImmediateThread)
 
-    app._on_utterance_ready(b"\x00\x00", False)
+    app._on_turn_start(1, False, b"\x00\x00", 0.0)
 
-    assert calls == [b"\x00\x00"]
+    assert [outbox.turn_id for outbox in calls] == [1]
 
 
 def test_tray_menu_has_quit_that_stops_the_icon():
@@ -264,12 +293,12 @@ def test_tray_menu_has_end_conversation():
     assert app._listener.state == "listening"
 
 
-def test_send_and_report_passes_follow_up_flag(monkeypatch):
+def test_stream_and_report_passes_follow_up_flag(monkeypatch):
     monkeypatch.setattr("app.Player", _player_from(lambda audio: None))
     app = FridayApp(server_url="ws://test", wake_models=[])
     app._client = FakeClient([("transcript", "hi")])
 
-    app._send_and_report(b"\x00\x00", True)
+    _send(app, follow_up=True)
 
     assert app._client.follow_up is True
 
@@ -282,8 +311,8 @@ class StreamClient:
         self._events = events
         self.closed = False
 
-    def send_utterance(self, audio_bytes, follow_up=False):
-        return iter(self._events)
+    def stream_turn(self, outbox):
+        return iter(_with_turn_end(self._events))
 
     def send_message(self, message):
         pass
@@ -303,7 +332,7 @@ def test_playback_failure_discards_the_connection(monkeypatch):
     client = StreamClient([("transcript", "hi"), ("audio", b"\x00\x00"), ("audio", b"\x01\x01")])
     app._client = client
 
-    app._send_and_report(b"\x00\x00")
+    _send(app)
 
     assert app._client is None
     assert client.closed
@@ -352,7 +381,7 @@ def test_app_plays_at_announced_rate(monkeypatch):
     )
     monkeypatch.setattr(app._listener, "mark_sending_finished", lambda: None)
 
-    app._send_and_report(b"\x00\x00")
+    _send(app)
 
     assert len(RecordingPlayer.instances) == 1
     player = RecordingPlayer.instances[0]
@@ -360,40 +389,41 @@ def test_app_plays_at_announced_rate(monkeypatch):
     assert player.closed
 
 
-def test_send_and_report_answer_opens_the_window(monkeypatch):
+def test_stream_and_report_answer_opens_the_window(monkeypatch):
     monkeypatch.setattr("app.Player", _player_from(lambda chunk: None))
     app = FridayApp(server_url="ws://test", wake_models=[])
     app._client = FakeClient([("transcript", "hi"), ("response_text", "Hey."), ("audio", b"\x01")])
     outcomes = _record_outcomes(monkeypatch, app)
 
-    app._send_and_report(b"\x00\x00", follow_up=True)
+    _send(app, follow_up=True)
 
     assert outcomes == ["answered"]
 
 
-def test_send_and_report_blank_follow_up_is_unanswered(monkeypatch):
+def test_stream_and_report_blank_follow_up_is_unanswered(monkeypatch):
     app = FridayApp(server_url="ws://test", wake_models=[])
     app._client = FakeClient([("transcript", "")])
     outcomes = _record_outcomes(monkeypatch, app)
 
-    app._send_and_report(b"\x00\x00", follow_up=True)
+    _send(app, follow_up=True)
 
     assert outcomes == ["unanswered"]
 
 
-def test_send_and_report_error_before_an_answer_is_a_failure(monkeypatch):
+def test_stream_and_report_error_before_an_answer_is_a_failure(monkeypatch):
     app = FridayApp(server_url="ws://test", wake_models=[])
     app._client = FakeClient([("transcript", "hi"), ("error", "boom")])
     outcomes = _record_outcomes(monkeypatch, app)
 
-    app._send_and_report(b"\x00\x00")
+    _send(app)
 
     assert outcomes == ["failed"]
 
 
-def test_send_and_report_cut_off_before_an_answer_is_a_failure(monkeypatch):
+def test_stream_and_report_cut_off_before_an_answer_is_a_failure(monkeypatch):
     class CutOffClient:
-        def send_utterance(self, audio_bytes, follow_up=False):
+        def stream_turn(self, outbox):
+            yield ("turn_end", False)
             yield ("transcript", "hi")
             raise OSError("connection reset")
 
@@ -404,12 +434,12 @@ def test_send_and_report_cut_off_before_an_answer_is_a_failure(monkeypatch):
     app._client = CutOffClient()
     outcomes = _record_outcomes(monkeypatch, app)
 
-    app._send_and_report(b"\x00\x00")
+    _send(app)
 
     assert outcomes == ["failed"]
 
 
-def test_send_and_report_survives_wait_done_raising(monkeypatch):
+def test_stream_and_report_survives_wait_done_raising(monkeypatch):
     class _StuckPlayer(RecordingPlayer):
         def wait_done(self, timeout):
             raise RuntimeError("audio output stalled")
@@ -420,7 +450,7 @@ def test_send_and_report_survives_wait_done_raising(monkeypatch):
     app._client = FakeClient([("response_text", "Hey."), ("sample_rate", 16000), ("audio", b"\x01\x00")])
     outcomes = _record_outcomes(monkeypatch, app)
 
-    app._send_and_report(b"\x00\x00")
+    _send(app)
 
     assert outcomes == ["answered"]
     assert RecordingPlayer.instances[0].closed
@@ -453,6 +483,9 @@ class FakeListener:
 
     def mark_sending_failed(self):
         self.calls.append("failed")
+
+    def turn_ended(self, turn_id, dropped):
+        self.calls.append(("turn_ended", turn_id, dropped))
 
 
 class BargePlayer:
@@ -507,7 +540,7 @@ class BargePlayer:
 
 
 class ScriptedClient:
-    """Each send_utterance plays one script: tuples are yielded as events,
+    """Each stream_turn plays one script: tuples are yielded as events,
     callables are run in place (to act mid-reply), and an Event blocks."""
 
     def __init__(self, *scripts, fail_probe=False):
@@ -518,9 +551,10 @@ class ScriptedClient:
         self.fail_probe = fail_probe
         self.closed = False
 
-    def send_utterance(self, audio_bytes, follow_up=False):
-        self.utterances.append(audio_bytes)
-        script = self._scripts.pop(0)
+    def stream_turn(self, outbox):
+        self.utterances.append(_outbox_audio(outbox))
+        self.sent.append({"type": "turn_start", "turn_id": outbox.turn_id})
+        script = _with_turn_end(self._scripts.pop(0))
 
         def events():
             for step in script:
@@ -589,7 +623,7 @@ def test_resume_continues_playback(monkeypatch):
     client._scripts[0].append(_barge_in(app, b"\x05\x00"))
     client._scripts[0] += [("resume", None), ("audio", b"\x02")]
 
-    app._send_and_report(b"\x00\x00")
+    _send(app)
 
     assert player.history == ["pause", "resume"]
     assert player.writes == [b"\x01", b"\x02"]
@@ -611,7 +645,7 @@ def test_confirmed_drops_audio_reports_played_and_drains(monkeypatch):
         ("response_text", "Two."), ("sample_rate", 16000), ("audio", b"\x02"),
     ]]
 
-    app._send_and_report(b"\x00\x00")
+    _send(app)
 
     assert player.writes == [b"\x01"]
     assert "drop" in player.history
@@ -629,7 +663,7 @@ def test_old_turn_does_not_reset_listener_after_confirmed_interrupt(monkeypatch)
         _barge_in(app), ("interrupt_confirmed", None),
     ]]
 
-    app._send_and_report(b"\x00\x00")
+    _send(app)
 
     assert not any(call == "failed" or (isinstance(call, tuple) and call[0] == "finished") for call in listener.calls)
 
@@ -642,7 +676,7 @@ def test_normal_reply_reports_complete_played(monkeypatch):
     ])
     app, _, listener = _barge_app(monkeypatch, client)
 
-    app._send_and_report(b"\x00\x00")
+    _send(app)
 
     assert client.played() == [{"type": "played", "sentences": 2, "complete": True}]
     playing = [call for call in listener.calls if isinstance(call, tuple) and call[0] == "set_playing"]
@@ -658,9 +692,9 @@ def test_new_utterance_waits_for_drain(monkeypatch):
     )
     app, _, _ = _barge_app(monkeypatch, client)
 
-    first = _run_in_thread(app._send_and_report, b"first")
+    first = _run_in_thread(_send, app, b"first")
     _wait_for(lambda: client.utterances == [b"first"])
-    second = _run_in_thread(app._send_and_report, b"second")
+    second = _run_in_thread(_send, app, b"second", False, 2)
     time.sleep(0.1)
     assert client.utterances == [b"first"]   # still draining the first reply
 
@@ -679,7 +713,7 @@ def test_barge_in_after_response_complete_is_still_handled(monkeypatch):
     player = BargePlayer(finished=False)
     app, _, listener = _barge_app(monkeypatch, client, player=player)
 
-    reply = _run_in_thread(app._send_and_report, b"\x00\x00")
+    reply = _run_in_thread(_send, app)
     _wait_for(lambda: ("set_playing", True) in listener.calls)
     app._on_barge_in()
     app._on_probe_ready(b"\x05\x00")
@@ -696,7 +730,7 @@ def test_reply_waits_for_playback_after_response_complete(monkeypatch):
     player = BargePlayer(finished=False)
     app, _, listener = _barge_app(monkeypatch, client, player=player)
 
-    reply = _run_in_thread(app._send_and_report, b"\x00\x00")
+    reply = _run_in_thread(_send, app)
     time.sleep(0.2)
     assert reply.is_alive() and client.played() == []
 
@@ -715,7 +749,7 @@ def test_unanswered_probe_resumes_after_timeout(monkeypatch):
     app, _, listener = _barge_app(monkeypatch, client, player=player)
     app._probe_timeout = 0.05
 
-    reply = _run_in_thread(app._send_and_report, b"\x00\x00")
+    reply = _run_in_thread(_send, app)
     _wait_for(lambda: ("set_playing", True) in listener.calls)
     app._on_barge_in()
     app._on_probe_ready(b"\x05\x00")
@@ -735,7 +769,7 @@ def test_probe_that_cannot_be_sent_resumes_at_once(monkeypatch):
         _barge_in(app), ("audio", b"\x02"),
     ]]
 
-    app._send_and_report(b"\x00\x00")
+    _send(app)
 
     assert player.history == ["pause", "resume"]
     assert player.writes == [b"\x01", b"\x02"]
@@ -752,7 +786,7 @@ def test_resume_after_the_barge_in_recording_was_sent_stops_her(monkeypatch):
         _barge_in(app), ("resume", None), ("audio", b"\x02"),
     ]]
 
-    app._send_and_report(b"\x00\x00")
+    _send(app)
 
     assert player.writes == [b"\x01"]
     assert "drop" in player.history
@@ -762,15 +796,15 @@ def test_resume_after_the_barge_in_recording_was_sent_stops_her(monkeypatch):
 
 def test_disconnect_while_paused_for_a_probe_does_not_hang(monkeypatch):
     class DroppingClient(ScriptedClient):
-        def send_utterance(self, audio_bytes, follow_up=False):
-            yield from super().send_utterance(audio_bytes, follow_up)
+        def stream_turn(self, outbox):
+            yield from super().stream_turn(outbox)
             raise OSError("connection reset")
 
     client = DroppingClient([])
     app, player, listener = _barge_app(monkeypatch, client)
     client._scripts = [[("response_text", "One."), ("sample_rate", 16000), ("audio", b"\x01"), _barge_in(app)]]
 
-    app._send_and_report(b"\x00\x00")
+    _send(app)
 
     assert player.history == ["pause", "resume"]
     assert app._client is None
@@ -785,7 +819,7 @@ def test_speaker_stall_after_the_stream_keeps_the_connection(monkeypatch):
     client = ScriptedClient([("response_text", "One."), ("sample_rate", 16000), ("audio", b"\x01")])
     app, _, listener = _barge_app(monkeypatch, client, player=StallingPlayer())
 
-    app._send_and_report(b"\x00\x00")
+    _send(app)
 
     assert app._client is client
     # The speaker failed, so nobody can say she was heard to the end.
@@ -801,28 +835,31 @@ def test_barge_in_end_to_end_with_the_real_listener(monkeypatch):
     app._client = client
     listener = app._listener
     delivered = []
-    listener._on_utterance_ready = lambda audio, follow_up: delivered.append(follow_up)
+    starts = {}
+    listener._on_turn_start = lambda turn_id, follow_up, pre_roll, voiced: starts.update({turn_id: follow_up})
+    listener._on_turn_audio = lambda turn_id, chunk: None
+    listener._on_turn_end_local = lambda turn_id, send: send and delivered.append(starts[turn_id])
     listener.mark_sending_finished()            # conversation mode
     loud = np.full(1280, 1000, dtype=np.int16).tobytes()
     quiet = bytes(2560)
     for _ in range(12):                         # a follow-up turn goes out
         listener.process_chunk(loud)
-    for _ in range(26):
+    for _ in range(51):                         # the tray's own 4.0 s fallback ends it
         listener.process_chunk(quiet)
     assert listener.state == "sending" and delivered == [True]
 
-    reply = _run_in_thread(app._send_and_report, b"\x00\x00")
+    reply = _run_in_thread(_send, app)
     _wait_for(lambda: listener._playing)
     for _ in range(13):                         # talk over her: 4-chunk onset, then 1.0 s for the probe
         listener.process_chunk(loud)
     assert player.paused and listener.state == "recording"
-    assert [m["type"] for m in client.sent] == ["maybe_interrupt"]
+    assert [m["type"] for m in client.sent] == ["turn_start", "maybe_interrupt"]
     client.control.put("interrupt_confirmed")
     reply.join(2)
     assert not reply.is_alive()
     assert client.played() == [{"type": "played", "sentences": 1, "complete": False}]
 
-    for _ in range(26):                         # her interrupter's words end like a follow-up
+    for _ in range(51):                         # her interrupter's words end like a follow-up
         listener.process_chunk(quiet)
     assert delivered == [True, True]
     assert listener.state == "sending"
@@ -892,8 +929,8 @@ def test_exit_while_a_timeout_settle_is_in_progress_does_not_hang(monkeypatch):
             return super().cancel_barge_in(barge_in_id)
 
     class DroppingClient(ScriptedClient):
-        def send_utterance(self, audio_bytes, follow_up=False):
-            yield from super().send_utterance(audio_bytes, follow_up)
+        def stream_turn(self, outbox):
+            yield from super().stream_turn(outbox)
             raise OSError("connection reset")
 
     client = DroppingClient([])
@@ -908,7 +945,7 @@ def test_exit_while_a_timeout_settle_is_in_progress_does_not_hang(monkeypatch):
         ("response_text", "One."), ("sample_rate", 16000), ("audio", b"\x01"),
         _barge_in(app), timer_fires,
     ]]
-    reply = _run_in_thread(app._send_and_report, b"\x00\x00")
+    reply = _run_in_thread(_send, app)
     reply.join(2)
     release.set()
     assert not reply.is_alive(), "reply thread hung on a paused player"
@@ -926,7 +963,9 @@ def test_settle_and_a_new_onset_cannot_cancel_the_new_barge_in(monkeypatch):
     app, player, _ = _barge_app(monkeypatch, client)
     listener = WakeWordListener(
         wake_models=[],
-        on_utterance_ready=lambda audio, follow_up: None,
+        on_turn_start=lambda turn_id, follow_up, pre_roll, voiced: None,
+        on_turn_audio=lambda turn_id, chunk: None,
+        on_turn_end_local=lambda turn_id, send: None,
         on_barge_in=app._on_barge_in,
         on_probe_ready=app._on_probe_ready,
         min_utterance_seconds=5.0,
@@ -970,7 +1009,7 @@ def test_normal_end_reports_sentences_that_started_playing(monkeypatch):
 
     app, _, _ = _barge_app(monkeypatch, client, player=ShortPlayer())
 
-    app._send_and_report(b"\x00\x00")
+    _send(app)
 
     assert client.played() == [{"type": "played", "sentences": 1, "complete": True}]
 
@@ -983,7 +1022,9 @@ def test_resume_after_sent_with_the_real_listener_keeps_it_sending(monkeypatch):
     app, client, player, _ = _idle_app(monkeypatch)
     listener = WakeWordListener(
         wake_models=[],
-        on_utterance_ready=lambda audio, follow_up: None,
+        on_turn_start=lambda turn_id, follow_up, pre_roll, voiced: None,
+        on_turn_audio=lambda turn_id, chunk: None,
+        on_turn_end_local=lambda turn_id, send: None,
         on_barge_in=app._on_barge_in,
         on_probe_ready=app._on_probe_ready,
         silence_hangover_seconds=0.24,
@@ -1033,7 +1074,7 @@ def test_late_confirm_for_the_previous_reply_does_not_stop_the_next(monkeypatch)
     monkeypatch.setattr("app.Player", make_player)
     client = ScriptedClient(
         [("response_text", "A one."), ("sample_rate", 16000), ("audio", b"\x01")],
-        [("interrupt_confirmed", None), ("transcript", "next"),
+        [("interrupt_confirmed", None), ("turn_end", False), ("transcript", "next"),
          ("response_text", "B one."), ("sample_rate", 16000), ("audio", b"\x02")],
     )
     app = FridayApp(server_url="ws://test", wake_models=[])
@@ -1047,9 +1088,9 @@ def test_late_confirm_for_the_previous_reply_does_not_stop_the_next(monkeypatch)
         _wait_for(lambda: app._barge is None)
 
     client._scripts[0].append(probe_times_out)
-    app._send_and_report(b"\x00\x00")
+    _send(app)
     assert app._late_answers == 1
-    app._send_and_report(b"\x00\x00")
+    _send(app)
 
     assert "drop" not in players[1].history
     assert players[1].writes == [b"\x02"]
@@ -1066,6 +1107,127 @@ def test_reply_with_nothing_spoken_still_reports_played(monkeypatch):
     client = ScriptedClient([("transcript", "show me the code")])
     app, _, _ = _barge_app(monkeypatch, client)
 
-    app._send_and_report(b"\x00\x00")
+    _send(app)
 
     assert client.played() == [{"type": "played", "sentences": 0, "complete": True}]
+
+
+# --- streamed turns ------------------------------------------------------------
+
+
+def _wait_for_turn_threads(app):
+    _wait_for(lambda: not app._outboxes)
+
+
+def test_streamed_turn_plays_the_reply(monkeypatch):
+    client = ScriptedClient([
+        ("turn_end", False), ("transcript", "hi"),
+        ("response_text", "Hey."), ("sample_rate", 16000), ("audio", b"\x01"),
+    ])
+    app, player, listener = _barge_app(monkeypatch, client)
+
+    with app._reply_lock:                  # the whole recording is in before it goes out
+        app._on_turn_start(1, False, b"\x00\x00", 0.0)
+        app._on_turn_audio(1, b"\x03\x00")
+        app._on_turn_end_local(1, True)
+    _wait_for_turn_threads(app)
+
+    assert client.utterances == [b"\x00\x00\x03\x00"]
+    assert player.writes == [b"\x01"]
+    assert client.played() == [{"type": "played", "sentences": 1, "complete": True}]
+    assert listener.calls[0] == ("turn_ended", 1, False)
+    assert listener.calls[-1] == ("finished", True)
+
+
+def test_dropped_turn_skips_mark_sending(monkeypatch):
+    client = ScriptedClient([("turn_end", True)])
+    app, _, listener = _barge_app(monkeypatch, client)
+
+    _send(app)
+
+    assert listener.calls == [("turn_ended", 1, True)]
+    assert client.played() == []
+    assert app._client is client
+
+
+def test_partial_is_printed(monkeypatch, capsys):
+    app = FridayApp(server_url="ws://test", wake_models=[])
+    app._listener = FakeListener()
+    app._client = FakeClient([("partial", "hel"), ("turn_end", True)])
+
+    _send(app)
+
+    assert "Hearing: hel" in capsys.readouterr().out
+
+
+def test_cancelled_before_start_sends_nothing(monkeypatch):
+    client = ScriptedClient([("turn_end", True)])
+    app, _, listener = _barge_app(monkeypatch, client)
+
+    with app._reply_lock:                  # a reply is still playing
+        app._on_turn_start(1, True, b"\x00\x00", 0.0)
+        app._on_turn_end_local(1, False)
+    _wait_for_turn_threads(app)
+
+    assert client.utterances == []
+    assert listener.calls == []
+
+
+def test_next_turn_audio_waits_for_the_reply(monkeypatch):
+    release = threading.Event()
+    client = ScriptedClient(
+        [("response_text", "One."), ("sample_rate", 16000), ("audio", b"\x01"), release],
+        [("response_text", "Two."), ("sample_rate", 16000), ("audio", b"\x02")],
+    )
+    app, _, _ = _barge_app(monkeypatch, client)
+
+    app._on_turn_start(1, False, b"first", 0.0)
+    app._on_turn_end_local(1, True)
+    _wait_for(lambda: len(client.utterances) == 1)
+    app._on_turn_start(2, True, b"pre", 0.24)   # talks again while the reply holds the lock
+    app._on_turn_audio(2, b"live")
+    app._on_turn_end_local(2, True)
+    time.sleep(0.1)
+    assert len(client.utterances) == 1
+
+    release.set()
+    _wait_for_turn_threads(app)
+    assert client.utterances == [b"first", b"prelive"]
+    kinds = [m["type"] for m in client.sent]
+    assert kinds == ["turn_start", "played", "turn_start", "played"]
+
+
+def test_connection_failure_before_turn_end_discards_outboxes(monkeypatch):
+    app = FridayApp(server_url="ws://test", wake_models=[])
+    app._client = FailingClient()
+    outcomes = _record_outcomes(monkeypatch, app)
+    current = TurnOutbox(1, False, 0, 0.0)
+    orphan = TurnOutbox(2, True, 0, 0.0)       # a recording the failure abandons
+    app._outboxes = {1: current, 2: orphan}
+
+    app._stream_and_report(current)
+
+    assert outcomes == ["failed"]
+    assert app._client is None
+    assert current.closed
+    assert orphan.cancelled_before_start()
+    assert 1 not in app._outboxes
+
+
+def test_error_before_turn_end_is_a_failure(monkeypatch):
+    app = FridayApp(server_url="ws://test", wake_models=[])
+    client = FakeClient([("error", "boom")])
+    client.stream_turn = lambda outbox: iter([("error", "boom")])
+    app._client = client
+    outcomes = _record_outcomes(monkeypatch, app)
+
+    _send(app)
+
+    assert outcomes == ["failed"]
+
+
+def test_audio_for_an_unknown_turn_is_ignored():
+    app = FridayApp(server_url="ws://test", wake_models=[])
+
+    app._on_turn_audio(7, b"\x00\x00")
+    app._on_turn_end_local(7, True)
