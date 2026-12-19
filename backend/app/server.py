@@ -413,7 +413,7 @@ class _Session:
             audio = pcm16_bytes_to_float32(stream.audio())
             text = await asyncio.to_thread(self._partial_stt.transcribe, audio)
             # A turn that ended meanwhile drops its in-progress transcript.
-            if self._stream is stream:
+            if self._stream is stream and text.strip():
                 await self.socket.send_text(
                     encode(PartialTranscriptMessage(turn_id=stream.turn_id, text=text))
                 )

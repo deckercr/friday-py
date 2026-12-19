@@ -120,10 +120,12 @@ class FridayClient:
                     if outbox.closed:
                         return  # the backend ended the turn meanwhile
                     self._connection.send(frame)
-            except Exception:  # noqa: BLE001 - the receive loop meets the same broken connection and reports it
+            except Exception as exc:  # noqa: BLE001 - the receive loop meets the same broken connection and reports it
+                print(f"Stream sender stopped ({exc!r})")
                 return
             if item is END or item is CANCEL:
                 return
+
 
 def _ipv4_socket(host: str, port: int, timeout: float) -> socket.socket | None:
     """A connected TCP socket to the host's first IPv4 address, or None when

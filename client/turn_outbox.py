@@ -25,6 +25,7 @@ class TurnOutbox:
         self._cond = threading.Condition()
         self._ended = False
         self._cancelled = False
+        self._sent = False
         self._closed = False
         self._started = False  # a get() has happened: the turn is on its way
 
@@ -38,6 +39,12 @@ class TurnOutbox:
         """The listener dropped the turn (CANCEL): it has already moved on."""
         with self._cond:
             return self._cancelled
+
+    @property
+    def sent(self) -> bool:
+        """The listener ended the turn locally with send=True (END)."""
+        with self._cond:
+            return self._sent
 
     def put_audio(self, chunk: bytes) -> None:
         with self._cond:
@@ -53,6 +60,7 @@ class TurnOutbox:
                 return
             self._ended = True
             self._cancelled = not send
+            self._sent = send
             self._items.append(END if send else CANCEL)
             self._cond.notify_all()
 

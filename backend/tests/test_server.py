@@ -5,6 +5,7 @@ import json
 import threading
 import time
 
+import numpy as np
 from fastapi import WebSocketDisconnect
 from fastapi.testclient import TestClient
 
@@ -1885,9 +1886,6 @@ def test_server_shutdown_mid_turn_still_closes_the_conversation():
 
 # ---- Streamed turns (full duplex step 2, Task 3)
 
-import numpy as np  # noqa: E402
-
-
 def _pcm(amplitude, seconds):
     """16 kHz mono int16 at a constant level: RMS equals the amplitude."""
     return np.full(int(round(seconds * 16000)), amplitude, dtype=np.int16).tobytes()
@@ -2008,6 +2006,17 @@ def test_partial_transcripts_arrive_while_speaking():
         ws.send_text(json.dumps({"type": "turn_cancel", "turn_id": 1}))
         assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": True}
         assert _next_message(ws) == {"type": "response_complete"}
+
+
+def test_blank_partial_transcript_is_not_sent():
+    client = TestClient(_streaming_app(partial_stt=FixedPartialStt("  ")))
+    with client.websocket_connect("/ws/session") as ws:
+        _stream_start(ws, 1)
+        ws.send_bytes(_pcm(1000, 0.56))
+        time.sleep(0.3)
+        ws.send_text(json.dumps({"type": "turn_cancel", "turn_id": 1}))
+        first = json.loads(ws.receive_text())
+        assert first == {"type": "turn_end", "turn_id": 1, "dropped": True}
 
 
 def test_client_end_utterance_ends_the_stream():

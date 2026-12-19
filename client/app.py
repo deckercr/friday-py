@@ -189,8 +189,12 @@ class FridayApp:
                 return
             if not kept:
                 # Nothing but response_complete follows. The listener has moved
-                # on and may be recording the next turn: leave it alone.
+                # on and may be recording the next turn: leave it alone, unless
+                # it ended this turn itself and waits in SENDING for a callback
+                # that nothing else will make.
                 dropped = True
+                if outbox.sent:
+                    self._listener.mark_sending_finished(answered=False)
                 try:
                     for _ in events:
                         pass

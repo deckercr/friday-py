@@ -1139,14 +1139,26 @@ def test_streamed_turn_plays_the_reply(monkeypatch):
     assert listener.calls[-1] == ("finished", True)
 
 
-def test_dropped_turn_skips_mark_sending(monkeypatch):
+def test_dropped_turn_while_recording_skips_mark_sending(monkeypatch):
     client = ScriptedClient([("turn_end", True)])
     app, _, listener = _barge_app(monkeypatch, client)
 
-    _send(app)
+    outbox = TurnOutbox(1, False, 2, 0.0)   # the listener is still recording it
+    outbox.put_audio(b"\x00\x00")
+    app._run_turn(outbox)
 
     assert listener.calls == [("turn_ended", 1, True)]
     assert client.played() == []
+    assert app._client is client
+
+
+def test_dropped_turn_the_listener_already_sent_goes_back_to_listening(monkeypatch):
+    client = ScriptedClient([("turn_end", True)])
+    app, _, listener = _barge_app(monkeypatch, client)
+
+    _send(app)                              # listener ended it locally with send=True
+
+    assert listener.calls == [("turn_ended", 1, True), ("finished", False)]
     assert app._client is client
 
 
