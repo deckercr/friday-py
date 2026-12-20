@@ -384,7 +384,8 @@ class _Session:
     async def feed_stream(self, chunk: bytes) -> None:
         stream = self._stream
         self.stream_bytes += len(chunk)
-        reason = stream.feed(chunk)
+        events = stream.feed(chunk)
+        reason = next((e for e in events if e in ("silence", "cap")), None)
         if reason is not None:
             await self._end_stream(reason)
         elif stream.wants_partial() and not self._partial_running():

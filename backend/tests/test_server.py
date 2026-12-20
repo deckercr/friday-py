@@ -1963,10 +1963,10 @@ def _drain_reply(ws):
         texts.append(parsed["text"])
 
 
-# 2.1 s rather than 2.0 s of silence where the speech before it is not a
+# 1.6 s rather than 1.5 s of silence where the speech before it is not a
 # whole number of 80 ms chunks: the chunk that holds the speech's tail counts
-# as voiced, so 2.0 s more audio leaves 1.92 s of whole silent chunks.
-SILENCE_TO_END = 2.1
+# as voiced, so 1.5 s more audio leaves only 1.44 s of whole silent chunks.
+SILENCE_TO_END = 1.6
 
 
 def test_streamed_turn_ends_on_silence_and_answers():
@@ -2184,7 +2184,7 @@ def test_turn_end_and_transcription_are_logged(caplog):
         _next_message(ws)
         _drain_reply(ws)
     messages = [r.getMessage() for r in caplog.records]
-    assert "turn 1 ended (silence) after 2.4 s, 0.40 s speech, dropped" in messages
-    assert any(m.startswith("turn 2 ended (silence) after 3.0 s, 1.04 s speech")
+    assert "turn 1 ended (silence) after 1.9 s, 0.40 s speech, dropped" in messages
+    assert any(m.startswith("turn 2 ended (silence) after 2.6 s, 1.04 s speech")
                and not m.endswith("dropped") for m in messages)
-    assert any(m.startswith("transcribed 3.1 s of audio in ") for m in messages)
+    assert any(m.startswith("transcribed 2.6 s of audio in ") for m in messages)
