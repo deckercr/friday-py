@@ -8,6 +8,7 @@ from PIL import Image, ImageDraw
 from websockets.exceptions import WebSocketException
 
 from audio import Player, listen_chunks
+from turn_outbox import TurnOutbox
 from wake_listener import CHUNK_SAMPLES, SAMPLE_RATE, WakeWordListener
 from wake_word_model import OpenWakeWordModel
 from ws_client import SERVER_URL, connect_to_server
@@ -40,8 +41,13 @@ class FridayApp:
         self._server_url = server_url
         self._client = None
         # One reply at a time, held until its playback (or barge-in drain) is
-        # over, so the next turn's end_utterance follows the "played" report.
+        # over, so the next turn's turn_start follows the "played" report; a
+        # turn recorded meanwhile waits in its outbox.
         self._reply_lock = threading.Lock()
+        # Streamed turns by turn_id, from the listener's turn start until the
+        # turn's thread is done with it.
+        self._outboxes = {}
+        self._outboxes_lock = threading.Lock()
         # Barge-in state, shared by the mic thread (onset, probe), the reply
         # thread (answers) and the probe timer. Never call the listener while
         # holding it: the listener calls in here while holding its own lock.
@@ -68,7 +74,9 @@ class FridayApp:
         )
         self._listener = WakeWordListener(
             wake_models=wake_models,
-            on_utterance_ready=self._on_utterance_ready,
+            on_turn_start=self._on_turn_start,
+            on_turn_audio=self._on_turn_audio,
+            on_turn_end_local=self._on_turn_end_local,
             on_state_change=self._on_state_change,
             on_event=lambda message: print(f"[{time.strftime('%H:%M:%S')}] {message}"),
             on_barge_in=self._on_barge_in,
@@ -86,19 +94,77 @@ class FridayApp:
     def _on_state_change(self, state: str) -> None:
         self._icon.icon = _create_icon_image(_ICON_COLORS[state])
 
-    def _on_utterance_ready(self, audio_bytes: bytes, follow_up: bool) -> None:
-        # Off the mic-listening thread: send_utterance() blocks on the full
-        # network round trip (transcribe + synthesize) plus playback.
-        threading.Thread(
-            target=self._send_and_report, args=(audio_bytes, follow_up), daemon=True
-        ).start()
+    # -- streamed turns. The listener calls these on the mic thread while
+    # holding its lock, so they never block: queue puts and a thread start.
 
-    def _send_and_report(self, audio_bytes: bytes, follow_up: bool = False) -> None:
-        with self._reply_lock:
-            self._run_turn(audio_bytes, follow_up)
+    def _on_turn_start(self, turn_id: int, follow_up: bool, pre_roll: bytes, pre_roll_voiced_seconds: float) -> None:
+        outbox = TurnOutbox(turn_id, follow_up, len(pre_roll), pre_roll_voiced_seconds)
+        if pre_roll:
+            outbox.put_audio(pre_roll)  # the first pre_roll_bytes of the stream
+        with self._outboxes_lock:
+            self._outboxes[turn_id] = outbox
+        # Off the mic thread: the turn waits for the previous reply, then for
+        # the network round trip (transcribe + reply) and playback.
+        threading.Thread(target=self._stream_and_report, args=(outbox,), daemon=True).start()
 
-    def _run_turn(self, audio_bytes: bytes, follow_up: bool) -> None:
-        answered = failed = stopped = speaker_failed = False
+    def _on_turn_audio(self, turn_id: int, chunk: bytes) -> None:
+        outbox = self._outbox(turn_id)
+        if outbox is not None:
+            outbox.put_audio(chunk)
+
+    def _on_turn_end_local(self, turn_id: int, send: bool) -> None:
+        outbox = self._outbox(turn_id)
+        if outbox is not None:
+            outbox.end(send)
+
+    def _outbox(self, turn_id: int):
+        with self._outboxes_lock:
+            return self._outboxes.get(turn_id)
+
+    def _stream_and_report(self, outbox: TurnOutbox) -> None:
+        try:
+            with self._reply_lock:
+                # Dropped while it waited for the previous reply: the listener
+                # has already moved on, and the backend never heard of it.
+                if outbox.cancelled_before_start():
+                    return
+                self._run_turn(outbox)
+        finally:
+            outbox.close()
+            with self._outboxes_lock:
+                if self._outboxes.get(outbox.turn_id) is outbox:
+                    del self._outboxes[outbox.turn_id]
+
+    def _await_turn_end(self, events, turn_id: int):
+        """Read the stream until the backend ends the turn: True if it kept
+        the turn, False if it dropped it, None if the stream ended first."""
+        for kind, payload in events:
+            if kind == "partial":
+                print(f"Hearing: {payload}")
+            elif kind == "turn_end":
+                self._listener.turn_ended(turn_id, payload)
+                return not payload
+            elif kind in ("interrupt_confirmed", "resume"):
+                self._settle_barge_in(kind)  # owed to the last reply's timed-out probe
+            elif kind == "error":
+                print(f"Error: {payload}")
+        return None
+
+    def _mark_sending_failed(self, outbox: TurnOutbox) -> None:
+        """mark_sending_failed abandons any recording without a listener
+        callback, so end the outboxes of turns that will now never be sent;
+        their threads would otherwise wait on them forever. Only called for
+        a turn the listener did not cancel, so it is still recording that
+        turn or SENDING: no new turn can start before the call below."""
+        with self._outboxes_lock:
+            others = [other for other in self._outboxes.values() if other is not outbox]
+        self._listener.mark_sending_failed()
+        outbox.close()
+        for other in others:
+            other.end(send=False)  # a turn the listener had already ended keeps its ending
+
+    def _run_turn(self, outbox: TurnOutbox) -> None:
+        answered = failed = stopped = speaker_failed = dropped = False
         try:
             try:
                 if self._client is None:
@@ -106,11 +172,35 @@ class FridayApp:
                     with self._barge_lock:
                         self._late_answers = 0
                 client = self._client
-                events = client.send_utterance(audio_bytes, follow_up=follow_up)
+                events = client.stream_turn(outbox)
+                kept = self._await_turn_end(events, outbox.turn_id)
             except (OSError, WebSocketException, ValueError, KeyError) as exc:
                 print(f"Disconnected ({exc}); will reconnect on next utterance")
-                self._client = None
+                self._discard_client()
                 failed = True
+                return
+            if kept is None:
+                # An error (or a stream cut short) before the turn ended. The
+                # backend's errors come only from a turn it has already ended,
+                # so its stream for this one is still open: start afresh.
+                print("The reply ended before the turn did; will reconnect on next utterance")
+                self._discard_client()
+                failed = True
+                return
+            if not kept:
+                # Nothing but response_complete follows. The listener has moved
+                # on and may be recording the next turn: leave it alone, unless
+                # it ended this turn itself and waits in SENDING for a callback
+                # that nothing else will make.
+                dropped = True
+                if outbox.sent:
+                    self._listener.mark_sending_finished(answered=False)
+                try:
+                    for _ in events:
+                        pass
+                except (OSError, WebSocketException, ValueError, KeyError) as exc:
+                    print(f"Disconnected ({exc}); will reconnect on next utterance")
+                    self._discard_client()
                 return
 
             player = Player()
@@ -188,14 +278,18 @@ class FridayApp:
         finally:
             # After a confirmed barge-in the listener has already moved on to
             # the user's new words; resetting it would throw them away.
-            if not stopped:
+            # A turn the listener cancelled is over for it already (it may be
+            # recording the next one), however this one ends here.
+            if failed and outbox.cancelled:
+                dropped = True
+            if not stopped and not dropped:
                 # Only an answer opens a conversation window; a failure before
                 # one goes back to needing the wake word, and a turn that ended
                 # with nothing to say (a blank follow-up) keeps the window it had.
                 if answered:
                     self._listener.mark_sending_finished()
                 elif failed:
-                    self._listener.mark_sending_failed()
+                    self._mark_sending_failed(outbox)
                 else:
                     self._listener.mark_sending_finished(answered=False)
 
@@ -347,6 +441,8 @@ class FridayApp:
         with self._barge_lock:
             self._late_answers = 0  # they died with the connection
         client, self._client = self._client, None
+        if client is None:
+            return  # never connected (the connect itself failed)
         try:
             client.close()
         except Exception:  # noqa: BLE001 - already broken; closing is best effort

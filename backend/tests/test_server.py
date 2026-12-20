@@ -5,6 +5,7 @@ import json
 import threading
 import time
 
+import numpy as np
 from fastapi import WebSocketDisconnect
 from fastapi.testclient import TestClient
 
@@ -12,7 +13,7 @@ from app.server import MAX_HISTORY_MESSAGES, MAX_UTTERANCE_BYTES, _handle_uttera
 
 
 class FakeStt:
-    def transcribe(self, audio):
+    def transcribe(self, audio, max_no_speech_prob=None):
         return "hello world"
 
 
@@ -745,7 +746,7 @@ class CountingStt:
     def __init__(self):
         self.count = 0
 
-    def transcribe(self, audio):
+    def transcribe(self, audio, max_no_speech_prob=None):
         self.count += 1
         return f"utterance {self.count}"
 
@@ -1881,3 +1882,309 @@ def test_server_shutdown_mid_turn_still_closes_the_conversation():
     outcome = asyncio.run(run())
     assert outcome == "cancelled"
     assert ("end", "tray") in archive.calls
+
+
+# ---- Streamed turns (full duplex step 2, Task 3)
+
+def _pcm(amplitude, seconds):
+    """16 kHz mono int16 at a constant level: RMS equals the amplitude."""
+    return np.full(int(round(seconds * 16000)), amplitude, dtype=np.int16).tobytes()
+
+
+def _stream_start(ws, turn_id, follow_up=False, **extra):
+    ws.send_text(json.dumps(
+        {"type": "turn_start", "turn_id": turn_id, "follow_up": follow_up, **extra}
+    ))
+
+
+def _next_message(ws):
+    """The next text message, skipping in-progress transcripts (whether one
+    lands before the end of turn depends on thread timing)."""
+    while True:
+        message = json.loads(ws.receive_text())
+        if message["type"] != "partial_transcript":
+            return message
+
+
+class RecordingStt:
+    """Final STT: records how many seconds of audio each call saw."""
+
+    def __init__(self, text="hello world"):
+        self.text = text
+        self.seconds = []
+
+    def transcribe(self, audio, max_no_speech_prob=None):
+        self.seconds.append(len(audio) / 16000)
+        return self.text
+
+
+class FixedPartialStt:
+    def __init__(self, text="hel"):
+        self.text = text
+
+    def transcribe(self, audio, max_no_speech_prob=None):
+        return self.text
+
+
+class BlockingPartialStt:
+    def __init__(self):
+        self.started = threading.Event()
+        self.release = threading.Event()
+        self.finished = threading.Event()
+
+    def transcribe(self, audio, max_no_speech_prob=None):
+        self.started.set()
+        self.release.wait(5)
+        self.finished.set()
+        return "late words"
+
+
+def _streaming_app(stt=None, partial_stt=None, archive=None, reply=("Hi there.",)):
+    stt = stt if stt is not None else RecordingStt()
+    partial_stt = partial_stt if partial_stt is not None else FixedPartialStt()
+    return create_app(stt, FakeTts(), FakeLlm(list(reply)), archive, partial_stt=partial_stt)
+
+
+def _drain_reply(ws):
+    """After a kept turn's turn_end: transcript, the reply, response_complete."""
+    transcript = _next_message(ws)
+    assert transcript["type"] == "transcript"
+    texts = []
+    while True:
+        message = ws.receive()
+        if message.get("bytes") is not None:
+            continue
+        parsed = json.loads(message["text"])
+        if parsed["type"] == "partial_transcript":
+            continue
+        if parsed["type"] == "response_complete":
+            return transcript, texts
+        assert parsed["type"] == "response_text"
+        texts.append(parsed["text"])
+
+
+# 2.1 s rather than 2.0 s of silence where the speech before it is not a
+# whole number of 80 ms chunks: the chunk that holds the speech's tail counts
+# as voiced, so 2.0 s more audio leaves 1.92 s of whole silent chunks.
+SILENCE_TO_END = 2.1
+
+
+def test_streamed_turn_ends_on_silence_and_answers():
+    stt = RecordingStt()
+    client = TestClient(_streaming_app(stt=stt))
+    with client.websocket_connect("/ws/session") as ws:
+        _stream_start(ws, 1)
+        ws.send_bytes(_pcm(1000, 1.0))
+        ws.send_bytes(_pcm(0, SILENCE_TO_END))
+        assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": False}
+        transcript, texts = _drain_reply(ws)
+    assert transcript == {"type": "transcript", "text": "hello world"}
+    assert texts == ["Hi there."]
+    assert stt.seconds == [1.0 + SILENCE_TO_END]
+
+
+def test_streamed_turn_with_too_little_speech_is_dropped():
+    stt = RecordingStt()
+    client = TestClient(_streaming_app(stt=stt))
+    with client.websocket_connect("/ws/session") as ws:
+        _stream_start(ws, 1)
+        ws.send_bytes(_pcm(1000, 0.4))
+        ws.send_bytes(_pcm(0, 2.0))
+        assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": True}
+        assert _next_message(ws) == {"type": "response_complete"}
+    assert stt.seconds == []
+
+
+def test_partial_transcripts_arrive_while_speaking():
+    client = TestClient(_streaming_app(partial_stt=FixedPartialStt("hel")))
+    with client.websocket_connect("/ws/session") as ws:
+        _stream_start(ws, 1)
+        ws.send_bytes(_pcm(1000, 0.56))
+        assert json.loads(ws.receive_text()) == {
+            "type": "partial_transcript", "turn_id": 1, "text": "hel",
+        }
+        ws.send_text(json.dumps({"type": "turn_cancel", "turn_id": 1}))
+        assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": True}
+        assert _next_message(ws) == {"type": "response_complete"}
+
+
+def test_blank_partial_transcript_is_not_sent():
+    client = TestClient(_streaming_app(partial_stt=FixedPartialStt("  ")))
+    with client.websocket_connect("/ws/session") as ws:
+        _stream_start(ws, 1)
+        ws.send_bytes(_pcm(1000, 0.56))
+        time.sleep(0.3)
+        ws.send_text(json.dumps({"type": "turn_cancel", "turn_id": 1}))
+        first = json.loads(ws.receive_text())
+        assert first == {"type": "turn_end", "turn_id": 1, "dropped": True}
+
+
+def test_client_end_utterance_ends_the_stream():
+    stt = RecordingStt()
+    client = TestClient(_streaming_app(stt=stt))
+    with client.websocket_connect("/ws/session") as ws:
+        _stream_start(ws, 1)
+        ws.send_bytes(_pcm(1000, 1.0))
+        ws.send_text(json.dumps({"type": "end_utterance", "turn_id": 1}))
+        assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": False}
+        transcript, texts = _drain_reply(ws)
+    assert transcript["text"] == "hello world"
+    assert texts == ["Hi there."]
+    assert stt.seconds == [1.0]
+
+
+def test_turn_cancel_drops_the_stream():
+    stt = RecordingStt()
+    client = TestClient(_streaming_app(stt=stt))
+    with client.websocket_connect("/ws/session") as ws:
+        _stream_start(ws, 1)
+        ws.send_bytes(_pcm(1000, 0.3))
+        ws.send_text(json.dumps({"type": "turn_cancel", "turn_id": 1}))
+        assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": True}
+        assert _next_message(ws) == {"type": "response_complete"}
+    assert stt.seconds == []
+
+
+def test_late_end_utterance_for_an_ended_turn_is_ignored():
+    stt = RecordingStt()
+    client = TestClient(_streaming_app(stt=stt))
+    with client.websocket_connect("/ws/session") as ws:
+        _stream_start(ws, 1)
+        ws.send_bytes(_pcm(1000, 1.0) + _pcm(0, SILENCE_TO_END))
+        assert json.loads(ws.receive_text()) == {"type": "turn_end", "turn_id": 1, "dropped": False}
+        _drain_reply(ws)
+        ws.send_text(json.dumps({"type": "end_utterance", "turn_id": 1}))
+        ws.send_text(json.dumps({"type": "turn_cancel", "turn_id": 1}))
+        _stream_start(ws, 2)
+        ws.send_bytes(_pcm(1000, 1.0) + _pcm(0, SILENCE_TO_END))
+        assert json.loads(ws.receive_text()) == {"type": "turn_end", "turn_id": 2, "dropped": False}
+        _drain_reply(ws)
+    assert len(stt.seconds) == 2
+
+
+def test_partial_finishing_after_turn_end_is_not_sent():
+    partial = BlockingPartialStt()
+    client = TestClient(_streaming_app(partial_stt=partial))
+    try:
+        with client.websocket_connect("/ws/session") as ws:
+            _stream_start(ws, 1)
+            ws.send_bytes(_pcm(1000, 1.0))
+            assert partial.started.wait(5)
+            ws.send_bytes(_pcm(0, SILENCE_TO_END))
+            assert json.loads(ws.receive_text()) == {
+                "type": "turn_end", "turn_id": 1, "dropped": False,
+            }
+            partial.release.set()
+            assert partial.finished.wait(5)
+            seen = [json.loads(ws.receive_text())["type"]]
+            while seen[-1] != "response_complete":
+                message = ws.receive()
+                if message.get("text") is not None:
+                    seen.append(json.loads(message["text"])["type"])
+            # Anything the late transcript sent would come before turn 2's turn_end.
+            _stream_start(ws, 2)
+            ws.send_text(json.dumps({"type": "turn_cancel", "turn_id": 2}))
+            following = json.loads(ws.receive_text())
+    finally:
+        partial.release.set()
+    assert "partial_transcript" not in seen
+    assert following == {"type": "turn_end", "turn_id": 2, "dropped": True}
+
+
+def test_disconnect_mid_stream_archives_nothing():
+    archive = FakeArchive()
+    client = TestClient(_streaming_app(archive=archive))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _stream_start(ws, 1)
+        ws.send_bytes(_pcm(1000, 1.0))
+    assert _wait_until(lambda: ("end", "tray") in archive.calls)
+    assert [c for c in archive.calls if c[0] == "record"] == []
+
+
+def test_old_end_utterance_flow_still_works():
+    stt = RecordingStt()
+    client = TestClient(_streaming_app(stt=stt))
+    with client.websocket_connect("/ws/session") as ws:
+        ws.send_bytes(_pcm(1000, 1.0))
+        ws.send_text(json.dumps({"type": "end_utterance"}))
+        transcript_msg, response_texts = _drain_utterance(ws)
+    assert transcript_msg == {"type": "transcript", "text": "hello world"}
+    assert response_texts == ["Hi there."]
+    assert stt.seconds == [1.0]
+
+
+def test_pre_roll_wake_word_alone_is_dropped():
+    stt = RecordingStt()
+    client = TestClient(_streaming_app(stt=stt))
+    with client.websocket_connect("/ws/session") as ws:
+        _stream_start(ws, 1, pre_roll_bytes=16000, pre_roll_voiced_seconds=0.0)
+        ws.send_bytes(_pcm(5000, 0.5))
+        ws.send_bytes(_pcm(0, SILENCE_TO_END))
+        assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": True}
+        assert _next_message(ws) == {"type": "response_complete"}
+    assert stt.seconds == []
+
+
+def test_new_turn_start_drops_the_open_stream():
+    stt = RecordingStt()
+    client = TestClient(_streaming_app(stt=stt))
+    with client.websocket_connect("/ws/session") as ws:
+        _stream_start(ws, 1)
+        ws.send_bytes(_pcm(1000, 0.3))
+        _stream_start(ws, 2)
+        assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": True}
+        assert _next_message(ws) == {"type": "response_complete"}
+        ws.send_bytes(_pcm(1000, 1.0) + _pcm(0, SILENCE_TO_END))
+        assert _next_message(ws) == {"type": "turn_end", "turn_id": 2, "dropped": False}
+        _drain_reply(ws)
+    assert stt.seconds == [1.0 + SILENCE_TO_END]
+
+
+def test_malformed_turn_start_is_ignored(caplog):
+    caplog.set_level(logging.WARNING)
+    stt = RecordingStt()
+    client = TestClient(_streaming_app(stt=stt))
+    with client.websocket_connect("/ws/session") as ws:
+        ws.send_text(json.dumps({"type": "turn_start", "follow_up": False}))
+        _stream_start(ws, "1")
+        _stream_start(ws, 1, pre_roll_bytes=-2)
+        # No stream opened: the audio goes to the old buffer and the old flow answers.
+        ws.send_bytes(_pcm(1000, 1.0))
+        ws.send_text(json.dumps({"type": "end_utterance"}))
+        transcript_msg, _ = _drain_utterance(ws)
+    assert transcript_msg["type"] == "transcript"
+    assert stt.seconds == [1.0]
+    assert sum("malformed turn_start" in r.getMessage() for r in caplog.records) == 3
+
+
+def test_oversized_stream_closes_connection():
+    client = TestClient(_streaming_app())
+    with client.websocket_connect("/ws/session") as ws:
+        _stream_start(ws, 1)
+        ws.send_bytes(b"\x00" * (MAX_UTTERANCE_BYTES + 1))
+        try:
+            ws.receive_text()
+            raised = False
+        except WebSocketDisconnect as exc:
+            raised = True
+            assert exc.code == 1009
+        assert raised
+
+
+def test_turn_end_and_transcription_are_logged(caplog):
+    caplog.set_level(logging.INFO, logger="app.server")
+    client = TestClient(_streaming_app())
+    with client.websocket_connect("/ws/session") as ws:
+        _stream_start(ws, 1)
+        ws.send_bytes(_pcm(1000, 0.4) + _pcm(0, 2.0))
+        _next_message(ws)
+        _next_message(ws)
+        _stream_start(ws, 2)
+        ws.send_bytes(_pcm(1000, 1.0) + _pcm(0, SILENCE_TO_END))
+        _next_message(ws)
+        _drain_reply(ws)
+    messages = [r.getMessage() for r in caplog.records]
+    assert "turn 1 ended (silence) after 2.4 s, 0.40 s speech, dropped" in messages
+    assert any(m.startswith("turn 2 ended (silence) after 3.0 s, 1.04 s speech")
+               and not m.endswith("dropped") for m in messages)
+    assert any(m.startswith("transcribed 3.1 s of audio in ") for m in messages)

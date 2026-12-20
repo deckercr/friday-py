@@ -1,9 +1,11 @@
 # client/tests/test_ws_client.py
 import json
+import threading
 import time
 
 import pytest
 
+from turn_outbox import TurnOutbox
 from ws_client import FridayClient
 
 
@@ -19,71 +21,6 @@ class FakeConnection:
         return self._responses.pop(0)
 
 
-def test_send_utterance_yields_events_in_order():
-    connection = FakeConnection(
-        [
-            json.dumps({"type": "transcript", "text": "hello"}),
-            json.dumps({"type": "response_text", "text": "You said: hello"}),
-            b"\x01\x02",
-            b"\x03\x04",
-            json.dumps({"type": "response_complete"}),
-        ]
-    )
-    client = FridayClient(connection)
-
-    events = list(client.send_utterance(b"\x00\x00"))
-
-    assert events == [
-        ("transcript", "hello"),
-        ("response_text", "You said: hello"),
-        ("sample_rate", 16000),
-        ("audio", b"\x01\x02"),
-        ("audio", b"\x03\x04"),
-    ]
-    assert connection.sent[0] == b"\x00\x00"
-    assert json.loads(connection.sent[1]) == {"type": "end_utterance"}
-
-
-def test_send_utterance_yields_multiple_response_text_events():
-    connection = FakeConnection(
-        [
-            json.dumps({"type": "transcript", "text": "hello"}),
-            json.dumps({"type": "response_text", "text": "First."}),
-            b"\x01",
-            json.dumps({"type": "response_text", "text": "Second."}),
-            b"\x02",
-            json.dumps({"type": "response_complete"}),
-        ]
-    )
-    client = FridayClient(connection)
-
-    events = list(client.send_utterance(b"\x00\x00"))
-
-    assert events == [
-        ("transcript", "hello"),
-        ("response_text", "First."),
-        ("sample_rate", 16000),
-        ("audio", b"\x01"),
-        ("response_text", "Second."),
-        ("sample_rate", 16000),
-        ("audio", b"\x02"),
-    ]
-
-
-def test_send_utterance_yields_error_and_stops():
-    connection = FakeConnection(
-        [
-            json.dumps({"type": "transcript", "text": "hello"}),
-            json.dumps({"type": "error", "message": "boom"}),
-        ]
-    )
-    client = FridayClient(connection)
-
-    events = list(client.send_utterance(b"\x00\x00"))
-
-    assert events == [("transcript", "hello"), ("error", "boom")]
-
-
 class TimingOutConnection:
     def __init__(self):
         self.sent = []
@@ -93,14 +30,6 @@ class TimingOutConnection:
 
     def recv(self, timeout=None):
         raise TimeoutError("timed out waiting for message")
-
-
-def test_send_utterance_propagates_recv_timeout():
-    connection = TimingOutConnection()
-    client = FridayClient(connection)
-
-    with pytest.raises(TimeoutError):
-        list(client.send_utterance(b"\x00\x00"))
 
 
 def test_default_server_url_is_mindforge():
@@ -180,13 +109,6 @@ def test_ipv4_socket_has_no_timeout_once_connected():
         server.close()
 
 
-def test_send_utterance_sends_follow_up_flag():
-    connection = FakeConnection([json.dumps({"type": "response_complete"})])
-    list(FridayClient(connection).send_utterance(b"\x00\x00", follow_up=True))
-    assert json.loads(connection.sent[1]) == {"type": "end_utterance", "follow_up": True}
-
-
-
 @pytest.mark.parametrize(
     "url, port",
     [("wss://example.org/ws/session", 443), ("ws://example.org/ws/session", 80), ("wss://example.org:9443/ws", 9443)],
@@ -218,28 +140,6 @@ def test_close_closes_the_connection():
 
     FridayClient(Closable([])).close()
     assert closed == [True]
-
-
-def test_response_text_yields_sample_rate():
-    connection = FakeConnection(
-        [
-            json.dumps({"type": "response_text", "text": "Hi", "sample_rate": 32000}),
-            json.dumps({"type": "response_complete"}),
-        ]
-    )
-    events = list(FridayClient(connection).send_utterance(b"\x00\x00"))
-    assert events == [("response_text", "Hi"), ("sample_rate", 32000)]
-
-
-def test_missing_sample_rate_means_16k():
-    connection = FakeConnection(
-        [
-            json.dumps({"type": "response_text", "text": "Hi"}),
-            json.dumps({"type": "response_complete"}),
-        ]
-    )
-    events = list(FridayClient(connection).send_utterance(b"\x00\x00"))
-    assert events == [("response_text", "Hi"), ("sample_rate", 16000)]
 
 
 def test_connect_adds_client_tray():
@@ -309,28 +209,6 @@ def test_send_message_is_json():
     assert json.loads(connection.sent[0]) == {"type": "played", "sentences": 2, "complete": False}
 
 
-def test_interrupt_events_are_yielded():
-    connection = FakeConnection(
-        [
-            json.dumps({"type": "response_text", "text": "Hi."}),
-            json.dumps({"type": "resume"}),
-            b"\x01",
-            json.dumps({"type": "interrupt_confirmed"}),
-            json.dumps({"type": "response_complete"}),
-        ]
-    )
-
-    events = list(FridayClient(connection).send_utterance(b"\x00\x00"))
-
-    assert events == [
-        ("response_text", "Hi."),
-        ("sample_rate", 16000),
-        ("resume", None),
-        ("audio", b"\x01"),
-        ("interrupt_confirmed", None),
-    ]
-
-
 def test_receive_control_returns_probe_answers_after_the_reply():
     connection = FakeConnection([json.dumps({"type": "interrupt_confirmed"}), json.dumps({"type": "resume"})])
     client = FridayClient(connection)
@@ -343,44 +221,6 @@ def test_receive_control_returns_none_when_nothing_arrives():
     client = FridayClient(TimingOutConnection())
 
     assert client.receive_control(0.01) is None
-
-
-def test_sends_from_two_threads_never_interleave():
-    import threading
-
-    class SlowConnection(FakeConnection):
-        def __init__(self):
-            super().__init__([json.dumps({"type": "response_complete"})])
-            self.active = 0
-            self.overlapped = False
-
-        def send(self, data):
-            self.active += 1
-            if self.active > 1:
-                self.overlapped = True
-            time.sleep(0.01)
-            self.sent.append(data)
-            self.active -= 1
-
-    connection = SlowConnection()
-    client = FridayClient(connection)
-    errors = []
-
-    def probes():
-        try:
-            for _ in range(5):
-                client.send_message({"type": "maybe_interrupt", "audio": ""})
-        except Exception as exc:  # noqa: BLE001 - reported by the assert below
-            errors.append(exc)
-
-    probe = threading.Thread(target=probes)
-    probe.start()
-    list(client.send_utterance(b"\x00\x00"))
-    probe.join()
-
-    assert errors == []
-    assert len(connection.sent) == 7
-    assert not connection.overlapped
 
 
 def test_connect_adds_played_opt_in_to_an_existing_query():
@@ -397,3 +237,191 @@ def test_connect_adds_played_opt_in_to_an_existing_query():
     )
 
     assert seen["url"] == "ws://h:8000/ws/session?client=x&played=1"
+
+
+# --- streaming a turn ---------------------------------------------------------
+
+
+class ScriptedConnection:
+    """Each response is (sends_before, message): recv waits until at least
+    `sends_before` frames were sent, so a reply never outruns the audio it
+    answers."""
+
+    def __init__(self, responses):
+        self._responses = list(responses)
+        self.sent = []
+        self._cond = threading.Condition()
+
+    def send(self, data):
+        with self._cond:
+            self.sent.append(data)
+            self._cond.notify_all()
+
+    def recv(self, timeout=None):
+        sends_before, message = self._responses.pop(0)
+        with self._cond:
+            assert self._cond.wait_for(lambda: len(self.sent) >= sends_before, 2.0), self.sent
+        return message
+
+    def sent_after(self, seconds):
+        time.sleep(seconds)
+        with self._cond:
+            return list(self.sent)
+
+
+def _outbox(turn_id=1, chunks=(), end=None, follow_up=False, pre_roll_bytes=0, voiced=0.0):
+    outbox = TurnOutbox(turn_id, follow_up, pre_roll_bytes, voiced)
+    for chunk in chunks:
+        outbox.put_audio(chunk)
+    if end is not None:
+        outbox.end(send=end)
+    return outbox
+
+
+def _reply(*messages, sends_before=0):
+    return [(sends_before, m if isinstance(m, bytes) else json.dumps(m)) for m in messages]
+
+
+def test_stream_turn_sends_turn_start_audio_then_end_utterance():
+    outbox = _outbox(turn_id=4, chunks=[b"\x01\x01", b"\x02\x02"], end=True, follow_up=True,
+                     pre_roll_bytes=2, voiced=0.32)
+    connection = ScriptedConnection(
+        _reply({"type": "turn_end", "turn_id": 4, "dropped": False}, sends_before=4)
+        + _reply({"type": "response_complete"})
+    )
+
+    events = list(FridayClient(connection).stream_turn(outbox))
+
+    assert events == [("turn_end", False)]
+    assert json.loads(connection.sent[0]) == {
+        "type": "turn_start", "turn_id": 4, "follow_up": True, "pre_roll_bytes": 2, "pre_roll_voiced_seconds": 0.32,
+    }
+    assert connection.sent[1:3] == [b"\x01\x01", b"\x02\x02"]
+    assert json.loads(connection.sent[3]) == {"type": "end_utterance", "turn_id": 4}
+    assert outbox.closed
+
+
+def test_stream_turn_sends_turn_cancel_on_cancel():
+    outbox = _outbox(turn_id=2, chunks=[b"\x01\x01"], end=False)
+    connection = ScriptedConnection(
+        _reply({"type": "turn_end", "turn_id": 2, "dropped": True}, sends_before=3)
+        + _reply({"type": "response_complete"})
+    )
+
+    events = list(FridayClient(connection).stream_turn(outbox))
+
+    assert events == [("turn_end", True)]
+    assert json.loads(connection.sent[2]) == {"type": "turn_cancel", "turn_id": 2}
+
+
+def test_stream_turn_yields_partials_and_reply_for_its_own_turn():
+    outbox = _outbox(turn_id=5, chunks=[b"\x01\x01"])
+    connection = ScriptedConnection(
+        _reply(
+            {"type": "partial_transcript", "turn_id": 5, "text": "hel"},
+            {"type": "partial_transcript", "turn_id": 4, "text": "old"},
+            {"type": "turn_end", "turn_id": 4, "dropped": True},
+            {"type": "turn_end", "turn_id": 5, "dropped": False},
+            {"type": "transcript", "text": "hello"},
+            {"type": "response_text", "text": "First."},
+            b"\x01",
+            {"type": "resume"},
+            {"type": "response_text", "text": "Second.", "sample_rate": 32000},
+            b"\x02",
+            {"type": "interrupt_confirmed"},
+            {"type": "response_complete"},
+            sends_before=2,
+        )
+    )
+
+    events = list(FridayClient(connection).stream_turn(outbox))
+
+    assert events == [
+        ("partial", "hel"),
+        ("turn_end", False),
+        ("transcript", "hello"),
+        ("response_text", "First."),
+        ("sample_rate", 16000),
+        ("audio", b"\x01"),
+        ("resume", None),
+        ("response_text", "Second."),
+        ("sample_rate", 32000),
+        ("audio", b"\x02"),
+        ("interrupt_confirmed", None),
+    ]
+
+
+def test_stream_turn_sends_nothing_after_turn_end():
+    outbox = _outbox(turn_id=1, chunks=[b"\x01\x01"])
+    connection = ScriptedConnection(
+        _reply({"type": "turn_end", "turn_id": 1, "dropped": False}, sends_before=2)
+        + _reply({"type": "response_complete"})
+    )
+
+    list(FridayClient(connection).stream_turn(outbox))
+    outbox.put_audio(b"\x02\x02")        # a late chunk from the mic
+    outbox.end(send=True)                   # and the local fallback, too late
+
+    assert connection.sent_after(0.2)[1:] == [b"\x01\x01"]
+
+
+def test_stream_turn_yields_error_and_stops():
+    connection = ScriptedConnection(_reply({"type": "error", "message": "boom"}, sends_before=1))
+    outbox = _outbox()
+
+    events = list(FridayClient(connection).stream_turn(outbox))
+
+    assert events == [("error", "boom")]
+    assert outbox.closed
+
+
+def test_stream_turn_propagates_recv_timeout_and_stops_the_sender():
+    outbox = _outbox()
+
+    with pytest.raises(TimeoutError):
+        list(FridayClient(TimingOutConnection()).stream_turn(outbox))
+    assert outbox.closed
+
+
+def test_stream_turn_sends_never_interleave_with_probes():
+    class SlowConnection(ScriptedConnection):
+        def __init__(self, responses):
+            super().__init__(responses)
+            self.active = 0
+            self.overlapped = False
+
+        def send(self, data):
+            self.active += 1
+            if self.active > 1:
+                self.overlapped = True
+            time.sleep(0.01)
+            self.active -= 1
+            super().send(data)
+
+    outbox = _outbox(turn_id=1, chunks=[b"\x01\x01"] * 5, end=True)
+    connection = SlowConnection(
+        _reply({"type": "turn_end", "turn_id": 1, "dropped": False}, sends_before=12)
+        + _reply({"type": "response_complete"})
+    )
+    client = FridayClient(connection)
+    errors = []
+
+    def probes():
+        try:
+            for _ in range(5):
+                client.send_message({"type": "maybe_interrupt", "audio": ""})
+        except Exception as exc:  # noqa: BLE001 - reported by the assert below
+            errors.append(exc)
+
+    probe = threading.Thread(target=probes)
+    probe.start()
+    list(client.stream_turn(outbox))
+    probe.join()
+
+    assert errors == []
+    assert len(connection.sent) == 12  # turn_start, 5 chunks, end_utterance, 5 probes
+    assert not connection.overlapped
+
+
+def test_send_utterance_is_gone():
+    assert not hasattr(FridayClient, "send_utterance")

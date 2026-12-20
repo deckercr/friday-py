@@ -7,6 +7,8 @@ from urllib.parse import parse_qs, urlsplit
 
 from websockets.sync.client import connect
 
+from turn_outbox import CANCEL, END, TurnOutbox
+
 # The backend runs on Mindforge (the GPU host). FRIDAY_SERVER_URL overrides
 # this, e.g. ws://localhost:8000/ws/session for local development.
 SERVER_URL = "ws://mindForge.local:8000/ws/session"
@@ -15,14 +17,15 @@ CONNECT_TIMEOUT_SECONDS = 10
 
 
 _PROBE_ANSWERS = ("interrupt_confirmed", "resume")
+_OUTBOX_POLL_SECONDS = 0.5  # how often a waiting sender checks whether its turn was closed
 
 
 class FridayClient:
     def __init__(self, connection):
         self._connection = connection
-        # The reply thread sends turns and playback reports while the mic
-        # thread sends barge-in probes; one lock keeps a turn's audio and its
-        # end_utterance together.
+        # A turn's sender thread streams its audio, the reply thread sends
+        # turn_start and playback reports, and the mic thread sends barge-in
+        # probes; one lock keeps each frame whole.
         self._send_lock = threading.Lock()
 
     def close(self) -> None:
@@ -46,36 +49,81 @@ class FridayClient:
         kind = json.loads(message).get("type")
         return kind if kind in _PROBE_ANSWERS else None
 
-    def send_utterance(
-        self, audio_bytes: bytes, follow_up: bool = False
-    ) -> Iterator[tuple[str, str | bytes | None]]:
-        end = {"type": "end_utterance"}
-        if follow_up:
-            # Started without the wake word: the server stays quiet if no words were heard.
-            end["follow_up"] = True
-        with self._send_lock:
-            self._connection.send(audio_bytes)
-            self._connection.send(json.dumps(end))
+    def stream_turn(self, outbox: TurnOutbox) -> Iterator[tuple[str, str | bytes | bool | int | None]]:
+        """Stream one turn as it is recorded and yield what comes back.
 
+        Sends turn_start now, then a daemon thread sends the outbox's audio
+        as binary frames and its END or CANCEL as end_utterance or
+        turn_cancel. Yields ("partial", text) and ("turn_end", dropped) for
+        this turn only, then the reply as before. The backend's turn_end
+        closes the outbox, so nothing more is sent for this turn."""
+        turn_id = outbox.turn_id
+        self.send_message(
+            {
+                "type": "turn_start",
+                "turn_id": turn_id,
+                "follow_up": outbox.follow_up,
+                "pre_roll_bytes": outbox.pre_roll_bytes,
+                "pre_roll_voiced_seconds": outbox.pre_roll_voiced_seconds,
+            }
+        )
+        threading.Thread(target=self._send_turn_audio, args=(outbox,), daemon=True).start()
+        try:
+            while True:
+                message = self._connection.recv(timeout=RECV_TIMEOUT_SECONDS)
+                if isinstance(message, bytes):
+                    yield ("audio", message)
+                    continue
+                parsed = json.loads(message)
+                kind = parsed["type"]
+                if kind in ("partial_transcript", "turn_end"):
+                    if parsed.get("turn_id") != turn_id:
+                        continue  # an earlier turn's: not ours
+                    if kind == "partial_transcript":
+                        yield ("partial", parsed["text"])
+                    else:
+                        outbox.close()
+                        yield ("turn_end", bool(parsed["dropped"]))
+                elif kind == "transcript":
+                    yield ("transcript", parsed["text"])
+                elif kind == "response_text":
+                    yield ("response_text", parsed["text"])
+                    # Rate of the audio that follows; older servers only sent 16kHz.
+                    yield ("sample_rate", int(parsed.get("sample_rate", 16000)))
+                elif kind in _PROBE_ANSWERS:
+                    # The answer to a barge-in probe; can land mid-reply.
+                    yield (kind, None)
+                elif kind == "error":
+                    yield ("error", parsed["message"])
+                    return
+                elif kind == "response_complete":
+                    return
+        finally:
+            # However the reply ends (or fails, or is abandoned), the sender stops.
+            outbox.close()
+
+    def _send_turn_audio(self, outbox: TurnOutbox) -> None:
         while True:
-            message = self._connection.recv(timeout=RECV_TIMEOUT_SECONDS)
-            if isinstance(message, bytes):
-                yield ("audio", message)
+            item = outbox.get(timeout=_OUTBOX_POLL_SECONDS)
+            if item is None:
+                if outbox.closed:
+                    return
                 continue
-            parsed = json.loads(message)
-            if parsed["type"] == "transcript":
-                yield ("transcript", parsed["text"])
-            elif parsed["type"] == "response_text":
-                yield ("response_text", parsed["text"])
-                # Rate of the audio that follows; older servers only sent 16kHz.
-                yield ("sample_rate", int(parsed.get("sample_rate", 16000)))
-            elif parsed["type"] in _PROBE_ANSWERS:
-                # The answer to a barge-in probe; can land mid-reply.
-                yield (parsed["type"], None)
-            elif parsed["type"] == "error":
-                yield ("error", parsed["message"])
+            if item is END:
+                frame = json.dumps({"type": "end_utterance", "turn_id": outbox.turn_id})
+            elif item is CANCEL:
+                frame = json.dumps({"type": "turn_cancel", "turn_id": outbox.turn_id})
+            else:
+                frame = item
+            try:
+                with self._send_lock:
+                    if outbox.closed:
+                        return  # the backend ended the turn meanwhile
+                    self._connection.send(frame)
+            except Exception as exc:  # noqa: BLE001 - the receive loop meets the same broken connection and reports it
+                print(f"Stream sender stopped ({exc!r})")
                 return
-            elif parsed["type"] == "response_complete":
+            if item is END or item is CANCEL:
                 return
 
 

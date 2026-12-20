@@ -67,6 +67,24 @@ class ResumeMessage:
     type: str = "resume"
 
 
+@dataclass
+class PartialTranscriptMessage:
+    """Server -> client: an in-progress transcript of streamed turn turn_id."""
+    turn_id: int
+    text: str
+    type: str = "partial_transcript"
+
+
+@dataclass
+class TurnEndMessage:
+    """Server -> client: the backend ended streamed turn turn_id. A dropped turn
+    is followed by response_complete and nothing else; a kept one by the
+    transcript, the reply and response_complete."""
+    turn_id: int
+    dropped: bool
+    type: str = "turn_end"
+
+
 def encode(message) -> str:
     return json.dumps(asdict(message))
 
