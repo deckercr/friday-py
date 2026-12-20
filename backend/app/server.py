@@ -42,7 +42,7 @@ from app.memory.prompt import format_memory_block
 from app.memory.recall import RecallResult
 from app.sentence_chunker import SentenceChunker
 from app.speech import FenceFilter, to_speech
-from app.turn_stream import TurnStream
+from app.turn_stream import QUICK_SILENCE_SECONDS, TurnStream, sounds_finished
 
 logger = logging.getLogger(__name__)
 
@@ -246,6 +246,15 @@ class _LockedSocket:
             return True
 
 
+@dataclass
+class _Draft:
+    """A reply started on a quick end, before the turn is known to be over."""
+
+    stream: TurnStream
+    cancel: threading.Event
+    held: bool = False  # the client ended the turn: speech no longer cancels the draft
+
+
 def _is_int(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
@@ -275,6 +284,15 @@ class _Session:
         self._stream: TurnStream | None = None
         self.stream_bytes = 0
         self._partial_task: asyncio.Task | None = None
+        # The open stream's speculative transcript, made at its last pause and
+        # forgotten when speech resumes; the reply drafted from it, if any; and
+        # when its last voiced audio arrived.
+        self._speculation: asyncio.Task | None = None
+        self._draft: _Draft | None = None
+        self._last_voice_at = 0.0
+        # Keeps a reference to every running task (a cancelled draft winds down
+        # unwatched), so none is garbage-collected mid-run.
+        self._tasks: set[asyncio.Task] = set()
         self._history = history
         self._recorder = recorder
         self._gate, self._corrector, self._activity = gate, corrector, activity
@@ -286,7 +304,13 @@ class _Session:
     def _turn_running(self) -> bool:
         return self._task is not None and not self._task.done()
 
-    def start_turn(self, raw_audio: bytes, follow_up: bool) -> None:
+    def start_turn(
+        self, raw_audio: bytes, follow_up: bool, transcript: str | None = None,
+        on_commit: Callable[[str], Awaitable[None]] | None = None,
+        on_first_audio: Callable[[], None] | None = None,
+    ) -> threading.Event:
+        """Answer a turn as a task; returns the event that cancels it. See
+        _handle_utterance for transcript, on_commit (a draft) and on_first_audio."""
         cancel = threading.Event()
         self._cancel = cancel
         self._early_played = None
@@ -299,6 +323,7 @@ class _Session:
                         self.socket, raw_audio, self._stt, self._tts, self._llm, self._llm_lock,
                         self._history, follow_up=follow_up, recorder=self._recorder,
                         gate=self._gate, corrector=self._corrector, cancel=cancel,
+                        transcript=transcript, on_commit=on_commit, on_first_audio=on_first_audio,
                     )
                 if pending is not None:
                     self._pending = pending
@@ -315,7 +340,13 @@ class _Session:
                 except Exception:
                     logger.exception("Failed to send error message to client")
 
-        self._task = asyncio.create_task(run())
+        self._task = self._track(asyncio.create_task(run()))
+        return cancel
+
+    def _track(self, task: asyncio.Task) -> asyncio.Task:
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
 
     async def wait_for_turn(self) -> None:
         if self._task is not None:
@@ -345,7 +376,9 @@ class _Session:
         except Exception:
             logger.exception("barge-in probe failed; resuming")
         if confirmed:
-            if self._turn_running() and self._cancel is not None:
+            # A draft is not a reply being played (the user is still talking);
+            # only speech resuming or the turn ending cancels it.
+            if self._turn_running() and self._cancel is not None and self._draft is None:
                 self._cancel.set()
             if self._pending is not None:
                 self._pending.interrupted = True
@@ -381,17 +414,107 @@ class _Session:
             pre_roll_bytes=pre_roll_bytes, pre_roll_voiced_seconds=float(pre_roll_voiced),
         )
         self.stream_bytes = 0
+        self._last_voice_at = time.monotonic()
 
     async def feed_stream(self, chunk: bytes) -> None:
+        """Count a chunk of the open stream. A pause starts a speculative
+        transcript; resumed speech forgets it and cancels a draft that has not
+        committed. The turn ends quickly (as a draft) or firmly on silence or
+        the cap."""
         stream = self._stream
         self.stream_bytes += len(chunk)
+        voiced_before = stream.voiced_seconds
         events = stream.feed(chunk)
+        if stream.voiced_seconds > voiced_before:
+            self._last_voice_at = time.monotonic()
+        speculate = False
+        for event in events:
+            if event == "pause":
+                speculate = True
+            elif event == "resumed":
+                speculate = False
+                self._speculation = None
+                if self._draft is not None and not self._draft.held:
+                    self._cancel_draft("speech resumed")
         reason = next((e for e in events if e in ("silence", "cap")), None)
+        if reason == "silence" and self._draft is not None:
+            return  # the draft commits on its own
         if reason is not None:
             await self._end_stream(reason)
-        elif stream.wants_partial() and not self._partial_running():
+            return
+        if speculate:
+            self._speculation = self._track(asyncio.create_task(self._speculate(stream)))
+        self._maybe_draft(stream, self._speculative_text())
+        if stream.wants_partial() and not self._partial_running():
             stream.mark_partial()
-            self._partial_task = asyncio.create_task(self._send_partial(stream))
+            self._partial_task = self._track(asyncio.create_task(self._send_partial(stream)))
+
+    async def _speculate(self, stream: TurnStream) -> str | None:
+        """The final transcript of the stream so far, made at a pause. If it is
+        still current when it finishes, a quick end may draft from it at once."""
+        try:
+            text = await asyncio.to_thread(
+                self._stt.transcribe, pcm16_bytes_to_float32(stream.audio())
+            )
+        except Exception:
+            logger.exception("speculative transcript failed")
+            return None
+        if self._speculation is asyncio.current_task():
+            self._maybe_draft(stream, text)
+        return text
+
+    def _speculative_text(self) -> str | None:
+        """The current speculative transcript, once it has finished."""
+        task = self._speculation
+        if task is None or not task.done() or task.cancelled():
+            return None
+        return task.result()
+
+    def _maybe_draft(self, stream: TurnStream, text: str | None) -> None:
+        """Draft the reply when the open stream has gone quiet for
+        QUICK_SILENCE_SECONDS and its words sound finished. A spoken correction
+        never drafts: it writes memory, which a cancelled draft could not undo."""
+        if text is None or self._draft is not None or self._stream is not stream \
+                or stream.ended:
+            return
+        if stream.silence_seconds < QUICK_SILENCE_SECONDS or not stream.has_enough_speech():
+            return
+        if not sounds_finished(text) or wants_correction(text):
+            return
+        logger.info("turn %d drafted after %.2f s silence", stream.turn_id, stream.silence_seconds)
+
+        async def on_commit(_transcript: str) -> None:
+            # Runs in the same event-loop step as the draft's cancel check, so
+            # from here on speech can no longer cancel it.
+            self._draft = None
+            ms = _elapsed_ms(self._last_voice_at)
+            self._close_stream()
+            logger.info(
+                "turn %d ended (quick) after %.1f s, %.2f s speech", stream.turn_id,
+                stream.recorded_seconds, stream.voiced_seconds,
+            )
+            logger.info("turn %d: first audio %d ms after speech ended (quick)",
+                        stream.turn_id, ms)
+            await self.socket.send_text(
+                encode(TurnEndMessage(turn_id=stream.turn_id, dropped=False))
+            )
+
+        cancel = self.start_turn(
+            stream.audio(), follow_up=stream.follow_up, transcript=text, on_commit=on_commit,
+        )
+        self._draft = _Draft(stream=stream, cancel=cancel)
+
+    def _cancel_draft(self, why: str) -> None:
+        """Stop a draft that has not committed. It winds down sending nothing
+        while the next turn may already start (llm_lock keeps them apart)."""
+        draft, self._draft = self._draft, None
+        if draft is not None:
+            draft.cancel.set()
+            logger.info("turn %d draft cancelled (%s)", draft.stream.turn_id, why)
+
+    def _close_stream(self) -> None:
+        self._stream = None
+        self._speculation = None
 
     async def end_stream_by_client(self, turn_id, reason: str) -> None:
         """A client's end_utterance or turn_cancel naming a turn. One that is not
@@ -399,11 +522,19 @@ class _Session:
         if self._stream is None or not _is_int(turn_id) or turn_id != self._stream.turn_id:
             logger.info("ignoring %s for turn %r: not the open stream", reason, turn_id)
             return
+        if reason == "client" and self._draft is not None:
+            # The client stopped sending: no more speech can cancel the draft,
+            # so it is left to commit and end the turn.
+            self._draft.held = True
+            logger.info("turn %d ended by the client while drafting; keeping the draft",
+                        turn_id)
+            return
         await self._end_stream(reason)
 
     def discard_stream(self) -> None:
-        """The client has gone: drop the open stream unanswered."""
-        self._stream = None
+        """The client has gone: drop the open stream unanswered, with any draft."""
+        self._cancel_draft("client gone")
+        self._close_stream()
         if self._partial_running():
             self._partial_task.cancel()
 
@@ -425,8 +556,13 @@ class _Session:
     async def _end_stream(self, reason: str) -> None:
         """End the open stream: answer it through start_turn, or drop it if it
         was cancelled, replaced or held too little speech. A running
-        in-progress transcript is left to finish; its result is dropped."""
-        stream, self._stream = self._stream, None
+        in-progress transcript is left to finish; its result is dropped. A
+        draft still running is cancelled. On silence the speculative transcript,
+        if still current, is answered instead of transcribing again."""
+        stream = self._stream
+        transcript = self._speculative_text() if reason == "silence" else None
+        self._cancel_draft(reason)
+        self._close_stream()
         dropped = reason in ("cancel", "replaced") or not stream.has_enough_speech()
         logger.info(
             "turn %d ended (%s) after %.1f s, %.2f s speech%s", stream.turn_id, reason,
@@ -436,7 +572,13 @@ class _Session:
         if dropped:
             await self.socket.send_text(encode(ResponseCompleteMessage()))
         else:
-            self.start_turn(stream.audio(), follow_up=stream.follow_up)
+            def log_first_audio() -> None:
+                logger.info("turn %d: first audio %d ms after speech ended (fallback)",
+                            stream.turn_id, _elapsed_ms(last_voice_at))
+
+            last_voice_at = self._last_voice_at
+            self.start_turn(stream.audio(), follow_up=stream.follow_up, transcript=transcript,
+                            on_first_audio=log_first_audio)
 
     def played(self, parsed: dict) -> None:
         sentences, complete = parsed.get("sentences"), parsed.get("complete")
@@ -686,6 +828,7 @@ async def _handle_utterance(
     gate: RecallGate | None = None, corrector=None, cancel: threading.Event | None = None,
     transcript: str | None = None,
     on_commit: Callable[[str], Awaitable[None]] | None = None,
+    on_first_audio: Callable[[], None] | None = None,
 ) -> PendingTurn | None:
     """Answer one utterance. Returns the finished reply as a PendingTurn for the
     session to finalize once it knows how much played, or None when there is
@@ -695,7 +838,8 @@ async def _handle_utterance(
     A given `transcript` skips transcription. With `on_commit` the reply is a
     draft: nothing reaches the client until its first output is ready, then
     `on_commit(transcript)` runs once, the transcript message goes out and the
-    reply follows. A draft cancelled before that sends nothing and returns None."""
+    reply follows. A draft cancelled before that sends nothing and returns None.
+    `on_first_audio()` runs once, right before the reply's first sentence goes out."""
     if not isinstance(websocket, _LockedSocket):
         websocket = _LockedSocket(websocket)
     cancel = cancel if cancel is not None else threading.Event()
@@ -789,6 +933,9 @@ async def _handle_utterance(
                     if kind == "sentence":
                         if not await commit():
                             continue
+                        if on_first_audio is not None:
+                            on_first_audio()
+                            on_first_audio = None
                         if await websocket.send_text(
                             encode(ResponseTextMessage(text=payload, sample_rate=rate)),
                             unless=cancel,
