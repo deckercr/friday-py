@@ -42,3 +42,12 @@ def test_separates_a_number_after_letters():
 
 def test_leaves_ordinals_and_decades():
     assert prepare("The 1st try in the 90s, 3090 card") == "The 1st try in the 90s, 3090 card"
+
+
+def test_capitalised_ally_is_read_as_the_name_allie():
+    assert prepare("Ally is your daughter. I hope Ally's feeling better.") == \
+        "Allie is your daughter. I hope Allie's feeling better."
+
+
+def test_lowercase_ally_stays_the_word():
+    assert prepare("She is a strong ally, an ALLY.") == "She is a strong ally, an ALLY."
