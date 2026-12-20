@@ -42,7 +42,13 @@ from app.memory.prompt import format_memory_block
 from app.memory.recall import RecallResult
 from app.sentence_chunker import SentenceChunker
 from app.speech import FenceFilter, to_speech
-from app.turn_stream import QUICK_SILENCE_SECONDS, TurnStream, sounds_finished
+from app.turn_stream import (
+    CHUNK_SECONDS,
+    PAUSE_CHUNKS,
+    QUICK_SILENCE_SECONDS,
+    TurnStream,
+    sounds_finished,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -284,12 +290,15 @@ class _Session:
         self._stream: TurnStream | None = None
         self.stream_bytes = 0
         self._partial_task: asyncio.Task | None = None
-        # The open stream's speculative transcript, made at its last pause and
-        # forgotten when speech resumes; the reply drafted from it, if any; and
-        # when its last voiced audio arrived.
+        # The open stream's speculative transcript, made once it went quiet, and
+        # the stream's voiced seconds when it started: it is current only while
+        # no voiced audio has arrived since. Also the reply drafted from it, if
+        # any, and when the stream's last voiced audio arrived.
         self._speculation: asyncio.Task | None = None
+        self._speculation_voiced = 0.0
         self._draft: _Draft | None = None
         self._last_voice_at = 0.0
+        self._opening_voiced = 0.0  # the pre-roll's voiced seconds
         # Keeps a reference to every running task (a cancelled draft winds down
         # unwatched), so none is garbage-collected mid-run.
         self._tasks: set[asyncio.Task] = set()
@@ -415,39 +424,44 @@ class _Session:
         )
         self.stream_bytes = 0
         self._last_voice_at = time.monotonic()
+        self._opening_voiced = self._stream.voiced_seconds
 
     async def feed_stream(self, chunk: bytes) -> None:
-        """Count a chunk of the open stream. A pause starts a speculative
-        transcript; resumed speech forgets it and cancels a draft that has not
-        committed. The turn ends quickly (as a draft) or firmly on silence or
-        the cap."""
+        """Count a chunk of the open stream. Once it has been quiet for a pause,
+        a speculative transcript is made of it; any voiced audio after that
+        makes the transcript stale and cancels a draft that has not committed,
+        so a draft never leaves out words spoken before it commits. The turn
+        ends quickly (as a draft) or firmly on silence or the cap."""
         stream = self._stream
         self.stream_bytes += len(chunk)
         voiced_before = stream.voiced_seconds
         events = stream.feed(chunk)
         if stream.voiced_seconds > voiced_before:
             self._last_voice_at = time.monotonic()
-        speculate = False
-        for event in events:
-            if event == "pause":
-                speculate = True
-            elif event == "resumed":
-                speculate = False
-                self._speculation = None
-                if self._draft is not None and not self._draft.held:
-                    self._cancel_draft("speech resumed")
+            if self._draft is not None and not self._draft.held:
+                self._cancel_draft("speech resumed")
         reason = next((e for e in events if e in ("silence", "cap")), None)
         if reason == "silence" and self._draft is not None:
             return  # the draft commits on its own
         if reason is not None:
             await self._end_stream(reason)
             return
-        if speculate:
+        if self._wants_speculation(stream):
+            self._speculation_voiced = stream.voiced_seconds
             self._speculation = self._track(asyncio.create_task(self._speculate(stream)))
-        self._maybe_draft(stream, self._speculative_text())
+        self._maybe_draft(stream, self._speculative_text(stream))
         if stream.wants_partial() and not self._partial_running():
             stream.mark_partial()
             self._partial_task = self._track(asyncio.create_task(self._send_partial(stream)))
+
+    def _wants_speculation(self, stream: TurnStream) -> bool:
+        """Quiet for a pause after speech, with no transcript of all of it yet."""
+        return (
+            stream.voiced_seconds > self._opening_voiced
+            and stream.silence_seconds >= PAUSE_CHUNKS * CHUNK_SECONDS - 1e-9
+            and not (self._speculation is not None
+                     and self._speculation_voiced == stream.voiced_seconds)
+        )
 
     async def _speculate(self, stream: TurnStream) -> str | None:
         """The final transcript of the stream so far, made at a pause. If it is
@@ -459,14 +473,17 @@ class _Session:
         except Exception:
             logger.exception("speculative transcript failed")
             return None
-        if self._speculation is asyncio.current_task():
+        if self._speculation is asyncio.current_task() \
+                and self._speculation_voiced == stream.voiced_seconds:
             self._maybe_draft(stream, text)
         return text
 
-    def _speculative_text(self) -> str | None:
-        """The current speculative transcript, once it has finished."""
+    def _speculative_text(self, stream: TurnStream) -> str | None:
+        """The speculative transcript, once it has finished, if no voiced audio
+        has arrived since it started."""
         task = self._speculation
-        if task is None or not task.done() or task.cancelled():
+        if task is None or not task.done() or task.cancelled() \
+                or self._speculation_voiced != stream.voiced_seconds:
             return None
         return task.result()
 
@@ -502,7 +519,30 @@ class _Session:
         cancel = self.start_turn(
             stream.audio(), follow_up=stream.follow_up, transcript=text, on_commit=on_commit,
         )
-        self._draft = _Draft(stream=stream, cancel=cancel)
+        draft = self._draft = _Draft(stream=stream, cancel=cancel)
+
+        def on_done(_task: asyncio.Task) -> None:
+            # Still the draft: it ended neither committed nor cancelled (a bug
+            # outside _handle_utterance's own error handling). Drop the turn so
+            # the client is not left waiting for it.
+            if self._draft is draft:
+                self._draft = None
+                self._track(asyncio.create_task(self._drop_abandoned(stream)))
+
+        self._task.add_done_callback(on_done)
+
+    async def _drop_abandoned(self, stream: TurnStream) -> None:
+        if self._stream is not stream:
+            return
+        self._close_stream()
+        logger.warning("turn %d dropped: its draft ended without answering", stream.turn_id)
+        try:
+            await self.socket.send_text(
+                encode(TurnEndMessage(turn_id=stream.turn_id, dropped=True))
+            )
+            await self.socket.send_text(encode(ResponseCompleteMessage()))
+        except Exception:
+            logger.exception("Failed to drop the abandoned turn")
 
     def _cancel_draft(self, why: str) -> None:
         """Stop a draft that has not committed. It winds down sending nothing
@@ -558,9 +598,10 @@ class _Session:
         was cancelled, replaced or held too little speech. A running
         in-progress transcript is left to finish; its result is dropped. A
         draft still running is cancelled. On silence the speculative transcript,
-        if still current, is answered instead of transcribing again."""
+        if finished and no voiced audio came after it, is answered instead of
+        transcribing again."""
         stream = self._stream
-        transcript = self._speculative_text() if reason == "silence" else None
+        transcript = self._speculative_text(stream) if reason == "silence" else None
         self._cancel_draft(reason)
         self._close_stream()
         dropped = reason in ("cancel", "replaced") or not stream.has_enough_speech()

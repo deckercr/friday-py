@@ -2538,3 +2538,110 @@ def test_barge_in_probe_leaves_a_draft_alone():
     finally:
         llm.release.set()
     assert texts == ["It is noon right now."]
+
+
+def test_short_word_after_pause_reaches_the_reply():
+    # One or two voiced chunks after a pause are too few for "resumed", but
+    # they are words: the transcript made before them must not be answered.
+    stt = TextStt("Turn off the lights.", "Turn off the lights. Kitchen too.")
+    client = _quick_app(stt, FakeLlm(["Okay, done."]))
+    with client.websocket_connect("/ws/session") as ws:
+        _stream_start(ws, 1)
+        ws.send_bytes(_pcm(1000, VOICED))
+        _send_chunks(ws, 0, 3)
+        time.sleep(0.3)
+        _send_chunks(ws, 1000, 2)
+        _send_chunks(ws, 0, FALLBACK_CHUNKS)
+        assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": False}
+        transcript, _ = _drain_reply(ws)
+    assert transcript["text"] == "Turn off the lights. Kitchen too."
+
+
+def test_short_word_cancels_uncommitted_draft():
+    llm = HeldLlm()
+    stt = TextStt("Turn off the lights.", "Turn off the lights. Kitchen too.")
+    client = _quick_app(stt, llm)
+    try:
+        with client.websocket_connect("/ws/session") as ws:
+            _stream_start(ws, 1)
+            ws.send_bytes(_pcm(1000, VOICED))
+            assert _silence_until(ws, lambda: len(llm.calls) == 1)
+            _send_chunks(ws, 1000, 2)
+            assert _wait_until(lambda: llm.closed_early == 1)
+            assert _silence_until(ws, lambda: len(llm.calls) == 2)
+            llm.release.set()
+            assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": False}
+            transcript, texts = _drain_reply(ws)
+            _assert_no_more_replies(ws, 2)
+    finally:
+        llm.release.set()
+    assert transcript["text"] == "Turn off the lights. Kitchen too."
+    assert texts == ["It is noon right now."]
+
+
+class SecondCallBlocksStt:
+    """Call 1 and 3+ return scripted text at once; call 2 waits until released."""
+
+    def __init__(self, first, second, third):
+        self.texts = [first, second, third]
+        self.calls = 0
+        self.lock = threading.Lock()
+        self.release = threading.Event()
+
+    def transcribe(self, audio, max_no_speech_prob=None):
+        with self.lock:
+            self.calls += 1
+            n = self.calls
+        if n == 2:
+            self.release.wait(5)
+        return self.texts[min(n, 3) - 1]
+
+
+def test_fallback_transcribes_again_after_speech_that_followed_the_pause():
+    stt = SecondCallBlocksStt(
+        "I was thinking about the", "late speculation", "I was thinking about the garden"
+    )
+    client = _quick_app(stt, FakeLlm(["Go on."]))
+    try:
+        with client.websocket_connect("/ws/session") as ws:
+            _stream_start(ws, 1)
+            ws.send_bytes(_pcm(1000, VOICED))
+            _send_chunks(ws, 0, 3)
+            time.sleep(0.3)
+            _send_chunks(ws, 1000, 2)
+            _send_chunks(ws, 0, FALLBACK_CHUNKS)
+            assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": False}
+            transcript, _ = _drain_reply(ws)
+    finally:
+        stt.release.set()
+    assert transcript["text"] == "I was thinking about the garden"
+
+
+def test_draft_that_ends_without_answering_drops_the_turn(monkeypatch, caplog):
+    import app.server as server
+
+    caplog.set_level(logging.INFO, logger="app.server")
+    real = server._handle_utterance
+    crashed = threading.Event()
+
+    async def crash_drafts(*args, **kwargs):
+        if kwargs.get("on_commit") is not None:
+            crashed.set()
+            raise RuntimeError("bug in the turn")
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(server, "_handle_utterance", crash_drafts)
+    client = _quick_app(TextStt("What time is it?"), FakeLlm(["It is noon right now."]))
+    with client.websocket_connect("/ws/session") as ws:
+        _stream_start(ws, 1)
+        ws.send_bytes(_pcm(1000, VOICED))
+        assert _silence_until(ws, crashed.is_set)
+        assert _next_message(ws) == {"type": "error", "message": "bug in the turn"}
+        time.sleep(0.2)
+        # Ignored once the turn was dropped; otherwise it drops it here.
+        ws.send_text(json.dumps({"type": "turn_cancel", "turn_id": 1}))
+        assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": True}
+        assert _next_message(ws) == {"type": "response_complete"}
+        _assert_no_more_replies(ws, 2)
+    messages = [r.getMessage() for r in caplog.records]
+    assert "turn 1 dropped: its draft ended without answering" in messages
