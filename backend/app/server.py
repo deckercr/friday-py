@@ -505,9 +505,15 @@ class _Session:
         with a separate partial model, a fast one, each unless one of its kind
         already covers all of it. Only one of each kind runs at a time; when one
         finishes this is checked again (as its done callback), so a stale one
-        is followed by a fresh one if still quiet."""
+        is followed by a fresh one if still quiet. After the stream has ended
+        only a draft waiting for confirmation gets one: it must always be
+        confirmed or dropped, so it never waits on a stale run alone."""
         stream = self._stream
-        if stream is None or stream.ended:
+        if stream is None:
+            return
+        draft = self._draft
+        draft_waits = draft is not None and draft.stream is stream and draft.awaiting_confirmation
+        if stream.ended and not draft_waits:
             return
         if stream.voiced_seconds <= self._opening_voiced \
                 or stream.silence_seconds < PAUSE_CHUNKS * CHUNK_SECONDS - 1e-9:
@@ -519,7 +525,7 @@ class _Session:
             task = self._track(asyncio.create_task(self._speculate(stream)))
             self._speculation = self._speculating = task
             task.add_done_callback(self._maybe_speculate)
-        if self._fast_stt is not None and not _running(self._fast_running) \
+        if self._fast_stt is not None and not stream.ended and not _running(self._fast_running) \
                 and not (self._fast is not None and self._fast_voiced == voiced):
             self._fast_voiced = voiced
             task = self._track(asyncio.create_task(self._speculate_fast(stream)))
@@ -536,6 +542,9 @@ class _Session:
             )
         except asyncio.CancelledError:
             if self._speculation is asyncio.current_task():
+                if self._speculation_voiced == stream.voiced_seconds:
+                    # Like a failure: no fast draft may start that nothing confirms.
+                    self._accurate_result = (stream, self._speculation_voiced, None)
                 end = self._drop_unconfirmed(stream, "accurate transcript cancelled")
                 if end is not None:
                     self._track(asyncio.create_task(self._end_stream_if_open(stream, end)))
@@ -573,14 +582,22 @@ class _Session:
 
     async def _on_accurate(self, stream: TurnStream, text: str) -> None:
         """A current accurate transcript finished. A draft from the fast text
-        commits if the two agree; otherwise it is cancelled and the accurate
-        text drafts at once if it passes the quick-end check."""
+        commits if the two agree and the accurate text passes the quick-end
+        check itself (normalising drops the punctuation that says whether the
+        words sound finished or ask for a correction); otherwise it is
+        cancelled and the accurate text drafts at once if it passes."""
         draft = self._draft
+        why = "transcript changed"
         if draft is not None and draft.stream is stream and draft.awaiting_confirmation \
                 and _normalised(text) == _normalised(draft.text):
-            draft.confirmed.set_result(text)
-            return
-        end = self._drop_unconfirmed(stream, "transcript changed")
+            if not sounds_finished(text):
+                why = "transcript unfinished"
+            elif wants_correction(text):
+                why = "transcript is a correction"
+            else:
+                draft.confirmed.set_result(text)
+                return
+        end = self._drop_unconfirmed(stream, why)
         if end is not None:
             # Silence or the client already ended the turn: the fallback
             # answers it (on silence with this transcript).
@@ -602,8 +619,11 @@ class _Session:
         return "client" if draft.held else None
 
     async def _end_stream_if_open(self, stream: TurnStream, reason: str) -> None:
+        """End the turn of a dropped draft, answering the current accurate
+        speculation if there is one (also when the client ended it: no voiced
+        audio came after it started, and the client sends no more)."""
         if self._stream is stream:
-            await self._end_stream(reason)
+            await self._end_stream(reason, reuse_speculation=True)
 
     @staticmethod
     def _current_result(result, stream: TurnStream) -> tuple[bool, str | None]:
@@ -762,15 +782,17 @@ class _Session:
         except Exception:
             logger.exception("in-progress transcript failed")
 
-    async def _end_stream(self, reason: str) -> None:
+    async def _end_stream(self, reason: str, reuse_speculation: bool = False) -> None:
         """End the open stream: answer it through start_turn, or drop it if it
         was cancelled, replaced or held too little speech. A running
         in-progress transcript is left to finish; its result is dropped. A
         draft still running is cancelled. On silence the speculative transcript,
         if no voiced audio came after it started, is answered (awaited if still
-        running) instead of transcribing again."""
+        running) instead of transcribing again; so it is with reuse_speculation
+        for any reason."""
         stream = self._stream
-        speculation = self._current_speculation(stream) if reason == "silence" else None
+        reuse = reuse_speculation or reason == "silence"
+        speculation = self._current_speculation(stream) if reuse else None
         self._cancel_draft(reason)
         self._close_stream()
         dropped = reason in ("cancel", "replaced") or not stream.has_enough_speech()
