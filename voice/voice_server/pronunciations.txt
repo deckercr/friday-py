@@ -2,3 +2,6 @@
 # Phones are ARPAbet (https://en.wikipedia.org/wiki/ARPABET); vowels carry a
 # stress digit (1 main, 2 secondary, 0 none). Restart friday-voice after editing.
 QWEN  K W EH1 N
+# Rick's daughter Allie, said like "alley". The word "ally" keeps its own sound.
+ALLIE  AE1 L IY0
+ALLIE'S  AE1 L IY0 Z

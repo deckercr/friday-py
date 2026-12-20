@@ -47,3 +47,10 @@ def test_rejects_a_word_without_phones(tmp_path):
 def test_shipped_list_is_valid_and_says_qwen_as_kwen():
     entries = load_pronunciations(PRONUNCIATIONS, ARPABET)
     assert entries["qwen"] == ["K", "W", "EH1", "N"]
+
+
+def test_shipped_list_says_allie_like_alley():
+    entries = load_pronunciations(PRONUNCIATIONS, ARPABET)
+    assert entries["allie"] == ["AE1", "L", "IY0"]
+    assert entries["allie's"] == ["AE1", "L", "IY0", "Z"]
+    assert "ally" not in entries  # the word "ally" keeps the dictionary's sound
