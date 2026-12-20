@@ -8,6 +8,7 @@ import re
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 
@@ -683,24 +684,51 @@ async def _handle_utterance(
     websocket: WebSocket, raw_audio: bytes, stt, tts, llm, llm_lock: asyncio.Lock, history: list,
     follow_up: bool = False, recorder: TurnRecorder | None = None,
     gate: RecallGate | None = None, corrector=None, cancel: threading.Event | None = None,
+    transcript: str | None = None,
+    on_commit: Callable[[str], Awaitable[None]] | None = None,
 ) -> PendingTurn | None:
     """Answer one utterance. Returns the finished reply as a PendingTurn for the
     session to finalize once it knows how much played, or None when there is
     nothing to keep (blank transcript, fixed reply, error). The history is only
-    read here; the session appends the turn when it finalizes it."""
+    read here; the session appends the turn when it finalizes it.
+
+    A given `transcript` skips transcription. With `on_commit` the reply is a
+    draft: nothing reaches the client until its first output is ready, then
+    `on_commit(transcript)` runs once, the transcript message goes out and the
+    reply follows. A draft cancelled before that sends nothing and returns None."""
     if not isinstance(websocket, _LockedSocket):
         websocket = _LockedSocket(websocket)
     cancel = cancel if cancel is not None else threading.Event()
-    try:
-        audio = pcm16_bytes_to_float32(raw_audio)
-        started = time.monotonic()
-        transcript = await asyncio.to_thread(stt.transcribe, audio)
-        logger.info(
-            "transcribed %.1f s of audio in %d ms", len(audio) / SAMPLE_RATE, _elapsed_ms(started)
-        )
+    committed = on_commit is None
+
+    async def commit() -> bool:
+        """True once the transcript has gone out; False for a draft cancelled
+        before its first output (check and commit share one event-loop step)."""
+        nonlocal committed
+        if committed:
+            return True
+        if cancel.is_set():
+            return False
+        committed = True
+        await on_commit(transcript)
         await websocket.send_text(encode(TranscriptMessage(text=transcript)))
+        return True
+
+    try:
+        if transcript is None:
+            audio = pcm16_bytes_to_float32(raw_audio)
+            started = time.monotonic()
+            transcript = await asyncio.to_thread(stt.transcribe, audio)
+            logger.info(
+                "transcribed %.1f s of audio in %d ms",
+                len(audio) / SAMPLE_RATE, _elapsed_ms(started),
+            )
+        if on_commit is None:
+            await websocket.send_text(encode(TranscriptMessage(text=transcript)))
 
         if not transcript.strip():
+            if not await commit():
+                return None
             if follow_up:
                 # Conversation mode started this recording on sound alone
                 # (a cough, a door); staying quiet beats "I didn't catch that."
@@ -759,13 +787,16 @@ async def _handle_utterance(
                 while True:
                     kind, payload, rate = await asyncio.to_thread(result_queue.get)
                     if kind == "sentence":
+                        if not await commit():
+                            continue
                         if await websocket.send_text(
                             encode(ResponseTextMessage(text=payload, sample_rate=rate)),
                             unless=cancel,
                         ):
                             sent += 1
                     elif kind == "audio":
-                        await websocket.send_bytes(payload, unless=cancel)
+                        if committed:
+                            await websocket.send_bytes(payload, unless=cancel)
                     elif kind == "done":
                         sentences, written_response = payload
                         # Sentences held back after a confirmed barge-in were never
@@ -783,6 +814,8 @@ async def _handle_utterance(
                         WORKER_JOIN_TIMEOUT_SECONDS,
                     )
 
+        if not await commit():
+            return None
         await websocket.send_text(encode(ResponseCompleteMessage()))
         return PendingTurn(
             transcript=transcript, sentences=sentences, written=written_response,
@@ -793,6 +826,13 @@ async def _handle_utterance(
         logger.exception("Failed to handle utterance")
         error_message = encode(ErrorMessage(message=_error_text(exc)))
         try:
+            # A cancelled draft leaves no trace, not even an error; a real
+            # failure commits first so the client hears about it.
+            if not committed:
+                if cancel.is_set():
+                    return None
+                if transcript is not None:
+                    await commit()
             await websocket.send_text(error_message)
         except Exception:
             # The socket may already be dead (client disconnected mid-turn);

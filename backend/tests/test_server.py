@@ -2188,3 +2188,89 @@ def test_turn_end_and_transcription_are_logged(caplog):
     assert any(m.startswith("turn 2 ended (silence) after 2.6 s, 1.04 s speech")
                and not m.endswith("dropped") for m in messages)
     assert any(m.startswith("transcribed 2.6 s of audio in ") for m in messages)
+
+
+# ---- Drafts (full-duplex step 3, Task 2)
+
+class RecordingWebSocket:
+    def __init__(self):
+        self.events = []
+
+    async def send_text(self, data):
+        self.events.append(json.loads(data)["type"])
+
+    async def send_bytes(self, data):
+        self.events.append("audio")
+
+
+def _run_draft(llm, cancel=None, stt=None, transcript="hello.", on_commit=None):
+    ws = RecordingWebSocket()
+    commits = []
+
+    async def default_commit(text):
+        commits.append(text)
+        ws.events.append("committed")
+
+    async def go():
+        return await _handle_utterance(
+            ws, b"\x00\x00" * 100, stt or FakeStt(), FakeTts(), llm, asyncio.Lock(), [],
+            cancel=cancel, transcript=transcript, on_commit=on_commit or default_commit,
+        )
+
+    return ws, commits, asyncio.run(go())
+
+
+def test_draft_sends_nothing_before_commit_and_commits_once():
+    ws, commits, pending = _run_draft(FakeLlm(["One sentence here. ", "Two sentences here."]))
+    assert commits == ["hello."]
+    assert ws.events[:3] == ["committed", "transcript", "response_text"]
+    assert ws.events.count("committed") == 1
+    assert ws.events[-1] == "response_complete"
+    assert pending is not None and pending.transcript == "hello."
+
+
+def test_draft_cancelled_before_commit_sends_nothing():
+    cancel = threading.Event()
+
+    class CancellingLlm:
+        def generate(self, history, should_stop=None):
+            cancel.set()
+            yield "Hello there, friend."
+
+    ws, commits, pending = _run_draft(CancellingLlm(), cancel=cancel)
+    assert ws.events == []
+    assert commits == []
+    assert pending is None
+
+
+def test_draft_error_before_commit_commits_then_reports_unless_cancelled():
+    ws, commits, pending = _run_draft(FakeLlmThatFails())
+    assert ws.events == ["committed", "transcript", "error"]
+    assert pending is None
+
+    cancel = threading.Event()
+
+    class CancelThenFail:
+        def generate(self, history, should_stop=None):
+            cancel.set()
+            raise RuntimeError("boom")
+            yield  # pragma: no cover
+
+    ws, commits, pending = _run_draft(CancelThenFail(), cancel=cancel)
+    assert ws.events == [] and commits == [] and pending is None
+
+
+def test_given_transcript_skips_stt():
+    class ExplodingStt:
+        def transcribe(self, audio, max_no_speech_prob=None):
+            raise AssertionError("STT must not run")
+
+    ws = RecordingWebSocket()
+    pending = asyncio.run(
+        _handle_utterance(
+            ws, b"", ExplodingStt(), FakeTts(), FakeLlm(["Hi there, friend."]),
+            asyncio.Lock(), [], transcript="hello.",
+        )
+    )
+    assert ws.events[0] == "transcript"
+    assert pending is not None and pending.transcript == "hello."
