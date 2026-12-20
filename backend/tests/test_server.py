@@ -2579,11 +2579,12 @@ def test_short_word_cancels_uncommitted_draft():
     assert texts == ["It is noon right now."]
 
 
-class SecondCallBlocksStt:
-    """Call 1 and 3+ return scripted text at once; call 2 waits until released."""
+class FirstCallBlocksStt:
+    """Call 1 waits until released and returns `first`; later calls return
+    `rest` at once."""
 
-    def __init__(self, first, second, third):
-        self.texts = [first, second, third]
+    def __init__(self, first, rest):
+        self.first, self.rest = first, rest
         self.calls = 0
         self.lock = threading.Lock()
         self.release = threading.Event()
@@ -2592,29 +2593,99 @@ class SecondCallBlocksStt:
         with self.lock:
             self.calls += 1
             n = self.calls
-        if n == 2:
+        if n == 1:
             self.release.wait(5)
-        return self.texts[min(n, 3) - 1]
+            return self.first
+        return self.rest
 
 
 def test_fallback_transcribes_again_after_speech_that_followed_the_pause():
-    stt = SecondCallBlocksStt(
-        "I was thinking about the", "late speculation", "I was thinking about the garden"
-    )
+    # The only speculation is still running but stale (words came after it
+    # started): the fallback transcribes all the audio again.
+    stt = FirstCallBlocksStt("I was thinking about the", "I was thinking about the garden")
     client = _quick_app(stt, FakeLlm(["Go on."]))
     try:
         with client.websocket_connect("/ws/session") as ws:
             _stream_start(ws, 1)
             ws.send_bytes(_pcm(1000, VOICED))
             _send_chunks(ws, 0, 3)
-            time.sleep(0.3)
+            assert _wait_until(lambda: stt.calls == 1)
             _send_chunks(ws, 1000, 2)
             _send_chunks(ws, 0, FALLBACK_CHUNKS)
             assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": False}
             transcript, _ = _drain_reply(ws)
+            calls = stt.calls
+            stt.release.set()
     finally:
         stt.release.set()
     assert transcript["text"] == "I was thinking about the garden"
+    assert calls == 2
+
+
+def test_only_one_speculation_runs_at_a_time():
+    stt = FirstCallBlocksStt("Turn off the lights.", "Turn off the lights. Kitchen too.")
+    client = _quick_app(stt, FakeLlm(["Okay, done."]))
+    try:
+        with client.websocket_connect("/ws/session") as ws:
+            _stream_start(ws, 1)
+            ws.send_bytes(_pcm(1000, VOICED))
+            _send_chunks(ws, 0, 3)
+            assert _wait_until(lambda: stt.calls == 1)
+            _send_chunks(ws, 1000, 2)
+            _send_chunks(ws, 0, 4)
+            time.sleep(0.3)
+            assert stt.calls == 1
+            # The stale one finishes; the stream is still quiet, so a fresh one starts.
+            stt.release.set()
+            assert _wait_until(lambda: stt.calls == 2)
+            _send_chunks(ws, 0, 4)  # quiet long enough for a quick end
+            assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": False}
+            transcript, _ = _drain_reply(ws)
+    finally:
+        stt.release.set()
+    assert transcript["text"] == "Turn off the lights. Kitchen too."
+
+
+def test_fallback_waits_for_a_running_current_speculation():
+    stt = FirstCallBlocksStt("I was thinking about the", "should not be used")
+    client = _quick_app(stt, FakeLlm(["Go on."]))
+    try:
+        with client.websocket_connect("/ws/session") as ws:
+            _stream_start(ws, 1)
+            ws.send_bytes(_pcm(1000, VOICED))
+            _send_chunks(ws, 0, FALLBACK_CHUNKS, gap=0.01)
+            assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": False}
+            stt.release.set()
+            transcript, _ = _drain_reply(ws)
+    finally:
+        stt.release.set()
+    assert transcript["text"] == "I was thinking about the"
+    assert stt.calls == 1
+
+
+def test_draft_never_runs_a_correction():
+    from app.memory.archive import SessionInfo
+    from app.server import TurnRecorder
+
+    corrector = FakeCorrector()
+    ws = RecordingWebSocket()
+
+    async def on_commit(text):
+        pass
+
+    async def go():
+        recorder = TurnRecorder(FakeArchive(), SessionInfo(client="tray"))
+        result = await _handle_utterance(
+            ws, b"", FakeStt(), FakeTts(), FakeLlm(["Okay then, noted."]), asyncio.Lock(), [],
+            recorder=recorder, corrector=corrector,
+            transcript="Forget that my favorite color is blue.", on_commit=on_commit,
+        )
+        await recorder.close()
+        return result
+
+    asyncio.run(go())
+    assert corrector.calls == []
+    assert ws.events[0] == "transcript"
 
 
 def test_draft_that_ends_without_answering_drops_the_turn(monkeypatch, caplog):
