@@ -1,7 +1,13 @@
 import numpy as np
 import pytest
 
-from app.turn_stream import CHUNK_SAMPLES, TurnStream, sounds_finished
+from app.turn_stream import (
+    CHUNK_SAMPLES,
+    TURN_SILENCE_SECONDS,
+    UNFINISHED_SILENCE_SECONDS,
+    TurnStream,
+    sounds_finished,
+)
 
 
 def _chunks(amplitude, seconds):
@@ -17,9 +23,10 @@ def _silent(n):
     return np.zeros(n * CHUNK_SAMPLES, dtype=np.int16).tobytes()
 
 
-def test_ends_after_one_and_a_half_seconds_of_silence():
+def test_ends_after_one_and_a_half_seconds_of_silence_when_words_sound_finished():
     s = TurnStream(1, follow_up=False)
     assert s.feed(_chunks(1000, 1.0)) == []
+    s.silence_limit = TURN_SILENCE_SECONDS
     assert "silence" not in s.feed(_silent(18))
     assert s.feed(_silent(1))[-1] == "silence"
     assert s.has_enough_speech()
@@ -102,11 +109,52 @@ def test_pre_roll_chunks_never_count_toward_pause_or_resume():
     assert s2.feed(_silent(3)) == []  # pre-roll voice does not arm a pause
 
 
-def test_fallback_is_1_5_seconds():
+def test_fallback_is_1_5_seconds_for_finished_words():
     s = TurnStream(1, follow_up=False)
     s.feed(_voiced(10))
+    s.silence_limit = TURN_SILENCE_SECONDS
     events = s.feed(_silent(19))  # 1.52 s
     assert events[-1] == "silence" and s.ended
+
+
+def test_limits_are_one_and_a_half_and_two_seconds():
+    assert TURN_SILENCE_SECONDS == 1.5
+    assert UNFINISHED_SILENCE_SECONDS == 2.0
+
+
+def test_without_a_transcript_the_fallback_is_2_seconds():
+    s = TurnStream(1, follow_up=False)
+    s.feed(_voiced(10))
+    assert s.silence_limit == UNFINISHED_SILENCE_SECONDS
+    assert "silence" not in s.feed(_silent(24))  # 1.92 s
+    assert s.feed(_silent(1))[-1] == "silence"  # 2.0 s
+
+
+def test_unfinished_words_wait_2_seconds():
+    s = TurnStream(1, follow_up=False)
+    s.feed(_voiced(10))
+    s.silence_limit = UNFINISHED_SILENCE_SECONDS
+    assert "silence" not in s.feed(_silent(19))
+    assert "silence" not in s.feed(_silent(5))
+    assert s.feed(_silent(1))[-1] == "silence"
+
+
+def test_limit_lowered_mid_pause_ends_at_the_next_chunk():
+    s = TurnStream(1, follow_up=False)
+    s.feed(_voiced(10))
+    assert "silence" not in s.feed(_silent(21))  # 1.68 s
+    s.silence_limit = TURN_SILENCE_SECONDS
+    assert s.feed(_silent(1)) == ["silence"]
+
+
+def test_voiced_audio_resets_the_limit():
+    # The transcript that set the shorter limit no longer covers the words.
+    s = TurnStream(1, follow_up=False)
+    s.feed(_voiced(10))
+    s.silence_limit = TURN_SILENCE_SECONDS
+    s.feed(_voiced(1))
+    assert s.silence_limit == UNFINISHED_SILENCE_SECONDS
+    assert "silence" not in s.feed(_silent(24))
 
 
 def test_silence_seconds_tracks_current_pause():

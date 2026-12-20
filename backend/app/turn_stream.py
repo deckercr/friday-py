@@ -13,7 +13,10 @@ CHUNK_SAMPLES = 1280
 CHUNK_BYTES = CHUNK_SAMPLES * 2
 CHUNK_SECONDS = CHUNK_SAMPLES / SAMPLE_RATE
 TURN_SILENCE_RMS = 300
+# The fallback end of turn: 1.5 s of silence when the newest current
+# transcript sounds finished, otherwise (unfinished, or none yet) 2.0 s.
 TURN_SILENCE_SECONDS = 1.5
+UNFINISHED_SILENCE_SECONDS = 2.0
 QUICK_SILENCE_SECONDS = 0.5
 PAUSE_CHUNKS = 3
 RESUME_CHUNKS = 3
@@ -63,6 +66,11 @@ class TurnStream:
         self.ended = False
         self._pre_roll_bytes = pre_roll_bytes
         self._silence_seconds = 0.0
+        # Silence that ends the turn. The session lowers it to
+        # TURN_SILENCE_SECONDS when a transcript of all the speech so far sounds
+        # finished; voiced audio resets it, since that transcript no longer
+        # covers the words.
+        self.silence_limit = UNFINISHED_SILENCE_SECONDS
         self._received = bytearray()
         self._pending = b""
         self._consumed = 0  # bytes already counted
@@ -110,6 +118,7 @@ class TurnStream:
                     events.append("pause")
             else:
                 self._silence_seconds = 0.0
+                self.silence_limit = UNFINISHED_SILENCE_SECONDS
                 self.voiced_seconds += CHUNK_SECONDS
                 self._voiced_since_partial = True
                 self._heard_voice = True
@@ -119,7 +128,7 @@ class TurnStream:
                     self._paused = False
                     self._voiced_run = 0
                     events.append("resumed")
-        if self._silence_seconds >= TURN_SILENCE_SECONDS - _EPS:
+        if self._silence_seconds >= self.silence_limit - _EPS:
             events.append("silence")
         elif self.recorded_seconds >= TURN_MAX_SECONDS - _EPS:
             events.append("cap")
