@@ -37,6 +37,13 @@ def test_app_assets_are_served():
     c = make_client()
     assert c.get("/app/status.js").status_code == 200
     assert c.get("/app/app.css").status_code == 200
+    assert c.get("/app/chat.js").status_code == 200
+
+
+def test_app_page_has_chat_box_and_light():
+    r = make_client().get("/app/")
+    for needle in ('id="chat-input"', 'id="chat-send"', 'id="light"'):
+        assert needle in r.text
 
 
 def test_api_status_not_shadowed_by_static():

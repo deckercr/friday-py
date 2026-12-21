@@ -43,16 +43,24 @@
           </div>
         </div>
       </div>
-      <div class="chat" id="chat">The conversation shows here in the next step.</div>
+      <div class="chatbox">
+        <div class="chat" id="chat"></div>
+        <form class="composer" id="chat-form">
+          <textarea id="chat-input" rows="2" placeholder="Type a message…" disabled></textarea>
+          <button type="submit" id="chat-send" disabled>Send</button>
+        </form>
+      </div>
     </section>
     <section class="pane" id="tab-code" hidden><div class="empty">Code comes later.</div></section>
     <section class="pane" id="tab-settings" hidden><div class="empty">Settings come later.</div></section>
   </div>
   <aside class="side" id="side">
     <div class="name">FRIDAY</div>
+    <div class="light" id="light"><span class="dot"></span><span class="word">idle</span></div>
   </aside>
 </div>
 <script src="status.js"></script>
+<script src="chat.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

@@ -9,3 +9,13 @@ document.querySelectorAll("#tabs .tab").forEach((btn) => {
 });
 
 startStatus(document.getElementById("status"), { url: "/api/status", intervalMs: 1000, samples: 60 });
+
+startChat(
+  {
+    chat: document.getElementById("chat"),
+    input: document.getElementById("chat-input"),
+    send: document.getElementById("chat-send"),
+    light: document.getElementById("light"),
+  },
+  { port: new URLSearchParams(location.search).get("feed") || 8765 }
+);

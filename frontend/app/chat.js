@@ -1,0 +1,165 @@
+// The Chat tab: shows the tray's local feed (history, then live events) and sends typed messages.
+const NO_FEED_NOTE = "Voice, chat and settings need the Friday tray app running on this computer.";
+const LIGHT_WORDS = ["idle", "listening", "thinking", "speaking"];
+
+function startChat({ chat, input, send, light }, { port }) {
+  let ws = null;
+  let replyBubble = null;   // the left bubble the next `reply` text joins
+  let partialBubble = null; // muted in-progress words
+  const pending = new Map(); // id -> typed bubble not yet sent
+  const sentQueue = [];      // sent typed bubbles still waiting for their `user` echo
+
+  function bubble(kind, text) {
+    const el = document.createElement("div");
+    el.className = "bubble " + kind;
+    el.appendChild(document.createTextNode(text));
+    chat.appendChild(el);
+    return el;
+  }
+  function setLabel(el, text, cls) {
+    let label = el.querySelector(".label");
+    if (!text) { if (label) label.remove(); return; }
+    if (!label) { label = document.createElement("span"); el.appendChild(label); }
+    label.className = "label" + (cls ? " " + cls : "");
+    label.textContent = text;
+  }
+  function clearChat() {
+    chat.textContent = "";
+    replyBubble = partialBubble = null;
+    pending.clear();
+    sentQueue.length = 0;
+  }
+  function showNote() {
+    clearChat();
+    const el = document.createElement("div");
+    el.className = "note";
+    el.textContent = NO_FEED_NOTE;
+    chat.appendChild(el);
+  }
+  function setEnabled(on) {
+    input.disabled = !on;
+    send.disabled = !on;
+  }
+
+  // One handler per event type.
+  const handlers = {
+    state(ev) {
+      const state = LIGHT_WORDS.includes(ev.state) ? ev.state : "idle";
+      light.className = "light " + state;
+      light.querySelector(".word").textContent = state;
+    },
+    partial(ev) {
+      if (!partialBubble) partialBubble = bubble("user partial", "");
+      partialBubble.firstChild.nodeValue = ev.text;
+    },
+    user(ev) {
+      replyBubble = null;
+      if (ev.typed && sentQueue.length) { // echo of a typed message already on screen
+        sentQueue.shift();
+        return;
+      }
+      if (partialBubble) { // the final words replace the in-progress ones
+        partialBubble.className = "bubble user";
+        partialBubble.firstChild.nodeValue = ev.text;
+        partialBubble = null;
+        return;
+      }
+      bubble("user", ev.text);
+    },
+    reply(ev) {
+      if (!replyBubble) replyBubble = bubble("friday", "");
+      replyBubble.firstChild.nodeValue += ev.text;
+    },
+    reply_end(ev) {
+      if (ev.cut_off && replyBubble) {
+        const m = document.createElement("span");
+        m.className = "muted";
+        m.textContent = " (cut off)";
+        replyBubble.appendChild(m);
+      }
+      replyBubble = null;
+    },
+    dropped() {
+      if (partialBubble) partialBubble.remove();
+      partialBubble = null;
+    },
+    conversation_end() {
+      replyBubble = null;
+      const el = document.createElement("div");
+      el.className = "divider";
+      chat.appendChild(el);
+    },
+    pending(ev) {
+      const el = bubble("user", ev.text);
+      setLabel(el, "waiting to send…");
+      pending.set(ev.id, el);
+    },
+    sent(ev) {
+      const el = pending.get(ev.id);
+      if (!el) return;
+      pending.delete(ev.id);
+      setLabel(el, null);
+      sentQueue.push(el);
+    },
+    failed(ev) {
+      const el = pending.get(ev.id);
+      if (!el) return;
+      pending.delete(ev.id);
+      setLabel(el, "couldn't send — try again", "failed");
+    },
+  };
+
+  function apply(ev) {
+    const handler = handlers[ev.type];
+    if (handler) handler(ev);
+  }
+
+  function onMessage(ev) {
+    const atBottom = chat.scrollHeight - chat.scrollTop - chat.clientHeight < 40;
+    if (ev.type === "history") {
+      clearChat();
+      ev.events.forEach(apply);
+    } else {
+      apply(ev);
+    }
+    if (atBottom || ev.type === "history") chat.scrollTop = chat.scrollHeight;
+  }
+
+  function connect() {
+    let socket;
+    try {
+      socket = new WebSocket("ws://127.0.0.1:" + port);
+    } catch (e) {
+      setTimeout(connect, 2000);
+      return;
+    }
+    ws = socket;
+    socket.onopen = () => setEnabled(true);
+    socket.onmessage = (m) => {
+      try { onMessage(JSON.parse(m.data)); } catch (e) { console.error("bad feed message", e); }
+    };
+    socket.onclose = () => {
+      if (ws === socket) ws = null;
+      setEnabled(false);
+      handlers.state({ state: "idle" });
+      showNote();
+      setTimeout(connect, 2000);
+    };
+    socket.onerror = () => socket.close();
+  }
+
+  function submit() {
+    const text = input.value.trim();
+    if (!text || !ws || ws.readyState !== WebSocket.OPEN) return;
+    ws.send(JSON.stringify({ type: "say", text }));
+    input.value = "";
+  }
+  send.addEventListener("click", (e) => { e.preventDefault(); submit(); });
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); submit(); }
+  });
+
+  setEnabled(false);
+  showNote();
+  connect();
+}
