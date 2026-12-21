@@ -9,6 +9,60 @@ _FENCE_CHARS = "`~"
 _MIN_FENCE = 3
 
 
+_TOOL_OPEN = "<tool_call>"
+_TOOL_CLOSE = "</tool_call>"
+
+
+class ToolCallFilter:
+    """Drops <tool_call>...</tool_call> blocks from the stream. Friday has no
+    tools, but Qwen4 sometimes writes a call to one (memory_search) instead of
+    answering; that markup must never be spoken or shown. `dropped` says
+    whether anything was removed. An unclosed block is dropped at flush."""
+
+    def __init__(self):
+        self._inside = False
+        self._pending = ""  # a tail that may be the start of a tag
+        self.dropped = False
+
+    def feed(self, delta: str) -> str:
+        text, self._pending = self._pending + delta, ""
+        out = []
+        while text:
+            tag = _TOOL_CLOSE if self._inside else _TOOL_OPEN
+            at = text.find(tag)
+            if at != -1:
+                if not self._inside:
+                    out.append(text[:at])
+                self._inside = not self._inside
+                self.dropped = True
+                text = text[at + len(tag):]
+                continue
+            keep = _partial_tag_len(text, tag)
+            if not self._inside:
+                out.append(text[: len(text) - keep])
+            self._pending = text[len(text) - keep:] if keep else ""
+            break
+        return "".join(out)
+
+    def flush(self) -> str:
+        out = "" if self._inside else self._pending
+        self._inside, self._pending = False, ""
+        return out
+
+
+def _partial_tag_len(text: str, tag: str) -> int:
+    """Length of the longest end of text that could be the start of tag."""
+    for n in range(min(len(tag) - 1, len(text)), 0, -1):
+        if tag.startswith(text[-n:]):
+            return n
+    return 0
+
+
+def strip_tool_calls(text: str) -> str:
+    f = ToolCallFilter()
+    return f.feed(text) + f.flush()
+
+
 class FenceFilter:
     """Drops fenced code blocks (``` or ~~~, three or more) from the stream.
 
