@@ -1,0 +1,151 @@
+# client/feed.py
+"""A small local WebSocket server inside the tray app. The Friday window's
+page connects to it for live chat events and the recent history."""
+import asyncio
+import json
+import threading
+from collections.abc import Callable
+from urllib.parse import urlsplit
+
+from websockets.asyncio.server import serve
+
+FEED_PORT = 8765
+HISTORY_TYPES = {"user", "reply", "reply_end", "dropped", "conversation_end", "pending", "sent"}
+COMMAND_TYPES = {"say", "end_conversation"}
+_CLIENT_QUEUE_LIMIT = 1000  # a client this far behind is dropped
+
+
+def origin_of(server_url: str) -> str:
+    parts = urlsplit(server_url)
+    scheme = "https" if parts.scheme == "wss" else "http"
+    netloc = parts.hostname.lower() + (f":{parts.port}" if parts.port else "")
+    return f"{scheme}://{netloc}"
+
+
+class LocalFeed:
+    def __init__(self, port: int, allowed_origin: str, on_command: Callable[[dict], None], history_limit: int = 500):
+        self.port = port
+        self._allowed_origin = allowed_origin.lower()
+        self._on_command = on_command
+        self._history_limit = history_limit
+        self._history: list[dict] = []
+        self._state = "idle"
+        self._clients: dict = {}  # connection -> asyncio.Queue
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._stop: asyncio.Event | None = None
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> bool:
+        started = threading.Event()
+        result = {}
+
+        def run():
+            loop = asyncio.new_event_loop()
+            self._loop = loop
+            try:
+                loop.run_until_complete(self._main(started, result))
+            except Exception as exc:  # noqa: BLE001 - e.g. the port is taken
+                result.setdefault("error", exc)
+                started.set()
+            finally:
+                loop.close()
+
+        self._thread = threading.Thread(target=run, daemon=True, name="friday-feed")
+        self._thread.start()
+        started.wait(5)
+        if "error" in result or "port" not in result:
+            print(f"Chat feed could not start on port {self.port}: {result.get('error')!r}")
+            return False
+        self.port = result["port"]
+        return True
+
+    async def _main(self, started: threading.Event, result: dict) -> None:
+        self._stop = asyncio.Event()
+        async with serve(self._handle, "127.0.0.1", self.port) as server:
+            result["port"] = server.sockets[0].getsockname()[1]
+            started.set()
+            await self._stop.wait()
+
+    def stop(self) -> None:
+        loop = self._loop
+        if loop is not None and self._stop is not None and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(self._stop.set)
+            except RuntimeError:
+                pass
+        if self._thread is not None:
+            self._thread.join(timeout=3)
+
+    def publish(self, event: dict) -> None:
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+        try:
+            loop.call_soon_threadsafe(self._broadcast, event)
+        except RuntimeError:
+            pass
+
+    def set_state(self, state: str) -> None:
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+        try:
+            loop.call_soon_threadsafe(self._set_state, state)
+        except RuntimeError:
+            pass
+
+    def _set_state(self, state: str) -> None:
+        self._state = state
+        self._broadcast({"type": "state", "state": state})
+
+    def _broadcast(self, event: dict) -> None:
+        if event.get("type") in HISTORY_TYPES:
+            self._history.append(event)
+            del self._history[: -self._history_limit]
+        text = json.dumps(event)
+        for connection, queue in list(self._clients.items()):
+            if queue.qsize() >= _CLIENT_QUEUE_LIMIT:
+                self._clients.pop(connection, None)
+                asyncio.ensure_future(connection.close())
+            else:
+                queue.put_nowait(text)
+
+    async def _handle(self, connection) -> None:
+        origin = connection.request.headers.get("Origin")
+        if origin is not None and origin.lower() != self._allowed_origin:
+            await connection.close(1008, "origin not allowed")
+            return
+        queue: asyncio.Queue = asyncio.Queue()
+        queue.put_nowait(json.dumps({"type": "history", "events": list(self._history)}))
+        queue.put_nowait(json.dumps({"type": "state", "state": self._state}))
+        self._clients[connection] = queue
+        sender = asyncio.ensure_future(self._send_loop(connection, queue))
+        try:
+            async for message in connection:
+                self._handle_message(message)
+        except Exception:  # noqa: BLE001 - a broken client is just dropped
+            pass
+        finally:
+            self._clients.pop(connection, None)
+            sender.cancel()
+
+    async def _send_loop(self, connection, queue: asyncio.Queue) -> None:
+        try:
+            while True:
+                await connection.send(await queue.get())
+        except Exception:  # noqa: BLE001 - dead client: drop it
+            self._clients.pop(connection, None)
+            await connection.close()
+
+    def _handle_message(self, message) -> None:
+        if isinstance(message, bytes):
+            return
+        try:
+            parsed = json.loads(message)
+        except ValueError:
+            return
+        if isinstance(parsed, dict) and parsed.get("type") in COMMAND_TYPES:
+            try:
+                self._on_command(parsed)
+            except Exception as exc:  # noqa: BLE001 - a bad command must not kill the feed
+                print(f"Chat feed command failed ({exc!r})")

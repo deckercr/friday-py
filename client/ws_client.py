@@ -68,39 +68,55 @@ class FridayClient:
             }
         )
         threading.Thread(target=self._send_turn_audio, args=(outbox,), daemon=True).start()
+        def turn_events(kind, parsed):
+            if parsed.get("turn_id") != turn_id:
+                return  # an earlier turn's: not ours
+            if kind == "partial_transcript":
+                yield ("partial", parsed["text"])
+            else:
+                outbox.close()
+                yield ("turn_end", bool(parsed["dropped"]))
+
         try:
-            while True:
-                message = self._connection.recv(timeout=RECV_TIMEOUT_SECONDS)
-                if isinstance(message, bytes):
-                    yield ("audio", message)
-                    continue
-                parsed = json.loads(message)
-                kind = parsed["type"]
-                if kind in ("partial_transcript", "turn_end"):
-                    if parsed.get("turn_id") != turn_id:
-                        continue  # an earlier turn's: not ours
-                    if kind == "partial_transcript":
-                        yield ("partial", parsed["text"])
-                    else:
-                        outbox.close()
-                        yield ("turn_end", bool(parsed["dropped"]))
-                elif kind == "transcript":
-                    yield ("transcript", parsed["text"])
-                elif kind == "response_text":
-                    yield ("response_text", parsed["text"])
-                    # Rate of the audio that follows; older servers only sent 16kHz.
-                    yield ("sample_rate", int(parsed.get("sample_rate", 16000)))
-                elif kind in _PROBE_ANSWERS:
-                    # The answer to a barge-in probe; can land mid-reply.
-                    yield (kind, None)
-                elif kind == "error":
-                    yield ("error", parsed["message"])
-                    return
-                elif kind == "response_complete":
-                    return
+            yield from self._read_reply(turn_events)
         finally:
             # However the reply ends (or fails, or is abandoned), the sender stops.
             outbox.close()
+
+    def text_turn(self, text: str) -> Iterator[tuple[str, str | bytes | bool | int | None]]:
+        """Send a typed turn and yield the reply (transcript, response_text,
+        sample_rate, audio, probe answers, error), ending at response_complete."""
+        self.send_message({"type": "text_turn", "text": text})
+        yield from self._read_reply()
+
+    def _read_reply(self, turn_events=None) -> Iterator[tuple[str, str | bytes | bool | int | None]]:
+        """Read and yield the reply until response_complete or an error.
+        `turn_events(kind, parsed)` handles partial_transcript and turn_end,
+        which belong to a streamed turn only; without it they are ignored."""
+        while True:
+            message = self._connection.recv(timeout=RECV_TIMEOUT_SECONDS)
+            if isinstance(message, bytes):
+                yield ("audio", message)
+                continue
+            parsed = json.loads(message)
+            kind = parsed["type"]
+            if kind in ("partial_transcript", "turn_end"):
+                if turn_events is not None:
+                    yield from turn_events(kind, parsed)
+            elif kind == "transcript":
+                yield ("transcript", parsed["text"])
+            elif kind == "response_text":
+                yield ("response_text", parsed["text"])
+                # Rate of the audio that follows; older servers only sent 16kHz.
+                yield ("sample_rate", int(parsed.get("sample_rate", 16000)))
+            elif kind in _PROBE_ANSWERS:
+                # The answer to a barge-in probe; can land mid-reply.
+                yield (kind, None)
+            elif kind == "error":
+                yield ("error", parsed["message"])
+                return
+            elif kind == "response_complete":
+                return
 
     def _send_turn_audio(self, outbox: TurnOutbox) -> None:
         while True:
