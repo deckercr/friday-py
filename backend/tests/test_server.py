@@ -3198,9 +3198,9 @@ def test_text_turn_ignores_blank_and_oversized(text):
 
     with client.websocket_connect("/ws/session") as ws:
         _type(ws, text)
+        # The ignored one answers response_complete alone, so a client never waits.
+        assert json.loads(ws.receive_text()) == {"type": "response_complete"}
         _type(ws, "real question")
-        # The first message back is the valid turn's transcript: the ignored
-        # one sent nothing.
         transcript_msg, _ = _drain_utterance(ws)
 
     assert transcript_msg == {"type": "transcript", "text": "real question"}

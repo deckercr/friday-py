@@ -1574,3 +1574,46 @@ def test_failed_typed_turn_is_marked_failed_and_the_next_still_goes(monkeypatch)
     assert {"type": "failed", "id": 1} in feed.events
     assert {"type": "failed", "id": 2} not in feed.events
     assert feed.types().index("failed") < feed.events.index({"type": "sent", "id": 2})
+
+
+def test_oversized_typed_message_is_shown_as_failed_and_not_queued(monkeypatch):
+    client = TextClient()
+    app, feed = _typed_app(monkeypatch, client, state="listening")
+    text = "x" * 4001
+    app._on_feed_command({"type": "say", "text": text})
+    assert feed.events == [{"type": "pending", "id": 1, "text": text}, {"type": "failed", "id": 1}]
+    assert client.texts == [] and not app._typed_queue
+    assert app._listener.state == "listening"
+
+
+def test_blank_voice_transcript_publishes_dropped_not_a_user_bubble(monkeypatch):
+    app, feed = _feed_app(monkeypatch)
+    app._client = FakeClient([("transcript", "  ")])
+    _send(app)
+    assert feed.events == [{"type": "dropped"}]
+
+
+def test_kept_turn_whose_stream_ends_before_turn_end_publishes_dropped(monkeypatch):
+    app, feed = _feed_app(monkeypatch)
+    client = FakeClient([])
+    client.stream_turn = lambda outbox: iter([("error", "boom")])
+    app._client = client
+    _send(app)
+    assert feed.events == [{"type": "dropped"}]
+
+
+def test_typed_queue_emptied_after_begin_releases_the_listener(monkeypatch):
+    client = TextClient()
+    app, feed = _typed_app(monkeypatch, client, state="listening")
+    app._typed_queue.append((1, "hi"))
+    real_begin = app._listener.begin_typed_turn
+
+    def begin():
+        ok = real_begin()
+        app._typed_queue.clear()  # another thread sent it meanwhile
+        return ok
+
+    app._listener.begin_typed_turn = begin
+    app._send_next_typed()
+    assert app._listener.state == "listening"
+    assert client.texts == [] and feed.events == []

@@ -7,6 +7,7 @@ function startChat({ chat, input, send, light }, { port }) {
   let replyBubble = null;   // the left bubble the next `reply` text joins
   let partialBubble = null; // muted in-progress words
   const pending = new Map(); // id -> typed bubble not yet sent
+  const sentById = new Map(); // id -> sent typed bubble, so a late `failed` can find it
   const sentQueue = [];      // sent typed bubbles still waiting for their `user` echo
 
   function bubble(kind, text) {
@@ -28,6 +29,7 @@ function startChat({ chat, input, send, light }, { port }) {
     replyBubble = partialBubble = null;
     pending.clear();
     sentQueue.length = 0;
+    sentById.clear();
   }
   function showNote() {
     clearChat();
@@ -55,7 +57,8 @@ function startChat({ chat, input, send, light }, { port }) {
     user(ev) {
       replyBubble = null;
       if (ev.typed && sentQueue.length) { // echo of a typed message already on screen
-        sentQueue.shift();
+        const echoed = sentQueue.shift();
+        for (const [id, el] of sentById) if (el === echoed) sentById.delete(id);
         return;
       }
       if (partialBubble) { // the final words replace the in-progress ones
@@ -99,12 +102,16 @@ function startChat({ chat, input, send, light }, { port }) {
       if (!el) return;
       pending.delete(ev.id);
       setLabel(el, null);
+      sentById.set(ev.id, el);
       sentQueue.push(el);
     },
     failed(ev) {
-      const el = pending.get(ev.id);
+      const el = pending.get(ev.id) || sentById.get(ev.id);
       if (!el) return;
       pending.delete(ev.id);
+      sentById.delete(ev.id);
+      const at = sentQueue.indexOf(el);
+      if (at !== -1) sentQueue.splice(at, 1);
       setLabel(el, "couldn't send — try again", "failed");
     },
   };

@@ -18,6 +18,7 @@ from wake_listener import CHUNK_SAMPLES, SAMPLE_RATE, WakeWordListener
 from wake_word_model import OpenWakeWordModel
 from ws_client import SERVER_URL, connect_to_server
 
+MAX_TYPED_CHARS = 4000  # the backend ignores longer typed messages
 MODELS_DIR = os.path.join(os.path.dirname(__file__), "models")
 # A barge-in probe the backend never answers (e.g. the connection dropped)
 # counts as "no words", so she is never left paused.
@@ -180,8 +181,13 @@ class FridayApp:
             with self._typed_lock:
                 self._typed_next_id += 1
                 message_id = self._typed_next_id
-                self._typed_queue.append((message_id, text))
+                too_long = len(text) > MAX_TYPED_CHARS
+                if not too_long:
+                    self._typed_queue.append((message_id, text))
             self._publish({"type": "pending", "id": message_id, "text": text})
+            if too_long:
+                self._publish({"type": "failed", "id": message_id})
+                return
             self._send_next_typed()
 
     def _send_next_typed(self) -> None:
@@ -194,7 +200,14 @@ class FridayApp:
         if not self._listener.begin_typed_turn():
             return
         with self._typed_lock:
-            message_id, text = self._typed_queue.popleft()
+            if not self._typed_queue:
+                # Another thread took it meanwhile: don't leave her in SENDING.
+                message_id = None
+            else:
+                message_id, text = self._typed_queue.popleft()
+        if message_id is None:
+            self._listener.mark_sending_finished(answered=False)
+            return
         self._publish({"type": "sent", "id": message_id})
         threading.Thread(target=self._run_text_turn, args=(message_id, text), daemon=True).start()
 
@@ -351,6 +364,7 @@ class FridayApp:
                 # so its stream for this one is still open: start afresh.
                 print("The reply ended before the turn did; will reconnect on next utterance")
                 self._discard_client()
+                self._publish({"type": "dropped"})
                 failed = True
                 return
             if not kept:
@@ -411,7 +425,10 @@ class FridayApp:
                     continue  # she stopped: drain the rest of the reply unplayed
                 if kind == "transcript":
                     print(f"Transcript: {payload}")
-                    self._publish({"type": "user", "text": payload, "typed": typed})
+                    if payload.strip():
+                        self._publish({"type": "user", "text": payload, "typed": typed})
+                    else:
+                        self._publish({"type": "dropped"})
                 elif kind == "response_text":
                     answered = True
                     print(f"Response: {payload}")

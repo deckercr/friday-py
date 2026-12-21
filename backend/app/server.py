@@ -924,6 +924,7 @@ def create_app(stt, tts, llm, archive: Archive | None = None, recall=None,
                         text = text.strip() if isinstance(text, str) else ""
                         if not text or len(text) > MAX_TYPED_CHARS:
                             logger.info("ignored a typed turn of %d characters", len(text))
+                            await websocket.send_text(encode(ResponseCompleteMessage()))
                             continue
                         await turns.wait_for_turn()
                         turns.finalize()
