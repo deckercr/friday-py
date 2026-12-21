@@ -41,3 +41,14 @@ body { background: #14161c; color: #dfe3ea; font: 13px system-ui, sans-serif; }
 .light.listening .dot { background: #98c379; }
 .light.thinking .dot { background: #e5c07b; }
 .light.speaking .dot { background: #61afef; }
+.codelist { flex: 1; min-height: 0; overflow-y: auto; padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; }
+.codelist .empty[hidden] { display: none; }
+.codecard { background: #262b36; border-radius: 8px; overflow: hidden; flex: none; }
+.codecard.flash { outline: 2px solid #61afef; }
+.codehead { display: flex; align-items: center; gap: 8px; padding: 6px 10px; color: #9aa3b2; font-size: 11px; }
+.codelang { font-weight: 600; color: #dfe3ea; }
+.codetime { flex: 1; }
+.codecopy { background: #2f4a7a; color: #fff; border: 0; border-radius: 6px; padding: 3px 10px; font: inherit; cursor: pointer; }
+.codecard pre { margin: 0; overflow-x: auto; }
+.codecard pre code.hljs { background: #171a21; font: 12px ui-monospace, monospace; white-space: pre; }
+.viewcode { display: block; margin-top: 6px; background: #2f4a7a; color: #fff; border: 0; border-radius: 6px; padding: 3px 10px; font: 11px system-ui, sans-serif; cursor: pointer; }

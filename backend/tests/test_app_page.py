@@ -56,3 +56,13 @@ def test_old_page_still_at_root():
     r = make_client().get("/")
     assert r.status_code == 200
     assert "Hold to talk" in r.text
+
+
+def test_code_tab_assets_are_served():
+    c = make_client()
+    for path in ("/app/code.js", "/app/vendor/highlight.min.js", "/app/vendor/highlight-dark.min.css"):
+        assert c.get(path).status_code == 200, path
+
+
+def test_app_page_has_code_list():
+    assert 'id="code-list"' in make_client().get("/app/").text
