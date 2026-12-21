@@ -71,7 +71,8 @@ function startChat({ chat, input, send, light }, { port }) {
     },
     reply(ev) {
       if (!replyBubble) replyBubble = bubble("friday", "");
-      replyBubble.firstChild.nodeValue += ev.text;
+      const node = replyBubble.firstChild; // her sentences arrive one at a time, without the space between them
+      node.nodeValue += (node.nodeValue ? " " : "") + ev.text;
     },
     reply_end(ev) {
       if (ev.cut_off && replyBubble) {
