@@ -81,3 +81,17 @@ def test_avatar_page_and_vendored_modules_are_served():
         "/app/vendor/three-vrm/three-vrm.module.min.js",
     ):
         assert c.get(path).status_code == 200, path
+
+
+def test_import_map_addresses_are_valid_and_served():
+    import json
+    import re
+
+    c = make_client()
+    page = c.get("/app/").text
+    raw = re.search(r'<script type="importmap">(.*?)</script>', page, re.S).group(1)
+    imports = json.loads(raw)["imports"]
+    for key, addr in imports.items():
+        assert addr.startswith(("./", "../", "/", "http")), (key, addr)
+        if not key.endswith("/"):
+            assert c.get("/app/" + addr.removeprefix("./")).status_code == 200, (key, addr)
