@@ -859,8 +859,9 @@ class _Session:
         _trim_history(self._history)
         if self._recorder is not None:
             # The archive keeps everything she wrote (code included) for a reply
-            # heard out, and only the sentences that played for one cut off; the
-            # session history keeps what she said aloud.
+            # heard out, and only the sentences that played for one cut off. The
+            # session history matches: the written reply for one heard in full,
+            # the heard sentences plus a cut-off mark otherwise.
             self._recorder.record(
                 turn.transcript, archived, interrupted=not complete, at=turn.at
             )

@@ -17,7 +17,7 @@ function splitCode(written) {
     let nl = text.indexOf("\n", end);
     const info = text.slice(end, nl === -1 ? text.length : nl).trim();
     const lang = (info.split(/\s+/)[0] || "").toLowerCase();
-    if (nl === -1) { blocks.push({ lang, code: "" }); break; }
+    if (nl === -1) break;
     const bodyStart = nl + 1;
     let pos = bodyStart;
     let bodyEnd = text.length;
@@ -31,7 +31,8 @@ function splitCode(written) {
       if (e - s >= length) { bodyEnd = pos; next = e; break; }
       pos = lineEnd;
     }
-    blocks.push({ lang, code: text.slice(bodyStart, bodyEnd).replace(/\n$/, "") });
+    const code = text.slice(bodyStart, bodyEnd).replace(/\n$/, "");
+    if (code.trim()) blocks.push({ lang, code });
     i = next;
   }
   return blocks;
@@ -45,7 +46,7 @@ function startCodeTab(container, { showTab } = {}) {
     if (navigator.clipboard && window.isSecureContext) {
       return navigator.clipboard.writeText(text).catch(() => fallbackCopy(text));
     }
-    return Promise.resolve(fallbackCopy(text));
+    return new Promise((resolve) => { fallbackCopy(text); resolve(); });
   }
   function fallbackCopy(text) {
     const ta = document.createElement("textarea");

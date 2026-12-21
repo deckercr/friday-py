@@ -1438,6 +1438,18 @@ def test_cut_off_reply_marks_reply_end(monkeypatch):
     assert feed.events[-1] == {"type": "reply_end", "cut_off": True, "written": ""}
 
 
+def test_cut_off_reply_keeps_a_written_that_arrives_after_the_confirmation(monkeypatch):
+    client = ScriptedClient([])
+    app, player, _ = _barge_app(monkeypatch, client)
+    feed = app._feed = FakeFeed()
+    client._scripts = [[
+        ("response_text", "One."), ("sample_rate", 16000), ("audio", b"\x01"),
+        _barge_in(app), ("interrupt_confirmed", None), ("written", "W"),
+    ]]
+    _send(app)
+    assert feed.events[-1] == {"type": "reply_end", "cut_off": True, "written": "W"}
+
+
 def _typed_app(monkeypatch, client, state="sending"):
     app, feed = _feed_app(monkeypatch, client)
     app._listener._set_state(state)
