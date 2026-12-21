@@ -39,20 +39,37 @@ def save_size(path: Path, width: int, height: int) -> None:
     path.write_text(json.dumps({"width": width, "height": height}))
 
 
+class SizeTracker:
+    """Remembers the window's size from resize events and saves it on close.
+
+    The closing handler runs on the GTK thread, and asking pywebview for the
+    window's size from there waits on that same thread: the window freezes
+    instead of closing. So closing only writes the last size it was told.
+    """
+
+    def __init__(self, path: Path, size: tuple[int, int]):
+        self._path = Path(path)
+        self._size = size
+
+    def resized(self, width: int, height: int) -> None:
+        self._size = (width, height)
+
+    def closing(self) -> None:
+        try:
+            save_size(self._path, *self._size)
+        except Exception as exc:  # noqa: BLE001 - losing the size must never stop the close
+            print(f"Could not save the window size ({exc})")
+
+
 def main() -> None:
     import webview  # imported here so tests need no display
 
     url = window_url(os.environ.get("FRIDAY_SERVER_URL", SERVER_URL))
     width, height = load_size(SIZE_PATH)
     window = webview.create_window("Friday", url, width=width, height=height, min_size=MIN_SIZE)
-
-    def remember_size() -> None:
-        try:
-            save_size(SIZE_PATH, window.width, window.height)
-        except Exception as exc:  # noqa: BLE001 - losing the size must not matter
-            print(f"Could not save the window size ({exc})")
-
-    window.events.closing += remember_size
+    tracker = SizeTracker(SIZE_PATH, (width, height))
+    window.events.resized += tracker.resized
+    window.events.closing += tracker.closing
     webview.start(gui="gtk")
 
 

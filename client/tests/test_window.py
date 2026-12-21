@@ -3,7 +3,7 @@ import json
 import pytest
 
 from app import WindowLauncher
-from window import load_size, save_size, window_url
+from window import SizeTracker, load_size, save_size, window_url
 
 
 @pytest.mark.parametrize(
@@ -109,3 +109,29 @@ def test_close_does_nothing_without_a_running_window():
     launcher.open()
     launcher.close()
     assert not exited.terminated and not exited.killed
+
+
+# Asking a closing GTK window for its size deadlocks (the closing handler runs
+# on the GTK thread and the size getter waits on it), so the tracker only uses
+# sizes the resized event already gave it.
+def test_closing_saves_the_last_resized_size_without_asking_the_window(tmp_path):
+    path = tmp_path / "window.json"
+    tracker = SizeTracker(path, (1200, 800))
+    tracker.resized(1300, 850)
+    tracker.resized(1400, 900)
+    tracker.closing()
+    assert load_size(path) == (1400, 900)
+
+
+def test_closing_without_a_resize_keeps_the_opening_size(tmp_path):
+    path = tmp_path / "window.json"
+    tracker = SizeTracker(path, (1250, 820))
+    tracker.closing()
+    assert load_size(path) == (1250, 820)
+
+
+def test_closing_survives_an_unwritable_path(tmp_path):
+    blocker = tmp_path / "file"
+    blocker.write_text("x")
+    tracker = SizeTracker(blocker / "window.json", (1200, 800))
+    tracker.closing()  # must not raise: losing the size must never stop the close
