@@ -1,0 +1,51 @@
+from pathlib import Path
+
+from fastapi import FastAPI
+from fastapi.staticfiles import StaticFiles
+from fastapi.testclient import TestClient
+
+from app.status import status_router
+
+FRONTEND = Path(__file__).resolve().parents[2] / "frontend"
+
+
+class FakeStatus:
+    def snapshot(self):
+        return {
+            "gpu": None,
+            "ram": {"used_mb": 1, "total_mb": 2},
+            "cpu": {"load_pct": 3, "threads": 4},
+        }
+
+
+def make_client():
+    app = FastAPI()
+    app.include_router(status_router(FakeStatus()))
+    app.mount("/app", StaticFiles(directory=str(FRONTEND / "app"), html=True), name="app")
+    app.mount("/", StaticFiles(directory=str(FRONTEND), html=True), name="frontend")
+    return TestClient(app)
+
+
+def test_app_page_is_served():
+    r = make_client().get("/app/")
+    assert r.status_code == 200
+    for needle in ('id="status"', 'id="tabs"', 'data-tab="code"', 'data-tab="settings"'):
+        assert needle in r.text
+
+
+def test_app_assets_are_served():
+    c = make_client()
+    assert c.get("/app/status.js").status_code == 200
+    assert c.get("/app/app.css").status_code == 200
+
+
+def test_api_status_not_shadowed_by_static():
+    r = make_client().get("/api/status")
+    assert r.status_code == 200
+    assert r.json()["cpu"]["threads"] == 4
+
+
+def test_old_page_still_at_root():
+    r = make_client().get("/")
+    assert r.status_code == 200
+    assert "Hold to talk" in r.text

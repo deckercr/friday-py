@@ -10,6 +10,7 @@ from app.logging_setup import configure_logging
 from app.memory import build_memory
 from app.memory.embedder import DEFAULT_EMBED_URL
 from app.server import create_app
+from app.status import SystemStatus, status_router
 from app.stt import SpeechToText
 from app.tts import TextToSpeech
 from app.voice import FallbackVoice
@@ -50,6 +51,8 @@ def build_app():
         corrector=memory.corrector if memory is not None else None,
         partial_stt=partial_stt,
     )
+    app.include_router(status_router(SystemStatus()))
+    app.mount("/app", StaticFiles(directory=str(BASE_DIR.parent / "frontend" / "app"), html=True), name="app")
     app.mount("/", StaticFiles(directory=str(BASE_DIR.parent / "frontend"), html=True), name="frontend")
     return app
 

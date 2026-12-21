@@ -1283,3 +1283,32 @@ def test_audio_for_an_unknown_turn_is_ignored():
 
     app._on_turn_audio(7, b"\x00\x00")
     app._on_turn_end_local(7, True)
+
+
+class _FakeLauncher:
+    def __init__(self, events=None):
+        self.events = events if events is not None else []
+
+    def open(self):
+        self.events.append("open")
+
+    def close(self):
+        self.events.append("close")
+
+
+def test_quit_closes_the_window():
+    events = []
+    app = FridayApp(server_url="ws://test", wake_models=[], window_launcher=_FakeLauncher(events))
+    app._icon.stop = lambda: events.append("stop")
+    app._quit()
+    assert events == ["close", "stop"]
+
+
+def test_tray_menu_has_open_friday_first():
+    launcher = _FakeLauncher()
+    app = FridayApp(server_url="ws://test", wake_models=[], window_launcher=launcher)
+    items = list(app._icon.menu.items)
+    assert [item.text for item in items] == ["Open Friday", "End conversation", "Quit Friday"]
+    assert items[0].default
+    items[0](app._icon)
+    assert launcher.events == ["open"]

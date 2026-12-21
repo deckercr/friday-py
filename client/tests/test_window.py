@@ -1,0 +1,137 @@
+import json
+
+import pytest
+
+from app import WindowLauncher
+from window import SizeTracker, load_size, save_size, window_url
+
+
+@pytest.mark.parametrize(
+    "server_url, expected",
+    [
+        ("ws://mindForge.local:8000/ws/session", "http://mindForge.local:8000/app/"),
+        ("wss://friday.example:9443/ws/session", "https://friday.example:9443/app/"),
+        ("ws://10.0.0.5:8000/", "http://10.0.0.5:8000/app/"),
+    ],
+)
+def test_window_url_from_server_url(server_url, expected):
+    assert window_url(server_url) == expected
+
+
+def test_size_round_trips(tmp_path):
+    path = tmp_path / "sub" / "window.json"
+    save_size(path, 1400, 900)
+    assert load_size(path) == (1400, 900)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [None, "not json", json.dumps({"width": -5, "height": 800}), json.dumps({"width": "big"})],
+)
+def test_load_size_falls_back_on_bad_file(tmp_path, content):
+    path = tmp_path / "window.json"
+    if content is not None:
+        path.write_text(content)
+    assert load_size(path) == (1200, 800)
+
+
+class FakeProcess:
+    def __init__(self, poll_result=None, exits_on_terminate=True):
+        self.poll_result = poll_result
+        self.exits_on_terminate = exits_on_terminate
+        self.terminated = False
+        self.killed = False
+
+    def poll(self):
+        return self.poll_result
+
+    def terminate(self):
+        self.terminated = True
+
+    def wait(self, timeout=None):
+        if self.exits_on_terminate or self.killed:
+            self.poll_result = 0
+            return 0
+        import subprocess
+
+        raise subprocess.TimeoutExpired("window", timeout)
+
+    def kill(self):
+        self.killed = True
+
+
+def _launcher(*processes):
+    started = []
+    queue = list(processes)
+
+    def popen(command):
+        started.append(command)
+        return queue.pop(0)
+
+    return WindowLauncher(["python", "window.py"], popen=popen), started
+
+
+def test_open_starts_the_window_once_while_running():
+    launcher, started = _launcher(FakeProcess(None))
+    launcher.open()
+    launcher.open()
+    assert len(started) == 1
+
+
+def test_open_starts_again_after_window_exits():
+    launcher, started = _launcher(FakeProcess(0), FakeProcess(None))
+    launcher.open()
+    launcher.open()
+    assert len(started) == 2
+
+
+def test_close_terminates_a_running_window():
+    process = FakeProcess(None)
+    launcher, _ = _launcher(process)
+    launcher.open()
+    launcher.close()
+    assert process.terminated and not process.killed
+
+
+def test_close_kills_a_window_that_ignores_terminate():
+    process = FakeProcess(None, exits_on_terminate=False)
+    launcher, _ = _launcher(process)
+    launcher.open()
+    launcher.close()
+    assert process.terminated and process.killed
+
+
+def test_close_does_nothing_without_a_running_window():
+    launcher, _ = _launcher()
+    launcher.close()  # never opened
+    exited = FakeProcess(0)
+    launcher, _ = _launcher(exited)
+    launcher.open()
+    launcher.close()
+    assert not exited.terminated and not exited.killed
+
+
+# Asking a closing GTK window for its size deadlocks (the closing handler runs
+# on the GTK thread and the size getter waits on it), so the tracker only uses
+# sizes the resized event already gave it.
+def test_closing_saves_the_last_resized_size_without_asking_the_window(tmp_path):
+    path = tmp_path / "window.json"
+    tracker = SizeTracker(path, (1200, 800))
+    tracker.resized(1300, 850)
+    tracker.resized(1400, 900)
+    tracker.closing()
+    assert load_size(path) == (1400, 900)
+
+
+def test_closing_without_a_resize_keeps_the_opening_size(tmp_path):
+    path = tmp_path / "window.json"
+    tracker = SizeTracker(path, (1250, 820))
+    tracker.closing()
+    assert load_size(path) == (1250, 820)
+
+
+def test_closing_survives_an_unwritable_path(tmp_path):
+    blocker = tmp_path / "file"
+    blocker.write_text("x")
+    tracker = SizeTracker(blocker / "window.json", (1200, 800))
+    tracker.closing()  # must not raise: losing the size must never stop the close

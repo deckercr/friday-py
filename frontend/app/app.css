@@ -1,0 +1,23 @@
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; }
+body { background: #14161c; color: #dfe3ea; font: 13px system-ui, sans-serif; }
+.fw { display: flex; height: 100vh; }
+.tabs { width: 64px; background: #0d0f13; display: flex; flex-direction: column; align-items: center; padding-top: 10px; gap: 8px; }
+.tab { width: 48px; height: 48px; border: 0; border-radius: 8px; background: none; cursor: pointer; display: flex; flex-direction: column; align-items: center; justify-content: center; font: 10px system-ui, sans-serif; color: #9aa3b2; }
+.tab.on { background: #283042; color: #fff; }
+.tab b { font-size: 18px; }
+.main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+.pane { flex: 1; display: flex; flex-direction: column; min-height: 0; }
+.pane[hidden] { display: none; }
+.status { padding: 10px 14px; border-bottom: 1px solid #262b36; }
+.tiles { display: flex; gap: 8px; }
+.tile { flex: 1; min-width: 0; background: #1e222b; border-radius: 8px; padding: 7px 9px; }
+.tile .t { color: #9aa3b2; font-size: 11px; font-weight: 600; }
+.tile .v { font-size: 15px; font-weight: 700; margin: 2px 0; font-variant-numeric: tabular-nums; }
+.tile .s { color: #9aa3b2; font-size: 11px; }
+.tile canvas { width: 100%; height: 44px; display: block; margin-top: 5px; background: #171a21; border-radius: 4px; }
+.lg { font-size: 10px; margin-top: 3px; display: flex; gap: 8px; }
+.ax { display: flex; justify-content: space-between; font-size: 9px; color: #6f788a; }
+.chat, .empty { flex: 1; padding: 12px 14px; color: #6f788a; overflow: hidden; }
+.side { width: 200px; background: #181b22; border-left: 1px solid #262b36; display: flex; flex-direction: column; align-items: center; padding: 14px 10px; gap: 10px; }
+.side .name { font-size: 20px; font-weight: 700; letter-spacing: 1px; }

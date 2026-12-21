@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Friday</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div class="fw">
+  <nav class="tabs" id="tabs">
+    <button class="tab on" data-tab="chat"><b>💬</b>Chat</button>
+    <button class="tab" data-tab="code"><b>&lt;/&gt;</b>Code</button>
+    <button class="tab" data-tab="settings"><b>⚙</b>Settings</button>
+  </nav>
+  <div class="main">
+    <section class="pane" id="tab-chat">
+      <div class="status" id="status">
+        <div class="tiles">
+          <div class="tile" data-tile="gpu">
+            <div class="t">GPU · VRAM</div>
+            <div class="v" data-v>—</div>
+            <div class="s" data-s>—</div>
+            <canvas></canvas>
+            <div class="lg"><span style="color:#c678dd">━ VRAM used</span> <span style="color:#e5c07b">━ GPU load</span></div>
+            <div class="ax"><span>60 s ago</span><span>now</span></div>
+          </div>
+          <div class="tile" data-tile="ram">
+            <div class="t">SYSTEM RAM</div>
+            <div class="v" data-v>—</div>
+            <div class="s" data-s>—</div>
+            <canvas></canvas>
+            <div class="lg"><span style="color:#61afef">━ RAM used</span></div>
+            <div class="ax"><span>60 s ago</span><span>now</span></div>
+          </div>
+          <div class="tile" data-tile="cpu">
+            <div class="t">CPU</div>
+            <div class="v" data-v>—</div>
+            <div class="s" data-s>—</div>
+            <canvas></canvas>
+            <div class="lg"><span style="color:#98c379">━ CPU load</span></div>
+            <div class="ax"><span>60 s ago</span><span>now</span></div>
+          </div>
+        </div>
+      </div>
+      <div class="chat" id="chat">The conversation shows here in the next step.</div>
+    </section>
+    <section class="pane" id="tab-code" hidden><div class="empty">Code comes later.</div></section>
+    <section class="pane" id="tab-settings" hidden><div class="empty">Settings come later.</div></section>
+  </div>
+  <aside class="side" id="side">
+    <div class="name">FRIDAY</div>
+  </aside>
+</div>
+<script src="status.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

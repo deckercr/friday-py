@@ -1,7 +1,10 @@
 import base64
 import os
+import subprocess
+import sys
 import threading
 import time
+from pathlib import Path
 
 import pystray
 from PIL import Image, ImageDraw
@@ -36,9 +39,40 @@ def _create_icon_image(color: str) -> Image.Image:
     return image
 
 
+class WindowLauncher:
+    """Starts the Friday window as a separate process, one at a time."""
+
+    KILL_AFTER_SECONDS = 2.0
+
+    def __init__(self, command: list[str], popen=subprocess.Popen):
+        self._command = command
+        self._popen = popen
+        self._process = None
+
+    def _running(self) -> bool:
+        return self._process is not None and self._process.poll() is None
+
+    def open(self) -> None:
+        if self._running():
+            return  # focusing it comes with the feed
+        self._process = self._popen(self._command)
+
+    def close(self) -> None:
+        if not self._running():
+            return
+        self._process.terminate()
+        try:
+            self._process.wait(timeout=self.KILL_AFTER_SECONDS)
+        except subprocess.TimeoutExpired:
+            self._process.kill()
+
+
 class FridayApp:
-    def __init__(self, server_url: str, wake_models):
+    def __init__(self, server_url: str, wake_models, window_launcher=None):
         self._server_url = server_url
+        self._window = window_launcher or WindowLauncher(
+            [sys.executable, str(Path(__file__).with_name("window.py"))]
+        )
         self._client = None
         # One reply at a time, held until its playback (or barge-in drain) is
         # over, so the next turn's turn_start follows the "played" report; a
@@ -68,6 +102,7 @@ class FridayApp:
             icon=_create_icon_image(_ICON_COLORS["listening"]),
             title="Friday",
             menu=pystray.Menu(
+                pystray.MenuItem("Open Friday", self._open_window, default=True),
                 pystray.MenuItem("End conversation", self._end_conversation),
                 pystray.MenuItem("Quit Friday", self._quit),
             ),
@@ -83,12 +118,19 @@ class FridayApp:
             on_probe_ready=self._on_probe_ready,
         )
 
+    def _open_window(self, icon=None, item=None) -> None:
+        try:
+            self._window.open()
+        except OSError as exc:
+            print(f"Could not open the Friday window ({exc})")
+
     def _end_conversation(self, icon=None, item=None) -> None:
         self._listener.end_conversation()
 
     def _quit(self, icon=None, item=None) -> None:
         # Stopping the icon returns from run(); the mic and send threads are
-        # daemons, so the process exits with it.
+        # daemons, so the process exits with it. The window goes with the tray.
+        self._window.close()
         self._icon.stop()
 
     def _on_state_change(self, state: str) -> None:
