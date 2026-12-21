@@ -14,9 +14,9 @@ CHUNK_BYTES = CHUNK_SAMPLES * 2
 CHUNK_SECONDS = CHUNK_SAMPLES / SAMPLE_RATE
 TURN_SILENCE_RMS = 300
 # The fallback end of turn: 1.5 s of silence when the newest current
-# transcript sounds finished, otherwise (unfinished, or none yet) 2.0 s.
+# transcript sounds finished, otherwise (unfinished, or none yet) 3.0 s.
 TURN_SILENCE_SECONDS = 1.5
-UNFINISHED_SILENCE_SECONDS = 2.0
+UNFINISHED_SILENCE_SECONDS = 3.0  # thinking pauses mid-sentence ran past 2 s
 QUICK_SILENCE_SECONDS = 0.5
 PAUSE_CHUNKS = 3
 RESUME_CHUNKS = 3

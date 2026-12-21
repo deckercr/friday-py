@@ -1963,11 +1963,11 @@ def _drain_reply(ws):
         texts.append(parsed["text"])
 
 
-# "hello world" does not sound finished, so the fallback waits 2.0 s. 2.1 s
-# rather than 2.0 s of silence where the speech before it is not a whole
+# "hello world" does not sound finished, so the fallback waits 3.0 s. 3.1 s
+# rather than 3.0 s of silence where the speech before it is not a whole
 # number of 80 ms chunks: the chunk that holds the speech's tail counts as
-# voiced, so 2.0 s more audio leaves only 1.94 s of whole silent chunks.
-SILENCE_TO_END = 2.1
+# voiced, so 3.0 s more audio leaves only 2.94 s of whole silent chunks.
+SILENCE_TO_END = 3.1
 
 
 def test_streamed_turn_ends_on_silence_and_answers():
@@ -1990,7 +1990,7 @@ def test_streamed_turn_with_too_little_speech_is_dropped():
     with client.websocket_connect("/ws/session") as ws:
         _stream_start(ws, 1)
         ws.send_bytes(_pcm(1000, 0.4))
-        ws.send_bytes(_pcm(0, 2.0))
+        ws.send_bytes(_pcm(0, SILENCE_TO_END))
         assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": True}
         assert _next_message(ws) == {"type": "response_complete"}
     assert stt.seconds == []
@@ -2177,7 +2177,7 @@ def test_turn_end_and_transcription_are_logged(caplog):
     client = TestClient(_streaming_app())
     with client.websocket_connect("/ws/session") as ws:
         _stream_start(ws, 1)
-        ws.send_bytes(_pcm(1000, 0.4) + _pcm(0, 2.0))
+        ws.send_bytes(_pcm(1000, 0.4) + _pcm(0, SILENCE_TO_END))
         _next_message(ws)
         _next_message(ws)
         _stream_start(ws, 2)
@@ -2185,10 +2185,10 @@ def test_turn_end_and_transcription_are_logged(caplog):
         _next_message(ws)
         _drain_reply(ws)
     messages = [r.getMessage() for r in caplog.records]
-    assert "turn 1 ended (silence) after 2.4 s, 0.40 s speech, dropped" in messages
-    assert any(m.startswith("turn 2 ended (silence) after 3.0 s, 1.04 s speech")
+    assert "turn 1 ended (silence) after 3.4 s, 0.40 s speech, dropped" in messages
+    assert any(m.startswith("turn 2 ended (silence) after 4.1 s, 1.04 s speech")
                and not m.endswith("dropped") for m in messages)
-    assert any(m.startswith("transcribed 3.1 s of audio in ") for m in messages)
+    assert any(m.startswith("transcribed 4.1 s of audio in ") for m in messages)
 
 
 # ---- Drafts (full-duplex step 3, Task 2)
@@ -2282,7 +2282,7 @@ def test_given_transcript_skips_stt():
 CHUNK_SECONDS = 0.08
 VOICED = 12 * CHUNK_SECONDS  # 0.96 s: whole chunks, so the first silent chunk is silent
 FALLBACK_CHUNKS = 19  # 1.5 s of silence is 18.75 chunks: the 19th ends the turn
-UNFINISHED_CHUNKS = 25  # words that don't sound finished (or none yet): 2.0 s
+UNFINISHED_CHUNKS = 38  # words that don't sound finished (or none yet): 3.0 s is 37.5 chunks
 
 
 class TextStt:
@@ -2380,7 +2380,7 @@ def test_unfinished_words_wait_for_fallback(caplog):
     with client.websocket_connect("/ws/session") as ws:
         _stream_start(ws, 1)
         ws.send_bytes(_pcm(1000, VOICED))
-        # Past the 1.5 s for finished words: unfinished ones wait 2.0 s.
+        # Past the 1.5 s for finished words: unfinished ones wait 3.0 s.
         _send_chunks(ws, 0, UNFINISHED_CHUNKS - 1)
         time.sleep(0.3)
         assert llm.calls == []
@@ -2872,7 +2872,7 @@ def test_changed_unfinished_accurate_text_waits_for_the_fallback(caplog):
             stt.release.set()
             assert _wait_until(lambda: llm.closed_early == 1)
             llm.release.set()
-            # Unfinished words: no redraft, and the fallback waits the full 2.0 s.
+            # Unfinished words: no redraft, and the fallback waits the full 3.0 s.
             _send_chunks(ws, 0, UNFINISHED_CHUNKS - 1 - sent)
             time.sleep(0.3)
             assert len(llm.calls) == 1

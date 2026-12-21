@@ -1,5 +1,9 @@
+import logging
+
 import numpy as np
 from faster_whisper import WhisperModel
+
+logger = logging.getLogger(__name__)
 
 
 class SpeechToText:
@@ -25,5 +29,15 @@ class SpeechToText:
             audio, vad_filter=True, condition_on_previous_text=False
         )
         if max_no_speech_prob is not None:
+            # Only barge-in probes pass a limit; log what each one heard so a
+            # real interruption read as noise can be told from a cough.
+            segments = list(segments)
+            for s in segments:
+                logger.info(
+                    "probe heard %r (no-speech %.2f, %s)", s.text.strip(), s.no_speech_prob,
+                    "kept" if s.no_speech_prob < max_no_speech_prob else "dropped",
+                )
+            if not segments:
+                logger.info("probe heard nothing")
             segments = [s for s in segments if s.no_speech_prob < max_no_speech_prob]
         return " ".join(segment.text.strip() for segment in segments)

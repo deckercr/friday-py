@@ -42,7 +42,7 @@ def test_wake_word_alone_in_pre_roll_is_not_enough_speech():
     pre = _chunks(5000, 0.5)
     s = TurnStream(1, follow_up=False, pre_roll_bytes=len(pre))
     s.feed(pre)
-    assert s.feed(_chunks(0, 2.0))[-1] == "silence"
+    assert s.feed(_chunks(0, 3.0))[-1] == "silence"
     assert not s.has_enough_speech()
 
 
@@ -56,13 +56,13 @@ def test_follow_up_onset_counts_as_speech():
 
 def test_a_burst_ends_by_audio_time():
     s = TurnStream(1, follow_up=True)
-    assert s.feed(_chunks(1000, 1.0) + _chunks(0, 2.4))[-1] == "silence"
+    assert s.feed(_chunks(1000, 1.0) + _chunks(0, 3.4))[-1] == "silence"
     assert s.feed(_chunks(1000, 1.0)) == []  # after the end, ignored
-    assert len(s.audio()) == len(_chunks(1000, 1.0) + _chunks(0, 2.4))
+    assert len(s.audio()) == len(_chunks(1000, 1.0) + _chunks(0, 3.4))
 
 
 def test_frames_split_mid_chunk_carry_over():
-    data = _chunks(1000, 0.4) + _chunks(0, 2.0)
+    data = _chunks(1000, 0.4) + _chunks(0, 3.0)
     s = TurnStream(1, follow_up=False)
     events = [e for i in range(0, len(data), 1001) for e in s.feed(data[i:i + 1001])]
     assert events.count("silence") == 1 and events[-1] == "silence"
@@ -117,25 +117,25 @@ def test_fallback_is_1_5_seconds_for_finished_words():
     assert events[-1] == "silence" and s.ended
 
 
-def test_limits_are_one_and_a_half_and_two_seconds():
+def test_limits_are_one_and_a_half_and_three_seconds():
     assert TURN_SILENCE_SECONDS == 1.5
-    assert UNFINISHED_SILENCE_SECONDS == 2.0
+    assert UNFINISHED_SILENCE_SECONDS == 3.0
 
 
-def test_without_a_transcript_the_fallback_is_2_seconds():
+def test_without_a_transcript_the_fallback_is_3_seconds():
     s = TurnStream(1, follow_up=False)
     s.feed(_voiced(10))
     assert s.silence_limit == UNFINISHED_SILENCE_SECONDS
-    assert "silence" not in s.feed(_silent(24))  # 1.92 s
-    assert s.feed(_silent(1))[-1] == "silence"  # 2.0 s
+    assert "silence" not in s.feed(_silent(37))  # 2.96 s
+    assert s.feed(_silent(1))[-1] == "silence"  # 3.04 s
 
 
-def test_unfinished_words_wait_2_seconds():
+def test_unfinished_words_wait_3_seconds():
     s = TurnStream(1, follow_up=False)
     s.feed(_voiced(10))
     s.silence_limit = UNFINISHED_SILENCE_SECONDS
-    assert "silence" not in s.feed(_silent(19))
-    assert "silence" not in s.feed(_silent(5))
+    assert "silence" not in s.feed(_silent(25))  # 2.0 s: the old limit
+    assert "silence" not in s.feed(_silent(12))  # 2.96 s
     assert s.feed(_silent(1))[-1] == "silence"
 
 
