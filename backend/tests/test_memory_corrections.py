@@ -70,7 +70,34 @@ def test_wants_correction_matches_each_phrase(text):
 
 
 @pytest.mark.parametrize(
-    "text", ["what do you remember about Jaden", "I'm thinking about lunch", "I forgot my keys"]
+    "text",
+    [
+        "My favorite snack is chocolate",
+        "my favourite colour is blue now",
+        "Actually my favorite drinks are coffee and tea",
+        "My favorite movie isn't Star Wars anymore",
+        "my car is now a Honda",
+        "Hey, my favorite song is Hallelujah",
+        "So my favorite food is pizza",
+        "I lied earlier. My favorite color is green",
+    ],
+)
+def test_wants_correction_matches_statements_about_the_user(text):
+    assert wants_correction(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "what do you remember about Jaden",
+        "I'm thinking about lunch",
+        "I forgot my keys",
+        "what is my favorite color?",
+        "is my favorite snack still chocolate?",
+        "do you know my favorite movie",
+        "what's my favorite color and what is yours",
+        "tell me my favorite song, it is on the tip of my tongue",
+    ],
 )
 def test_wants_correction_ignores_ordinary_speech(text):
     assert not wants_correction(text)
@@ -340,3 +367,10 @@ def test_prompt_covers_forgetting_what_was_only_talked_about():
         '- Forgetting something that was only talked about, with no remembered fact, '
         'is still a forget: give "ids": [] and the terms.'
     ) in p
+
+
+def test_prompt_treats_a_plain_statement_about_the_user_as_memory():
+    from app.memory.corrections import CORRECTION_SYSTEM_PROMPT as p
+
+    assert "my favorite snack is chocolate" in p
+    assert "replaces a remembered fact" in p
