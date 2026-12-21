@@ -138,6 +138,7 @@ function startChat({ chat, input, send, light, codeTab }, { port }) {
   }
 
   function onMessage(ev) {
+    if (ev.type === "level") return apply(ev);  // no layout reads or scrolling
     const atBottom = chat.scrollHeight - chat.scrollTop - chat.clientHeight < 40;
     if (ev.type === "history") {
       clearChat();

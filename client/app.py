@@ -487,9 +487,6 @@ class FridayApp:
             # it had no words, so the leftover audio isn't stuck paused.
             self._settle_barge_in("resume", from_backend=False)
             self._set_playing(False)
-            level_stop.set()
-            if level_thread is not None:
-                level_thread.join(timeout=1)
             with self._barge_lock:
                 stopped = self._barge == "confirmed"
                 played_unsent = self._played_unsent
@@ -505,6 +502,10 @@ class FridayApp:
                         player.wait_done(None)  # lets the last piece finish playing
                 finally:
                     heard = player.sentences_started()
+                    # Her mouth follows the sound until it really ends.
+                    level_stop.set()
+                    if level_thread is not None:
+                        level_thread.join(timeout=1)
                     player.close()
             except Exception as exc:  # noqa: BLE001 - a broken device mustn't block listening
                 print(f"Speaker error ({exc})")

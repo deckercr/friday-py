@@ -1675,6 +1675,35 @@ def test_levels_published_while_playing(monkeypatch):
     assert len(_level_events(feed)) == count  # the thread has stopped
 
 
+def test_levels_keep_flowing_while_leftover_audio_drains_after_a_disconnect(monkeypatch):
+    feed = FakeFeed()
+    feed.has_clients = True
+    seen = {}
+
+    class DrainingPlayer(LoudPlayer):
+        def wait_done(self, timeout):
+            if timeout is None:
+                seen["before"] = len(_level_events(feed))
+                time.sleep(0.1)  # the leftover audio plays
+                seen["after"] = len(_level_events(feed))
+                return True
+            return super().wait_done(timeout)
+
+    class DroppingClient(ScriptedClient):
+        def stream_turn(self, outbox):
+            yield from super().stream_turn(outbox)
+            raise OSError("connection lost")
+
+    player = DrainingPlayer(finished=False)
+    monkeypatch.setattr("app.Player", lambda: player)
+    monkeypatch.setattr("app.LEVEL_INTERVAL", 0.005)
+    app = FridayApp(server_url="ws://test", wake_models=[], feed=feed)
+    app._client = DroppingClient([("response_text", "Hi."), ("sample_rate", 16000), ("audio", b"\x01\x00")])
+    _send(app)
+    assert seen["after"] > seen["before"]  # her mouth moved while it drained
+    assert _level_events(feed)[-1] == {"type": "level", "value": 0}
+
+
 def test_levels_not_published_without_a_window(monkeypatch):
     player = LoudPlayer(finished=False)
     monkeypatch.setattr("app.Player", lambda: player)
