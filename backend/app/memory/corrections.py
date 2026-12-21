@@ -43,6 +43,10 @@ _TRIGGERS = re.compile(
             r"\bupdate my\b",
             r"\bbetween (me and you|you and me)\b",
             r"\bkeep\b.{0,40}\bprivate\b",
+            # Plain statements that set or replace a fact about the user.
+            r"(^|[.!?,])\s*((actually|so|well|oh|and|also|hey) )?my (new )?favou?rites?\b"
+            r".{0,40}\b(is|are|isn'?t|aren'?t)\b",
+            r"\bmy\b.{0,40}\b(is|are) now\b",
         ]
     ),
     re.IGNORECASE,
@@ -80,6 +84,8 @@ Rules:
   conversations that mention it can be deleted too.
 - Forgetting something that was only talked about, with no remembered fact, is still a forget: give "ids": [] and the terms.
 - fix: use it when a remembered fact is wrong or out of date; give the whole corrected fact.
+- A plain statement about the user, such as "my favorite snack is chocolate", is a remember, or a
+  fix when it replaces a remembered fact.
 - move: "household" shares a private fact with the family; "private" makes a household fact
   private to the user. Never move facts about Friday herself.
 - remember: write facts about the user in the third person ("The user ...", "Jenna, the user's
