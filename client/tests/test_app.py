@@ -1323,6 +1323,7 @@ class FakeFeed:
         self.states = []
         self.start_ok = start_ok
         self.publish_raises = publish_raises
+        self.has_clients = False
 
     def start(self):
         return self.start_ok
@@ -1646,3 +1647,41 @@ def test_typed_queue_emptied_after_begin_releases_the_listener(monkeypatch):
     app._send_next_typed()
     assert app._listener.state == "listening"
     assert client.texts == [] and feed.events == []
+
+
+class LoudPlayer(BargePlayer):
+    level = 0.5
+
+
+def _level_events(feed):
+    return [e for e in feed.events if e["type"] == "level"]
+
+
+def test_levels_published_while_playing(monkeypatch):
+    player = LoudPlayer(finished=False)
+    monkeypatch.setattr("app.Player", lambda: player)
+    monkeypatch.setattr("app.LEVEL_INTERVAL", 0.005)
+    feed = FakeFeed()
+    feed.has_clients = True
+    app = FridayApp(server_url="ws://test", wake_models=[], feed=feed)
+    app._client = ScriptedClient([("response_text", "Hi."), ("sample_rate", 16000), ("audio", b"\x01\x00")])
+    threading.Timer(0.1, player.finished.set).start()
+    _send(app)
+    levels = _level_events(feed)
+    assert {"type": "level", "value": 0.5} in levels
+    assert levels[-1] == {"type": "level", "value": 0}
+    count = len(levels)
+    time.sleep(0.05)
+    assert len(_level_events(feed)) == count  # the thread has stopped
+
+
+def test_levels_not_published_without_a_window(monkeypatch):
+    player = LoudPlayer(finished=False)
+    monkeypatch.setattr("app.Player", lambda: player)
+    monkeypatch.setattr("app.LEVEL_INTERVAL", 0.005)
+    feed = FakeFeed()
+    app = FridayApp(server_url="ws://test", wake_models=[], feed=feed)
+    app._client = ScriptedClient([("response_text", "Hi."), ("sample_rate", 16000), ("audio", b"\x01\x00")])
+    threading.Timer(0.1, player.finished.set).start()
+    _send(app)
+    assert _level_events(feed) == []

@@ -179,3 +179,35 @@ def test_audio_callback_during_first_open_does_not_open_a_second_stream():
     player.start_sentence(0, RATE)
     time.sleep(0.1)  # a background reopen, if one started, opens its stream
     assert len(streams) == 1
+
+
+def test_level_starts_at_zero():
+    player, _ = make_player()
+    assert player.level == 0.0
+
+
+def test_level_follows_the_block_written():
+    player, streams = make_player()
+    amplitude = 10000
+    sine = (amplitude * np.sin(2 * np.pi * np.arange(RATE) * 50 / RATE)).astype("int16")
+    player.start_sentence(0, RATE)
+    player.write(sine.tobytes())
+    stream = streams[0]
+    stream.pull(RATE // 2)
+    expected = amplitude / np.sqrt(2) / 32768
+    assert abs(player.level - expected) < expected * 0.05
+    stream.pull(RATE // 2)
+    stream.pull(RATE // 2)  # buffer dry: silence
+    assert player.level == 0.0
+
+
+def test_level_is_zero_while_paused():
+    player, streams = make_player()
+    player.start_sentence(0, RATE)
+    player.write(pcm([20000] * RATE))
+    stream = streams[0]
+    stream.pull(100)
+    assert player.level > 0
+    player.pause()
+    stream.pull(100)
+    assert player.level == 0.0

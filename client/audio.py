@@ -94,6 +94,7 @@ class Player:
         self._stream = None
         self._rate = None
         self._paused = False
+        self._level = 0.0
         self._reopening = False
         self._closed = False
         self._started = 0
@@ -169,10 +170,16 @@ class Player:
         """Release the device. Call wait_done first to let queued audio finish."""
         with self._lock:
             self._closed = True
+            self._level = 0.0
             stream, self._stream, self._rate = self._stream, None, None
         if stream is not None:
             stream.stop()
             stream.close()
+
+    @property
+    def level(self) -> float:
+        """RMS of the last block written to the speakers, 0.0-1.0 of full scale."""
+        return self._level
 
     # -- stream management --
 
@@ -240,6 +247,8 @@ class Player:
                         self._started += 1
         out += bytes(want - len(out))
         self._last_progress = time.monotonic()
-        outdata[:] = np.frombuffer(bytes(out), dtype="int16").reshape(frames, self._channels)
+        block = np.frombuffer(bytes(out), dtype="int16")
+        self._level = float(np.sqrt(np.mean(block.astype(np.float32) ** 2)) / 32768) if len(block) else 0.0
+        outdata[:] = block.reshape(frames, self._channels)
         if reopen_rate is not None:
             threading.Thread(target=self._reopen_in_background, args=(reopen_rate,), daemon=True).start()
