@@ -31,6 +31,13 @@ class EndUtteranceMessage:
 
 
 @dataclass
+class TextTurnMessage:
+    """Client -> server: a typed turn, answered like a spoken one."""
+    text: str
+    type: str = "text_turn"
+
+
+@dataclass
 class ResponseCompleteMessage:
     type: str = "response_complete"
 

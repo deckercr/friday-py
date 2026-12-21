@@ -6,6 +6,7 @@ import threading
 import time
 
 import numpy as np
+import pytest
 from fastapi import WebSocketDisconnect
 from fastapi.testclient import TestClient
 
@@ -3149,3 +3150,58 @@ def test_held_draft_with_changed_text_reuses_the_accurate_transcript():
     assert transcript["text"] == "What time is it in Tokyo?"
     assert texts == ["It is noon right now."]
     assert stt.calls == 1
+
+
+class SttThatMustNotRun:
+    def transcribe(self, audio, max_no_speech_prob=None):
+        raise AssertionError("a typed turn must not be transcribed")
+
+
+def _type(ws, text):
+    ws.send_text(json.dumps({"type": "text_turn", "text": text}))
+
+
+def test_text_turn_answers_with_the_typed_text():
+    llm = FakeLlm(["Christmas is on December 25th."])
+    client = TestClient(create_app(SttThatMustNotRun(), FakeTts(), llm))
+
+    with client.websocket_connect("/ws/session") as ws:
+        _type(ws, "What day is Christmas?")
+        transcript_msg, response_texts = _drain_utterance(ws)
+
+    assert transcript_msg == {"type": "transcript", "text": "What day is Christmas?"}
+    assert response_texts == ["Christmas is on December 25th."]
+    assert llm.calls == [[{"role": "user", "content": "What day is Christmas?"}]]
+
+
+def test_text_turn_after_a_voice_turn_shares_history():
+    llm = FakeLlm(["ok."])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm))
+
+    with client.websocket_connect("/ws/session") as ws:
+        _utter(ws)
+        _drain_utterance(ws)
+        _type(ws, "and now typed")
+        _drain_utterance(ws)
+
+    assert llm.calls[1] == [
+        {"role": "user", "content": "hello world"},
+        {"role": "assistant", "content": "ok."},
+        {"role": "user", "content": "and now typed"},
+    ]
+
+
+@pytest.mark.parametrize("text", ["", "   ", "x" * 4001])
+def test_text_turn_ignores_blank_and_oversized(text):
+    llm = FakeLlm(["ok."])
+    client = TestClient(create_app(SttThatMustNotRun(), FakeTts(), llm))
+
+    with client.websocket_connect("/ws/session") as ws:
+        _type(ws, text)
+        _type(ws, "real question")
+        # The first message back is the valid turn's transcript: the ignored
+        # one sent nothing.
+        transcript_msg, _ = _drain_utterance(ws)
+
+    assert transcript_msg == {"type": "transcript", "text": "real question"}
+    assert llm.calls == [[{"role": "user", "content": "real question"}]]
