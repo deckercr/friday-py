@@ -11,6 +11,8 @@ dependencies = [
     "httpx>=0.27",
     "psycopg[binary,pool]>=3.2",
     "pgvector>=0.3",
+    "nvidia-ml-py>=12",
+    "psutil>=5.9",
 ]
 
 [dependency-groups]
