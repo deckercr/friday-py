@@ -920,3 +920,33 @@ def test_cancelled_barge_in_ends_its_turn_without_sending():
     turn_id = calls["turns"].starts[-1][0]
     listener.cancel_barge_in()
     assert calls["turns"].ends == [(turn_id, False)]
+
+
+def test_begin_typed_turn_only_when_idle():
+    listener, _, _, _ = _conversation_listener()
+    assert listener.state == "conversation"
+    assert listener.begin_typed_turn() is True
+    assert listener.state == "sending"
+    assert listener.begin_typed_turn() is False  # already sending
+    listener.mark_sending_finished()
+    assert listener.state == "conversation"
+
+    listener.end_conversation()
+    assert listener.state == "listening"
+    assert listener.begin_typed_turn() is True
+    assert listener.state == "sending"
+
+    listener.mark_sending_finished()
+    _talk(listener, 0.32)  # a follow-up starts recording
+    assert listener.state == "recording"
+    assert listener.begin_typed_turn() is False
+    assert listener.state == "recording"
+
+
+def test_begin_typed_turn_refused_while_playing():
+    listener, _, _ = _playing_listener()
+    assert listener.state == "sending"
+    listener.mark_sending_finished()
+    listener.set_playing(True)
+    assert listener.begin_typed_turn() is False
+    assert listener.state == "conversation"
