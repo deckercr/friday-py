@@ -95,3 +95,7 @@ def test_import_map_addresses_are_valid_and_served():
         assert addr.startswith(("./", "../", "/", "http")), (key, addr)
         if not key.endswith("/"):
             assert c.get("/app/" + addr.removeprefix("./")).status_code == 200, (key, addr)
+
+
+def test_page_has_avatar_loading_text():
+    assert 'id="avatar-loading"' in make_client().get("/app/").text

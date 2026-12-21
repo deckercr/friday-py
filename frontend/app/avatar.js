@@ -16,7 +16,10 @@ const JOINTS = { Proximal: 0.9, Intermediate: 1.0, Distal: 0.7 };
 
 export function startAvatar(canvas, { url }) {
   const off = { setLevel() {} };
+  const loading = document.getElementById("avatar-loading");
+  const showLoading = (on) => { if (loading) loading.hidden = !on; };
   const giveUp = () => {
+    showLoading(false);
     canvas.hidden = true;
     canvas.style.display = "none";
     return off;
@@ -65,6 +68,7 @@ export function startAvatar(canvas, { url }) {
   }
 
   let vrm = null, flip = 1, failed = false;
+  showLoading(true);
   const loader = new GLTFLoader();
   loader.register((p) => new VRMLoaderPlugin(p));
   loader.load(
@@ -75,6 +79,7 @@ export function startAvatar(canvas, { url }) {
       flip = vrm.meta && vrm.meta.metaVersion === "0" ? -1 : 1; // VRM 0 mirrors x and z rotations
       VRMUtils.rotateVRM0(vrm);
       scene.add(vrm.scene);
+      showLoading(false);
       const bone = (n) => vrm.humanoid.getNormalizedBoneNode(n);
       const head = bone("head");
       if (head) {

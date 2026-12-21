@@ -140,3 +140,13 @@ def test_closing_survives_an_unwritable_path(tmp_path):
 def test_window_url_carries_feed_port_when_set():
     assert window_url("ws://mindForge.local:8000/ws/session", "9000") == "http://mindForge.local:8000/app/?feed=9000"
     assert window_url("ws://mindForge.local:8000/ws/session", None) == "http://mindForge.local:8000/app/"
+
+
+def test_start_options_keep_the_webview_cache(tmp_path):
+    from window import start_options
+
+    assert start_options(tmp_path / "webview") == {
+        "gui": "gtk",
+        "private_mode": False,
+        "storage_path": str(tmp_path / "webview"),
+    }
