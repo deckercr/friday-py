@@ -215,6 +215,48 @@ def test_second_utterance_includes_prior_turns_in_history():
     ]
 
 
+CODE_REPLY = "Here it is. It's in the code window.\n```python\nprint(1)\n```\n"
+
+
+def _drain_with_complete(ws):
+    """Like _drain_utterance, but also returns the response_complete message."""
+    texts = []
+    while True:
+        msg = json.loads(ws.receive_text())
+        if msg["type"] == "response_complete":
+            return texts, msg
+        if msg["type"] == "response_text":
+            texts.append(msg["text"])
+            ws.receive_bytes()
+            ws.receive_bytes()
+
+
+def test_response_complete_carries_the_written_reply():
+    llm = FakeLlm([CODE_REPLY])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm))
+
+    with client.websocket_connect("/ws/session") as ws:
+        _utter(ws)
+        assert json.loads(ws.receive_text())["type"] == "transcript"
+        texts, complete = _drain_with_complete(ws)
+
+    assert complete["written"] == CODE_REPLY
+    assert texts and not any("print" in t for t in texts)
+
+
+def test_heard_reply_keeps_code_in_history():
+    llm = FakeLlm([CODE_REPLY])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm))
+
+    with client.websocket_connect("/ws/session") as ws:
+        _utter(ws)
+        _drain_utterance(ws)
+        _utter(ws)
+        _drain_utterance(ws)
+
+    assert llm.calls[1][1] == {"role": "assistant", "content": CODE_REPLY}
+
+
 def test_tts_failure_sends_error_message():
     app = create_app(FakeStt(), FakeTtsThatFails(), FakeLlm(["hello."]))
     client = TestClient(app)
@@ -498,7 +540,8 @@ def test_markdown_is_cleaned_before_speaking_and_storing():
     # Both sentences are short, so they are spoken together.
     assert response_texts == ["Yes. Done."]
     assert tts.texts[:1] == ["Yes. Done."]
-    assert llm.calls[1][1] == {"role": "assistant", "content": "Yes. Done."}
+    # History keeps what she wrote (markdown and code included), not the spoken text.
+    assert llm.calls[1][1] == {"role": "assistant", "content": "**Yes.** ```py\nx=1\n``` Done."}
 
 
 def test_code_only_reply_still_completes():
@@ -553,7 +596,7 @@ def test_blank_follow_up_gets_no_spoken_reply():
         ws.send_bytes(b"\x00\x00" * 100)
         ws.send_text(json.dumps({"type": "end_utterance", "follow_up": True}))
         assert json.loads(ws.receive_text()) == {"type": "transcript", "text": "   "}
-        assert json.loads(ws.receive_text()) == {"type": "response_complete"}
+        assert json.loads(ws.receive_text()) == {"type": "response_complete", "written": ""}
 
         _utter(ws)
         _drain_utterance(ws)
@@ -1608,7 +1651,7 @@ def test_played_complete_archives_full_reply():
         _one_turn(ws)
     assert _records(archive)[0] == ("record", "utterance 1", "".join(reply), False, False)
     history_reply = llm.calls[1][1]["content"]
-    assert "zebra42" not in history_reply and "(cut off)" not in history_reply
+    assert "zebra42" in history_reply and "(cut off)" not in history_reply
 
 
 def test_pending_turn_archived_on_next_utterance_and_on_disconnect():
@@ -1993,7 +2036,7 @@ def test_streamed_turn_with_too_little_speech_is_dropped():
         ws.send_bytes(_pcm(1000, 0.4))
         ws.send_bytes(_pcm(0, SILENCE_TO_END))
         assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": True}
-        assert _next_message(ws) == {"type": "response_complete"}
+        assert _next_message(ws) == {"type": "response_complete", "written": ""}
     assert stt.seconds == []
 
 
@@ -2007,7 +2050,7 @@ def test_partial_transcripts_arrive_while_speaking():
         }
         ws.send_text(json.dumps({"type": "turn_cancel", "turn_id": 1}))
         assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": True}
-        assert _next_message(ws) == {"type": "response_complete"}
+        assert _next_message(ws) == {"type": "response_complete", "written": ""}
 
 
 def test_blank_partial_transcript_is_not_sent():
@@ -2043,7 +2086,7 @@ def test_turn_cancel_drops_the_stream():
         ws.send_bytes(_pcm(1000, 0.3))
         ws.send_text(json.dumps({"type": "turn_cancel", "turn_id": 1}))
         assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": True}
-        assert _next_message(ws) == {"type": "response_complete"}
+        assert _next_message(ws) == {"type": "response_complete", "written": ""}
     assert stt.seconds == []
 
 
@@ -2123,7 +2166,7 @@ def test_pre_roll_wake_word_alone_is_dropped():
         ws.send_bytes(_pcm(5000, 0.5))
         ws.send_bytes(_pcm(0, SILENCE_TO_END))
         assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": True}
-        assert _next_message(ws) == {"type": "response_complete"}
+        assert _next_message(ws) == {"type": "response_complete", "written": ""}
     assert stt.seconds == []
 
 
@@ -2135,7 +2178,7 @@ def test_new_turn_start_drops_the_open_stream():
         ws.send_bytes(_pcm(1000, 0.3))
         _stream_start(ws, 2)
         assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": True}
-        assert _next_message(ws) == {"type": "response_complete"}
+        assert _next_message(ws) == {"type": "response_complete", "written": ""}
         ws.send_bytes(_pcm(1000, 1.0) + _pcm(0, SILENCE_TO_END))
         assert _next_message(ws) == {"type": "turn_end", "turn_id": 2, "dropped": False}
         _drain_reply(ws)
@@ -2501,7 +2544,7 @@ def test_turn_cancel_during_draft_drops_turn():
             assert _silence_until(ws, lambda: len(llm.calls) == 1)
             ws.send_text(json.dumps({"type": "turn_cancel", "turn_id": 1}))
             assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": True}
-            assert _next_message(ws) == {"type": "response_complete"}
+            assert _next_message(ws) == {"type": "response_complete", "written": ""}
             assert _wait_until(lambda: llm.closed_early == 1)
             _assert_no_more_replies(ws, 2)
     finally:
@@ -2717,7 +2760,7 @@ def test_draft_that_ends_without_answering_drops_the_turn(monkeypatch, caplog):
         # Ignored once the turn was dropped; otherwise it drops it here.
         ws.send_text(json.dumps({"type": "turn_cancel", "turn_id": 1}))
         assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": True}
-        assert _next_message(ws) == {"type": "response_complete"}
+        assert _next_message(ws) == {"type": "response_complete", "written": ""}
         _assert_no_more_replies(ws, 2)
     messages = [r.getMessage() for r in caplog.records]
     assert "turn 1 dropped: its draft ended without answering" in messages
@@ -3199,7 +3242,7 @@ def test_text_turn_ignores_blank_and_oversized(text):
     with client.websocket_connect("/ws/session") as ws:
         _type(ws, text)
         # The ignored one answers response_complete alone, so a client never waits.
-        assert json.loads(ws.receive_text()) == {"type": "response_complete"}
+        assert json.loads(ws.receive_text()) == {"type": "response_complete", "written": ""}
         _type(ws, "real question")
         transcript_msg, _ = _drain_utterance(ws)
 

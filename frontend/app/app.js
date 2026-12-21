@@ -1,12 +1,15 @@
 // Tab rail: show one pane at a time, then start the status strip.
-document.querySelectorAll("#tabs .tab").forEach((btn) => {
-  btn.addEventListener("click", () => {
-    document.querySelectorAll("#tabs .tab").forEach((b) => b.classList.toggle("on", b === btn));
-    ["chat", "code", "settings"].forEach((name) => {
-      document.getElementById("tab-" + name).hidden = name !== btn.dataset.tab;
-    });
+function showTab(tab) {
+  document.querySelectorAll("#tabs .tab").forEach((b) => b.classList.toggle("on", b.dataset.tab === tab));
+  ["chat", "code", "settings"].forEach((name) => {
+    document.getElementById("tab-" + name).hidden = name !== tab;
   });
+}
+document.querySelectorAll("#tabs .tab").forEach((btn) => {
+  btn.addEventListener("click", () => showTab(btn.dataset.tab));
 });
+
+const codeTab = startCodeTab(document.getElementById("code-list"), { showTab });
 
 startStatus(document.getElementById("status"), { url: "/api/status", intervalMs: 1000, samples: 60 });
 
@@ -16,6 +19,7 @@ startChat(
     input: document.getElementById("chat-input"),
     send: document.getElementById("chat-send"),
     light: document.getElementById("light"),
+    codeTab,
   },
   { port: new URLSearchParams(location.search).get("feed") || 8765 }
 );

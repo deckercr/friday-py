@@ -2,7 +2,7 @@
 const NO_FEED_NOTE = "Voice, chat and settings need the Friday tray app running on this computer.";
 const LIGHT_WORDS = ["idle", "listening", "thinking", "speaking"];
 
-function startChat({ chat, input, send, light }, { port }) {
+function startChat({ chat, input, send, light, codeTab }, { port }) {
   let ws = null;
   let replyBubble = null;   // the left bubble the next `reply` text joins
   let partialBubble = null; // muted in-progress words
@@ -27,6 +27,7 @@ function startChat({ chat, input, send, light }, { port }) {
   function clearChat() {
     chat.textContent = "";
     replyBubble = partialBubble = null;
+    if (codeTab) codeTab.clear();
     pending.clear();
     sentQueue.length = 0;
     sentById.clear();
@@ -75,6 +76,17 @@ function startChat({ chat, input, send, light }, { port }) {
       node.nodeValue += (node.nodeValue ? " " : "") + ev.text;
     },
     reply_end(ev) {
+      const blocks = codeTab ? splitCode(ev.written) : [];
+      if (blocks.length) {
+        if (!replyBubble) replyBubble = bubble("friday", "");
+        const id = codeTab.add(blocks);
+        const view = document.createElement("button");
+        view.type = "button";
+        view.className = "viewcode";
+        view.textContent = "View code";
+        view.addEventListener("click", () => codeTab.show(id));
+        replyBubble.appendChild(view);
+      }
       if (ev.cut_off && replyBubble) {
         const m = document.createElement("span");
         m.className = "muted";

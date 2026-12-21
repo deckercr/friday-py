@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <title>Friday</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="vendor/highlight-dark.min.css">
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
@@ -51,7 +52,7 @@
         </form>
       </div>
     </section>
-    <section class="pane" id="tab-code" hidden><div class="empty">Code comes later.</div></section>
+    <section class="pane" id="tab-code" hidden><div class="codelist" id="code-list"></div></section>
     <section class="pane" id="tab-settings" hidden><div class="empty">Settings come later.</div></section>
   </div>
   <aside class="side" id="side">
@@ -59,7 +60,9 @@
     <div class="light" id="light"><span class="dot"></span><span class="word">idle</span></div>
   </aside>
 </div>
+<script src="vendor/highlight.min.js"></script>
 <script src="status.js"></script>
+<script src="code.js"></script>
 <script src="chat.js"></script>
 <script src="app.js"></script>
 </body>

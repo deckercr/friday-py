@@ -34,7 +34,12 @@ def test_encode_end_utterance_message():
 
 def test_encode_response_complete_message():
     result = encode(ResponseCompleteMessage())
-    assert json.loads(result) == {"type": "response_complete"}
+    assert json.loads(result) == {"type": "response_complete", "written": ""}
+
+
+def test_encode_response_complete_message_with_written_reply():
+    result = encode(ResponseCompleteMessage(written="x"))
+    assert json.loads(result) == {"type": "response_complete", "written": "x"}
 
 
 def test_decode_round_trip():

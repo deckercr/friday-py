@@ -841,7 +841,9 @@ class _Session:
         if sentences is None:
             sentences, complete = len(turn.sentences), not turn.interrupted
         if complete:
-            said, archived = " ".join(turn.sentences), turn.written
+            # She keeps her own code in the history so she can change it when asked.
+            said = turn.written or " ".join(turn.sentences)
+            archived = turn.written
         else:
             heard = turn.sentences[:sentences]
             said, archived = " ".join([*heard, CUT_OFF_MARK]), " ".join(heard)
@@ -857,8 +859,9 @@ class _Session:
         _trim_history(self._history)
         if self._recorder is not None:
             # The archive keeps everything she wrote (code included) for a reply
-            # heard out, and only the sentences that played for one cut off; the
-            # session history keeps what she said aloud.
+            # heard out, and only the sentences that played for one cut off. The
+            # session history matches: the written reply for one heard in full,
+            # the heard sentences plus a cut-off mark otherwise.
             self._recorder.record(
                 turn.transcript, archived, interrupted=not complete, at=turn.at
             )
@@ -1243,7 +1246,7 @@ async def _handle_utterance(
 
         if not await commit():
             return None
-        await websocket.send_text(encode(ResponseCompleteMessage()))
+        await websocket.send_text(encode(ResponseCompleteMessage(written=written_response)))
         return PendingTurn(
             transcript=transcript, sentences=sentences, written=written_response,
             leave_no_trace=leave_no_trace, interrupted=cancel.is_set(),

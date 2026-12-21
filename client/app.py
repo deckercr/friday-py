@@ -416,10 +416,14 @@ class FridayApp:
             self._late_answers = 0
         sentence = 0
         playing = False
+        written = ""
         try:
             for kind, payload in events:
                 if kind in ("interrupt_confirmed", "resume"):
                     self._settle_barge_in(kind)
+                    continue
+                if kind == "written":
+                    written = payload  # kept even after a barge-in: the page still shows the code
                     continue
                 if self._barge_state() == "confirmed":
                     continue  # she stopped: drain the rest of the reply unplayed
@@ -482,8 +486,8 @@ class FridayApp:
             except Exception as exc:  # noqa: BLE001 - a broken device mustn't block listening
                 print(f"Speaker error ({exc})")
                 speaker_failed = True
-        if answered:
-            self._publish({"type": "reply_end", "cut_off": stopped})
+        if answered or written:
+            self._publish({"type": "reply_end", "cut_off": stopped, "written": written})
         if self._client is client:
             self._report_played(client, stopped, played_unsent, heard, complete=not speaker_failed)
         return answered, failed, stopped, speaker_failed
