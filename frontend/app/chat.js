@@ -51,6 +51,9 @@ function startChat({ chat, input, send, light, codeTab }, { port }) {
       light.className = "light " + state;
       light.querySelector(".word").textContent = state;
     },
+    level(ev) {
+      window.fridayAvatar && window.fridayAvatar.setLevel(ev.value);
+    },
     partial(ev) {
       if (!partialBubble) partialBubble = bubble("user partial", "");
       partialBubble.firstChild.nodeValue = ev.text;
