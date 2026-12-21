@@ -40,6 +40,9 @@ class TextTurnMessage:
 @dataclass
 class ResponseCompleteMessage:
     type: str = "response_complete"
+    # Everything the model wrote for the reply, code included; empty for fixed
+    # replies and ignored turns.
+    written: str = ""
 
 
 @dataclass

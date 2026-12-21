@@ -196,3 +196,9 @@ def test_generate_stops_mid_stream_when_asked():
         list(_counting_chat(10, seen, produced).generate(
             [], should_stop=lambda: len(produced) >= 2))
     assert len(produced) < 10
+
+
+def test_prompt_asks_for_code_blocks_in_the_code_window():
+    assert "code window" in SYSTEM_PROMPT
+    assert "fenced code block" in SYSTEM_PROMPT
+    assert "code blocks." not in SYSTEM_PROMPT
