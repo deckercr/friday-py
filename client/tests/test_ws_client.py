@@ -427,6 +427,21 @@ def test_send_utterance_is_gone():
     assert not hasattr(FridayClient, "send_utterance")
 
 
+def test_read_reply_yields_written_before_returning():
+    text = "Hi.\n```py\nx\n```"
+    connection = FakeConnection([
+        json.dumps({"type": "response_text", "text": "Hi."}),
+        json.dumps({"type": "response_complete", "written": text}),
+    ])
+    events = list(FridayClient(connection)._read_reply())
+    assert events[-1] == ("written", text)
+
+
+def test_read_reply_without_written_yields_nothing_extra():
+    connection = FakeConnection([json.dumps({"type": "response_complete"})])
+    assert list(FridayClient(connection)._read_reply()) == []
+
+
 def test_text_turn_sends_message_and_yields_reply():
     connection = FakeConnection(
         [

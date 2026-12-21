@@ -1391,8 +1391,25 @@ def test_voice_turn_publishes_user_reply_and_end(monkeypatch):
         {"type": "user", "text": "hi", "typed": False},
         {"type": "reply", "text": "One."},
         {"type": "reply", "text": "Two."},
-        {"type": "reply_end", "cut_off": False},
+        {"type": "reply_end", "cut_off": False, "written": ""},
     ]
+
+
+def test_reply_end_carries_written(monkeypatch):
+    app, feed = _feed_app(monkeypatch)
+    app._client = FakeClient([
+        ("transcript", "hi"), ("response_text", "One."), ("sample_rate", 16000), ("audio", b"\x01"),
+        ("written", "W"),
+    ])
+    _send(app)
+    assert feed.events[-1] == {"type": "reply_end", "cut_off": False, "written": "W"}
+
+
+def test_code_only_reply_still_publishes_reply_end(monkeypatch):
+    app, feed = _feed_app(monkeypatch)
+    app._client = FakeClient([("transcript", "hi"), ("written", "```py\nx\n```")])
+    _send(app)
+    assert feed.events[-1] == {"type": "reply_end", "cut_off": False, "written": "```py\nx\n```"}
 
 
 def test_dropped_turn_publishes_dropped(monkeypatch):
@@ -1418,7 +1435,7 @@ def test_cut_off_reply_marks_reply_end(monkeypatch):
         _barge_in(app), ("interrupt_confirmed", None),
     ]]
     _send(app)
-    assert feed.events[-1] == {"type": "reply_end", "cut_off": True}
+    assert feed.events[-1] == {"type": "reply_end", "cut_off": True, "written": ""}
 
 
 def _typed_app(monkeypatch, client, state="sending"):
@@ -1445,7 +1462,7 @@ def test_typed_message_waits_until_idle(monkeypatch):
         {"type": "sent", "id": 1},
         {"type": "user", "text": "hello there", "typed": True},
         {"type": "reply", "text": "Hi."},
-        {"type": "reply_end", "cut_off": False},
+        {"type": "reply_end", "cut_off": False, "written": ""},
     ]
 
 

@@ -116,6 +116,9 @@ class FridayClient:
                 yield ("error", parsed["message"])
                 return
             elif kind == "response_complete":
+                written = parsed.get("written")
+                if isinstance(written, str) and written:
+                    yield ("written", written)
                 return
 
     def _send_turn_audio(self, outbox: TurnOutbox) -> None:
