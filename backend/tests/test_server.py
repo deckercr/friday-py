@@ -3205,3 +3205,66 @@ def test_text_turn_ignores_blank_and_oversized(text):
 
     assert transcript_msg == {"type": "transcript", "text": "real question"}
     assert llm.calls == [[{"role": "user", "content": "real question"}]]
+
+
+class ToolCallingLlm:
+    """First reply is only a tool call (Qwen4 reaching for a tool it doesn't
+    have); the next is a real answer."""
+
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.calls = []
+
+    def generate(self, history, should_stop=lambda: False):
+        self.calls.append(list(history))
+        yield from self.replies.pop(0)
+
+
+def _generate(llm, history):
+    import queue
+
+    from app.server import _generate_and_synthesize
+
+    results: queue.Queue = queue.Queue()
+    _generate_and_synthesize(llm, FakeTts(), history, results, threading.Event())
+    items = []
+    while not results.empty():
+        items.append(results.get())
+    return items
+
+
+def test_a_reply_that_is_only_a_tool_call_is_asked_again_without_tools():
+    from app.server import NO_TOOLS_NOTE
+
+    llm = ToolCallingLlm([
+        ["<tool_call> <function=memory_search> <parameter=query> Rick dog", " </parameter> </function> </tool_call>"],
+        ["It was a pitbull mix. ", "You haven't told me more."],
+    ])
+    history = [{"role": "user", "content": "What happened to my last dog?"}]
+    items = _generate(llm, history)
+    sentences = [payload for kind, payload, _ in items if kind == "sentence"]
+    assert sentences == ["It was a pitbull mix.", "You haven't told me more."]
+    assert not any("tool_call" in s or "memory_search" in s for s in sentences)
+    assert len(llm.calls) == 2
+    assert llm.calls[1][0] == {"role": "system", "content": NO_TOOLS_NOTE}
+    assert llm.calls[1][1:] == history
+    spoken, written = items[-1][1]
+    assert spoken == sentences
+    assert "tool_call" not in written and written == "It was a pitbull mix. You haven't told me more."
+
+
+def test_a_tool_call_inside_a_real_reply_is_not_spoken_and_not_retried():
+    llm = ToolCallingLlm([["Let me check my notes. <tool_call>x</tool_call> ", "It was a pitbull mix."]])
+    items = _generate(llm, [{"role": "user", "content": "dog?"}])
+    sentences = [payload for kind, payload, _ in items if kind == "sentence"]
+    assert sentences == ["Let me check my notes.", "It was a pitbull mix."]
+    assert len(llm.calls) == 1
+    assert "tool_call" not in items[-1][1][1]
+
+
+def test_a_second_tool_call_only_reply_is_not_retried_again():
+    llm = ToolCallingLlm([["<tool_call>x</tool_call>"], ["<tool_call>y</tool_call>"]])
+    items = _generate(llm, [{"role": "user", "content": "dog?"}])
+    assert [kind for kind, _, _ in items] == ["done"]
+    assert items[-1][1] == ([], "")
+    assert len(llm.calls) == 2

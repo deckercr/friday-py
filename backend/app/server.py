@@ -41,7 +41,7 @@ from app.memory.corrector import CORRECTION_TIMEOUT_SECONDS, RECENT_EXCHANGES
 from app.memory.prompt import format_memory_block
 from app.memory.recall import RecallResult
 from app.sentence_chunker import SentenceChunker
-from app.speech import FenceFilter, to_speech
+from app.speech import FenceFilter, ToolCallFilter, strip_tool_calls, to_speech
 from app.turn_stream import (
     CHUNK_SECONDS,
     PAUSE_CHUNKS,
@@ -965,6 +965,13 @@ def _error_text(exc: Exception) -> str:
     return str(exc) or repr(exc)
 
 
+NO_TOOLS_NOTE = (
+    "You have no tools: never write a tool call such as <tool_call>. What you "
+    "remember is already in these notes. Answer the user directly from it, and "
+    "say so plainly if you don't know."
+)
+
+
 def _generate_and_synthesize(
     llm, tts, history, result_queue: queue.Queue, cancel: threading.Event | None = None
 ) -> None:
@@ -1006,26 +1013,42 @@ def _generate_and_synthesize(
             spoken.append(sentence)
 
     stream = None
-    try:
-        stream = llm.generate(history, should_stop=cancel.is_set)
+
+    def run(messages) -> bool:
+        """One model reply, spoken as it streams. True when it was nothing
+        but a tool call (so nothing to say)."""
+        nonlocal stream
+        tool_calls = ToolCallFilter()
+        stream = llm.generate(messages, should_stop=cancel.is_set)
         for delta in stream:
             if cancel.is_set():
-                break
+                return False
             raw.append(delta)
-            speak(chunker.feed(fences.feed(delta)))
+            speak(chunker.feed(fences.feed(tool_calls.feed(delta))))
             if cancel.is_set():
-                break
+                return False
+        speak(chunker.feed(fences.feed(tool_calls.flush())))
+        speak(chunker.feed(fences.flush()))
+        remainder = chunker.flush()
+        speak([remainder] if remainder else [])
+        return tool_calls.dropped and not spoken
+
+    try:
+        if run(history) and not cancel.is_set():
+            logger.info("reply was only a tool call; asking again without tools")
+            close = getattr(stream, "close", None)
+            if close is not None:
+                with contextlib.suppress(Exception):
+                    close()
+            raw.clear()
+            run([{"role": "system", "content": NO_TOOLS_NOTE}, *history])
         if cancel.is_set():
             logger.info("reply stopped by a barge-in after %d sentences", len(spoken))
-        else:
-            speak(chunker.feed(fences.flush()))
-            remainder = chunker.flush()
-            speak([remainder] if remainder else [])
-        result_queue.put(("done", (list(spoken), "".join(raw)), None))
+        result_queue.put(("done", (list(spoken), strip_tool_calls("".join(raw))), None))
     except LlmInterrupted:
         # Stopped by cancel before the next delta (even before the first one).
         logger.info("reply stopped by a barge-in after %d sentences", len(spoken))
-        result_queue.put(("done", (list(spoken), "".join(raw)), None))
+        result_queue.put(("done", (list(spoken), strip_tool_calls("".join(raw))), None))
     except Exception as exc:
         logger.exception("LLM generation / synthesis failed")
         result_queue.put(("error", _error_text(exc), None))
