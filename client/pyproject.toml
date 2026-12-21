@@ -20,6 +20,7 @@ dependencies = [
     # GTK 3 and libayatana-appindicator. Without it pystray falls back to
     # its X11 backend, which has no menu.
     "pygobject>=3.50; sys_platform == 'linux'",
+    "pywebview>=6.0",
 ]
 
 [dependency-groups]
