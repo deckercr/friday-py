@@ -1527,3 +1527,50 @@ def test_feed_failure_does_not_stop_the_tray(monkeypatch):
 def test_bad_server_url_does_not_stop_the_tray():
     app = FridayApp(server_url="not a url:xx", wake_models=[])
     assert app._feed is not None
+
+
+def test_typed_send_is_not_started_inside_the_listeners_callback(monkeypatch):
+    client = TextClient(_ANSWER)
+    app, feed = _feed_app(monkeypatch, client)
+    listener = app._listener
+    listener._set_state("conversation")
+    listener._conversation_deadline = 0.0  # already timed out
+    listener._clock = lambda: 1.0
+    owned = []
+    real_begin = listener.begin_typed_turn
+
+    def begin():
+        owned.append(listener._lock._is_owned())
+        return real_begin()
+
+    listener.begin_typed_turn = begin
+    with app._typed_lock:
+        app._typed_queue.append((1, "hello there"))
+
+    listener.process_chunk(b"\x00\x00" * 1280)  # the timeout sets LISTENING
+
+    _wait_for(lambda: feed.types()[-1:] == ["reply_end"])
+    assert owned and not any(owned)  # never from inside the listener's own call
+    assert client.texts == ["hello there"]
+
+
+class _BrokenTextClient(TextClient):
+    def text_turn(self, text):
+        self.texts.append(text)
+        if len(self.texts) == 1:
+            raise OSError("connection refused")
+        return iter(self._scripts.pop(0))
+
+
+def test_failed_typed_turn_is_marked_failed_and_the_next_still_goes(monkeypatch):
+    client = _BrokenTextClient(_ANSWER)
+    monkeypatch.setattr("app.connect_to_server", lambda url: client)  # the reconnect
+    app, feed = _typed_app(monkeypatch, client)
+    app._on_feed_command({"type": "say", "text": "one"})
+    app._on_feed_command({"type": "say", "text": "two"})
+    app._listener._set_state("listening")
+    _wait_for(lambda: feed.types()[-1:] == ["reply_end"])
+    assert client.texts == ["one", "two"]
+    assert {"type": "failed", "id": 1} in feed.events
+    assert {"type": "failed", "id": 2} not in feed.events
+    assert feed.types().index("failed") < feed.events.index({"type": "sent", "id": 2})

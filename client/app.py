@@ -196,9 +196,9 @@ class FridayApp:
         with self._typed_lock:
             message_id, text = self._typed_queue.popleft()
         self._publish({"type": "sent", "id": message_id})
-        threading.Thread(target=self._run_text_turn, args=(text,), daemon=True).start()
+        threading.Thread(target=self._run_text_turn, args=(message_id, text), daemon=True).start()
 
-    def _run_text_turn(self, text: str) -> None:
+    def _run_text_turn(self, message_id: int, text: str) -> None:
         answered = failed = stopped = False
         with self._reply_lock:
             try:
@@ -220,6 +220,8 @@ class FridayApp:
                 self._discard_client()
                 failed = True
             finally:
+                if failed and not answered and not stopped:
+                    self._publish({"type": "failed", "id": message_id})
                 if not stopped:
                     if answered:
                         self._listener.mark_sending_finished()
@@ -250,7 +252,12 @@ class FridayApp:
         if previous == "conversation" and state == "listening":
             self._publish({"type": "conversation_end"})
         if state in ("listening", "conversation"):
-            self._send_next_typed()
+            with self._typed_lock:
+                waiting = bool(self._typed_queue)
+            if waiting:
+                # Not from inside the listener's state change: the listener is
+                # still mid-method, and moving its state here would corrupt it.
+                threading.Thread(target=self._send_next_typed, daemon=True).start()
 
     # -- streamed turns. The listener calls these on the mic thread while
     # holding its lock, so they never block: queue puts and a thread start.

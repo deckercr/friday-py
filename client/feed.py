@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 from websockets.asyncio.server import serve
 
 FEED_PORT = 8765
-HISTORY_TYPES = {"user", "reply", "reply_end", "dropped", "conversation_end", "pending", "sent"}
+HISTORY_TYPES = {"user", "reply", "reply_end", "dropped", "conversation_end", "pending", "sent", "failed"}
 COMMAND_TYPES = {"say", "end_conversation"}
 _CLIENT_QUEUE_LIMIT = 1000  # a client this far behind is dropped
 
