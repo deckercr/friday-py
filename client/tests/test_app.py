@@ -1312,3 +1312,308 @@ def test_tray_menu_has_open_friday_first():
     assert items[0].default
     items[0](app._icon)
     assert launcher.events == ["open"]
+
+
+# -- the window's feed and typed messages --
+
+
+class FakeFeed:
+    def __init__(self, start_ok=True, publish_raises=False):
+        self.events = []
+        self.states = []
+        self.start_ok = start_ok
+        self.publish_raises = publish_raises
+
+    def start(self):
+        return self.start_ok
+
+    def publish(self, event):
+        if self.publish_raises:
+            raise RuntimeError("feed is broken")
+        self.events.append(event)
+
+    def set_state(self, state):
+        if self.publish_raises:
+            raise RuntimeError("feed is broken")
+        self.states.append(state)
+
+    def types(self):
+        return [e["type"] for e in self.events]
+
+
+class TextClient:
+    """Plays one script per text_turn and records the typed texts."""
+
+    def __init__(self, *scripts):
+        self._scripts = list(scripts)
+        self.texts = []
+        self.sent = []
+        self.release = {}  # text -> Event the reply waits on
+
+    def text_turn(self, text):
+        self.texts.append(text)
+        script = self._scripts.pop(0)
+        gate = self.release.get(text)
+
+        def events():
+            if gate is not None:
+                gate.wait(5)
+            yield from script
+
+        return events()
+
+    def send_message(self, message):
+        self.sent.append(message)
+
+    def receive_control(self, timeout):
+        return None
+
+    def close(self):
+        pass
+
+
+def _feed_app(monkeypatch, client=None, feed=None):
+    monkeypatch.setattr("app.Player", _player_from(lambda chunk: None))
+    feed = feed or FakeFeed()
+    app = FridayApp(server_url="ws://test", wake_models=[], feed=feed)
+    app._client = client
+    return app, feed
+
+
+def test_voice_turn_publishes_user_reply_and_end(monkeypatch):
+    app, feed = _feed_app(monkeypatch)
+    app._client = FakeClient([
+        ("transcript", "hi"), ("response_text", "One."), ("sample_rate", 16000), ("audio", b"\x01"),
+        ("response_text", "Two."), ("sample_rate", 16000), ("audio", b"\x02"),
+    ])
+    _send(app)
+    assert feed.events == [
+        {"type": "user", "text": "hi", "typed": False},
+        {"type": "reply", "text": "One."},
+        {"type": "reply", "text": "Two."},
+        {"type": "reply_end", "cut_off": False},
+    ]
+
+
+def test_dropped_turn_publishes_dropped(monkeypatch):
+    app, feed = _feed_app(monkeypatch)
+    app._client = FakeClient([("turn_end", True)])
+    _send(app)
+    assert feed.events == [{"type": "dropped"}]
+
+
+def test_partials_are_published(monkeypatch):
+    app, feed = _feed_app(monkeypatch)
+    app._client = FakeClient([("partial", "hel"), ("partial", "hello"), ("turn_end", False)])
+    _send(app)
+    assert feed.events == [{"type": "partial", "text": "hel"}, {"type": "partial", "text": "hello"}]
+
+
+def test_cut_off_reply_marks_reply_end(monkeypatch):
+    client = ScriptedClient([])
+    app, player, _ = _barge_app(monkeypatch, client)
+    feed = app._feed = FakeFeed()
+    client._scripts = [[
+        ("response_text", "One."), ("sample_rate", 16000), ("audio", b"\x01"),
+        _barge_in(app), ("interrupt_confirmed", None),
+    ]]
+    _send(app)
+    assert feed.events[-1] == {"type": "reply_end", "cut_off": True}
+
+
+def _typed_app(monkeypatch, client, state="sending"):
+    app, feed = _feed_app(monkeypatch, client)
+    app._listener._set_state(state)
+    return app, feed
+
+
+_ANSWER = [("transcript", "hello there"), ("response_text", "Hi."), ("sample_rate", 16000), ("audio", b"\x01")]
+
+
+def test_typed_message_waits_until_idle(monkeypatch):
+    client = TextClient(_ANSWER)
+    app, feed = _typed_app(monkeypatch, client)
+    app._on_feed_command({"type": "say", "text": " hello there "})
+    assert feed.events == [{"type": "pending", "id": 1, "text": "hello there"}]
+    assert client.texts == []
+
+    app._listener._set_state("conversation")  # she became idle
+    _wait_for(lambda: feed.types()[-1:] == ["reply_end"])
+    assert client.texts == ["hello there"]
+    assert feed.events == [
+        {"type": "pending", "id": 1, "text": "hello there"},
+        {"type": "sent", "id": 1},
+        {"type": "user", "text": "hello there", "typed": True},
+        {"type": "reply", "text": "Hi."},
+        {"type": "reply_end", "cut_off": False},
+    ]
+
+
+def test_typed_messages_send_in_order(monkeypatch):
+    client = TextClient(_ANSWER, _ANSWER)
+    client.release["one"] = gate = threading.Event()
+    app, feed = _typed_app(monkeypatch, client)
+    app._on_feed_command({"type": "say", "text": "one"})
+    app._on_feed_command({"type": "say", "text": "two"})
+    app._listener._set_state("listening")
+    _wait_for(lambda: client.texts == ["one"])
+    time.sleep(0.05)
+    assert client.texts == ["one"]  # the second waits for the first's turn
+    assert [e["id"] for e in feed.events if e["type"] == "sent"] == [1]
+    gate.set()
+    _wait_for(lambda: client.texts == ["one", "two"])
+    _wait_for(lambda: feed.types().count("reply_end") == 2)
+    assert [e["id"] for e in feed.events if e["type"] == "sent"] == [1, 2]
+
+
+def test_blank_typed_message_ignored(monkeypatch):
+    client = TextClient()
+    app, feed = _typed_app(monkeypatch, client, state="listening")
+    app._on_feed_command({"type": "say", "text": "   "})
+    app._on_feed_command({"type": "say"})
+    assert feed.events == [] and client.texts == []
+    assert app._listener.state == "listening"
+
+
+def test_typed_turn_opens_conversation_mode(monkeypatch):
+    client = TextClient(_ANSWER)
+    app, feed = _typed_app(monkeypatch, client, state="listening")
+    app._on_feed_command({"type": "say", "text": "hello there"})
+    _wait_for(lambda: feed.types()[-1:] == ["reply_end"])
+    _wait_for(lambda: app._listener.state == "conversation")
+
+
+def test_end_conversation_command(monkeypatch):
+    app, feed = _feed_app(monkeypatch)
+    app._listener._set_state("conversation")
+    app._on_feed_command({"type": "end_conversation"})
+    assert app._listener.state == "listening"
+
+
+def test_light_follows_listener_and_playback(monkeypatch):
+    app, feed = _feed_app(monkeypatch)
+    app._on_state_change("listening")
+    app._on_state_change("recording")
+    app._on_state_change("sending")
+    app._set_playing(True)
+    app._set_playing(False)
+    app._on_state_change("conversation")
+    app._on_state_change("listening")
+    assert feed.states == ["idle", "listening", "thinking", "speaking", "thinking", "listening", "idle"]
+
+
+def test_conversation_end_published_on_timeout_or_end(monkeypatch):
+    app, feed = _feed_app(monkeypatch)
+    app._on_state_change("conversation")
+    assert "conversation_end" not in feed.types()
+    app._on_state_change("listening")
+    assert feed.types() == ["conversation_end"]
+
+
+def test_feed_failure_does_not_stop_the_tray(monkeypatch):
+    played = []
+    monkeypatch.setattr("app.Player", _player_from(played.append))
+    feed = FakeFeed(start_ok=False, publish_raises=True)
+    app = FridayApp(server_url="ws://test", wake_models=[], feed=feed)
+    app._client = FakeClient(
+        [("partial", "x"), ("transcript", "hi"), ("response_text", "Hi."), ("sample_rate", 16000), ("audio", b"\x01")]
+    )
+    app._listener._set_state("sending")
+    _send(app)
+    assert played == [b"\x01"]
+    assert app._listener.state == "conversation"
+
+
+def test_bad_server_url_does_not_stop_the_tray():
+    app = FridayApp(server_url="not a url:xx", wake_models=[])
+    assert app._feed is not None
+
+
+def test_typed_send_is_not_started_inside_the_listeners_callback(monkeypatch):
+    client = TextClient(_ANSWER)
+    app, feed = _feed_app(monkeypatch, client)
+    listener = app._listener
+    listener._set_state("conversation")
+    listener._conversation_deadline = 0.0  # already timed out
+    listener._clock = lambda: 1.0
+    owned = []
+    real_begin = listener.begin_typed_turn
+
+    def begin():
+        owned.append(listener._lock._is_owned())
+        return real_begin()
+
+    listener.begin_typed_turn = begin
+    with app._typed_lock:
+        app._typed_queue.append((1, "hello there"))
+
+    listener.process_chunk(b"\x00\x00" * 1280)  # the timeout sets LISTENING
+
+    _wait_for(lambda: feed.types()[-1:] == ["reply_end"])
+    assert owned and not any(owned)  # never from inside the listener's own call
+    assert client.texts == ["hello there"]
+
+
+class _BrokenTextClient(TextClient):
+    def text_turn(self, text):
+        self.texts.append(text)
+        if len(self.texts) == 1:
+            raise OSError("connection refused")
+        return iter(self._scripts.pop(0))
+
+
+def test_failed_typed_turn_is_marked_failed_and_the_next_still_goes(monkeypatch):
+    client = _BrokenTextClient(_ANSWER)
+    monkeypatch.setattr("app.connect_to_server", lambda url: client)  # the reconnect
+    app, feed = _typed_app(monkeypatch, client)
+    app._on_feed_command({"type": "say", "text": "one"})
+    app._on_feed_command({"type": "say", "text": "two"})
+    app._listener._set_state("listening")
+    _wait_for(lambda: feed.types()[-1:] == ["reply_end"])
+    assert client.texts == ["one", "two"]
+    assert {"type": "failed", "id": 1} in feed.events
+    assert {"type": "failed", "id": 2} not in feed.events
+    assert feed.types().index("failed") < feed.events.index({"type": "sent", "id": 2})
+
+
+def test_oversized_typed_message_is_shown_as_failed_and_not_queued(monkeypatch):
+    client = TextClient()
+    app, feed = _typed_app(monkeypatch, client, state="listening")
+    text = "x" * 4001
+    app._on_feed_command({"type": "say", "text": text})
+    assert feed.events == [{"type": "pending", "id": 1, "text": text}, {"type": "failed", "id": 1}]
+    assert client.texts == [] and not app._typed_queue
+    assert app._listener.state == "listening"
+
+
+def test_blank_voice_transcript_publishes_dropped_not_a_user_bubble(monkeypatch):
+    app, feed = _feed_app(monkeypatch)
+    app._client = FakeClient([("transcript", "  ")])
+    _send(app)
+    assert feed.events == [{"type": "dropped"}]
+
+
+def test_kept_turn_whose_stream_ends_before_turn_end_publishes_dropped(monkeypatch):
+    app, feed = _feed_app(monkeypatch)
+    client = FakeClient([])
+    client.stream_turn = lambda outbox: iter([("error", "boom")])
+    app._client = client
+    _send(app)
+    assert feed.events == [{"type": "dropped"}]
+
+
+def test_typed_queue_emptied_after_begin_releases_the_listener(monkeypatch):
+    client = TextClient()
+    app, feed = _typed_app(monkeypatch, client, state="listening")
+    app._typed_queue.append((1, "hi"))
+    real_begin = app._listener.begin_typed_turn
+
+    def begin():
+        ok = real_begin()
+        app._typed_queue.clear()  # another thread sent it meanwhile
+        return ok
+
+    app._listener.begin_typed_turn = begin
+    app._send_next_typed()
+    assert app._listener.state == "listening"
+    assert client.texts == [] and feed.events == []

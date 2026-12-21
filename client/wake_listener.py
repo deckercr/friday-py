@@ -216,6 +216,16 @@ class WakeWordListener:
                 self._on_event("conversation mode off (no answer)")
             self._set_state(LISTENING)
 
+    def begin_typed_turn(self) -> bool:
+        """A typed message is about to be sent: take the SENDING state so the
+        mic starts no turn meanwhile. Only when idle (listening or in a
+        conversation) with nothing playing; otherwise nothing changes."""
+        with self._lock:
+            if self._state not in (LISTENING, CONVERSATION) or self._playing:
+                return False
+            self._set_state(SENDING)
+            return True
+
     def end_conversation(self) -> None:
         """Back to needing the wake word; only acts while waiting in a conversation."""
         with self._lock:

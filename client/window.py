@@ -15,10 +15,11 @@ DEFAULT_SIZE = (1200, 800)
 MIN_SIZE = (900, 600)
 
 
-def window_url(server_url: str) -> str:
+def window_url(server_url: str, feed_port: str | None = None) -> str:
     parts = urlsplit(server_url)
     scheme = "https" if parts.scheme == "wss" else "http"
-    return f"{scheme}://{parts.netloc}/app/"
+    url = f"{scheme}://{parts.netloc}/app/"
+    return f"{url}?feed={feed_port}" if feed_port else url
 
 
 def load_size(path: Path) -> tuple[int, int]:
@@ -64,7 +65,7 @@ class SizeTracker:
 def main() -> None:
     import webview  # imported here so tests need no display
 
-    url = window_url(os.environ.get("FRIDAY_SERVER_URL", SERVER_URL))
+    url = window_url(os.environ.get("FRIDAY_SERVER_URL", SERVER_URL), os.environ.get("FRIDAY_FEED_PORT"))
     width, height = load_size(SIZE_PATH)
     window = webview.create_window("Friday", url, width=width, height=height, min_size=MIN_SIZE)
     tracker = SizeTracker(SIZE_PATH, (width, height))

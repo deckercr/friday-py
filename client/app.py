@@ -1,4 +1,5 @@
 import base64
+import collections
 import os
 import subprocess
 import sys
@@ -11,11 +12,13 @@ from PIL import Image, ImageDraw
 from websockets.exceptions import WebSocketException
 
 from audio import Player, listen_chunks
+from feed import FEED_PORT, LocalFeed, origin_of
 from turn_outbox import TurnOutbox
 from wake_listener import CHUNK_SAMPLES, SAMPLE_RATE, WakeWordListener
 from wake_word_model import OpenWakeWordModel
 from ws_client import SERVER_URL, connect_to_server
 
+MAX_TYPED_CHARS = 4000  # the backend ignores longer typed messages
 MODELS_DIR = os.path.join(os.path.dirname(__file__), "models")
 # A barge-in probe the backend never answers (e.g. the connection dropped)
 # counts as "no words", so she is never left paused.
@@ -68,8 +71,15 @@ class WindowLauncher:
 
 
 class FridayApp:
-    def __init__(self, server_url: str, wake_models, window_launcher=None):
+    def __init__(self, server_url: str, wake_models, window_launcher=None, feed=None):
         self._server_url = server_url
+        # Typed messages from the window wait here (id, text) until she is idle.
+        self._typed_lock = threading.Lock()
+        self._typed_queue = collections.deque()
+        self._typed_next_id = 0
+        self._listener_state = "listening"
+        self._speaking = False
+        self._feed = feed if feed is not None else self._make_feed(server_url)
         self._window = window_launcher or WindowLauncher(
             [sys.executable, str(Path(__file__).with_name("window.py"))]
         )
@@ -118,6 +128,121 @@ class FridayApp:
             on_probe_ready=self._on_probe_ready,
         )
 
+    def _make_feed(self, server_url: str):
+        try:
+            origin = origin_of(server_url)
+        except Exception:  # noqa: BLE001 - a bad URL must never stop the tray
+            origin = "null-no-such-origin"  # matches nothing: only Origin-less clients get in
+        try:
+            port = int(os.environ.get("FRIDAY_FEED_PORT") or FEED_PORT)
+        except ValueError:
+            port = FEED_PORT
+        return LocalFeed(port, origin, self._on_feed_command)
+
+    # -- the window's feed. Never lets a feed problem touch a turn.
+
+    def _publish(self, event: dict) -> None:
+        try:
+            self._feed.publish(event)
+        except Exception as exc:  # noqa: BLE001 - the feed must never break a turn
+            print(f"Chat feed publish failed ({exc})")
+
+    def _set_light(self) -> None:
+        if self._speaking:
+            light = "speaking"
+        else:
+            light = {
+                "listening": "idle",
+                "conversation": "listening",
+                "recording": "listening",
+                "sending": "thinking",
+            }.get(self._listener_state, "idle")
+        try:
+            self._feed.set_state(light)
+        except Exception as exc:  # noqa: BLE001
+            print(f"Chat feed state failed ({exc})")
+
+    def _set_playing(self, playing: bool) -> None:
+        self._listener.set_playing(playing)
+        if self._speaking != playing:
+            self._speaking = playing
+            self._set_light()
+
+    def _on_feed_command(self, command: dict) -> None:
+        """From the feed's thread: queue, never run a turn here."""
+        kind = command.get("type")
+        if kind == "end_conversation":
+            self._end_conversation()
+        elif kind == "say":
+            text = command.get("text")
+            text = text.strip() if isinstance(text, str) else ""
+            if not text:
+                return
+            with self._typed_lock:
+                self._typed_next_id += 1
+                message_id = self._typed_next_id
+                too_long = len(text) > MAX_TYPED_CHARS
+                if not too_long:
+                    self._typed_queue.append((message_id, text))
+            self._publish({"type": "pending", "id": message_id, "text": text})
+            if too_long:
+                self._publish({"type": "failed", "id": message_id})
+                return
+            self._send_next_typed()
+
+    def _send_next_typed(self) -> None:
+        """Send the oldest typed message if she is idle. Not holding the
+        queue lock across begin_typed_turn: the listener calls in here
+        holding its own lock."""
+        with self._typed_lock:
+            if not self._typed_queue:
+                return
+        if not self._listener.begin_typed_turn():
+            return
+        with self._typed_lock:
+            if not self._typed_queue:
+                # Another thread took it meanwhile: don't leave her in SENDING.
+                message_id = None
+            else:
+                message_id, text = self._typed_queue.popleft()
+        if message_id is None:
+            self._listener.mark_sending_finished(answered=False)
+            return
+        self._publish({"type": "sent", "id": message_id})
+        threading.Thread(target=self._run_text_turn, args=(message_id, text), daemon=True).start()
+
+    def _run_text_turn(self, message_id: int, text: str) -> None:
+        answered = failed = stopped = False
+        with self._reply_lock:
+            try:
+                try:
+                    if self._client is None:
+                        self._client = connect_to_server(self._server_url)
+                        with self._barge_lock:
+                            self._late_answers = 0
+                    client = self._client
+                    events = client.text_turn(text)
+                except (OSError, WebSocketException, ValueError, KeyError) as exc:
+                    print(f"Disconnected ({exc}); will reconnect on next utterance")
+                    self._discard_client()
+                    failed = True
+                    return
+                answered, failed, stopped, _ = self._play_reply(client, events, typed=True)
+            except Exception as exc:  # noqa: BLE001 - the listener must always be released
+                print(f"Typed turn failed ({exc})")
+                self._discard_client()
+                failed = True
+            finally:
+                if failed and not answered and not stopped:
+                    self._publish({"type": "failed", "id": message_id})
+                if not stopped:
+                    if answered:
+                        self._listener.mark_sending_finished()
+                    elif failed:
+                        self._listener.mark_sending_failed()
+                    else:
+                        self._listener.mark_sending_finished(answered=False)
+
     def _open_window(self, icon=None, item=None) -> None:
         try:
             self._window.open()
@@ -135,6 +260,17 @@ class FridayApp:
 
     def _on_state_change(self, state: str) -> None:
         self._icon.icon = _create_icon_image(_ICON_COLORS[state])
+        previous, self._listener_state = self._listener_state, state
+        self._set_light()
+        if previous == "conversation" and state == "listening":
+            self._publish({"type": "conversation_end"})
+        if state in ("listening", "conversation"):
+            with self._typed_lock:
+                waiting = bool(self._typed_queue)
+            if waiting:
+                # Not from inside the listener's state change: the listener is
+                # still mid-method, and moving its state here would corrupt it.
+                threading.Thread(target=self._send_next_typed, daemon=True).start()
 
     # -- streamed turns. The listener calls these on the mic thread while
     # holding its lock, so they never block: queue puts and a thread start.
@@ -183,6 +319,7 @@ class FridayApp:
         for kind, payload in events:
             if kind == "partial":
                 print(f"Hearing: {payload}")
+                self._publish({"type": "partial", "text": payload})
             elif kind == "turn_end":
                 self._listener.turn_ended(turn_id, payload)
                 return not payload
@@ -227,6 +364,7 @@ class FridayApp:
                 # so its stream for this one is still open: start afresh.
                 print("The reply ended before the turn did; will reconnect on next utterance")
                 self._discard_client()
+                self._publish({"type": "dropped"})
                 failed = True
                 return
             if not kept:
@@ -235,6 +373,7 @@ class FridayApp:
                 # it ended this turn itself and waits in SENDING for a callback
                 # that nothing else will make.
                 dropped = True
+                self._publish({"type": "dropped"})
                 if outbox.sent:
                     self._listener.mark_sending_finished(answered=False)
                 try:
@@ -245,78 +384,7 @@ class FridayApp:
                     self._discard_client()
                 return
 
-            player = Player()
-            with self._barge_lock:
-                self._player, self._barge, self._played_unsent = player, None, None
-                # An answer still owed to the last reply's timed-out probe
-                # arrives before anything of this one (the backend reads one
-                # message at a time), so it can't be meant for this reply.
-                self._late_answers = 0
-            sentence = 0
-            playing = False
-            try:
-                for kind, payload in events:
-                    if kind in ("interrupt_confirmed", "resume"):
-                        self._settle_barge_in(kind)
-                        continue
-                    if self._barge_state() == "confirmed":
-                        continue  # she stopped: drain the rest of the reply unplayed
-                    if kind == "transcript":
-                        print(f"Transcript: {payload}")
-                    elif kind == "response_text":
-                        answered = True
-                        print(f"Response: {payload}")
-                    elif kind == "sample_rate":
-                        player.start_sentence(sentence, payload)
-                        sentence += 1
-                    elif kind == "audio":
-                        answered = True
-                        player.write(payload)
-                        if not playing:
-                            playing = True
-                            self._listener.set_playing(True)
-                    elif kind == "error":
-                        failed = True
-                        print(f"Error: {payload}")
-                # The stream ends long before playback does; the user can
-                # still talk over her until it has finished.
-                speaker_failed = not self._finish_playback(client, player)
-            except (OSError, WebSocketException, ValueError, KeyError) as exc:
-                print(f"Disconnected mid-response ({exc}); will reconnect on next utterance")
-                failed = True
-                self._discard_client()
-            except Exception as exc:  # noqa: BLE001 - e.g. sounddevice.PortAudioError during playback
-                # The rest of this response is still unread on the socket;
-                # reusing it would replay old audio on the next utterance.
-                print(f"Response interrupted ({exc}); will reconnect on next utterance")
-                failed = True
-                self._discard_client()
-            finally:
-                # A probe still waiting can't be answered now: carry on as if
-                # it had no words, so the leftover audio isn't stuck paused.
-                self._settle_barge_in("resume", from_backend=False)
-                self._listener.set_playing(False)
-                with self._barge_lock:
-                    stopped = self._barge == "confirmed"
-                    played_unsent = self._played_unsent
-                    self._player, self._barge, self._played_unsent = None, None, None
-                heard = 0
-                try:
-                    try:
-                        if not stopped:
-                            # Nothing can pause it now (no _player), but a
-                            # settle that was mid-way when we got here may
-                            # have left it paused; wait_done would never end.
-                            player.resume()
-                            player.wait_done(None)  # lets the last piece finish playing
-                    finally:
-                        heard = player.sentences_started()
-                        player.close()
-                except Exception as exc:  # noqa: BLE001 - a broken device mustn't block listening
-                    print(f"Speaker error ({exc})")
-                    speaker_failed = True
-            if self._client is client:
-                self._report_played(client, stopped, played_unsent, heard, complete=not speaker_failed)
+            answered, failed, stopped, speaker_failed = self._play_reply(client, events)
         finally:
             # After a confirmed barge-in the listener has already moved on to
             # the user's new words; resetting it would throw them away.
@@ -334,6 +402,91 @@ class FridayApp:
                     self._mark_sending_failed(outbox)
                 else:
                     self._listener.mark_sending_finished(answered=False)
+
+    def _play_reply(self, client, events, typed: bool = False):
+        """Play the reply in `events`, handling barge-in, and report how much
+        was heard. Returns (answered, failed, stopped, speaker_failed)."""
+        answered = failed = stopped = speaker_failed = False
+        player = Player()
+        with self._barge_lock:
+            self._player, self._barge, self._played_unsent = player, None, None
+            # An answer still owed to the last reply's timed-out probe
+            # arrives before anything of this one (the backend reads one
+            # message at a time), so it can't be meant for this reply.
+            self._late_answers = 0
+        sentence = 0
+        playing = False
+        try:
+            for kind, payload in events:
+                if kind in ("interrupt_confirmed", "resume"):
+                    self._settle_barge_in(kind)
+                    continue
+                if self._barge_state() == "confirmed":
+                    continue  # she stopped: drain the rest of the reply unplayed
+                if kind == "transcript":
+                    print(f"Transcript: {payload}")
+                    if payload.strip():
+                        self._publish({"type": "user", "text": payload, "typed": typed})
+                    else:
+                        self._publish({"type": "dropped"})
+                elif kind == "response_text":
+                    answered = True
+                    print(f"Response: {payload}")
+                    self._publish({"type": "reply", "text": payload})
+                elif kind == "sample_rate":
+                    player.start_sentence(sentence, payload)
+                    sentence += 1
+                elif kind == "audio":
+                    answered = True
+                    player.write(payload)
+                    if not playing:
+                        playing = True
+                        self._set_playing(True)
+                elif kind == "error":
+                    failed = True
+                    print(f"Error: {payload}")
+            # The stream ends long before playback does; the user can
+            # still talk over her until it has finished.
+            speaker_failed = not self._finish_playback(client, player)
+        except (OSError, WebSocketException, ValueError, KeyError) as exc:
+            print(f"Disconnected mid-response ({exc}); will reconnect on next utterance")
+            failed = True
+            self._discard_client()
+        except Exception as exc:  # noqa: BLE001 - e.g. sounddevice.PortAudioError during playback
+            # The rest of this response is still unread on the socket;
+            # reusing it would replay old audio on the next utterance.
+            print(f"Response interrupted ({exc}); will reconnect on next utterance")
+            failed = True
+            self._discard_client()
+        finally:
+            # A probe still waiting can't be answered now: carry on as if
+            # it had no words, so the leftover audio isn't stuck paused.
+            self._settle_barge_in("resume", from_backend=False)
+            self._set_playing(False)
+            with self._barge_lock:
+                stopped = self._barge == "confirmed"
+                played_unsent = self._played_unsent
+                self._player, self._barge, self._played_unsent = None, None, None
+            heard = 0
+            try:
+                try:
+                    if not stopped:
+                        # Nothing can pause it now (no _player), but a
+                        # settle that was mid-way when we got here may
+                        # have left it paused; wait_done would never end.
+                        player.resume()
+                        player.wait_done(None)  # lets the last piece finish playing
+                finally:
+                    heard = player.sentences_started()
+                    player.close()
+            except Exception as exc:  # noqa: BLE001 - a broken device mustn't block listening
+                print(f"Speaker error ({exc})")
+                speaker_failed = True
+        if answered:
+            self._publish({"type": "reply_end", "cut_off": stopped})
+        if self._client is client:
+            self._report_played(client, stopped, played_unsent, heard, complete=not speaker_failed)
+        return answered, failed, stopped, speaker_failed
 
     def _report_played(self, client, stopped: bool, played_unsent, sentences: int, complete: bool) -> None:
         """Tell the backend how much of the reply was heard, before the next turn."""
@@ -368,7 +521,7 @@ class FridayApp:
                 done = True
             if done:
                 # Stop barge-in detection, then make sure none started meanwhile.
-                self._listener.set_playing(False)
+                self._set_playing(False)
                 if self._barge_state() is None:
                     return speaker_ok
                 continue
@@ -470,7 +623,7 @@ class FridayApp:
             heard = player.drop()
             if not confirmed_by_backend:
                 self._played_unsent = heard
-        self._listener.set_playing(False)
+        self._set_playing(False)
         self._listener.confirm_barge_in()
         print(f"Interrupted after {heard} sentence(s)" + (" (late confirm)" if late_confirm else ""))
         if confirmed_by_backend:
@@ -516,7 +669,12 @@ class FridayApp:
                 backoff_seconds = min(backoff_seconds * 2, 30.0)
 
     def run(self) -> None:
+        try:
+            self._feed.start()
+        except Exception as exc:  # noqa: BLE001 - the tray works without the feed
+            print(f"Chat feed did not start ({exc})")
         threading.Thread(target=self._listen_forever, daemon=True).start()
+        self._send_next_typed()
         self._icon.run()
 
 

@@ -5,6 +5,7 @@ from app.protocol import (
     ErrorMessage,
     ResponseCompleteMessage,
     ResponseTextMessage,
+    TextTurnMessage,
     TranscriptMessage,
     decode,
     encode,
@@ -39,3 +40,8 @@ def test_encode_response_complete_message():
 def test_decode_round_trip():
     raw = encode(TranscriptMessage(text="round trip"))
     assert decode(raw) == {"text": "round trip", "type": "transcript"}
+
+
+def test_text_turn_message_round_trip():
+    raw = encode(TextTurnMessage(text="What day is Christmas?"))
+    assert decode(raw) == {"type": "text_turn", "text": "What day is Christmas?"}

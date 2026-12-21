@@ -55,6 +55,7 @@ from app.turn_stream import (
 logger = logging.getLogger(__name__)
 
 MAX_UTTERANCE_BYTES = 16_000 * 1 * 2 * 60  # 60 seconds of PCM16 mono (the tray app records up to 45)
+MAX_TYPED_CHARS = 4000  # longest typed turn the window may send
 MAX_HISTORY_MESSAGES = 20  # 10 user/assistant turn-pairs
 WORKER_JOIN_TIMEOUT_SECONDS = 120
 UNAVAILABLE_TEXT = "I can't reach my model right now."
@@ -918,6 +919,16 @@ def create_app(stt, tts, llm, archive: Archive | None = None, recall=None,
                         turns.finalize()
                         raw_audio, buffer = bytes(buffer), bytearray()
                         turns.start_turn(raw_audio, follow_up=parsed.get("follow_up") is True)
+                    elif kind == "text_turn":
+                        text = parsed.get("text")
+                        text = text.strip() if isinstance(text, str) else ""
+                        if not text or len(text) > MAX_TYPED_CHARS:
+                            logger.info("ignored a typed turn of %d characters", len(text))
+                            await websocket.send_text(encode(ResponseCompleteMessage()))
+                            continue
+                        await turns.wait_for_turn()
+                        turns.finalize()
+                        turns.start_turn(b"", follow_up=True, transcript=text)
                     elif kind == "maybe_interrupt":
                         await turns.probe(parsed.get("audio"))
                     elif kind == "played":

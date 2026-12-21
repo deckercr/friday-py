@@ -135,3 +135,8 @@ def test_closing_survives_an_unwritable_path(tmp_path):
     blocker.write_text("x")
     tracker = SizeTracker(blocker / "window.json", (1200, 800))
     tracker.closing()  # must not raise: losing the size must never stop the close
+
+
+def test_window_url_carries_feed_port_when_set():
+    assert window_url("ws://mindForge.local:8000/ws/session", "9000") == "http://mindForge.local:8000/app/?feed=9000"
+    assert window_url("ws://mindForge.local:8000/ws/session", None) == "http://mindForge.local:8000/app/"

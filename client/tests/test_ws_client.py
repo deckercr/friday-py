@@ -425,3 +425,23 @@ def test_stream_turn_sends_never_interleave_with_probes():
 
 def test_send_utterance_is_gone():
     assert not hasattr(FridayClient, "send_utterance")
+
+
+def test_text_turn_sends_message_and_yields_reply():
+    connection = FakeConnection(
+        [
+            json.dumps({"type": "transcript", "text": "hello"}),
+            json.dumps({"type": "response_text", "text": "Hi.", "sample_rate": 32000}),
+            b"pcm",
+            json.dumps({"type": "response_complete"}),
+            json.dumps({"type": "transcript", "text": "never read"}),
+        ]
+    )
+    events = list(FridayClient(connection).text_turn("hello"))
+    assert json.loads(connection.sent[0]) == {"type": "text_turn", "text": "hello"}
+    assert events == [
+        ("transcript", "hello"),
+        ("response_text", "Hi."),
+        ("sample_rate", 32000),
+        ("audio", b"pcm"),
+    ]
