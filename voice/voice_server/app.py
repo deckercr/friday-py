@@ -1,12 +1,19 @@
 """HTTP API: POST /speak streams one sentence of speech as raw PCM."""
+import logging
+import queue
 import threading
 
+from anyio import to_thread
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from voice_server.pcm import to_pcm16
 from voice_server.text import prepare
+
+
+log = logging.getLogger(__name__)
+_DONE = object()  # ends a chunk queue, also after an error
 
 
 class SpeakRequest(BaseModel):
@@ -28,11 +35,35 @@ def create_app(engine, gain_db: float = 8.5) -> FastAPI:
         if not text:
             raise HTTPException(status_code=400, detail="text is empty")
 
-        def body():
-            with lock:  # released when the stream ends or the client goes away
-                for samples in engine.stream(text):
-                    yield to_pcm16(samples, gain_db)
+        chunks: queue.Queue = queue.Queue()
+        stop = threading.Event()
 
+        def produce():
+            # The producer owns the lock and the engine's generator, so a client
+            # that goes away mid-chunk cannot leave either held.
+            try:
+                with lock:
+                    gen = engine.stream(text)
+                    try:
+                        for samples in gen:
+                            chunks.put(to_pcm16(samples, gain_db))
+                            if stop.is_set():
+                                break
+                    finally:
+                        gen.close()
+            except Exception:
+                log.exception("speech synthesis failed")
+            finally:
+                chunks.put(_DONE)
+
+        async def body():
+            try:
+                while (chunk := await to_thread.run_sync(chunks.get)) is not _DONE:
+                    yield chunk
+            finally:
+                stop.set()
+
+        threading.Thread(target=produce, daemon=True).start()
         return StreamingResponse(
             body(),
             media_type="application/octet-stream",

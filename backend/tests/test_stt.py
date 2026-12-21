@@ -59,3 +59,34 @@ def test_max_no_speech_prob_leaves_nothing_for_pure_noise(mock_whisper_model_cls
     mock_whisper_model_cls.return_value = mock_model
 
     assert SpeechToText().transcribe(np.zeros(16000, dtype=np.float32), max_no_speech_prob=0.15) == ""
+
+
+@patch("app.stt.WhisperModel")
+def test_probe_logs_every_segment_it_heard_with_its_score(mock_whisper_model_cls, caplog):
+    mock_whisper_model_cls.return_value.transcribe.return_value = (
+        [_scored_segment(" Let me finish.", 0.04), _scored_segment(" Thank you.", 0.55)],
+        None,
+    )
+    with caplog.at_level("INFO", logger="app.stt"):
+        text = SpeechToText().transcribe(np.zeros(16000, np.float32), max_no_speech_prob=0.15)
+    assert text == "Let me finish."
+    assert "probe heard 'Let me finish.' (no-speech 0.04, kept)" in caplog.text
+    assert "probe heard 'Thank you.' (no-speech 0.55, dropped)" in caplog.text
+
+
+@patch("app.stt.WhisperModel")
+def test_probe_logs_when_it_heard_nothing(mock_whisper_model_cls, caplog):
+    mock_whisper_model_cls.return_value.transcribe.return_value = ([], None)
+    with caplog.at_level("INFO", logger="app.stt"):
+        SpeechToText().transcribe(np.zeros(16000, np.float32), max_no_speech_prob=0.15)
+    assert "probe heard nothing" in caplog.text
+
+
+@patch("app.stt.WhisperModel")
+def test_plain_transcripts_are_not_logged(mock_whisper_model_cls, caplog):
+    mock_whisper_model_cls.return_value.transcribe.return_value = (
+        [_scored_segment(" Hello.", 0.01)], None,
+    )
+    with caplog.at_level("INFO", logger="app.stt"):
+        SpeechToText().transcribe(np.zeros(16000, np.float32))
+    assert "probe heard" not in caplog.text

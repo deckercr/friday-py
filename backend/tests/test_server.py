@@ -1963,10 +1963,11 @@ def _drain_reply(ws):
         texts.append(parsed["text"])
 
 
-# 2.1 s rather than 2.0 s of silence where the speech before it is not a
-# whole number of 80 ms chunks: the chunk that holds the speech's tail counts
-# as voiced, so 2.0 s more audio leaves 1.92 s of whole silent chunks.
-SILENCE_TO_END = 2.1
+# "hello world" does not sound finished, so the fallback waits 3.0 s. 3.1 s
+# rather than 3.0 s of silence where the speech before it is not a whole
+# number of 80 ms chunks: the chunk that holds the speech's tail counts as
+# voiced, so 3.0 s more audio leaves only 2.94 s of whole silent chunks.
+SILENCE_TO_END = 3.1
 
 
 def test_streamed_turn_ends_on_silence_and_answers():
@@ -1989,7 +1990,7 @@ def test_streamed_turn_with_too_little_speech_is_dropped():
     with client.websocket_connect("/ws/session") as ws:
         _stream_start(ws, 1)
         ws.send_bytes(_pcm(1000, 0.4))
-        ws.send_bytes(_pcm(0, 2.0))
+        ws.send_bytes(_pcm(0, SILENCE_TO_END))
         assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": True}
         assert _next_message(ws) == {"type": "response_complete"}
     assert stt.seconds == []
@@ -2176,7 +2177,7 @@ def test_turn_end_and_transcription_are_logged(caplog):
     client = TestClient(_streaming_app())
     with client.websocket_connect("/ws/session") as ws:
         _stream_start(ws, 1)
-        ws.send_bytes(_pcm(1000, 0.4) + _pcm(0, 2.0))
+        ws.send_bytes(_pcm(1000, 0.4) + _pcm(0, SILENCE_TO_END))
         _next_message(ws)
         _next_message(ws)
         _stream_start(ws, 2)
@@ -2184,7 +2185,967 @@ def test_turn_end_and_transcription_are_logged(caplog):
         _next_message(ws)
         _drain_reply(ws)
     messages = [r.getMessage() for r in caplog.records]
-    assert "turn 1 ended (silence) after 2.4 s, 0.40 s speech, dropped" in messages
-    assert any(m.startswith("turn 2 ended (silence) after 3.0 s, 1.04 s speech")
+    assert "turn 1 ended (silence) after 3.4 s, 0.40 s speech, dropped" in messages
+    assert any(m.startswith("turn 2 ended (silence) after 4.1 s, 1.04 s speech")
                and not m.endswith("dropped") for m in messages)
-    assert any(m.startswith("transcribed 3.1 s of audio in ") for m in messages)
+    assert any(m.startswith("transcribed 4.1 s of audio in ") for m in messages)
+
+
+# ---- Drafts (full-duplex step 3, Task 2)
+
+class RecordingWebSocket:
+    def __init__(self):
+        self.events = []
+
+    async def send_text(self, data):
+        self.events.append(json.loads(data)["type"])
+
+    async def send_bytes(self, data):
+        self.events.append("audio")
+
+
+def _run_draft(llm, cancel=None, stt=None, transcript="hello.", on_commit=None):
+    ws = RecordingWebSocket()
+    commits = []
+
+    async def default_commit(text):
+        commits.append(text)
+        ws.events.append("committed")
+
+    async def go():
+        return await _handle_utterance(
+            ws, b"\x00\x00" * 100, stt or FakeStt(), FakeTts(), llm, asyncio.Lock(), [],
+            cancel=cancel, transcript=transcript, on_commit=on_commit or default_commit,
+        )
+
+    return ws, commits, asyncio.run(go())
+
+
+def test_draft_sends_nothing_before_commit_and_commits_once():
+    ws, commits, pending = _run_draft(FakeLlm(["One sentence here. ", "Two sentences here."]))
+    assert commits == ["hello."]
+    assert ws.events[:3] == ["committed", "transcript", "response_text"]
+    assert ws.events.count("committed") == 1
+    assert ws.events[-1] == "response_complete"
+    assert pending is not None and pending.transcript == "hello."
+
+
+def test_draft_cancelled_before_commit_sends_nothing():
+    cancel = threading.Event()
+
+    class CancellingLlm:
+        def generate(self, history, should_stop=None):
+            cancel.set()
+            yield "Hello there, friend."
+
+    ws, commits, pending = _run_draft(CancellingLlm(), cancel=cancel)
+    assert ws.events == []
+    assert commits == []
+    assert pending is None
+
+
+def test_draft_error_before_commit_commits_then_reports_unless_cancelled():
+    ws, commits, pending = _run_draft(FakeLlmThatFails())
+    assert ws.events == ["committed", "transcript", "error"]
+    assert pending is None
+
+    cancel = threading.Event()
+
+    class CancelThenFail:
+        def generate(self, history, should_stop=None):
+            cancel.set()
+            raise RuntimeError("boom")
+            yield  # pragma: no cover
+
+    ws, commits, pending = _run_draft(CancelThenFail(), cancel=cancel)
+    assert ws.events == [] and commits == [] and pending is None
+
+
+def test_given_transcript_skips_stt():
+    class ExplodingStt:
+        def transcribe(self, audio, max_no_speech_prob=None):
+            raise AssertionError("STT must not run")
+
+    ws = RecordingWebSocket()
+    pending = asyncio.run(
+        _handle_utterance(
+            ws, b"", ExplodingStt(), FakeTts(), FakeLlm(["Hi there, friend."]),
+            asyncio.Lock(), [], transcript="hello.",
+        )
+    )
+    assert ws.events[0] == "transcript"
+    assert pending is not None and pending.transcript == "hello."
+
+
+# ---- Quick turns and early drafts (full-duplex step 3, Task 3)
+
+CHUNK_SECONDS = 0.08
+VOICED = 12 * CHUNK_SECONDS  # 0.96 s: whole chunks, so the first silent chunk is silent
+FALLBACK_CHUNKS = 19  # 1.5 s of silence is 18.75 chunks: the 19th ends the turn
+UNFINISHED_CHUNKS = 38  # words that don't sound finished (or none yet): 3.0 s is 37.5 chunks
+
+
+class TextStt:
+    """Final STT: each call returns the next scripted text, then keeps the last."""
+
+    def __init__(self, *texts):
+        self.texts = list(texts)
+        self.calls = 0
+
+    def transcribe(self, audio, max_no_speech_prob=None):
+        self.calls += 1
+        return self.texts.pop(0) if len(self.texts) > 1 else self.texts[0]
+
+
+class HeldLlm:
+    """Every call keeps the stream open, writing nothing, until released; then
+    writes its reply. Records each call and how many streams were closed early."""
+
+    def __init__(self, reply="It is noon right now."):
+        self.reply = reply
+        self.release = threading.Event()
+        self.calls = []
+        self.closed_early = 0
+
+    def generate(self, history, should_stop=None):
+        self.calls.append(list(history))
+        try:
+            deadline = time.monotonic() + 5
+            while not self.release.is_set() and time.monotonic() < deadline:
+                time.sleep(0.01)
+                yield ""
+            yield self.reply
+        except GeneratorExit:
+            self.closed_early += 1
+            raise
+
+
+def _quick_app(stt, llm, archive=None, corrector=None, partial_stt=None):
+    return TestClient(create_app(
+        stt, FakeTts(), llm, archive, corrector=corrector,
+        partial_stt=partial_stt if partial_stt is not None else FixedPartialStt(),
+    ))
+
+
+def _send_chunks(ws, amplitude, count, gap=0.03):
+    """Chunks one at a time, like the tray app, with a little time between."""
+    for _ in range(count):
+        ws.send_bytes(_pcm(amplitude, CHUNK_SECONDS))
+        time.sleep(gap)
+
+
+def _silence_until(ws, predicate, limit=FALLBACK_CHUNKS - 1):
+    """Silent chunks until predicate holds; never enough for the fallback."""
+    for _ in range(limit):
+        if predicate():
+            return True
+        _send_chunks(ws, 0, 1)
+    return _wait_until(predicate, timeout=1.0)
+
+
+def _assert_no_more_replies(ws, turn_id):
+    """Anything a stray reply sent would arrive before the next turn's turn_end."""
+    _stream_start(ws, turn_id)
+    ws.send_text(json.dumps({"type": "turn_cancel", "turn_id": turn_id}))
+    assert _next_message(ws) == {"type": "turn_end", "turn_id": turn_id, "dropped": True}
+
+
+def test_finished_words_end_turn_quickly(caplog):
+    caplog.set_level(logging.INFO, logger="app.server")
+    client = _quick_app(TextStt("What time is it?"), FakeLlm(["It is noon right now."]))
+    with client.websocket_connect("/ws/session") as ws:
+        _stream_start(ws, 1)
+        ws.send_bytes(_pcm(1000, VOICED))
+        # Never enough silence for the 1.5 s fallback.
+        _send_chunks(ws, 0, FALLBACK_CHUNKS - 1)
+        time.sleep(0.3)
+        # Ignored once the turn has ended; otherwise it drops it and the test fails.
+        ws.send_text(json.dumps({"type": "turn_cancel", "turn_id": 1}))
+        assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": False}
+        transcript, texts = _drain_reply(ws)
+        _assert_no_more_replies(ws, 2)
+    assert transcript == {"type": "transcript", "text": "What time is it?"}
+    assert texts == ["It is noon right now."]
+    messages = [r.getMessage() for r in caplog.records]
+    assert any(m.startswith("turn 1 drafted after 0.") for m in messages)
+    assert any(m.startswith("turn 1: first audio ") and m.endswith("after speech ended (quick)")
+               for m in messages)
+
+
+def test_unfinished_words_wait_for_fallback(caplog):
+    caplog.set_level(logging.INFO, logger="app.server")
+    stt = TextStt("I was thinking about the")
+    llm = FakeLlm(["Go on."])
+    client = _quick_app(stt, llm)
+    with client.websocket_connect("/ws/session") as ws:
+        _stream_start(ws, 1)
+        ws.send_bytes(_pcm(1000, VOICED))
+        # Past the 1.5 s for finished words: unfinished ones wait 3.0 s.
+        _send_chunks(ws, 0, UNFINISHED_CHUNKS - 1)
+        time.sleep(0.3)
+        assert llm.calls == []
+        _send_chunks(ws, 0, 1)
+        assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": False}
+        transcript, texts = _drain_reply(ws)
+    assert transcript["text"] == "I was thinking about the"
+    assert texts == ["Go on."]
+    # The fallback reuses the transcript made at the pause.
+    assert stt.calls == 1
+    messages = [r.getMessage() for r in caplog.records]
+    assert not any("drafted" in m for m in messages)
+    assert any(m.startswith("turn 1: first audio ") and m.endswith("(fallback)")
+               for m in messages)
+
+
+def test_resumed_speech_cancels_uncommitted_draft(caplog):
+    caplog.set_level(logging.INFO, logger="app.server")
+    archive = FakeArchive()
+    llm = HeldLlm()
+    stt = TextStt("What time is it?", "What time is it in Tokyo?")
+    client = _quick_app(stt, llm, archive)
+    try:
+        with client.websocket_connect("/ws/session?client=tray") as ws:
+            _stream_start(ws, 1)
+            ws.send_bytes(_pcm(1000, VOICED))
+            assert _silence_until(ws, lambda: len(llm.calls) == 1)
+            _send_chunks(ws, 1000, 3)
+            assert _wait_until(lambda: llm.closed_early == 1)
+            assert [c for c in archive.calls if c[0] == "record"] == []
+            assert _silence_until(ws, lambda: len(llm.calls) == 2)
+            llm.release.set()
+            # The cancelled draft sent nothing: the first message is the second draft's.
+            assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": False}
+            transcript, texts = _drain_reply(ws)
+            _assert_no_more_replies(ws, 2)
+    finally:
+        llm.release.set()
+    assert transcript["text"] == "What time is it in Tokyo?"
+    assert texts == ["It is noon right now."]
+    assert _wait_until(lambda: ("end", "tray") in archive.calls)
+    assert [c[2] for c in archive.calls if c[0] == "record"] == ["What time is it in Tokyo?"]
+    assert "turn 1 draft cancelled (speech resumed)" in [r.getMessage() for r in caplog.records]
+
+
+def test_resume_without_new_words_redrafts_same_transcript():
+    archive = FakeArchive()
+    llm = HeldLlm()
+    client = _quick_app(TextStt("What time is it?"), llm, archive)
+    try:
+        with client.websocket_connect("/ws/session?client=tray") as ws:
+            _stream_start(ws, 1)
+            ws.send_bytes(_pcm(1000, VOICED))
+            assert _silence_until(ws, lambda: len(llm.calls) == 1)
+            _send_chunks(ws, 1000, 3)
+            assert _wait_until(lambda: llm.closed_early == 1)
+            assert _silence_until(ws, lambda: len(llm.calls) == 2)
+            llm.release.set()
+            assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": False}
+            transcript, texts = _drain_reply(ws)
+            _assert_no_more_replies(ws, 2)
+    finally:
+        llm.release.set()
+    assert transcript["text"] == "What time is it?"
+    assert texts == ["It is noon right now."]
+    assert _wait_until(lambda: ("end", "tray") in archive.calls)
+    assert len([c for c in archive.calls if c[0] == "record"]) == 1
+
+
+def test_correction_waits_for_fallback():
+    corrector = FakeCorrector()
+    llm = FakeLlm(["Okay, done."])
+    client = _quick_app(TextStt("Forget that my favorite color is blue."), llm,
+                        FormArchive(), corrector)
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _stream_start(ws, 1)
+        ws.send_bytes(_pcm(1000, VOICED))
+        _send_chunks(ws, 0, FALLBACK_CHUNKS - 1)
+        time.sleep(0.3)
+        assert llm.calls == [] and corrector.calls == []
+        _send_chunks(ws, 0, 1)
+        assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": False}
+        transcript, _ = _drain_reply(ws)
+    assert transcript["text"] == "Forget that my favorite color is blue."
+    assert len(corrector.calls) == 1
+
+
+def test_client_end_during_draft_keeps_draft():
+    llm = HeldLlm()
+    client = _quick_app(TextStt("What time is it?"), llm)
+    try:
+        with client.websocket_connect("/ws/session") as ws:
+            _stream_start(ws, 1)
+            ws.send_bytes(_pcm(1000, VOICED))
+            assert _silence_until(ws, lambda: len(llm.calls) == 1)
+            ws.send_text(json.dumps({"type": "end_utterance", "turn_id": 1}))
+            time.sleep(0.2)
+            llm.release.set()
+            assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": False}
+            transcript, texts = _drain_reply(ws)
+            _assert_no_more_replies(ws, 2)
+    finally:
+        llm.release.set()
+    assert transcript["text"] == "What time is it?"
+    assert texts == ["It is noon right now."]
+    assert len(llm.calls) == 1 and llm.closed_early == 0
+
+
+def test_turn_cancel_during_draft_drops_turn():
+    archive = FakeArchive()
+    llm = HeldLlm()
+    client = _quick_app(TextStt("What time is it?"), llm, archive)
+    try:
+        with client.websocket_connect("/ws/session?client=tray") as ws:
+            _stream_start(ws, 1)
+            ws.send_bytes(_pcm(1000, VOICED))
+            assert _silence_until(ws, lambda: len(llm.calls) == 1)
+            ws.send_text(json.dumps({"type": "turn_cancel", "turn_id": 1}))
+            assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": True}
+            assert _next_message(ws) == {"type": "response_complete"}
+            assert _wait_until(lambda: llm.closed_early == 1)
+            _assert_no_more_replies(ws, 2)
+    finally:
+        llm.release.set()
+    assert _wait_until(lambda: ("end", "tray") in archive.calls)
+    assert [c for c in archive.calls if c[0] == "record"] == []
+
+
+def test_disconnect_during_draft_cancels_it():
+    archive = FakeArchive()
+    llm = HeldLlm()
+    client = _quick_app(TextStt("What time is it?"), llm, archive)
+    try:
+        with client.websocket_connect("/ws/session?client=tray") as ws:
+            _stream_start(ws, 1)
+            ws.send_bytes(_pcm(1000, VOICED))
+            assert _silence_until(ws, lambda: len(llm.calls) == 1)
+        assert _wait_until(lambda: llm.closed_early == 1)
+    finally:
+        llm.release.set()
+    assert _wait_until(lambda: ("end", "tray") in archive.calls)
+    assert [c for c in archive.calls if c[0] == "record"] == []
+
+
+def test_barge_in_probe_leaves_a_draft_alone():
+    llm = HeldLlm()
+    client = _quick_app(TextStt("What time is it?"), llm)
+    try:
+        with client.websocket_connect("/ws/session") as ws:
+            _stream_start(ws, 1)
+            ws.send_bytes(_pcm(1000, VOICED))
+            assert _silence_until(ws, lambda: len(llm.calls) == 1)
+            ws.send_text(json.dumps(PROBE))
+            assert _next_message(ws) == {"type": "interrupt_confirmed"}
+            assert not _wait_until(lambda: llm.closed_early, timeout=0.3)
+            llm.release.set()
+            assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": False}
+            _, texts = _drain_reply(ws)
+    finally:
+        llm.release.set()
+    assert texts == ["It is noon right now."]
+
+
+def test_short_word_after_pause_reaches_the_reply():
+    # One or two voiced chunks after a pause are too few for "resumed", but
+    # they are words: the transcript made before them must not be answered.
+    stt = TextStt("Turn off the lights.", "Turn off the lights. Kitchen too.")
+    client = _quick_app(stt, FakeLlm(["Okay, done."]))
+    with client.websocket_connect("/ws/session") as ws:
+        _stream_start(ws, 1)
+        ws.send_bytes(_pcm(1000, VOICED))
+        _send_chunks(ws, 0, 3)
+        time.sleep(0.3)
+        _send_chunks(ws, 1000, 2)
+        _send_chunks(ws, 0, FALLBACK_CHUNKS)
+        assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": False}
+        transcript, _ = _drain_reply(ws)
+    assert transcript["text"] == "Turn off the lights. Kitchen too."
+
+
+def test_short_word_cancels_uncommitted_draft():
+    llm = HeldLlm()
+    stt = TextStt("Turn off the lights.", "Turn off the lights. Kitchen too.")
+    client = _quick_app(stt, llm)
+    try:
+        with client.websocket_connect("/ws/session") as ws:
+            _stream_start(ws, 1)
+            ws.send_bytes(_pcm(1000, VOICED))
+            assert _silence_until(ws, lambda: len(llm.calls) == 1)
+            _send_chunks(ws, 1000, 2)
+            assert _wait_until(lambda: llm.closed_early == 1)
+            assert _silence_until(ws, lambda: len(llm.calls) == 2)
+            llm.release.set()
+            assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": False}
+            transcript, texts = _drain_reply(ws)
+            _assert_no_more_replies(ws, 2)
+    finally:
+        llm.release.set()
+    assert transcript["text"] == "Turn off the lights. Kitchen too."
+    assert texts == ["It is noon right now."]
+
+
+class FirstCallBlocksStt:
+    """Call 1 waits until released and returns `first`; later calls return
+    `rest` at once."""
+
+    def __init__(self, first, rest):
+        self.first, self.rest = first, rest
+        self.calls = 0
+        self.lock = threading.Lock()
+        self.release = threading.Event()
+
+    def transcribe(self, audio, max_no_speech_prob=None):
+        with self.lock:
+            self.calls += 1
+            n = self.calls
+        if n == 1:
+            self.release.wait(5)
+            return self.first
+        return self.rest
+
+
+def test_fallback_transcribes_again_after_speech_that_followed_the_pause():
+    # The only speculation is still running but stale (words came after it
+    # started): the fallback transcribes all the audio again.
+    stt = FirstCallBlocksStt("I was thinking about the", "I was thinking about the garden")
+    client = _quick_app(stt, FakeLlm(["Go on."]))
+    try:
+        with client.websocket_connect("/ws/session") as ws:
+            _stream_start(ws, 1)
+            ws.send_bytes(_pcm(1000, VOICED))
+            _send_chunks(ws, 0, 3)
+            assert _wait_until(lambda: stt.calls == 1)
+            _send_chunks(ws, 1000, 2)
+            _send_chunks(ws, 0, UNFINISHED_CHUNKS)
+            assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": False}
+            transcript, _ = _drain_reply(ws)
+            calls = stt.calls
+            stt.release.set()
+    finally:
+        stt.release.set()
+    assert transcript["text"] == "I was thinking about the garden"
+    assert calls == 2
+
+
+def test_only_one_speculation_runs_at_a_time():
+    stt = FirstCallBlocksStt("Turn off the lights.", "Turn off the lights. Kitchen too.")
+    client = _quick_app(stt, FakeLlm(["Okay, done."]))
+    try:
+        with client.websocket_connect("/ws/session") as ws:
+            _stream_start(ws, 1)
+            ws.send_bytes(_pcm(1000, VOICED))
+            _send_chunks(ws, 0, 3)
+            assert _wait_until(lambda: stt.calls == 1)
+            _send_chunks(ws, 1000, 2)
+            _send_chunks(ws, 0, 4)
+            time.sleep(0.3)
+            assert stt.calls == 1
+            # The stale one finishes; the stream is still quiet, so a fresh one starts.
+            stt.release.set()
+            assert _wait_until(lambda: stt.calls == 2)
+            _send_chunks(ws, 0, 4)  # quiet long enough for a quick end
+            assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": False}
+            transcript, _ = _drain_reply(ws)
+    finally:
+        stt.release.set()
+    assert transcript["text"] == "Turn off the lights. Kitchen too."
+
+
+def test_fallback_waits_for_a_running_current_speculation():
+    stt = FirstCallBlocksStt("I was thinking about the", "should not be used")
+    client = _quick_app(stt, FakeLlm(["Go on."]))
+    try:
+        with client.websocket_connect("/ws/session") as ws:
+            _stream_start(ws, 1)
+            ws.send_bytes(_pcm(1000, VOICED))
+            _send_chunks(ws, 0, UNFINISHED_CHUNKS, gap=0.01)
+            assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": False}
+            stt.release.set()
+            transcript, _ = _drain_reply(ws)
+    finally:
+        stt.release.set()
+    assert transcript["text"] == "I was thinking about the"
+    assert stt.calls == 1
+
+
+def test_draft_never_runs_a_correction():
+    from app.memory.archive import SessionInfo
+    from app.server import TurnRecorder
+
+    corrector = FakeCorrector()
+    ws = RecordingWebSocket()
+
+    async def on_commit(text):
+        pass
+
+    async def go():
+        recorder = TurnRecorder(FakeArchive(), SessionInfo(client="tray"))
+        result = await _handle_utterance(
+            ws, b"", FakeStt(), FakeTts(), FakeLlm(["Okay then, noted."]), asyncio.Lock(), [],
+            recorder=recorder, corrector=corrector,
+            transcript="Forget that my favorite color is blue.", on_commit=on_commit,
+        )
+        await recorder.close()
+        return result
+
+    asyncio.run(go())
+    assert corrector.calls == []
+    assert ws.events[0] == "transcript"
+
+
+def test_draft_that_ends_without_answering_drops_the_turn(monkeypatch, caplog):
+    import app.server as server
+
+    caplog.set_level(logging.INFO, logger="app.server")
+    real = server._handle_utterance
+    crashed = threading.Event()
+
+    async def crash_drafts(*args, **kwargs):
+        if kwargs.get("on_commit") is not None:
+            crashed.set()
+            raise RuntimeError("bug in the turn")
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(server, "_handle_utterance", crash_drafts)
+    client = _quick_app(TextStt("What time is it?"), FakeLlm(["It is noon right now."]))
+    with client.websocket_connect("/ws/session") as ws:
+        _stream_start(ws, 1)
+        ws.send_bytes(_pcm(1000, VOICED))
+        assert _silence_until(ws, crashed.is_set)
+        assert _next_message(ws) == {"type": "error", "message": "bug in the turn"}
+        time.sleep(0.2)
+        # Ignored once the turn was dropped; otherwise it drops it here.
+        ws.send_text(json.dumps({"type": "turn_cancel", "turn_id": 1}))
+        assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": True}
+        assert _next_message(ws) == {"type": "response_complete"}
+        _assert_no_more_replies(ws, 2)
+    messages = [r.getMessage() for r in caplog.records]
+    assert "turn 1 dropped: its draft ended without answering" in messages
+
+
+# ---- Fast drafts confirmed by the accurate transcript (step 3 tuning)
+
+class GatedStt:
+    """Accurate STT: every call waits until released, then returns the next
+    scripted text (the last one repeats), or raises if it is an exception."""
+
+    def __init__(self, *results):
+        self.results = list(results)
+        self.calls = 0
+        self.returned = 0
+        self.lock = threading.Lock()
+        self.release = threading.Event()
+
+    def transcribe(self, audio, max_no_speech_prob=None):
+        with self.lock:
+            self.calls += 1
+            result = self.results.pop(0) if len(self.results) > 1 else self.results[0]
+        self.release.wait(5)
+        with self.lock:
+            self.returned += 1
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+
+def _messages(caplog):
+    return [r.getMessage() for r in caplog.records]
+
+
+def test_fast_text_drafts_before_the_accurate_transcript_finishes(caplog):
+    caplog.set_level(logging.INFO, logger="app.server")
+    stt = GatedStt("What time is it?")
+    llm = HeldLlm()
+    client = _quick_app(stt, llm, partial_stt=FixedPartialStt("What time is it?"))
+    try:
+        with client.websocket_connect("/ws/session") as ws:
+            _stream_start(ws, 1)
+            ws.send_bytes(_pcm(1000, VOICED))
+            assert _silence_until(ws, lambda: len(llm.calls) == 1)
+            assert stt.calls == 1 and stt.returned == 0
+            assert any(m.startswith("turn 1 drafted after 0.") and m.endswith("(fast)")
+                       for m in _messages(caplog))
+            stt.release.set()
+            llm.release.set()
+            assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": False}
+            transcript, texts = _drain_reply(ws)
+            _assert_no_more_replies(ws, 2)
+    finally:
+        stt.release.set()
+        llm.release.set()
+    assert transcript["text"] == "What time is it?"
+    assert texts == ["It is noon right now."]
+
+
+def test_fast_draft_waits_for_confirmation_before_sending_anything():
+    stt = GatedStt("What time is it?")
+    llm = FakeLlm(["It is noon right now."])
+    client = _quick_app(stt, llm, partial_stt=FixedPartialStt("What time is it?"))
+    try:
+        with client.websocket_connect("/ws/session") as ws:
+            _stream_start(ws, 1)
+            ws.send_bytes(_pcm(1000, VOICED))
+            assert _silence_until(ws, lambda: len(llm.calls) == 1)
+            time.sleep(0.3)  # the reply is ready, but unconfirmed
+            stt.release.set()
+            # Nothing went out before turn_end (the draft's commit).
+            assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": False}
+            _drain_reply(ws)
+    finally:
+        stt.release.set()
+
+
+def test_confirmed_fast_draft_carries_the_accurate_text():
+    archive = FakeArchive()
+    stt = GatedStt("What time is it?")
+    llm = FakeLlm(["It is noon right now."])
+    # Equal to the accurate text once case and punctuation are dropped.
+    fast = FixedPartialStt("what  time, is it?")
+    client = _quick_app(stt, llm, archive, partial_stt=fast)
+    try:
+        with client.websocket_connect("/ws/session?client=tray") as ws:
+            _stream_start(ws, 1)
+            ws.send_bytes(_pcm(1000, VOICED))
+            assert _silence_until(ws, lambda: len(llm.calls) == 1)
+            assert llm.calls[0][-1]["content"] == "what  time, is it?"
+            stt.release.set()
+            assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": False}
+            transcript, texts = _drain_reply(ws)
+            # The next turn's history holds the accurate text.
+            ws.send_bytes(_pcm(1000, VOICED))
+            ws.send_text(json.dumps({"type": "end_utterance"}))
+            _drain_utterance(ws)
+    finally:
+        stt.release.set()
+    assert transcript["text"] == "What time is it?"
+    assert texts == ["It is noon right now."]
+    assert llm.calls[-1][0] == {"role": "user", "content": "What time is it?"}
+    assert _wait_until(lambda: ("end", "tray") in archive.calls)
+    assert [c[2] for c in archive.calls if c[0] == "record"][0] == "What time is it?"
+
+
+def test_changed_accurate_text_cancels_and_redrafts(caplog):
+    caplog.set_level(logging.INFO, logger="app.server")
+    archive = FakeArchive()
+    stt = GatedStt("What time is it in Tokyo?")
+    llm = HeldLlm()
+    client = _quick_app(stt, llm, archive, partial_stt=FixedPartialStt("What time is it?"))
+    try:
+        with client.websocket_connect("/ws/session?client=tray") as ws:
+            _stream_start(ws, 1)
+            ws.send_bytes(_pcm(1000, VOICED))
+            assert _silence_until(ws, lambda: len(llm.calls) == 1)
+            stt.release.set()
+            assert _wait_until(lambda: len(llm.calls) == 2)
+            assert llm.closed_early == 1
+            llm.release.set()
+            assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": False}
+            transcript, texts = _drain_reply(ws)
+            _assert_no_more_replies(ws, 2)
+    finally:
+        stt.release.set()
+        llm.release.set()
+    assert transcript["text"] == "What time is it in Tokyo?"
+    assert texts == ["It is noon right now."]
+    assert llm.calls[1][-1]["content"] == "What time is it in Tokyo?"
+    assert _wait_until(lambda: ("end", "tray") in archive.calls)
+    assert [c[2] for c in archive.calls if c[0] == "record"] == ["What time is it in Tokyo?"]
+    messages = _messages(caplog)
+    assert "turn 1 draft cancelled (transcript changed)" in messages
+    assert any(m.startswith("turn 1 drafted after ") and m.endswith("(accurate)")
+               for m in messages)
+
+
+def test_changed_unfinished_accurate_text_waits_for_the_fallback(caplog):
+    caplog.set_level(logging.INFO, logger="app.server")
+    stt = GatedStt("What time is it in")
+    llm = HeldLlm()
+    client = _quick_app(stt, llm, partial_stt=FixedPartialStt("What time is it?"))
+    try:
+        with client.websocket_connect("/ws/session") as ws:
+            _stream_start(ws, 1)
+            ws.send_bytes(_pcm(1000, VOICED))
+            sent = 0
+            while len(llm.calls) < 1 and sent < FALLBACK_CHUNKS - 1:
+                _send_chunks(ws, 0, 1)
+                sent += 1
+            assert _wait_until(lambda: len(llm.calls) == 1, timeout=1.0)
+            stt.release.set()
+            assert _wait_until(lambda: llm.closed_early == 1)
+            llm.release.set()
+            # Unfinished words: no redraft, and the fallback waits the full 3.0 s.
+            _send_chunks(ws, 0, UNFINISHED_CHUNKS - 1 - sent)
+            time.sleep(0.3)
+            assert len(llm.calls) == 1
+            _send_chunks(ws, 0, 1)
+            assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": False}
+            transcript, texts = _drain_reply(ws)
+            _assert_no_more_replies(ws, 2)
+    finally:
+        stt.release.set()
+        llm.release.set()
+    assert transcript["text"] == "What time is it in"
+    assert texts == ["It is noon right now."]
+    assert stt.calls == 1  # the fallback used the accurate speculation
+    assert "turn 1 draft cancelled (transcript changed)" in _messages(caplog)
+
+
+def test_failed_accurate_transcript_never_commits_the_fast_draft(caplog):
+    caplog.set_level(logging.INFO, logger="app.server")
+    stt = GatedStt(RuntimeError("stt broke"), "What time is it?")
+    llm = HeldLlm()
+    client = _quick_app(stt, llm, partial_stt=FixedPartialStt("What time is it?"))
+    try:
+        with client.websocket_connect("/ws/session") as ws:
+            _stream_start(ws, 1)
+            ws.send_bytes(_pcm(1000, VOICED))
+            sent = 0
+            while len(llm.calls) < 1 and sent < FALLBACK_CHUNKS - 1:
+                _send_chunks(ws, 0, 1)
+                sent += 1
+            assert _wait_until(lambda: len(llm.calls) == 1, timeout=1.0)
+            stt.release.set()
+            assert _wait_until(lambda: llm.closed_early == 1)
+            llm.release.set()
+            time.sleep(0.3)
+            assert len(llm.calls) == 1  # no redraft from the fast text alone
+            _send_chunks(ws, 0, FALLBACK_CHUNKS - sent)
+            assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": False}
+            transcript, texts = _drain_reply(ws)
+            _assert_no_more_replies(ws, 2)
+    finally:
+        stt.release.set()
+        llm.release.set()
+    assert transcript["text"] == "What time is it?"
+    assert texts == ["It is noon right now."]
+    assert stt.calls == 2  # the fallback transcribed again
+    assert any(m.startswith("turn 1 draft cancelled (") for m in _messages(caplog))
+
+
+def test_voiced_chunk_cancels_a_draft_waiting_for_confirmation(caplog):
+    caplog.set_level(logging.INFO, logger="app.server")
+    stt = GatedStt("What time is it?")
+    llm = HeldLlm()
+    client = _quick_app(stt, llm, partial_stt=FixedPartialStt("What time is it?"))
+    try:
+        with client.websocket_connect("/ws/session") as ws:
+            _stream_start(ws, 1)
+            ws.send_bytes(_pcm(1000, VOICED))
+            assert _silence_until(ws, lambda: len(llm.calls) == 1)
+            _send_chunks(ws, 1000, 1)
+            assert _wait_until(lambda: llm.closed_early == 1)
+            assert "turn 1 draft cancelled (speech resumed)" in _messages(caplog)
+            stt.release.set()
+            llm.release.set()
+            assert _silence_until(ws, lambda: len(llm.calls) == 2)
+            assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": False}
+            transcript, texts = _drain_reply(ws)
+            _assert_no_more_replies(ws, 2)
+    finally:
+        stt.release.set()
+        llm.release.set()
+    assert transcript["text"] == "What time is it?"
+    assert texts == ["It is noon right now."]
+
+
+def test_correction_in_the_fast_text_never_drafts():
+    stt = GatedStt("What time is it?")
+    llm = FakeLlm(["It is noon right now."])
+    fast = FixedPartialStt("Forget that my favorite color is blue.")
+    client = _quick_app(stt, llm, partial_stt=fast)
+    try:
+        with client.websocket_connect("/ws/session") as ws:
+            _stream_start(ws, 1)
+            ws.send_bytes(_pcm(1000, VOICED))
+            _send_chunks(ws, 0, 10)
+            time.sleep(0.3)
+            assert llm.calls == []
+            stt.release.set()
+            time.sleep(0.3)
+            assert llm.calls == []  # the accurate text alone would have drafted
+            _send_chunks(ws, 0, FALLBACK_CHUNKS - 10)
+            assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": False}
+            transcript, _ = _drain_reply(ws)
+    finally:
+        stt.release.set()
+    assert transcript["text"] == "What time is it?"
+
+
+def test_finished_words_end_on_the_1_5_s_fallback_without_a_draft():
+    # A correction sounds finished but never drafts: the fallback takes 1.5 s.
+    llm = FakeLlm(["Okay, done."])
+    client = _quick_app(TextStt("Forget that my favorite color is blue."), llm,
+                        FormArchive(), FakeCorrector())
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _stream_start(ws, 1)
+        ws.send_bytes(_pcm(1000, VOICED))
+        _send_chunks(ws, 0, FALLBACK_CHUNKS)
+        assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": False}
+        _drain_reply(ws)
+
+
+def test_no_transcript_yet_waits_2_s(caplog):
+    caplog.set_level(logging.INFO, logger="app.server")
+    stt = GatedStt("What time is it?")
+    fast = BlockingPartialStt()
+    client = _quick_app(stt, FakeLlm(["Go on."]), partial_stt=fast)
+    try:
+        with client.websocket_connect("/ws/session") as ws:
+            _stream_start(ws, 1)
+            ws.send_bytes(_pcm(1000, VOICED))
+            _send_chunks(ws, 0, UNFINISHED_CHUNKS - 1, gap=0.01)
+            time.sleep(0.3)
+            assert not any("ended (silence)" in m for m in _messages(caplog))
+            _send_chunks(ws, 0, 1)
+            assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": False}
+            stt.release.set()
+            fast.release.set()
+            _drain_reply(ws)
+    finally:
+        stt.release.set()
+        fast.release.set()
+
+
+# ---- Fix round 1: a waiting draft is always resolved, and confirmation
+# re-checks the accurate text
+
+def test_stale_accurate_run_outliving_the_silence_limit_still_confirms(caplog):
+    # A1 starts at the first pause and goes stale when two more words follow.
+    # A fast draft then waits; the stream reaches its 1.5 s limit before A1
+    # finishes. A fresh accurate run must still start and resolve the draft.
+    caplog.set_level(logging.INFO, logger="app.server")
+    stt = GatedStt("Turn off the lights.")
+    llm = FakeLlm(["Okay, done."])
+    client = _quick_app(stt, llm, partial_stt=FixedPartialStt("Turn off the lights."))
+    try:
+        with client.websocket_connect("/ws/session") as ws:
+            _stream_start(ws, 1)
+            ws.send_bytes(_pcm(1000, VOICED))
+            _send_chunks(ws, 0, 3)
+            assert _wait_until(lambda: stt.calls == 1)
+            _send_chunks(ws, 1000, 2)
+            assert _silence_until(ws, lambda: len(llm.calls) == 1)
+            _send_chunks(ws, 0, FALLBACK_CHUNKS)  # past the limit: the stream has ended
+            time.sleep(0.2)
+            stt.release.set()
+            assert _wait_until(lambda: stt.calls == 2, timeout=2.0)
+            assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": False}
+            transcript, texts = _drain_reply(ws)
+            _assert_no_more_replies(ws, 2)
+    finally:
+        stt.release.set()
+    assert transcript["text"] == "Turn off the lights."
+    assert texts == ["Okay, done."]
+
+
+def test_stale_accurate_run_with_a_held_draft_still_confirms():
+    stt = GatedStt("Turn off the lights.")
+    llm = FakeLlm(["Okay, done."])
+    client = _quick_app(stt, llm, partial_stt=FixedPartialStt("Turn off the lights."))
+    try:
+        with client.websocket_connect("/ws/session") as ws:
+            _stream_start(ws, 1)
+            ws.send_bytes(_pcm(1000, VOICED))
+            _send_chunks(ws, 0, 3)
+            assert _wait_until(lambda: stt.calls == 1)
+            _send_chunks(ws, 1000, 2)
+            assert _silence_until(ws, lambda: len(llm.calls) == 1)
+            ws.send_text(json.dumps({"type": "end_utterance", "turn_id": 1}))
+            time.sleep(0.2)
+            stt.release.set()
+            assert _wait_until(lambda: stt.calls == 2, timeout=2.0)
+            assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": False}
+            transcript, texts = _drain_reply(ws)
+            _assert_no_more_replies(ws, 2)
+    finally:
+        stt.release.set()
+    assert transcript["text"] == "Turn off the lights."
+    assert texts == ["Okay, done."]
+
+
+def test_unfinished_accurate_text_never_confirms_a_fast_draft(caplog):
+    # Equal after normalising, but the ellipsis means the user is mid-thought.
+    caplog.set_level(logging.INFO, logger="app.server")
+    stt = GatedStt("I was thinking about...")
+    llm = HeldLlm()
+    client = _quick_app(stt, llm, partial_stt=FixedPartialStt("I was thinking about."))
+    try:
+        with client.websocket_connect("/ws/session") as ws:
+            _stream_start(ws, 1)
+            ws.send_bytes(_pcm(1000, VOICED))
+            sent = 0
+            while len(llm.calls) < 1 and sent < FALLBACK_CHUNKS - 1:
+                _send_chunks(ws, 0, 1)
+                sent += 1
+            assert _wait_until(lambda: len(llm.calls) == 1, timeout=1.0)
+            stt.release.set()
+            assert _wait_until(lambda: llm.closed_early == 1)
+            llm.release.set()
+            _send_chunks(ws, 0, UNFINISHED_CHUNKS - 1 - sent)
+            time.sleep(0.3)
+            assert len(llm.calls) == 1
+            _send_chunks(ws, 0, 1)
+            assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": False}
+            transcript, texts = _drain_reply(ws)
+            _assert_no_more_replies(ws, 2)
+    finally:
+        stt.release.set()
+        llm.release.set()
+    assert transcript["text"] == "I was thinking about..."
+    assert texts == ["It is noon right now."]
+    assert any(m.startswith("turn 1 draft cancelled (") for m in _messages(caplog))
+
+
+def test_correction_only_in_the_accurate_text_cancels_and_runs_on_the_fallback():
+    corrector = FakeCorrector()
+    stt = GatedStt("Remember that I start work Monday.")
+    llm = HeldLlm()
+    client = _quick_app(stt, llm, FormArchive(), corrector,
+                        partial_stt=FixedPartialStt("Remember, that I start work Monday."))
+    try:
+        with client.websocket_connect("/ws/session?client=tray") as ws:
+            _stream_start(ws, 1)
+            ws.send_bytes(_pcm(1000, VOICED))
+            sent = 0
+            while len(llm.calls) < 1 and sent < FALLBACK_CHUNKS - 1:
+                _send_chunks(ws, 0, 1)
+                sent += 1
+            assert _wait_until(lambda: len(llm.calls) == 1, timeout=1.0)
+            stt.release.set()
+            assert _wait_until(lambda: llm.closed_early == 1)
+            llm.release.set()
+            time.sleep(0.3)
+            assert len(llm.calls) == 1 and corrector.calls == []
+            _send_chunks(ws, 0, FALLBACK_CHUNKS - sent)
+            assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": False}
+            transcript, _ = _drain_reply(ws)
+            _assert_no_more_replies(ws, 2)
+    finally:
+        stt.release.set()
+        llm.release.set()
+    assert transcript["text"] == "Remember that I start work Monday."
+    assert len(corrector.calls) == 1
+
+
+def test_held_draft_with_changed_text_reuses_the_accurate_transcript():
+    stt = GatedStt("What time is it in Tokyo?")
+    llm = HeldLlm()
+    client = _quick_app(stt, llm, partial_stt=FixedPartialStt("What time is it?"))
+    try:
+        with client.websocket_connect("/ws/session") as ws:
+            _stream_start(ws, 1)
+            ws.send_bytes(_pcm(1000, VOICED))
+            assert _silence_until(ws, lambda: len(llm.calls) == 1)
+            ws.send_text(json.dumps({"type": "end_utterance", "turn_id": 1}))
+            time.sleep(0.2)
+            stt.release.set()
+            assert _wait_until(lambda: llm.closed_early == 1)
+            llm.release.set()
+            assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": False}
+            transcript, texts = _drain_reply(ws)
+            _assert_no_more_replies(ws, 2)
+    finally:
+        stt.release.set()
+        llm.release.set()
+    assert transcript["text"] == "What time is it in Tokyo?"
+    assert texts == ["It is noon right now."]
+    assert stt.calls == 1

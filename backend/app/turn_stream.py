@@ -13,7 +13,13 @@ CHUNK_SAMPLES = 1280
 CHUNK_BYTES = CHUNK_SAMPLES * 2
 CHUNK_SECONDS = CHUNK_SAMPLES / SAMPLE_RATE
 TURN_SILENCE_RMS = 300
-TURN_SILENCE_SECONDS = 2.0
+# The fallback end of turn: 1.5 s of silence when the newest current
+# transcript sounds finished, otherwise (unfinished, or none yet) 3.0 s.
+TURN_SILENCE_SECONDS = 1.5
+UNFINISHED_SILENCE_SECONDS = 3.0  # thinking pauses mid-sentence ran past 2 s
+QUICK_SILENCE_SECONDS = 0.5
+PAUSE_CHUNKS = 3
+RESUME_CHUNKS = 3
 TURN_MAX_SECONDS = 45.0
 TURN_MIN_VOICED_SECONDS = 0.5
 PARTIAL_EVERY_SECONDS = 0.5
@@ -21,6 +27,23 @@ PARTIAL_EVERY_SECONDS = 0.5
 _EPS = 1e-9
 # Whole chunks, rounded: 0.5 s is 6.25 chunks, and six chunks (0.48 s) counts.
 _PARTIAL_EVERY_CHUNKS = round(PARTIAL_EVERY_SECONDS / CHUNK_SECONDS)
+
+
+_NOT_FINISHED_WORDS = frozenset({
+    "and", "but", "or", "so", "because", "the", "a", "an", "to", "of", "with",
+    "um", "uh", "like", "if", "then", "that",
+})
+
+
+def sounds_finished(text: str) -> bool:
+    """True when a transcript reads as a complete utterance: it ends in . ? or !
+    (not an ellipsis) and its last word is not a filler or dangling connective."""
+    text = text.strip()
+    if not text or text.endswith(("...", "\u2026")) or text[-1] not in ".?!":
+        return False
+    words = text.split()
+    last = words[-1].lower().strip(".?!,;:\"'()[]")
+    return last not in _NOT_FINISHED_WORDS
 
 
 def _rms(chunk: bytes) -> float:
@@ -43,27 +66,44 @@ class TurnStream:
         self.ended = False
         self._pre_roll_bytes = pre_roll_bytes
         self._silence_seconds = 0.0
+        # Silence that ends the turn. The session lowers it to
+        # TURN_SILENCE_SECONDS when a transcript of all the speech so far sounds
+        # finished; voiced audio resets it, since that transcript no longer
+        # covers the words.
+        self.silence_limit = UNFINISHED_SILENCE_SECONDS
         self._received = bytearray()
         self._pending = b""
         self._consumed = 0  # bytes already counted
         self._chunks_since_partial = 0
         self._voiced_since_partial = False
+        self._heard_voice = False  # voiced chunk since the start or the last "resumed"
+        self._paused = False
+        self._silent_run = 0
+        self._voiced_run = 0
 
-    def feed(self, pcm: bytes) -> str | None:
+    @property
+    def silence_seconds(self) -> float:
+        return self._silence_seconds
+
+    def feed(self, pcm: bytes) -> list[str]:
+        """Events in order: "pause", "resumed", "silence" (ends the stream), "cap"
+        (ends the stream). Empty when nothing happened."""
+        events: list[str] = []
         if self.ended:
-            return None
+            return events
         self._received += pcm
         data = self._pending + pcm
         usable = len(data) - len(data) % CHUNK_BYTES
         self._pending = data[usable:]
         for start in range(0, usable, CHUNK_BYTES):
-            reason = self._count(data[start:start + CHUNK_BYTES])
-            if reason:
+            events += self._count(data[start:start + CHUNK_BYTES])
+            if events and events[-1] in ("silence", "cap"):
                 self.ended = True
-                return reason
-        return None
+                break
+        return events
 
-    def _count(self, chunk: bytes) -> str | None:
+    def _count(self, chunk: bytes) -> list[str]:
+        events: list[str] = []
         in_pre_roll = self._consumed < self._pre_roll_bytes
         self._consumed += CHUNK_BYTES
         self.recorded_seconds += CHUNK_SECONDS
@@ -71,15 +111,28 @@ class TurnStream:
         if not in_pre_roll:
             if _rms(chunk) < TURN_SILENCE_RMS:
                 self._silence_seconds += CHUNK_SECONDS
+                self._voiced_run = 0
+                self._silent_run += 1
+                if self._heard_voice and not self._paused and self._silent_run >= PAUSE_CHUNKS:
+                    self._paused = True
+                    events.append("pause")
             else:
                 self._silence_seconds = 0.0
+                self.silence_limit = UNFINISHED_SILENCE_SECONDS
                 self.voiced_seconds += CHUNK_SECONDS
                 self._voiced_since_partial = True
-        if self._silence_seconds >= TURN_SILENCE_SECONDS - _EPS:
-            return "silence"
-        if self.recorded_seconds >= TURN_MAX_SECONDS - _EPS:
-            return "cap"
-        return None
+                self._heard_voice = True
+                self._silent_run = 0
+                self._voiced_run += 1
+                if self._paused and self._voiced_run >= RESUME_CHUNKS:
+                    self._paused = False
+                    self._voiced_run = 0
+                    events.append("resumed")
+        if self._silence_seconds >= self.silence_limit - _EPS:
+            events.append("silence")
+        elif self.recorded_seconds >= TURN_MAX_SECONDS - _EPS:
+            events.append("cap")
+        return events
 
     def audio(self) -> bytes:
         return bytes(self._received)
