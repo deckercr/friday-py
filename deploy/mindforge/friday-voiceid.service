@@ -1,0 +1,15 @@
+[Unit]
+Description=Friday voice ID server (WeSpeaker ResNet34, CPU only) on 127.0.0.1:8082
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=CUDA_VISIBLE_DEVICES=
+WorkingDirectory=%h/Projects/friday/voiceid
+ExecStart=%h/.local/bin/uv run python -m voiceid_server.main
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

@@ -80,6 +80,24 @@ Settings come from environment variables (add them to the unit to change them):
 `FRIDAY_VOICE_REF_WAV`, `FRIDAY_VOICE_REF_TEXT`. The server opens its port only after loading
 and warming up (about 15 s); until then the backend speaks with Piper.
 
+## Voice ID service
+
+`friday-voiceid` turns speech into a speaker voiceprint (WeSpeaker ResNet34 ONNX, CPU only) on `127.0.0.1:8082`.
+The model is not in the repo (cc-by-4.0, from Hugging Face `Wespeaker/wespeaker-voxceleb-resnet34-LM`):
+
+```bash
+mkdir -p ~/models/voiceid
+# download voxceleb_resnet34_LM.onnx from huggingface.co/Wespeaker/wespeaker-voxceleb-resnet34-LM
+mv voxceleb_resnet34_LM.onnx ~/models/voiceid/
+ln -sf ~/Projects/friday/deploy/mindforge/friday-voiceid.service ~/.config/systemd/user/
+(cd ~/Projects/friday/voiceid && ~/.local/bin/uv sync)
+systemctl --user daemon-reload
+systemctl --user enable --now friday-voiceid
+curl -s http://127.0.0.1:8082/health
+```
+
+`FRIDAY_VOICEID_MODEL` overrides the model path.
+
 ## Memory
 
 The backend archives every answered turn in PostgreSQL (with pgvector) and embeds each message
