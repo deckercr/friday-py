@@ -1,3 +1,4 @@
+import pytest
 from unittest.mock import MagicMock, patch
 
 from app.tts import TextToSpeech
@@ -47,3 +48,16 @@ def test_piper_speak_yields_rate(mock_piper_voice_cls):
     mock_piper_voice_cls.load.return_value = mock_voice
 
     assert list(TextToSpeech(model_path="fake.onnx").speak("hello")) == [(16000, b"\x01\x02")]
+
+
+@patch("app.tts.PiperVoice")
+def test_piper_length_scale_follows_speed(mock_piper_voice_cls):
+    mock_voice = MagicMock()
+    mock_voice.synthesize.return_value = []
+    mock_piper_voice_cls.load.return_value = mock_voice
+    tts = TextToSpeech(model_path="fake.onnx")
+
+    list(tts.speak("hello", speed=0.9))
+    assert mock_voice.synthesize.call_args.args[1].length_scale == pytest.approx(1.0)
+    list(tts.speak("hello", speed=1.2))
+    assert mock_voice.synthesize.call_args.args[1].length_scale == pytest.approx(0.75)

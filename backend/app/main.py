@@ -11,6 +11,7 @@ from app.logging_setup import configure_logging
 from app.memory import build_memory
 from app.memory.embedder import DEFAULT_EMBED_URL
 from app.server import create_app
+from app.settings import SETTINGS_PATH, Settings, settings_router
 from app.status import SystemStatus, status_router
 from app.stt import SpeechToText
 from app.tts import TextToSpeech
@@ -27,8 +28,9 @@ def build_app():
     stt = SpeechToText()
     partial_stt = SpeechToText(PARTIAL_STT_MODEL)
     piper = TextToSpeech(model_path=str(BASE_DIR / "models" / "en_GB-southern_english_female-low.onnx"))
+    settings = Settings(SETTINGS_PATH)
     voice_server = VoiceServerTTS(os.environ.get("FRIDAY_VOICE_URL", DEFAULT_VOICE_URL))
-    tts = FallbackVoice(voice_server, piper)
+    tts = FallbackVoice(voice_server, piper, settings)
     llm = StrataChat(
         base_url=os.environ.get("FRIDAY_LLM_URL", DEFAULT_URL),
         model=os.environ.get("FRIDAY_LLM_MODEL", DEFAULT_MODEL),
@@ -53,6 +55,7 @@ def build_app():
         partial_stt=partial_stt,
     )
     app.include_router(status_router(SystemStatus()))
+    app.include_router(settings_router(settings))
     app.include_router(avatar_router(AVATAR_PATH))
     app.mount("/app", StaticFiles(directory=str(BASE_DIR.parent / "frontend" / "app"), html=True), name="app")
     app.mount("/", StaticFiles(directory=str(BASE_DIR.parent / "frontend"), html=True), name="frontend")
