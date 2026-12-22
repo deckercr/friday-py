@@ -178,3 +178,13 @@ def test_app_page_has_speaker_line_and_voiceid_service_row():
     assert 'data-svc="voiceid"' in text
     assert 'data-detail="voiceid"' in text
     assert ">Voice ID<" in text
+
+
+def test_page_has_weather_settings_and_chat_tool_note():
+    html = make_client().get("/app/").text
+    assert 'id="place-q"' in html and 'id="weather-error"' in html
+    assert 'name="units"' in html
+    assert html.index('name="units" value="imperial"') < html.index('name="units" value="metric"')
+    assert "toolnote" in make_client().get("/app/chat.js").text
+    js = make_client().get("/app/settings.js").text
+    assert "/api/settings/places" in js and "innerHTML" not in js

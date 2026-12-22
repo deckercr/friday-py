@@ -13,6 +13,15 @@ from fastapi.testclient import TestClient
 from app.server import MAX_HISTORY_MESSAGES, MAX_UTTERANCE_BYTES, _handle_utterance, create_app
 
 
+def _model_view(history):
+    """The messages a turn sent, without the per-turn date and voice ID line
+    (tested on its own), so tests can compare the rest exactly."""
+    return [
+        m for m in history
+        if not (m.get("role") == "system" and str(m.get("content", "")).startswith("Now: "))
+    ]
+
+
 class FakeStt:
     def transcribe(self, audio, max_no_speech_prob=None):
         return "hello world"
@@ -35,13 +44,13 @@ class FakeLlm:
         self._deltas = deltas
         self.calls = []
 
-    def generate(self, history, should_stop=None):
-        self.calls.append(list(history))
+    def generate(self, history, should_stop=None, tools=None):
+        self.calls.append(_model_view(history))
         yield from self._deltas
 
 
 class FakeLlmThatFails:
-    def generate(self, history, should_stop=None):
+    def generate(self, history, should_stop=None, tools=None):
         raise RuntimeError("model failed")
         yield  # pragma: no cover - unreachable; makes this a generator function
 
@@ -56,9 +65,9 @@ class LlmThatFailsFirstCallOnly:
         self.calls = []
         self._call_count = 0
 
-    def generate(self, history, should_stop=None):
+    def generate(self, history, should_stop=None, tools=None):
         self._call_count += 1
-        self.calls.append(list(history))
+        self.calls.append(_model_view(history))
         if self._call_count == 1:
             raise RuntimeError("model failed")
             yield  # pragma: no cover - unreachable; makes this a generator function
@@ -99,7 +108,7 @@ class LlmThatBlocksMidStreamOnFirstCall:
         self.mid_stream_reached = threading.Event()
         self.release_mid_stream = threading.Event()
 
-    def generate(self, history, should_stop=None):
+    def generate(self, history, should_stop=None, tools=None):
         self.call_count += 1
         call_number = self.call_count
         yield "First. "
@@ -481,8 +490,8 @@ class LlmUnavailableOnce:
         self._deltas = deltas
         self.calls = []
 
-    def generate(self, history, should_stop=None):
-        self.calls.append(list(history))
+    def generate(self, history, should_stop=None, tools=None):
+        self.calls.append(_model_view(history))
         if len(self.calls) == 1:
             raise LlmUnavailable("connection refused")
         yield from self._deltas
@@ -596,7 +605,7 @@ def test_blank_follow_up_gets_no_spoken_reply():
         ws.send_bytes(b"\x00\x00" * 100)
         ws.send_text(json.dumps({"type": "end_utterance", "follow_up": True}))
         assert json.loads(ws.receive_text()) == {"type": "transcript", "text": "   "}
-        assert json.loads(ws.receive_text()) == {"type": "response_complete", "written": ""}
+        assert json.loads(ws.receive_text()) == {"type": "response_complete", "written": "", "tools": []}
 
         _utter(ws)
         _drain_utterance(ws)
@@ -1058,7 +1067,7 @@ def test_turn_is_marked_busy_while_the_model_answers():
     class BusyCheckingLlm(FakeLlm):
         saw_busy = False
 
-        def generate(self, history, should_stop=None):
+        def generate(self, history, should_stop=None, tools=None):
             BusyCheckingLlm.saw_busy = activity.busy()
             yield from super().generate(history)
 
@@ -1483,8 +1492,8 @@ class GatedLlm:
         self.finished = False
         self.calls = []
 
-    def generate(self, history, should_stop=None):
-        self.calls.append(list(history))
+    def generate(self, history, should_stop=None, tools=None):
+        self.calls.append(_model_view(history))
         try:
             yield self.first
             deadline = time.monotonic() + 5
@@ -1856,7 +1865,7 @@ def test_cancel_before_the_first_delta_stops_generation():
     class ThinkingLlm:
         """Takes long to write its first word, stopping when asked, like Strata."""
 
-        def generate(self, history, should_stop=None):
+        def generate(self, history, should_stop=None, tools=None):
             deadline = time.monotonic() + 5
             while time.monotonic() < deadline:
                 if should_stop():
@@ -2036,8 +2045,8 @@ def test_streamed_turn_with_too_little_speech_is_dropped():
         ws.send_bytes(_pcm(1000, 0.4))
         ws.send_bytes(_pcm(0, SILENCE_TO_END))
         assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": True}
-        assert _next_message(ws) == {"type": "response_complete", "written": ""}
-    assert stt.seconds == []
+        assert _next_message(ws) == {"type": "response_complete", "written": "", "tools": []}
+    assert len(stt.seconds) == 1  # transcribed to see whether it named her; it didn't
 
 
 def test_partial_transcripts_arrive_while_speaking():
@@ -2050,7 +2059,7 @@ def test_partial_transcripts_arrive_while_speaking():
         }
         ws.send_text(json.dumps({"type": "turn_cancel", "turn_id": 1}))
         assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": True}
-        assert _next_message(ws) == {"type": "response_complete", "written": ""}
+        assert _next_message(ws) == {"type": "response_complete", "written": "", "tools": []}
 
 
 def test_blank_partial_transcript_is_not_sent():
@@ -2086,7 +2095,7 @@ def test_turn_cancel_drops_the_stream():
         ws.send_bytes(_pcm(1000, 0.3))
         ws.send_text(json.dumps({"type": "turn_cancel", "turn_id": 1}))
         assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": True}
-        assert _next_message(ws) == {"type": "response_complete", "written": ""}
+        assert _next_message(ws) == {"type": "response_complete", "written": "", "tools": []}
     assert stt.seconds == []
 
 
@@ -2166,8 +2175,84 @@ def test_pre_roll_wake_word_alone_is_dropped():
         ws.send_bytes(_pcm(5000, 0.5))
         ws.send_bytes(_pcm(0, SILENCE_TO_END))
         assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": True}
-        assert _next_message(ws) == {"type": "response_complete", "written": ""}
+        assert _next_message(ws) == {"type": "response_complete", "written": "", "tools": []}
+    assert len(stt.seconds) == 1  # transcribed to see whether it named her; it didn't
+
+
+class RaisingStt:
+    def __init__(self):
+        self.calls = 0
+
+    def transcribe(self, audio, max_no_speech_prob=None):
+        self.calls += 1
+        raise RuntimeError("stt broke")
+
+
+def _short_wake_turn(stt, follow_up=False, end=None):
+    client = TestClient(_streaming_app(stt=stt))
+    with client.websocket_connect("/ws/session") as ws:
+        _stream_start(ws, 1, follow_up=follow_up, pre_roll_bytes=16000, pre_roll_voiced_seconds=0.0)
+        ws.send_bytes(_pcm(5000, 0.5))  # the pre-roll: counts as no speech
+        ws.send_bytes(_pcm(1000, 0.4))
+        if end is None:
+            ws.send_bytes(_pcm(0, SILENCE_TO_END))
+        else:
+            ws.send_text(json.dumps({"type": "turn_cancel", "turn_id": 1}))
+        turn_end = _next_message(ws)
+        if turn_end["dropped"]:
+            return turn_end, _next_message(ws), None
+        return turn_end, *_drain_reply(ws)
+
+
+def test_short_wake_turn_that_names_her_is_answered():
+    stt = RecordingStt("Friday.")
+    turn_end, transcript, texts = _short_wake_turn(stt)
+    assert turn_end == {"type": "turn_end", "turn_id": 1, "dropped": False}
+    assert transcript == {"type": "transcript", "text": "Friday."}
+    assert texts == ["Hi there."]
+    assert len(stt.seconds) == 1
+
+
+def test_short_wake_turn_with_a_question_is_answered_without_a_second_transcription():
+    stt = RecordingStt("Friday, are you there?")
+    turn_end, transcript, texts = _short_wake_turn(stt)
+    assert turn_end["dropped"] is False
+    assert transcript == {"type": "transcript", "text": "Friday, are you there?"}
+    assert texts == ["Hi there."]
+    assert len(stt.seconds) == 1
+
+
+@pytest.mark.parametrize("text", ["Thank you.", ""])
+def test_short_wake_turn_that_does_not_name_her_is_dropped(text):
+    stt = RecordingStt(text)
+    turn_end, complete, _ = _short_wake_turn(stt)
+    assert turn_end == {"type": "turn_end", "turn_id": 1, "dropped": True}
+    assert complete == {"type": "response_complete", "written": "", "tools": []}
+    assert len(stt.seconds) == 1
+
+
+def test_short_follow_up_turn_is_dropped_without_transcribing():
+    stt = RecordingStt("Friday.")
+    turn_end, complete, _ = _short_wake_turn(stt, follow_up=True)
+    assert turn_end["dropped"] is True
+    assert complete["type"] == "response_complete"
     assert stt.seconds == []
+
+
+def test_cancelled_short_wake_turn_is_dropped_without_transcribing():
+    stt = RecordingStt("Friday.")
+    turn_end, complete, _ = _short_wake_turn(stt, end="cancel")
+    assert turn_end["dropped"] is True
+    assert complete["type"] == "response_complete"
+    assert stt.seconds == []
+
+
+def test_short_wake_turn_whose_transcription_fails_is_dropped():
+    stt = RaisingStt()
+    turn_end, complete, _ = _short_wake_turn(stt)
+    assert turn_end == {"type": "turn_end", "turn_id": 1, "dropped": True}
+    assert complete["type"] == "response_complete"
+    assert stt.calls == 1
 
 
 def test_new_turn_start_drops_the_open_stream():
@@ -2178,7 +2263,7 @@ def test_new_turn_start_drops_the_open_stream():
         ws.send_bytes(_pcm(1000, 0.3))
         _stream_start(ws, 2)
         assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": True}
-        assert _next_message(ws) == {"type": "response_complete", "written": ""}
+        assert _next_message(ws) == {"type": "response_complete", "written": "", "tools": []}
         ws.send_bytes(_pcm(1000, 1.0) + _pcm(0, SILENCE_TO_END))
         assert _next_message(ws) == {"type": "turn_end", "turn_id": 2, "dropped": False}
         _drain_reply(ws)
@@ -2278,7 +2363,7 @@ def test_draft_cancelled_before_commit_sends_nothing():
     cancel = threading.Event()
 
     class CancellingLlm:
-        def generate(self, history, should_stop=None):
+        def generate(self, history, should_stop=None, tools=None):
             cancel.set()
             yield "Hello there, friend."
 
@@ -2296,7 +2381,7 @@ def test_draft_error_before_commit_commits_then_reports_unless_cancelled():
     cancel = threading.Event()
 
     class CancelThenFail:
-        def generate(self, history, should_stop=None):
+        def generate(self, history, should_stop=None, tools=None):
             cancel.set()
             raise RuntimeError("boom")
             yield  # pragma: no cover
@@ -2351,8 +2436,8 @@ class HeldLlm:
         self.calls = []
         self.closed_early = 0
 
-    def generate(self, history, should_stop=None):
-        self.calls.append(list(history))
+    def generate(self, history, should_stop=None, tools=None):
+        self.calls.append(_model_view(history))
         try:
             deadline = time.monotonic() + 5
             while not self.release.is_set() and time.monotonic() < deadline:
@@ -2544,7 +2629,7 @@ def test_turn_cancel_during_draft_drops_turn():
             assert _silence_until(ws, lambda: len(llm.calls) == 1)
             ws.send_text(json.dumps({"type": "turn_cancel", "turn_id": 1}))
             assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": True}
-            assert _next_message(ws) == {"type": "response_complete", "written": ""}
+            assert _next_message(ws) == {"type": "response_complete", "written": "", "tools": []}
             assert _wait_until(lambda: llm.closed_early == 1)
             _assert_no_more_replies(ws, 2)
     finally:
@@ -2760,7 +2845,7 @@ def test_draft_that_ends_without_answering_drops_the_turn(monkeypatch, caplog):
         # Ignored once the turn was dropped; otherwise it drops it here.
         ws.send_text(json.dumps({"type": "turn_cancel", "turn_id": 1}))
         assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": True}
-        assert _next_message(ws) == {"type": "response_complete", "written": ""}
+        assert _next_message(ws) == {"type": "response_complete", "written": "", "tools": []}
         _assert_no_more_replies(ws, 2)
     messages = [r.getMessage() for r in caplog.records]
     assert "turn 1 dropped: its draft ended without answering" in messages
@@ -3242,7 +3327,7 @@ def test_text_turn_ignores_blank_and_oversized(text):
     with client.websocket_connect("/ws/session") as ws:
         _type(ws, text)
         # The ignored one answers response_complete alone, so a client never waits.
-        assert json.loads(ws.receive_text()) == {"type": "response_complete", "written": ""}
+        assert json.loads(ws.receive_text()) == {"type": "response_complete", "written": "", "tools": []}
         _type(ws, "real question")
         transcript_msg, _ = _drain_utterance(ws)
 
@@ -3258,8 +3343,8 @@ class ToolCallingLlm:
         self.replies = list(replies)
         self.calls = []
 
-    def generate(self, history, should_stop=lambda: False):
-        self.calls.append(list(history))
+    def generate(self, history, should_stop=lambda: False, tools=None):
+        self.calls.append(_model_view(history))
         yield from self.replies.pop(0)
 
 
@@ -3941,3 +4026,517 @@ def test_forget_that_skips_other_persons_exchange():
 
     asyncio.run(go())
     assert [m["content"] for m in history] == ["her question", "her answer"]
+
+
+# ---- Tools step 1: the tool loop, backstop lines, response note
+
+from datetime import datetime as _datetime, timezone as _timezone  # noqa: E402
+
+from app.llm import ToolCall  # noqa: E402
+from app.tools import Tool, ToolBox  # noqa: E402
+from app.tools.clock import current_time_tool  # noqa: E402
+
+TEN_FORTY = _datetime(2026, 12, 22, 10, 40, tzinfo=_timezone.utc)
+
+
+class ScriptedToolLlm:
+    """Each generate() call plays the next round's script (strings and, for a
+    tool call, a final list of ToolCall); the last script repeats. Records each
+    call's messages (as sent) and tools."""
+
+    def __init__(self, *rounds):
+        self.rounds = list(rounds)
+        self.calls = []
+        self.tools = []
+
+    def generate(self, history, should_stop=None, tools=None):
+        self.calls.append([dict(m) for m in history])
+        self.tools.append(tools)
+        script = self.rounds.pop(0) if len(self.rounds) > 1 else self.rounds[0]
+        yield from script
+
+
+def _writer(events, name="writer"):
+    def handler(args, ctx):
+        events.append("ran")
+        return "written"
+
+    return Tool(name, "Changes things.", {"type": "object", "properties": {}}, handler,
+                changes_state=True, note="changed things")
+
+
+def _tool_names(schemas):
+    return [s["function"]["name"] for s in schemas]
+
+
+def test_tool_round_runs_tool_and_speaks_continuation():
+    llm = ScriptedToolLlm(
+        ["Let me check.", [ToolCall("c1", "current_time", "{}")]],
+        ["It's ten forty."],
+        ["ok."],
+    )
+    box = ToolBox([current_time_tool(now=lambda: TEN_FORTY)])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, tools=box))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        first = _one_turn(ws)
+        _one_turn(ws)
+    texts = [m["text"] for kind, m in first if kind == "response_text"]
+    assert texts == ["Let me check.", "It's ten forty."]
+    complete = first[-1][1]
+    assert complete["type"] == "response_complete"
+    assert complete["tools"] == ["checked the time"]
+    assert complete["written"] == "Let me check. It's ten forty."
+
+    assert len(llm.calls) == 3
+    round_two = llm.calls[1]
+    assert round_two[-2] == {
+        "role": "assistant", "content": "Let me check.",
+        "tool_calls": [{"id": "c1", "type": "function",
+                        "function": {"name": "current_time", "arguments": "{}"}}],
+    }
+    assert round_two[-1]["role"] == "tool"
+    assert round_two[-1]["tool_call_id"] == "c1"
+    assert round_two[-1]["content"].startswith("Now: Tuesday, December 22, 2026, 10:40 AM")
+    # History keeps only the user/assistant pair.
+    assert _model_view(llm.calls[2]) == [
+        {"role": "user", "content": "hello world"},
+        {"role": "assistant", "content": "Let me check. It's ten forty."},
+        {"role": "user", "content": "hello world"},
+    ]
+
+
+def test_empty_tool_call_ids_are_paired():
+    llm = ScriptedToolLlm(
+        [[ToolCall("", "current_time", "{}"), ToolCall("", "current_time", "{}")]],
+        ["Ten forty."],
+    )
+    box = ToolBox([current_time_tool(now=lambda: TEN_FORTY)])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, tools=box))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        messages = _one_turn(ws)
+    assert messages[-1][1]["tools"] == ["checked the time"]
+    round_two = llm.calls[1]
+    ids = [c["id"] for c in round_two[-3]["tool_calls"]]
+    assert ids[0] and ids[1] and ids[0] != ids[1]
+    assert [m["tool_call_id"] for m in round_two[-2:]] == ids
+
+
+def test_at_most_three_tool_rounds():
+    llm = ScriptedToolLlm([[ToolCall("c", "current_time", "{}")]])
+    box = ToolBox([current_time_tool(now=lambda: TEN_FORTY)])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, tools=box))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        messages = _one_turn(ws)
+    assert messages[-1][0] == "response_complete"
+    # The fourth round ends in tool calls again with nothing spoken: one retry without tools.
+    assert len(llm.calls) == 5
+    assert all(t is not None for t in llm.tools[:3])
+    assert llm.tools[3] is None and llm.tools[4] is None
+
+
+def test_barge_in_during_tool_round_stops():
+    cancel = threading.Event()
+
+    def handler(args, ctx):
+        cancel.set()  # the user talks over her while the tool runs
+        return "slow result"
+
+    box = ToolBox([Tool("slow", "Slow.", {"type": "object", "properties": {}}, handler, note="looked")])
+    llm = ScriptedToolLlm(["Let me look.", [ToolCall("s1", "slow", "{}")]], ["Never said."])
+    ws = RecordingWebSocket()
+
+    async def go():
+        return await _handle_utterance(
+            ws, b"\x00\x00" * 100, FakeStt(), FakeTts(), llm, asyncio.Lock(), [],
+            cancel=cancel, transcript="look it up.", tools=box,
+        )
+
+    pending = asyncio.run(go())
+    assert len(llm.calls) == 1
+    assert pending is not None and pending.interrupted
+    assert pending.written == "Let me look."
+
+    # Finalized like any cut-off reply: the history's answer ends with the mark.
+    from app.server import CUT_OFF_MARK, _Session
+
+    history = []
+    session = _Session(RecordingWebSocket(), FakeStt(), FakeTts(), llm, asyncio.Lock(), history,
+                       None, None, None, None)
+    session._pending = pending
+    session.finalize()
+    assert history[-1]["role"] == "assistant"
+    assert history[-1]["content"].endswith(CUT_OFF_MARK)
+
+
+def test_typed_turn_offers_only_read_only_tools():
+    events = []
+    llm = ScriptedToolLlm(["ok."])
+    box = ToolBox([current_time_tool(), _writer(events)])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, tools=box))
+    with client.websocket_connect("/ws/session") as ws:
+        _utter(ws)
+        _drain_utterance(ws)
+        _type(ws, "what time is it")
+        _drain_utterance(ws)
+    assert _tool_names(llm.tools[0]) == ["current_time", "writer"]
+    assert _tool_names(llm.tools[1]) == ["current_time"]
+
+
+def _run_tool_draft(llm, box, events, confirm=None):
+    ws = RecordingWebSocket()
+
+    async def on_commit(text):
+        events.append("committed")
+
+    async def go():
+        return await _handle_utterance(
+            ws, b"\x00\x00" * 100, FakeStt(), FakeTts(), llm, asyncio.Lock(), [],
+            transcript="change it.", on_commit=on_commit, confirm=confirm, tools=box,
+        )
+
+    return ws, asyncio.run(go())
+
+
+def test_draft_pauses_before_state_changing_tool():
+    events = []
+    llm = ScriptedToolLlm([[ToolCall("w1", "writer", "{}")]], ["Done it for you."])
+    ws, pending = _run_tool_draft(llm, ToolBox([_writer(events)]), events)
+    assert events == ["committed", "ran"]
+    assert pending is not None
+    assert ws.events[-1] == "response_complete"
+
+    # A draft cancelled at its commit never runs the tool.
+    events = []
+    llm = ScriptedToolLlm([[ToolCall("w1", "writer", "{}")]], ["Done it for you."])
+
+    async def refuse():
+        return None
+
+    ws, pending = _run_tool_draft(llm, ToolBox([_writer(events)]), events, confirm=refuse)
+    assert events == []
+    assert pending is None
+    assert ws.events == []
+    assert len(llm.calls) == 1
+
+
+def test_draft_cancelled_while_waiting_at_the_commit_never_runs_the_tool():
+    events = []
+    cancel = threading.Event()
+    llm = ScriptedToolLlm([[ToolCall("w1", "writer", "{}")]], ["Done it for you."])
+    ws = RecordingWebSocket()
+
+    async def on_commit(text):
+        events.append("committed")
+
+    async def confirm():
+        # A voiced chunk arrives while the worker waits at the commit.
+        cancel.set()
+        return "change it."
+
+    async def go():
+        return await asyncio.wait_for(_handle_utterance(
+            ws, b"\x00\x00" * 100, FakeStt(), FakeTts(), llm, asyncio.Lock(), [],
+            cancel=cancel, transcript="change it.", on_commit=on_commit, confirm=confirm,
+            tools=ToolBox([_writer(events)]),
+        ), timeout=5)
+
+    pending = asyncio.run(go())
+    assert events == []
+    assert pending is None
+    assert ws.events == []
+    assert len(llm.calls) == 1
+
+
+def test_typed_turn_never_notes_a_refused_tool():
+    events = []
+    # The model calls the state-changing tool anyway, though it wasn't offered.
+    llm = ScriptedToolLlm([[ToolCall("w1", "writer", "{}")]], ["I can't do that from here."])
+    client = TestClient(create_app(SttThatMustNotRun(), FakeTts(), llm,
+                                   tools=ToolBox([current_time_tool(), _writer(events)])))
+    with client.websocket_connect("/ws/session") as ws:
+        _type(ws, "change it")
+        messages = _receive_until_complete(ws)
+    assert events == []
+    assert messages[-1][1]["tools"] == []
+    assert llm.calls[1][-1]["content"] == "That can't be done from a typed message."
+
+
+def test_draft_runs_read_only_tools_without_waiting():
+    events = []
+    llm = ScriptedToolLlm([[ToolCall("c1", "current_time", "{}")]], ["It is ten forty now."])
+    box = ToolBox([current_time_tool(now=lambda: TEN_FORTY)])
+    ws, pending = _run_tool_draft(llm, box, events)
+    assert pending is not None
+    assert len(llm.calls) == 2
+    assert ws.events[:3] == ["transcript", "response_text", "audio"]
+
+
+def test_now_and_voice_lines_in_system_prompt():
+    llm = ScriptedToolLlm(["Hi."])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, recall=FakeRecall()))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _one_turn(ws)
+        _one_turn(ws)
+    for call in llm.calls:
+        assert call[0]["role"] == "system"
+        assert call[0]["content"].startswith("Now: ")
+        assert "\nVoice ID this turn: " in call[0]["content"]
+        assert "remembered" in call[1]["content"]  # the memory block comes after it
+        assert sum(m["content"].startswith("Now: ") for m in call if m["role"] == "system") == 1
+    assert "\nVoice ID this turn: voice not checked yet." in llm.calls[0][0]["content"]
+
+
+def test_typed_turn_voice_line():
+    llm = ScriptedToolLlm(["Hi."])
+    client = TestClient(create_app(SttThatMustNotRun(), FakeTts(), llm))
+    with client.websocket_connect("/ws/session") as ws:
+        _type(ws, "hello")
+        _drain_utterance(ws)
+    assert llm.calls[0][0]["content"].endswith("\nVoice ID this turn: typed message, no voice.")
+
+
+def _line_match(reason, score=None, person=None, name=None):
+    return VoiceMatch(reason=reason, speech_seconds=2.0, mic="m", best_person_id=person,
+                      best_name=name, best_score=score)
+
+
+def test_voice_line_texts():
+    from app.server import voice_line
+
+    assert voice_line(None, typed=True, done=False) == "Voice ID this turn: typed message, no voice."
+    assert voice_line(None, typed=False, done=False) == "Voice ID this turn: voice not checked yet."
+    assert voice_line(_line_match("scored", 0.784, 1, "Rick"), typed=False, done=True) \
+        == "Voice ID this turn: Rick, 78% match."
+    assert voice_line(_line_match("scored", 0.62, 2), typed=False, done=True) \
+        == "Voice ID this turn: person 2, 62% match."
+    assert voice_line(_line_match("scored", 0.41, 1, "Rick"), typed=False, done=True) \
+        == "Voice ID this turn: unknown voice."
+    assert voice_line(_line_match("too_short"), typed=False, done=True) \
+        == "Voice ID this turn: too short to score."
+    assert voice_line(_line_match("no_prints"), typed=False, done=True) \
+        == "Voice ID this turn: no voices enrolled yet."
+    assert voice_line(_line_match("unavailable"), typed=False, done=True) \
+        == "Voice ID this turn: voice ID is unavailable."
+    assert voice_line(None, typed=False, done=True) == "Voice ID this turn: voice ID is unavailable."
+
+
+def test_no_tools_box_sends_no_tools():
+    llm = ScriptedToolLlm(["Hi."])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        messages = _one_turn(ws)
+    assert llm.tools == [None]
+    assert messages[-1][1]["tools"] == []
+
+
+def test_a_no_tools_round_ending_in_tool_calls_is_asked_once_more():
+    from app.server import NO_TOOLS_NOTE
+
+    llm = ScriptedToolLlm(
+        [[ToolCall("a", "current_time", "{}")]],
+        [[ToolCall("b", "current_time", "{}")]],
+        [[ToolCall("c", "current_time", "{}")]],
+        [[ToolCall("d", "current_time", "{}")]],
+        ["It is ten forty."],
+    )
+    box = ToolBox([current_time_tool(now=lambda: TEN_FORTY)])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, tools=box))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        messages = _one_turn(ws)
+    assert [m["text"] for kind, m in messages if kind == "response_text"] == ["It is ten forty."]
+    assert len(llm.calls) == 5
+    assert llm.tools[3] is None and llm.tools[4] is None
+    assert llm.calls[4][0] == {"role": "system", "content": NO_TOOLS_NOTE}
+
+
+def test_a_retry_that_still_ends_in_tool_calls_does_not_loop():
+    llm = ScriptedToolLlm([[ToolCall("c", "current_time", "{}")]])
+    box = ToolBox([current_time_tool(now=lambda: TEN_FORTY)])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, tools=box))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        messages = _one_turn(ws)
+    assert messages[-1][0] == "response_complete"
+    assert len(llm.calls) == 5
+
+
+def test_raw_tool_call_text_after_a_real_tool_round_is_asked_again_without_tools():
+    from app.server import NO_TOOLS_NOTE
+
+    llm = ScriptedToolLlm(
+        [[ToolCall("a", "current_time", "{}")]],
+        ["<tool_call><function=x></function></tool_call>"],
+        ["It is ten forty."],
+    )
+    box = ToolBox([current_time_tool(now=lambda: TEN_FORTY)])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, tools=box))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        messages = _one_turn(ws)
+    assert [m["text"] for kind, m in messages if kind == "response_text"] == ["It is ten forty."]
+    assert len(llm.calls) == 3
+    assert llm.tools[2] is None
+    assert llm.calls[2][0] == {"role": "system", "content": NO_TOOLS_NOTE}
+
+
+def test_a_failed_tool_leaves_no_note():
+    from app.tools import ToolFailed
+
+    def fail(args, ctx):
+        raise ToolFailed("The weather service didn't answer.")
+
+    box = ToolBox([Tool("weather", "W.", {"type": "object", "properties": {}}, fail,
+                        note="checked the weather")])
+    llm = ScriptedToolLlm([[ToolCall("w", "weather", "{}")]], ["I couldn't reach it."])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, tools=box))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        messages = _one_turn(ws)
+    assert messages[-1][1]["tools"] == []
+    assert llm.calls[1][-1]["content"] == "The weather service didn't answer."
+
+
+def test_barge_in_does_not_wait_for_a_running_tool():
+    cancel = threading.Event()
+    box = ToolBox([Tool("slow", "Slow.", {"type": "object", "properties": {}},
+                        lambda a, c: time.sleep(3) or "late", timeout_s=10.0, note="looked")])
+    llm = ScriptedToolLlm(["Let me look.", [ToolCall("s1", "slow", "{}")]], ["Never said."])
+    threading.Timer(0.3, cancel.set).start()
+
+    async def go():
+        return await _handle_utterance(
+            RecordingWebSocket(), b"\x00\x00" * 100, FakeStt(), FakeTts(), llm, asyncio.Lock(), [],
+            cancel=cancel, transcript="look it up.", tools=box,
+        )
+
+    started = time.monotonic()
+    pending = asyncio.run(go())
+    assert time.monotonic() - started < 2
+    assert pending is not None and pending.interrupted
+    assert len(llm.calls) == 1
+
+
+# ---- Short wake-word turns: an early transcript, and the quick path when
+# they ask something
+
+PRE_ROLL_CHUNKS = 7  # the wake word's pre-roll, counted as no speech
+
+
+def _wake_start(ws, turn_id=1, follow_up=False):
+    _stream_start(ws, turn_id, follow_up=follow_up,
+                  pre_roll_bytes=PRE_ROLL_CHUNKS * 2560, pre_roll_voiced_seconds=0.0)
+    ws.send_bytes(_pcm(5000, PRE_ROLL_CHUNKS * CHUNK_SECONDS))
+
+
+def test_bare_wake_turn_gets_an_early_transcript_and_ends_on_the_1_5_s_fallback(caplog):
+    caplog.set_level(logging.INFO, logger="app.server")
+    stt = TextStt("Friday.")
+    client = _quick_app(stt, FakeLlm(["Yes, what's up?"]),
+                        partial_stt=FixedPartialStt("Friday."))
+    with client.websocket_connect("/ws/session") as ws:
+        _wake_start(ws)
+        _send_chunks(ws, 0, 4)
+        assert _wait_until(lambda: stt.calls == 1, timeout=1.0)
+        _send_chunks(ws, 0, FALLBACK_CHUNKS - 4)
+        assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": False}
+        transcript, texts = _drain_reply(ws)
+    assert transcript == {"type": "transcript", "text": "Friday."}
+    assert texts == ["Yes, what's up?"]
+    # The name check reused the early transcript.
+    assert stt.calls == 1
+    messages = _messages(caplog)
+    assert not any("drafted" in m for m in messages)
+    assert any(m.startswith("turn 1 ended (silence)") for m in messages)
+
+
+def test_short_wake_turn_that_asks_something_takes_the_quick_path(caplog):
+    caplog.set_level(logging.INFO, logger="app.server")
+    stt = TextStt("Friday, are you there?")
+    client = _quick_app(stt, FakeLlm(["Yes, I'm here."]),
+                        partial_stt=FixedPartialStt("Friday, are you there?"))
+    with client.websocket_connect("/ws/session") as ws:
+        _wake_start(ws)
+        ws.send_bytes(_pcm(1000, 4 * CHUNK_SECONDS))  # 0.32 s: under the minimum
+        _send_chunks(ws, 0, FALLBACK_CHUNKS - 1)
+        # Never enough silence for the fallback: only a draft can end it.
+        assert _wait_until(lambda: any("ended (quick)" in m for m in _messages(caplog)),
+                           timeout=1.0)
+        assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": False}
+        transcript, texts = _drain_reply(ws)
+        _assert_no_more_replies(ws, 2)
+    assert transcript == {"type": "transcript", "text": "Friday, are you there?"}
+    assert texts == ["Yes, I'm here."]
+    messages = _messages(caplog)
+    assert any(m.startswith("turn 1 drafted after 0.") for m in messages)
+    assert any(m.startswith("turn 1: first audio ") and m.endswith("(quick)") for m in messages)
+
+
+def test_short_wake_turn_with_only_her_name_does_not_draft(caplog):
+    caplog.set_level(logging.INFO, logger="app.server")
+    stt = TextStt("Friday.")
+    client = _quick_app(stt, FakeLlm(["Yes, what's up?"]),
+                        partial_stt=FixedPartialStt("Friday."))
+    with client.websocket_connect("/ws/session") as ws:
+        _wake_start(ws)
+        ws.send_bytes(_pcm(1000, 4 * CHUNK_SECONDS))
+        _send_chunks(ws, 0, FALLBACK_CHUNKS - 1)
+        time.sleep(0.3)
+        assert not any("ended" in m for m in _messages(caplog))
+        _send_chunks(ws, 0, 1)
+        assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": False}
+        transcript, texts = _drain_reply(ws)
+    assert transcript["text"] == "Friday."
+    assert texts == ["Yes, what's up?"]
+    assert stt.calls == 1  # the name check reused the speculation
+    messages = _messages(caplog)
+    assert not any("drafted" in m for m in messages)
+    assert any(m.startswith("turn 1 ended (silence)") for m in messages)
+
+
+def test_follow_up_with_no_speech_past_its_opening_gets_no_early_transcript():
+    stt = TextStt("Friday.")
+    client = _quick_app(stt, FakeLlm(["Unused."]), partial_stt=FixedPartialStt("Friday."))
+    with client.websocket_connect("/ws/session") as ws:
+        _wake_start(ws, follow_up=True)
+        _send_chunks(ws, 0, 8)
+        time.sleep(0.3)
+        assert stt.calls == 0
+        _send_chunks(ws, 0, UNFINISHED_CHUNKS - 8)
+        assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": True}
+        assert _next_message(ws)["type"] == "response_complete"
+    assert stt.calls == 0
+
+
+def test_short_follow_up_that_asks_something_does_not_draft(caplog):
+    caplog.set_level(logging.INFO, logger="app.server")
+    llm = FakeLlm(["Unused."])
+    client = _quick_app(TextStt("Friday, are you there?"), llm,
+                        partial_stt=FixedPartialStt("Friday, are you there?"))
+    with client.websocket_connect("/ws/session") as ws:
+        _wake_start(ws, follow_up=True)
+        ws.send_bytes(_pcm(1000, 4 * CHUNK_SECONDS))
+        _send_chunks(ws, 0, FALLBACK_CHUNKS)
+        assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": True}
+        assert _next_message(ws)["type"] == "response_complete"
+    assert llm.calls == []
+    assert not any("drafted" in m for m in _messages(caplog))
+
+
+def test_short_wake_turn_name_check_transcribes_when_the_speculation_is_stale():
+    # The pause's transcript is stale (more speech came after it started):
+    # the name check transcribes the whole turn again.
+    stt = FirstCallBlocksStt("Uh.", "Hey Friday.")
+    client = _quick_app(stt, FakeLlm(["Yes?"]), partial_stt=FixedPartialStt("uh"))
+    try:
+        with client.websocket_connect("/ws/session") as ws:
+            _wake_start(ws)
+            ws.send_bytes(_pcm(1000, 2 * CHUNK_SECONDS))
+            _send_chunks(ws, 0, 3)
+            assert _wait_until(lambda: stt.calls == 1)
+            ws.send_bytes(_pcm(1000, 2 * CHUNK_SECONDS))
+            ws.send_bytes(_pcm(0, SILENCE_TO_END))
+            assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": False}
+            calls = stt.calls
+            stt.release.set()
+            transcript, _ = _drain_reply(ws)
+    finally:
+        stt.release.set()
+    assert transcript["text"] == "Hey Friday."
+    assert calls == 2

@@ -71,6 +71,16 @@
         <div class="err" id="voice-error" hidden></div>
       </div>
       <div class="group">
+        <h3>Weather</h3>
+        <div class="row"><span class="grow" id="weather-home">Home: not set</span></div>
+        <div class="row"><input type="text" id="place-q" maxlength="100" placeholder="Search for a town">
+          <button type="button" id="place-search">Search</button></div>
+        <div class="places" id="place-results"></div>
+        <div class="row"><label><input type="radio" name="units" value="imperial"> °F, mph</label>
+          <label><input type="radio" name="units" value="metric"> °C, km/h</label></div>
+        <div class="err" id="weather-error" hidden></div>
+      </div>
+      <div class="group">
         <h3>Services</h3>
         <div class="row svc" data-svc="model"><span class="sdot"></span><span class="grow">Model</span><span class="detail" data-detail="model">—</span></div>
         <div class="row svc" data-svc="voice"><span class="sdot"></span><span class="grow">Voice server</span>

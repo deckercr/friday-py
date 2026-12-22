@@ -123,6 +123,11 @@ class FridayClient:
                 written = parsed.get("written")
                 if isinstance(written, str) and written:
                     yield ("written", written)
+                tools = parsed.get("tools")
+                if isinstance(tools, list):
+                    tools = [t for t in tools if isinstance(t, str) and t]
+                    if tools:
+                        yield ("tools", tools)
                 return
 
     def _send_turn_audio(self, outbox: TurnOutbox) -> None:

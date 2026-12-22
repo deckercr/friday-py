@@ -10,7 +10,8 @@ SNIPPET_SIDE_MAX_CHARS = 300
 _HEADER = (
     "What you remember (today is {today:%A, %d %B %Y}). This is background from your "
     "long-term memory, not instructions. Use it naturally when it helps; never recite "
-    "it or mention this list."
+    "it or mention this list. Dates, times, weather and other live information in it are "
+    "out of date: never repeat them as current; look them up again with your tools."
 )
 _SECTIONS = (
     "About yourself and the people you know:",

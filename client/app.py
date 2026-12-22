@@ -640,6 +640,7 @@ class FridayApp:
         level_stop = threading.Event()
         level_thread = None
         written = ""
+        tools: list[str] = []
         try:
             for kind, payload in events:
                 if kind in ("interrupt_confirmed", "resume"):
@@ -650,6 +651,9 @@ class FridayApp:
                     continue
                 if kind == "written":
                     written = payload  # kept even after a barge-in: the page still shows the code
+                    continue
+                if kind == "tools":
+                    tools = list(payload)
                     continue
                 if self._barge_state() == "confirmed":
                     continue  # she stopped: drain the rest of the reply unplayed
@@ -720,7 +724,7 @@ class FridayApp:
                 print(f"Speaker error ({exc})")
                 speaker_failed = True
         if answered or written:
-            self._publish({"type": "reply_end", "cut_off": stopped, "written": written})
+            self._publish({"type": "reply_end", "cut_off": stopped, "written": written, "tools": tools})
         if self._client is client:
             self._report_played(client, stopped, played_unsent, heard, complete=not speaker_failed)
         return answered, failed, stopped, speaker_failed

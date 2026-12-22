@@ -1428,7 +1428,7 @@ def test_voice_turn_publishes_user_reply_and_end(monkeypatch):
         {"type": "user", "text": "hi", "typed": False},
         {"type": "reply", "text": "One."},
         {"type": "reply", "text": "Two."},
-        {"type": "reply_end", "cut_off": False, "written": ""},
+        {"type": "reply_end", "cut_off": False, "written": "", "tools": []},
     ]
 
 
@@ -1439,14 +1439,24 @@ def test_reply_end_carries_written(monkeypatch):
         ("written", "W"),
     ])
     _send(app)
-    assert feed.events[-1] == {"type": "reply_end", "cut_off": False, "written": "W"}
+    assert feed.events[-1] == {"type": "reply_end", "cut_off": False, "written": "W", "tools": []}
+
+
+def test_reply_end_carries_tool_notes(monkeypatch):
+    app, feed = _feed_app(monkeypatch)
+    app._client = FakeClient([
+        ("transcript", "hi"), ("response_text", "One."), ("sample_rate", 16000), ("audio", b"\x01"),
+        ("tools", ["checked the weather"]),
+    ])
+    _send(app)
+    assert feed.events[-1] == {"type": "reply_end", "cut_off": False, "written": "", "tools": ["checked the weather"]}
 
 
 def test_code_only_reply_still_publishes_reply_end(monkeypatch):
     app, feed = _feed_app(monkeypatch)
     app._client = FakeClient([("transcript", "hi"), ("written", "```py\nx\n```")])
     _send(app)
-    assert feed.events[-1] == {"type": "reply_end", "cut_off": False, "written": "```py\nx\n```"}
+    assert feed.events[-1] == {"type": "reply_end", "cut_off": False, "written": "```py\nx\n```", "tools": []}
 
 
 def test_dropped_turn_publishes_dropped(monkeypatch):
@@ -1472,7 +1482,7 @@ def test_cut_off_reply_marks_reply_end(monkeypatch):
         _barge_in(app), ("interrupt_confirmed", None),
     ]]
     _send(app)
-    assert feed.events[-1] == {"type": "reply_end", "cut_off": True, "written": ""}
+    assert feed.events[-1] == {"type": "reply_end", "cut_off": True, "written": "", "tools": []}
 
 
 def test_cut_off_reply_keeps_a_written_that_arrives_after_the_confirmation(monkeypatch):
@@ -1484,7 +1494,7 @@ def test_cut_off_reply_keeps_a_written_that_arrives_after_the_confirmation(monke
         _barge_in(app), ("interrupt_confirmed", None), ("written", "W"),
     ]]
     _send(app)
-    assert feed.events[-1] == {"type": "reply_end", "cut_off": True, "written": "W"}
+    assert feed.events[-1] == {"type": "reply_end", "cut_off": True, "written": "W", "tools": []}
 
 
 def _typed_app(monkeypatch, client, state="sending"):
@@ -1511,7 +1521,7 @@ def test_typed_message_waits_until_idle(monkeypatch):
         {"type": "sent", "id": 1},
         {"type": "user", "text": "hello there", "typed": True},
         {"type": "reply", "text": "Hi."},
-        {"type": "reply_end", "cut_off": False, "written": ""},
+        {"type": "reply_end", "cut_off": False, "written": "", "tools": []},
     ]
 
 
