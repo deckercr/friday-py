@@ -3,7 +3,7 @@ const NO_FEED_NOTE = "Voice, chat and settings need the Friday tray app running 
 const LIGHT_WORDS = ["idle", "listening", "thinking", "speaking", "muted", "nomic"];
 const LIGHT_TEXT = { nomic: "no mic" }; // shown instead of the state word; the CSS class stays the word
 
-function startChat({ chat, input, send, light, codeTab }, { port }) {
+function startChat({ chat, input, send, light, speaker, codeTab }, { port }) {
   let ws = null;
   const listeners = new Map(); // type -> [fn]; "connection" gets a bool
   function emit(type, ev) { (listeners.get(type) || []).forEach((fn) => { try { fn(ev); } catch (e) { console.error(e); } }); }
@@ -62,6 +62,17 @@ function startChat({ chat, input, send, light, codeTab }, { port }) {
       const state = LIGHT_WORDS.includes(ev.state) ? ev.state : "idle";
       light.className = "light " + state;
       light.querySelector(".word").textContent = LIGHT_TEXT[state] || state;
+    },
+    speaker(ev) {
+      // Under her light: who she hears. A too-short turn leaves the last line.
+      if (!speaker || ev.reason === "too_short") return;
+      const score = typeof ev.score === "number" ? ev.score.toFixed(2) : "";
+      let text = "";
+      if (ev.reason === "unavailable") text = "Voice ID off";
+      else if (ev.reason === "no_prints") text = "Nobody enrolled yet";
+      else if (ev.name) text = "Talking with " + ev.name + " · " + score;
+      else if (score) text = "Unknown voice · " + score;
+      speaker.textContent = text;
     },
     level(ev) {
       window.fridayAvatar && window.fridayAvatar.setLevel(ev.value);

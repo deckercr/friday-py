@@ -49,7 +49,7 @@ class FridayClient:
         kind = json.loads(message).get("type")
         return kind if kind in _PROBE_ANSWERS else None
 
-    def stream_turn(self, outbox: TurnOutbox) -> Iterator[tuple[str, str | bytes | bool | int | None]]:
+    def stream_turn(self, outbox: TurnOutbox, mic: str = "unknown") -> Iterator[tuple[str, str | bytes | bool | int | None]]:
         """Stream one turn as it is recorded and yield what comes back.
 
         Sends turn_start now, then a daemon thread sends the outbox's audio
@@ -65,6 +65,7 @@ class FridayClient:
                 "follow_up": outbox.follow_up,
                 "pre_roll_bytes": outbox.pre_roll_bytes,
                 "pre_roll_voiced_seconds": outbox.pre_roll_voiced_seconds,
+                "mic": mic or "unknown",
             }
         )
         threading.Thread(target=self._send_turn_audio, args=(outbox,), daemon=True).start()
@@ -103,6 +104,9 @@ class FridayClient:
             if kind in ("partial_transcript", "turn_end"):
                 if turn_events is not None:
                     yield from turn_events(kind, parsed)
+            elif kind == "voice_id":
+                # Who the backend heard; can land at any point of a turn.
+                yield ("voice_id", parsed)
             elif kind == "transcript":
                 yield ("transcript", parsed["text"])
             elif kind == "response_text":

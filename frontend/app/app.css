@@ -110,3 +110,4 @@ body { background: #14161c; color: #dfe3ea; font: 13px system-ui, sans-serif; }
 .restorepanel { background: #171a21; border-radius: 8px; padding: 10px; display: flex; flex-direction: column; gap: 6px; }
 .restorepanel .warn { color: #e5c07b; font-weight: 600; }
 .restorepanel[hidden], .settings .hint[hidden] { display: none; }
+.speaker { font-size: 12px; color: #6f788a; min-height: 16px; }

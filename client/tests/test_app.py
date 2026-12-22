@@ -63,7 +63,7 @@ class FakeClient:
         self._events = events
         self.sent_audio = None
 
-    def stream_turn(self, outbox):
+    def stream_turn(self, outbox, mic="unknown"):
         self.outbox = outbox
         self.sent_audio = _outbox_audio(outbox)
         self.follow_up = outbox.follow_up
@@ -74,19 +74,19 @@ class FakeClient:
 
 
 class FailingClient:
-    def stream_turn(self, outbox):
+    def stream_turn(self, outbox, mic="unknown"):
         raise OSError("connection refused")
         yield  # pragma: no cover - unreachable; makes this a generator function
 
 
 class MalformedProtocolClient:
-    def stream_turn(self, outbox):
+    def stream_turn(self, outbox, mic="unknown"):
         raise ValueError("Expecting value: line 1 column 1 (char 0)")
         yield  # pragma: no cover - unreachable; makes this a generator function
 
 
 class MissingKeyProtocolClient:
-    def stream_turn(self, outbox):
+    def stream_turn(self, outbox, mic="unknown"):
         raise KeyError("type")
         yield  # pragma: no cover - unreachable; makes this a generator function
 
@@ -334,7 +334,7 @@ class StreamClient:
         self._events = events
         self.closed = False
 
-    def stream_turn(self, outbox):
+    def stream_turn(self, outbox, mic="unknown"):
         return iter(_with_turn_end(self._events))
 
     def send_message(self, message):
@@ -445,7 +445,7 @@ def test_stream_and_report_error_before_an_answer_is_a_failure(monkeypatch):
 
 def test_stream_and_report_cut_off_before_an_answer_is_a_failure(monkeypatch):
     class CutOffClient:
-        def stream_turn(self, outbox):
+        def stream_turn(self, outbox, mic="unknown"):
             yield ("turn_end", False)
             yield ("transcript", "hi")
             raise OSError("connection reset")
@@ -574,7 +574,7 @@ class ScriptedClient:
         self.fail_probe = fail_probe
         self.closed = False
 
-    def stream_turn(self, outbox):
+    def stream_turn(self, outbox, mic="unknown"):
         self.utterances.append(_outbox_audio(outbox))
         self.sent.append({"type": "turn_start", "turn_id": outbox.turn_id})
         script = _with_turn_end(self._scripts.pop(0))
@@ -819,7 +819,7 @@ def test_resume_after_the_barge_in_recording_was_sent_stops_her(monkeypatch):
 
 def test_disconnect_while_paused_for_a_probe_does_not_hang(monkeypatch):
     class DroppingClient(ScriptedClient):
-        def stream_turn(self, outbox):
+        def stream_turn(self, outbox, mic="unknown"):
             yield from super().stream_turn(outbox)
             raise OSError("connection reset")
 
@@ -952,7 +952,7 @@ def test_exit_while_a_timeout_settle_is_in_progress_does_not_hang(monkeypatch):
             return super().cancel_barge_in(barge_in_id)
 
     class DroppingClient(ScriptedClient):
-        def stream_turn(self, outbox):
+        def stream_turn(self, outbox, mic="unknown"):
             yield from super().stream_turn(outbox)
             raise OSError("connection reset")
 
@@ -1274,7 +1274,7 @@ def test_failure_on_a_cancelled_turn_leaves_the_next_turn_alone(monkeypatch):
 def test_error_before_turn_end_is_a_failure(monkeypatch):
     app = FridayApp(server_url="ws://test", wake_models=[])
     client = StreamClient([])
-    client.stream_turn = lambda outbox: iter([("error", "boom")])
+    client.stream_turn = lambda outbox, mic="unknown": iter([("error", "boom")])
     app._client = client
     outcomes = _record_outcomes(monkeypatch, app)
 
@@ -1288,7 +1288,7 @@ def test_error_before_turn_end_is_a_failure(monkeypatch):
 def test_error_before_turn_end_on_a_cancelled_turn_leaves_the_listener(monkeypatch):
     app = FridayApp(server_url="ws://test", wake_models=[])
     client = StreamClient([])
-    client.stream_turn = lambda outbox: iter([("error", "boom")])
+    client.stream_turn = lambda outbox, mic="unknown": iter([("error", "boom")])
     app._client = client
     outcomes = _record_outcomes(monkeypatch, app)
     outbox = TurnOutbox(1, False, 0, 0.0)
@@ -1662,7 +1662,7 @@ def test_blank_voice_transcript_publishes_dropped_not_a_user_bubble(monkeypatch)
 def test_kept_turn_whose_stream_ends_before_turn_end_publishes_dropped(monkeypatch):
     app, feed = _feed_app(monkeypatch)
     client = FakeClient([])
-    client.stream_turn = lambda outbox: iter([("error", "boom")])
+    client.stream_turn = lambda outbox, mic="unknown": iter([("error", "boom")])
     app._client = client
     _send(app)
     assert feed.events == [{"type": "dropped"}]
@@ -1726,7 +1726,7 @@ def test_levels_keep_flowing_while_leftover_audio_drains_after_a_disconnect(monk
             return super().wait_done(timeout)
 
     class DroppingClient(ScriptedClient):
-        def stream_turn(self, outbox):
+        def stream_turn(self, outbox, mic="unknown"):
             yield from super().stream_turn(outbox)
             raise OSError("connection lost")
 
@@ -2243,3 +2243,14 @@ def test_set_speakers_volume_refuses_bad_values_a_busy_audio_job_and_missing_spe
     assert _audio_events(feed)[-1] == ("error", "No speakers are selected")
     time.sleep(0.05)
     assert runner.calls == []
+
+
+def test_app_publishes_speaker_to_the_feed(monkeypatch, capsys):
+    app, feed = _feed_app(monkeypatch)
+    app._mic_status.current_mic = lambda: "Blue Yeti"
+    voice_id = {"type": "voice_id", "turn_id": 1, "reason": "scored", "name": "Rick", "score": 0.712,
+                "second_name": None, "second_score": None, "mic": "Blue Yeti"}
+    app._client = FakeClient([("turn_end", False), ("transcript", "hi"), ("response_text", "One."), ("voice_id", voice_id)])
+    _send(app)
+    assert {"type": "speaker", "name": "Rick", "score": 0.712, "reason": "scored"} in feed.events
+    assert "Voice ID: Rick 0.71 (mic Blue Yeti)" in capsys.readouterr().out

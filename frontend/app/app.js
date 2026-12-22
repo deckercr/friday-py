@@ -21,6 +21,7 @@ startChat(
     input: document.getElementById("chat-input"),
     send: document.getElementById("chat-send"),
     light: document.getElementById("light"),
+    speaker: document.getElementById("speaker"),
     codeTab,
   },
   { port: new URLSearchParams(location.search).get("feed") || 8765 }
