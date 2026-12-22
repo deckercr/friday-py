@@ -183,6 +183,13 @@ def test_system_prompt_forbids_claiming_unconfirmed_memory_changes():
     assert "Never say you saved, updated, moved or forgot" in SYSTEM_PROMPT
 
 
+def test_system_prompt_answers_a_bare_name_briefly():
+    from app.llm import SYSTEM_PROMPT
+
+    assert ("If someone only says your name, answer briefly, like 'Yes? What's up?', "
+            "and wait for them to go on.") in SYSTEM_PROMPT
+
+
 def test_generate_does_not_send_when_already_stopped():
     seen, produced = [], []
     with pytest.raises(LlmInterrupted):

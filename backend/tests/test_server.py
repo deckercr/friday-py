@@ -2046,7 +2046,7 @@ def test_streamed_turn_with_too_little_speech_is_dropped():
         ws.send_bytes(_pcm(0, SILENCE_TO_END))
         assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": True}
         assert _next_message(ws) == {"type": "response_complete", "written": "", "tools": []}
-    assert stt.seconds == []
+    assert len(stt.seconds) == 1  # transcribed to see whether it named her; it didn't
 
 
 def test_partial_transcripts_arrive_while_speaking():
@@ -2176,7 +2176,83 @@ def test_pre_roll_wake_word_alone_is_dropped():
         ws.send_bytes(_pcm(0, SILENCE_TO_END))
         assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": True}
         assert _next_message(ws) == {"type": "response_complete", "written": "", "tools": []}
+    assert len(stt.seconds) == 1  # transcribed to see whether it named her; it didn't
+
+
+class RaisingStt:
+    def __init__(self):
+        self.calls = 0
+
+    def transcribe(self, audio, max_no_speech_prob=None):
+        self.calls += 1
+        raise RuntimeError("stt broke")
+
+
+def _short_wake_turn(stt, follow_up=False, end=None):
+    client = TestClient(_streaming_app(stt=stt))
+    with client.websocket_connect("/ws/session") as ws:
+        _stream_start(ws, 1, follow_up=follow_up, pre_roll_bytes=16000, pre_roll_voiced_seconds=0.0)
+        ws.send_bytes(_pcm(5000, 0.5))  # the pre-roll: counts as no speech
+        ws.send_bytes(_pcm(1000, 0.4))
+        if end is None:
+            ws.send_bytes(_pcm(0, SILENCE_TO_END))
+        else:
+            ws.send_text(json.dumps({"type": "turn_cancel", "turn_id": 1}))
+        turn_end = _next_message(ws)
+        if turn_end["dropped"]:
+            return turn_end, _next_message(ws), None
+        return turn_end, *_drain_reply(ws)
+
+
+def test_short_wake_turn_that_names_her_is_answered():
+    stt = RecordingStt("Friday.")
+    turn_end, transcript, texts = _short_wake_turn(stt)
+    assert turn_end == {"type": "turn_end", "turn_id": 1, "dropped": False}
+    assert transcript == {"type": "transcript", "text": "Friday."}
+    assert texts == ["Hi there."]
+    assert len(stt.seconds) == 1
+
+
+def test_short_wake_turn_with_a_question_is_answered_without_a_second_transcription():
+    stt = RecordingStt("Friday, are you there?")
+    turn_end, transcript, texts = _short_wake_turn(stt)
+    assert turn_end["dropped"] is False
+    assert transcript == {"type": "transcript", "text": "Friday, are you there?"}
+    assert texts == ["Hi there."]
+    assert len(stt.seconds) == 1
+
+
+@pytest.mark.parametrize("text", ["Thank you.", ""])
+def test_short_wake_turn_that_does_not_name_her_is_dropped(text):
+    stt = RecordingStt(text)
+    turn_end, complete, _ = _short_wake_turn(stt)
+    assert turn_end == {"type": "turn_end", "turn_id": 1, "dropped": True}
+    assert complete == {"type": "response_complete", "written": "", "tools": []}
+    assert len(stt.seconds) == 1
+
+
+def test_short_follow_up_turn_is_dropped_without_transcribing():
+    stt = RecordingStt("Friday.")
+    turn_end, complete, _ = _short_wake_turn(stt, follow_up=True)
+    assert turn_end["dropped"] is True
+    assert complete["type"] == "response_complete"
     assert stt.seconds == []
+
+
+def test_cancelled_short_wake_turn_is_dropped_without_transcribing():
+    stt = RecordingStt("Friday.")
+    turn_end, complete, _ = _short_wake_turn(stt, end="cancel")
+    assert turn_end["dropped"] is True
+    assert complete["type"] == "response_complete"
+    assert stt.seconds == []
+
+
+def test_short_wake_turn_whose_transcription_fails_is_dropped():
+    stt = RaisingStt()
+    turn_end, complete, _ = _short_wake_turn(stt)
+    assert turn_end == {"type": "turn_end", "turn_id": 1, "dropped": True}
+    assert complete["type"] == "response_complete"
+    assert stt.calls == 1
 
 
 def test_new_turn_start_drops_the_open_stream():

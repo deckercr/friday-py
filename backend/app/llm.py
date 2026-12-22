@@ -46,7 +46,9 @@ SYSTEM_PROMPT = (
     "and for voice ID; never guess them, and never state live information you did not "
     "get from a tool during this turn. Before a tool call, say at most a few words, "
     "such as 'Let me check.'; if you say you will check, call the tool right away "
-    "instead of answering. Say times without the time zone unless asked."
+    "instead of answering. Say times without the time zone unless asked. "
+    "If someone only says your name, answer briefly, like 'Yes? What's up?', "
+    "and wait for them to go on."
 )
 
 

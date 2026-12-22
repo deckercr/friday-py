@@ -311,6 +311,9 @@ def _running(task: asyncio.Task | None) -> bool:
     return task is not None and not task.done()
 
 
+NAME_CALL = re.compile(r"\bfriday\b", re.I)
+
+
 class _Session:
     """One WebSocket session's turns. Each turn runs as a task so the session
     keeps receiving (barge-in probes, played reports) while Friday answers.
@@ -896,6 +899,21 @@ class _Session:
         self._cancel_draft(reason)
         self._close_stream()
         dropped = reason in ("cancel", "replaced") or not stream.has_enough_speech()
+        named = None
+        if dropped and reason not in ("cancel", "replaced") and not stream.follow_up:
+            # The tray counts a wake-word turn's pre-roll (which holds the wake
+            # word) as no speech, so "Friday, are you there?" can fall short.
+            # If it really names her, answer it.
+            try:
+                named = await asyncio.to_thread(
+                    self._stt.transcribe, pcm16_bytes_to_float32(stream.audio())
+                )
+            except Exception:
+                logger.exception("turn %d: transcribing a short turn failed", stream.turn_id)
+                named = None
+            if named is not None and NAME_CALL.search(named):
+                dropped = False
+                logger.info("turn %d kept: short, but it named her (%r)", stream.turn_id, named)
         logger.info(
             "turn %d ended (%s) after %.1f s, %.2f s speech%s", stream.turn_id, reason,
             stream.recorded_seconds, stream.voiced_seconds, ", dropped" if dropped else "",
@@ -910,7 +928,8 @@ class _Session:
 
             last_voice_at = self._last_voice_at
             self.start_turn(stream.audio(), follow_up=stream.follow_up, speculation=speculation,
-                            on_first_audio=log_first_audio, turn_id=stream.turn_id, mic=self._mic)
+                            transcript=named, on_first_audio=log_first_audio,
+                            turn_id=stream.turn_id, mic=self._mic)
 
     def played(self, parsed: dict) -> None:
         sentences, complete = parsed.get("sentences"), parsed.get("complete")
