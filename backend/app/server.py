@@ -1126,7 +1126,7 @@ def voice_line(match: VoiceMatch | None, *, typed: bool, done: bool) -> str:
         pct = round(match.best_score * 100)
         if match.known:
             return prefix + f"{name}, {pct}% match."
-        return prefix + f"not sure who is speaking (closest {name}, {pct}%)."
+        return prefix + "unknown voice."
     if match.reason == "too_short":
         return prefix + "too short to score."
     if match.reason == "no_prints":
@@ -1332,7 +1332,7 @@ def _generate_and_synthesize(
             tool = tools.get(call.name)
             if not may_run(tool):
                 return False
-            result, status = tools.run_with_status(call, ctx)
+            result, status = tools.run_with_status(call, ctx, should_stop=cancel.is_set)
             if status == "ok" and tool is not None and tool.note:
                 result_queue.put(("tool", tool.note, None))
             messages.append({"role": "tool", "tool_call_id": call_id, "content": result})
@@ -1349,6 +1349,7 @@ def _generate_and_synthesize(
         round_no = 0
         while not cancel.is_set():
             offer = schemas if round_no < MAX_TOOL_ROUNDS else None
+            spoken_before = len(spoken)
             only_tool_call, calls = run(messages, offer)
             if cancel.is_set():
                 break
@@ -1357,7 +1358,7 @@ def _generate_and_synthesize(
                     break
                 round_no += 1
                 continue
-            if only_tool_call:
+            if only_tool_call or (calls and len(spoken) == spoken_before):
                 logger.info("reply was only a tool call; asking again without tools")
                 rounds.pop()
                 run([{"role": "system", "content": NO_TOOLS_NOTE}, *messages], None)

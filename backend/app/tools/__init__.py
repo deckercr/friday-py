@@ -2,6 +2,7 @@
 
 import json
 import logging
+import re
 import threading
 import time
 from dataclasses import dataclass
@@ -10,6 +11,10 @@ from typing import Callable
 from app.llm import ToolCall
 
 logger = logging.getLogger(__name__)
+
+
+class ToolFailed(Exception):
+    """A handler raises this to report a failure; the text is what she is told."""
 
 
 @dataclass(frozen=True)
@@ -81,15 +86,17 @@ class ToolBox:
     def run(self, call: ToolCall, ctx: ToolContext) -> str:
         return self.run_with_status(call, ctx)[0]
 
-    def run_with_status(self, call: ToolCall, ctx: ToolContext) -> tuple[str, str]:
-        """The result string and how it went: ok, error, timeout or refused."""
+    def run_with_status(self, call: ToolCall, ctx: ToolContext,
+                        should_stop: Callable[[], bool] = lambda: False) -> tuple[str, str]:
+        """The result string and how it went: ok, error, timeout, refused or
+        cancelled (should_stop turned true while the handler ran)."""
         started = time.monotonic()
-        result, status = self._run(call, ctx)
+        result, status = self._run(call, ctx, should_stop)
         ms = int((time.monotonic() - started) * 1000)
-        logger.info("tool %s took %d ms: %s", call.name, ms, status)
+        logger.info("tool %s took %d ms: %s", re.sub(r"[^A-Za-z0-9_.-]", "?", call.name)[:64], ms, status)
         return result, status
 
-    def _run(self, call: ToolCall, ctx: ToolContext) -> tuple[str, str]:
+    def _run(self, call: ToolCall, ctx: ToolContext, should_stop: Callable[[], bool]) -> tuple[str, str]:
         name = call.name
         tool = self._tools.get(name)
         if tool is None:
@@ -111,15 +118,24 @@ class ToolBox:
         def work():
             try:
                 box["result"] = str(tool.handler(args, ctx))
+            except ToolFailed as exc:
+                box["failed"] = str(exc)
             except Exception:
                 logger.exception("tool %s raised", name)
                 box["error"] = True
 
         thread = threading.Thread(target=work, daemon=True, name=f"tool-{name}")
         thread.start()
-        thread.join(tool.timeout_s)
-        if thread.is_alive():
-            return f"{name} took too long.", "timeout"
+        deadline = time.monotonic() + tool.timeout_s
+        while thread.is_alive():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return f"{name} took too long.", "timeout"
+            if should_stop():
+                return "Stopped.", "cancelled"
+            thread.join(min(0.05, remaining))
+        if "failed" in box:
+            return box["failed"], "error"
         if "error" in box:
             return f"{name} failed.", "error"
         return box["result"], "ok"

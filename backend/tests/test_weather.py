@@ -1,7 +1,8 @@
 import httpx
 import pytest
 
-from app.tools import ToolContext
+from app.tools import ToolBox, ToolContext, ToolFailed
+from app.llm import ToolCall
 from app.tools.weather import OpenMeteo, describe_code, weather_tool
 
 CTX = ToolContext()
@@ -106,9 +107,8 @@ def test_metric():
 
 def test_no_home():
     client, requests = _client()
-    assert _run(FakeSettings(home=None), client) == (
-        "No home location is set. Ask the user to set it in Settings, under Weather."
-    )
+    with pytest.raises(ToolFailed, match="^No home location is set. Ask the user to set it in Settings, under Weather.$"):
+        _run(FakeSettings(home=None), client)
     assert requests == []
 
 
@@ -144,7 +144,8 @@ def test_failures_become_a_sentence():
 
     for handler in (server_error, timeout, garbage, notjson):
         client, _ = _client(handler)
-        assert _run(FakeSettings(), client) == said
+        with pytest.raises(ToolFailed, match=said):
+            _run(FakeSettings(), client)
 
 
 @pytest.mark.parametrize("code,words", [
@@ -179,3 +180,46 @@ def test_search_without_results_and_on_failure():
     client, _ = _client(lambda r: httpx.Response(500))
     with pytest.raises(Exception):
         client.search("zzzz")
+
+
+def test_failures_are_reported_as_tool_errors():
+    box = ToolBox([weather_tool(FakeSettings(home=None), _client()[0])])
+    assert box.run_with_status(ToolCall("1", "weather", "{}"), CTX) == (
+        "No home location is set. Ask the user to set it in Settings, under Weather.", "error")
+
+    client, _ = _client(lambda request: httpx.Response(500))
+    box = ToolBox([weather_tool(FakeSettings(), client)])
+    assert box.run_with_status(ToolCall("1", "weather", "{}"), CTX) == (
+        "The weather service didn't answer.", "error")
+
+
+def _with_nulls(**changes):
+    import copy
+
+    data = copy.deepcopy(FORECAST)
+    for path, value in changes.items():
+        section, key = path.split("__")
+        if section == "daily":
+            data["daily"][key][0] = value
+        else:
+            data["current"][key] = value
+    return data
+
+
+def test_null_forecast_values_leave_out_just_that_part():
+    def serve(data):
+        client, _ = _client(lambda request: httpx.Response(200, json=data))
+        return client
+
+    out = _run(FakeSettings(), serve(_with_nulls(daily__precipitation_probability_max=None)), when="today")
+    assert out == "Chicago, Illinois, United States today: rain, high 75°F, low 56°F."
+    out = _run(FakeSettings(), serve(_with_nulls(daily__weather_code=None)), when="today")
+    assert out.startswith("Chicago, Illinois, United States today: unknown conditions, high 75°F")
+    out = _run(FakeSettings(), serve(_with_nulls(daily__temperature_2m_max=None)), when="today")
+    assert out == "Chicago, Illinois, United States today: rain, low 56°F, 80% chance of precipitation."
+    out = _run(FakeSettings(), serve(_with_nulls(daily__temperature_2m_min=None)), when="today")
+    assert out == "Chicago, Illinois, United States today: rain, high 75°F, 80% chance of precipitation."
+    out = _run(FakeSettings(), serve(_with_nulls(current__apparent_temperature=None, current__wind_speed_10m=None)))
+    assert out == "Chicago, Illinois, United States: partly cloudy, 72°F."
+    out = _run(FakeSettings(), serve(_with_nulls(current__temperature_2m=None, current__weather_code=None)))
+    assert out == "Chicago, Illinois, United States: unknown conditions, feels like 69°F, wind 8 mph."

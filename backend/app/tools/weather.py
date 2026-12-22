@@ -3,7 +3,7 @@ from datetime import date
 
 import httpx
 
-from app.tools import Tool, ToolContext
+from app.tools import Tool, ToolContext, ToolFailed
 
 FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
 GEOCODING_URL = "https://geocoding-api.open-meteo.com/v1/search"
@@ -27,7 +27,7 @@ _CODES = [
 ]
 
 
-def describe_code(code: int) -> str:
+def describe_code(code: int | None) -> str:
     for codes, words in _CODES:
         if code in codes:
             return words
@@ -79,23 +79,40 @@ class OpenMeteo:
         return found
 
 
+def _num(value) -> int | None:
+    return None if value is None else round(value)
+
+
 def _day(daily: dict, i: int) -> str:
-    return (
-        f"{describe_code(daily['weather_code'][i])}, high {round(daily['temperature_2m_max'][i])}°{{t}}, "
-        f"low {round(daily['temperature_2m_min'][i])}°{{t}}, "
-        f"{round(daily['precipitation_probability_max'][i])}% chance of precipitation."
-    )
+    parts = [describe_code(daily["weather_code"][i])]
+    high, low = _num(daily["temperature_2m_max"][i]), _num(daily["temperature_2m_min"][i])
+    if high is not None:
+        parts.append(f"high {high}°{{t}}")
+    if low is not None:
+        parts.append(f"low {low}°{{t}}")
+    rain = _num(daily["precipitation_probability_max"][i])
+    if rain is not None:
+        parts.append(f"{rain}% chance of precipitation")
+    return ", ".join(parts) + "."
 
 
 def _report(data: dict, name: str, when: str, units: str) -> str:
     degree, speed = ("F", "mph") if units == "imperial" else ("C", "km/h")
     if when == "now":
         cur = data["current"]
-        return (
-            f"{name}: {describe_code(cur['weather_code'])}, {round(cur['temperature_2m'])}°{degree} "
-            f"(feels like {round(cur['apparent_temperature'])}°{degree}), "
-            f"wind {round(cur['wind_speed_10m'])} {speed}."
-        )
+        temp, feels, wind = (_num(cur["temperature_2m"]), _num(cur["apparent_temperature"]),
+                             _num(cur["wind_speed_10m"]))
+        warm = ""
+        if temp is not None:
+            warm = f"{temp}°{degree}"
+        if feels is not None:
+            warm += f" (feels like {feels}°{degree})" if warm else f"feels like {feels}°{degree}"
+        parts = [describe_code(cur["weather_code"])]
+        if warm:
+            parts.append(warm)
+        if wind is not None:
+            parts.append(f"wind {wind} {speed}")
+        return f"{name}: " + ", ".join(parts) + "."
     daily = data["daily"]
     if when == "week":
         lines = []
@@ -113,13 +130,13 @@ def weather_tool(settings, client: OpenMeteo) -> Tool:
         current = settings.get()
         home = current.get("home")
         if not home:
-            return NO_HOME
+            raise ToolFailed(NO_HOME)
         units = current.get("units", "imperial")
         try:
             data = client.forecast(home["latitude"], home["longitude"], units)
             return _report(data, home["name"], when, units)
         except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError):
-            return NO_ANSWER
+            raise ToolFailed(NO_ANSWER)
 
     return Tool(
         name="weather",

@@ -4052,9 +4052,10 @@ def test_at_most_three_tool_rounds():
     with client.websocket_connect("/ws/session?client=tray") as ws:
         messages = _one_turn(ws)
     assert messages[-1][0] == "response_complete"
-    assert len(llm.calls) == 4
+    # The fourth round ends in tool calls again with nothing spoken: one retry without tools.
+    assert len(llm.calls) == 5
     assert all(t is not None for t in llm.tools[:3])
-    assert llm.tools[3] is None
+    assert llm.tools[3] is None and llm.tools[4] is None
 
 
 def test_barge_in_during_tool_round_stops():
@@ -4233,7 +4234,7 @@ def test_voice_line_texts():
     assert voice_line(_line_match("scored", 0.62, 2), typed=False, done=True) \
         == "Voice ID this turn: person 2, 62% match."
     assert voice_line(_line_match("scored", 0.41, 1, "Rick"), typed=False, done=True) \
-        == "Voice ID this turn: not sure who is speaking (closest Rick, 41%)."
+        == "Voice ID this turn: unknown voice."
     assert voice_line(_line_match("too_short"), typed=False, done=True) \
         == "Voice ID this turn: too short to score."
     assert voice_line(_line_match("no_prints"), typed=False, done=True) \
@@ -4250,3 +4251,87 @@ def test_no_tools_box_sends_no_tools():
         messages = _one_turn(ws)
     assert llm.tools == [None]
     assert messages[-1][1]["tools"] == []
+
+
+def test_a_no_tools_round_ending_in_tool_calls_is_asked_once_more():
+    from app.server import NO_TOOLS_NOTE
+
+    llm = ScriptedToolLlm(
+        [[ToolCall("a", "current_time", "{}")]],
+        [[ToolCall("b", "current_time", "{}")]],
+        [[ToolCall("c", "current_time", "{}")]],
+        [[ToolCall("d", "current_time", "{}")]],
+        ["It is ten forty."],
+    )
+    box = ToolBox([current_time_tool(now=lambda: TEN_FORTY)])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, tools=box))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        messages = _one_turn(ws)
+    assert [m["text"] for kind, m in messages if kind == "response_text"] == ["It is ten forty."]
+    assert len(llm.calls) == 5
+    assert llm.tools[3] is None and llm.tools[4] is None
+    assert llm.calls[4][0] == {"role": "system", "content": NO_TOOLS_NOTE}
+
+
+def test_a_retry_that_still_ends_in_tool_calls_does_not_loop():
+    llm = ScriptedToolLlm([[ToolCall("c", "current_time", "{}")]])
+    box = ToolBox([current_time_tool(now=lambda: TEN_FORTY)])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, tools=box))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        messages = _one_turn(ws)
+    assert messages[-1][0] == "response_complete"
+    assert len(llm.calls) == 5
+
+
+def test_raw_tool_call_text_after_a_real_tool_round_is_asked_again_without_tools():
+    from app.server import NO_TOOLS_NOTE
+
+    llm = ScriptedToolLlm(
+        [[ToolCall("a", "current_time", "{}")]],
+        ["<tool_call><function=x></function></tool_call>"],
+        ["It is ten forty."],
+    )
+    box = ToolBox([current_time_tool(now=lambda: TEN_FORTY)])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, tools=box))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        messages = _one_turn(ws)
+    assert [m["text"] for kind, m in messages if kind == "response_text"] == ["It is ten forty."]
+    assert len(llm.calls) == 3
+    assert llm.tools[2] is None
+    assert llm.calls[2][0] == {"role": "system", "content": NO_TOOLS_NOTE}
+
+
+def test_a_failed_tool_leaves_no_note():
+    from app.tools import ToolFailed
+
+    def fail(args, ctx):
+        raise ToolFailed("The weather service didn't answer.")
+
+    box = ToolBox([Tool("weather", "W.", {"type": "object", "properties": {}}, fail,
+                        note="checked the weather")])
+    llm = ScriptedToolLlm([[ToolCall("w", "weather", "{}")]], ["I couldn't reach it."])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, tools=box))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        messages = _one_turn(ws)
+    assert messages[-1][1]["tools"] == []
+    assert llm.calls[1][-1]["content"] == "The weather service didn't answer."
+
+
+def test_barge_in_does_not_wait_for_a_running_tool():
+    cancel = threading.Event()
+    box = ToolBox([Tool("slow", "Slow.", {"type": "object", "properties": {}},
+                        lambda a, c: time.sleep(3) or "late", timeout_s=10.0, note="looked")])
+    llm = ScriptedToolLlm(["Let me look.", [ToolCall("s1", "slow", "{}")]], ["Never said."])
+    threading.Timer(0.3, cancel.set).start()
+
+    async def go():
+        return await _handle_utterance(
+            RecordingWebSocket(), b"\x00\x00" * 100, FakeStt(), FakeTts(), llm, asyncio.Lock(), [],
+            cancel=cancel, transcript="look it up.", tools=box,
+        )
+
+    started = time.monotonic()
+    pending = asyncio.run(go())
+    assert time.monotonic() - started < 2
+    assert pending is not None and pending.interrupted
+    assert len(llm.calls) == 1

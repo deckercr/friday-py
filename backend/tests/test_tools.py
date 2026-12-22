@@ -4,7 +4,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from app.llm import ToolCall
-from app.tools import Tool, ToolBox, ToolContext
+from app.tools import Tool, ToolBox, ToolContext, ToolFailed
 from app.tools.clock import current_time_tool, now_line
 
 CTX = ToolContext()
@@ -139,3 +139,36 @@ def test_run_with_status_reports_how_it_went():
     slow = ToolBox([Tool("slow", "d", {"type": "object", "properties": {}},
                          lambda a, c: time.sleep(0.5) or "late", timeout_s=0.05)])
     assert slow.run_with_status(_call("slow", "{}"), CTX) == ("slow took too long.", "timeout")
+
+
+def test_tool_failed_reports_its_text_as_an_error(caplog):
+    caplog.set_level(logging.INFO)
+
+    def fail(a, c):
+        raise ToolFailed("The service is down.")
+
+    box = ToolBox([Tool("svc", "d", {"type": "object", "properties": {}}, fail, note="did it")])
+    assert box.run_with_status(_call("svc", "{}"), CTX) == ("The service is down.", "error")
+    assert any(r.getMessage().startswith("tool svc took ") and r.getMessage().endswith(" ms: error")
+               for r in caplog.records)
+
+
+def test_should_stop_ends_the_wait_for_a_running_tool(caplog):
+    caplog.set_level(logging.INFO)
+    box = ToolBox([Tool("slow", "d", {"type": "object", "properties": {}},
+                        lambda a, c: time.sleep(2) or "late", timeout_s=5.0)])
+    started = time.monotonic()
+    assert box.run_with_status(_call("slow", "{}"), CTX, should_stop=lambda: time.monotonic() - started > 0.1) \
+        == ("Stopped.", "cancelled")
+    assert time.monotonic() - started < 0.5
+    assert any(r.getMessage().endswith(" ms: cancelled") for r in caplog.records)
+
+
+def test_logged_tool_name_is_sanitized(caplog):
+    caplog.set_level(logging.INFO)
+    box = _box()
+    box.run(_call("bad\nname {x}" + "z" * 100, "{}"), CTX)
+    line = next(r.getMessage() for r in caplog.records if r.getMessage().startswith("tool "))
+    name = line.split(" ")[1]
+    assert name.startswith("bad?name??x?zzz") and len(name) == 64
+    assert "\n" not in line
