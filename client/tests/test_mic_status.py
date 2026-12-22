@@ -237,3 +237,17 @@ def test_sound_only_never_reports_unplugged(tmp_path):
     status.feed_chunk(LOUD)
     assert status.check(devices=True)["status"] == "unplugged"
     assert status.check(devices=False)["status"] == "working"
+
+
+def test_a_long_stall_reads_as_silent(tmp_path):
+    status, clock, _ = make(tmp_path)
+    status.feed_chunk(LOUD)
+    status.on_event("stalled")
+    clock.now += 5.9
+    assert status.check()["status"] == "stalled"
+    clock.now += 0.1
+    assert status.check()["status"] == "silent"
+    status.on_event("stalled")  # another replacement doesn't restart the count
+    assert status.check()["status"] == "silent"
+    status.feed_chunk(LOUD)
+    assert status.check()["status"] == "working"

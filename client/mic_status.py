@@ -14,7 +14,8 @@ Status, first match wins:
   no_canceller  the canceller's mic node (friday-ec-source) is missing, or pactl
                 failed (device check only)
   unplugged     the canceller's chosen mic is not among the inputs (device check only)
-  stalled       the mic helper is being replaced (no block since it stalled)
+  stalled       the mic helper is being replaced (no block since it stalled);
+                after 6 s of that, silent
   silent        blocks arrive but every sample has been exactly 0 for 3 s
   working       otherwise
 """
@@ -28,6 +29,8 @@ from pathlib import Path
 import numpy as np
 
 SILENT_SECONDS = 3.0
+# Stalled this long: the helper keeps being replaced and nothing comes; say so as silent.
+STALLED_REPLUG_SECONDS = 6.0
 # The mic level meter: the latest block's RMS in dB below full scale, mapped
 # linearly from LEVEL_FLOOR_DB (0) to LEVEL_CEILING_DB (1) and clamped. Measured
 # on the Yeti through the canceller: a quiet room is RMS ~96 (-51 dB -> 0),
@@ -106,6 +109,7 @@ class MicStatus:
         self._clock = clock
         # Written by the mic thread, read by the checker: single assignments only.
         self._stalled = True      # no block yet
+        self._stalled_since = clock()
         self._zero_since = None   # when the current run of all-zero blocks began
         self._latest = b""
         # The last device check, kept for the pickers (never for the status).
@@ -116,6 +120,7 @@ class MicStatus:
     def feed_chunk(self, chunk: bytes) -> None:
         self._latest = chunk
         self._stalled = False
+        self._stalled_since = None
         if chunk.strip(b"\x00"):
             self._zero_since = None
         elif self._zero_since is None:
@@ -123,6 +128,8 @@ class MicStatus:
 
     def on_event(self, kind: str) -> None:
         if kind == "stalled":
+            if not self._stalled:
+                self._stalled_since = self._clock()
             self._stalled = True
             self._zero_since = None
 
@@ -172,7 +179,9 @@ class MicStatus:
         if status is not None:
             pass
         elif self._stalled:
-            status = "stalled"
+            since = self._stalled_since
+            long_stall = since is not None and self._clock() - since >= STALLED_REPLUG_SECONDS
+            status = "silent" if long_stall else "stalled"
         elif zero_since is not None and self._clock() - zero_since >= SILENT_SECONDS:
             status = "silent"
         else:

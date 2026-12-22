@@ -112,3 +112,20 @@ def test_player_opens_an_int16_callback_stream_and_closes_once(mock_sd):
     stream.close.assert_called_once()
     player.close()  # closing twice is harmless
     stream.close.assert_called_once()
+
+
+def test_a_helper_that_ends_logs_its_exit_code(capsys):
+    process = _FakeProcess(_FakeStdout([], then_eof=True))
+    process.wait = lambda timeout=None: 3
+    generator = listen_chunks(chunk_samples=1, sample_rate=16000, channels=1, start_helper=lambda *_: process)
+    with pytest.raises(RuntimeError):
+        next(generator)
+    assert "exit code 3" in capsys.readouterr().out
+
+
+def test_the_helper_runs_with_one_blas_thread():
+    import audio
+
+    with patch("audio.subprocess.Popen") as popen:
+        audio._start_mic_helper(1280, 16000)
+    assert popen.call_args.kwargs["env"]["OPENBLAS_NUM_THREADS"] == "1"

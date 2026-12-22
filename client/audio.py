@@ -3,6 +3,7 @@ Microphone capture and speaker playback, at the sample format this project
 uses everywhere: 16kHz mono int16 PCM.
 """
 import collections
+import os
 import queue
 import subprocess
 import sys
@@ -46,6 +47,8 @@ def _start_mic_helper(chunk_samples: int, sample_rate: int):
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,  # PortAudio prints floods of ALSA warnings
         start_new_session=True,
+        # numpy's OpenBLAS would spin up a thread per core for ~0.8 s at each start
+        env={**os.environ, "OPENBLAS_NUM_THREADS": "1"},
     )
 
 
@@ -55,9 +58,9 @@ def _kill_helper(process) -> None:
     except Exception:  # noqa: BLE001 - already gone
         pass
     try:
-        process.wait()
+        return process.wait()
     except Exception:  # noqa: BLE001
-        pass
+        return None
 
 
 def _put_dropping_oldest(chunk_queue: "queue.Queue", item) -> None:
@@ -107,6 +110,7 @@ def listen_chunks(
     """
     size = chunk_samples * 2 * channels
     process = start_helper(chunk_samples, sample_rate)
+    ended = ""
     try:
         chunk_queue: "queue.Queue[bytes | None]" = queue.Queue(maxsize=QUEUE_MAXSIZE)
         threading.Thread(target=_read_chunks, args=(process.stdout, size, chunk_queue), daemon=True).start()
@@ -114,12 +118,21 @@ def listen_chunks(
             try:
                 chunk = chunk_queue.get(timeout=stall_seconds)
             except queue.Empty:
+                ended = "stalled"
                 raise MicStalled(f"no audio for {stall_seconds:g}s") from None
             if chunk is None:
+                ended = "stopped"
                 raise RuntimeError("the mic helper stopped")
             yield chunk
     finally:
-        _kill_helper(process)
+        try:
+            own_exit = process.poll()  # set only when the helper ended by itself
+        except Exception:  # noqa: BLE001
+            own_exit = None
+        exit_code = _kill_helper(process)
+        if ended:
+            code = own_exit if own_exit is not None else exit_code
+            print(f"Mic helper ended: {ended} (exit code {code})")
 
 
 class _Segment:

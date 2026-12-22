@@ -322,8 +322,8 @@ class FridayApp:
         finally:
             with self._restart_lock:
                 self._restart_running = False
-            self._listener.mark_sending_finished(answered=False)
-        self._audio_status(state, detail)
+        self._audio_status(state, detail)  # before she's released, so a queued job's status follows it
+        self._listener.mark_sending_finished(answered=False)
         if self._restart_wanted:
             if not self._try_audio_restart():
                 self._audio_status("waiting")  # she got busy meanwhile; it goes when she's idle
@@ -851,7 +851,8 @@ class FridayApp:
 
     def _listen_forever(self) -> None:
         # Helper start failures wait 0.5 s, 1 s, then 2 s between tries; a
-        # stall (MicStalled) reopens straight away.
+        # stall (MicStalled) reopens straight away if the helper had delivered audio,
+        # else backs off the same way.
         backoff_seconds = 0.5
         while True:
             got_any_chunk = False
@@ -870,7 +871,11 @@ class FridayApp:
             except MicStalled as exc:
                 print(f"Warning: mic stalled ({exc}); restarting the mic helper")
                 self._mic_event("stalled")
-                backoff_seconds = 0.5
+                if got_any_chunk:
+                    backoff_seconds = 0.5  # it was working: replace it at once
+                else:
+                    time.sleep(backoff_seconds)  # dead from the start: don't respawn in a loop
+                    backoff_seconds = min(backoff_seconds * 2, 2.0)
             except Exception as exc:
                 # The helper would not start or died - the mic thread would
                 # otherwise die silently, leaving the app permanently deaf

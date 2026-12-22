@@ -2056,3 +2056,36 @@ def test_mic_check_loop_checks_every_second(monkeypatch):
     except _Stop:
         pass
     assert sleeps == [1.0] * 4 and len(checks) == 3
+
+
+def test_listen_forever_backs_off_when_a_stalled_helper_never_delivered(monkeypatch):
+    app = FridayApp(server_url="ws://test", wake_models=[])
+
+    def _stall_at_once():
+        raise MicStalled("no audio")
+        yield  # pragma: no cover
+
+    sleeps, _ = _run_listen_forever(app, monkeypatch, _stall_at_once, stop_after_sleeps=4)
+
+    assert sleeps == [0.5, 1.0, 2.0, 2.0]
+
+
+def test_a_queued_audio_job_reports_after_the_first_one_is_done(monkeypatch):
+    gate = threading.Event()
+
+    class SlowRunner(AudioRunner):
+        def __call__(self, command, **kwargs):
+            if not self.calls:
+                gate.wait(5)
+            return super().__call__(command, **kwargs)
+
+    runner = SlowRunner()
+    app, feed = _audio_app(monkeypatch, runner)
+    app._device_lists = {"mics": [{"name": "mic1", "label": "Mic"}], "speakers": []}
+    app._on_feed_command({"type": "restart_audio"})
+    app._on_feed_command({"type": "set_mic", "name": "mic1"})  # queued behind the first
+    gate.set()
+    _wait_for(lambda: len(runner.calls) == 2 and _audio_events(feed)[-1:] == [("done", "")])
+    assert _audio_events(feed) == [
+        ("restarting", ""), ("waiting", ""), ("done", ""), ("restarting", ""), ("done", ""),
+    ]

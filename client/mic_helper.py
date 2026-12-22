@@ -15,7 +15,8 @@ import sys
 def _open_stream(rate: int, block: int):
     import sounddevice as sd
 
-    return sd.InputStream(samplerate=rate, channels=1, dtype="int16", blocksize=block)
+    # Raw: bytes, no numpy (importing it costs ~0.8 s of CPU per helper start).
+    return sd.RawInputStream(samplerate=rate, channels=1, dtype="int16", blocksize=block)
 
 
 def main(argv=None, open_stream=_open_stream, out=None) -> int:
