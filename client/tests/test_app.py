@@ -2019,3 +2019,37 @@ def test_a_picker_change_during_another_runs_after_it(monkeypatch):
     gate.set()
     _wait_for(lambda: len(runner.calls) == 2)
     assert [c[-1] for c in _set_commands(runner)] == ["headset", "hdmi"]
+
+
+def test_mic_check_runs_every_second_with_a_window_else_every_five(monkeypatch):
+    app, feed, mic = _mic_app(monkeypatch)
+    feed.has_clients = False
+    assert app._mic_check_interval() == 5.0
+    feed.has_clients = True
+    assert app._mic_check_interval() == 1.0
+
+
+def test_mic_check_loop_follows_the_window(monkeypatch):
+    app, feed, mic = _mic_app(monkeypatch)
+    checks = []
+    monkeypatch.setattr(app, "_check_mic_once", lambda: checks.append(clock[0]))
+    clock = [0.0]
+
+    class _Stop(BaseException):
+        pass
+
+    def fake_sleep(seconds):
+        clock[0] += seconds
+        if clock[0] == 6.0:
+            feed.has_clients = True  # a window opens
+        if clock[0] >= 9.0:
+            raise _Stop()
+
+    monkeypatch.setattr("app.time.sleep", fake_sleep)
+    monkeypatch.setattr("app.time.monotonic", lambda: clock[0])
+    try:
+        app._mic_check_loop()
+    except _Stop:
+        pass
+    # no window: every 5 s; once the window opens, at the next 1 s tick and every second after
+    assert checks == [5.0, 6.0, 7.0, 8.0]

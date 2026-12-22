@@ -1,15 +1,34 @@
+import json
+import subprocess
+
 import numpy as np
 
-from mic_status import MicStatus, parse_list
+from mic_status import MicStatus, parse_devices, pactl_lister, read_state
 
-YETI = "alsa_input.usb-Generic_Blue_Microphones-00.analog-stereo"
-MICS = (
-    f"{YETI}\tBlue Microphones Analog Stereo\n"
-    "alsa_input.headset\tHeadset Mic\n"
-    f"current\t{YETI}\n"
-    "canceller\tyes\n"
-)
-SPEAKERS = "arctis\tArctis Nova Pro\nhdmi\tHDMI\ncurrent\tarctis\ncanceller\tyes\n"
+YETI = "alsa_input.usb-Generic_Blue_Microphones_LT_2351SQ000VB862900046_111000-00.analog-stereo"
+ARCTIS = "alsa_output.usb-SteelSeries_Arctis_Nova_Pro_Wireless-00.analog-stereo"
+
+
+def _pactl(rows):
+    """Real-shaped `pactl -f json list sources|sinks` output (trimmed fields)."""
+    return json.dumps([
+        {"index": i, "state": "SUSPENDED", "name": name, "description": label, "driver": "PipeWire",
+         "sample_specification": "s16le 2ch 48000Hz", "properties": {"node.name": name}}
+        for i, (name, label) in enumerate(rows)
+    ])
+
+
+SOURCES = _pactl([
+    (YETI, "Blue Microphones Analog Stereo"),
+    (ARCTIS + ".monitor", "Monitor of Arctis Nova Pro Wireless Analog Stereo"),
+    ("alsa_input.headset", "Headset Mic"),
+    ("friday-ec-source", "Echo-cancelled mic"),
+])
+SINKS = _pactl([
+    (ARCTIS, "Arctis Nova Pro Wireless Analog Stereo"),
+    ("alsa_output.hdmi", "HDMI"),
+    ("friday-ec-sink", "Echo-cancelled speakers"),
+])
 LOUD = (np.ones(1280, dtype=np.int16) * 1000).tobytes()
 ZERO = bytes(2560)
 
@@ -22,34 +41,67 @@ class Clock:
         return self.now
 
 
-def make(mics=MICS, speakers=SPEAKERS):
+def make(tmp_path, sources=SOURCES, sinks=SINKS, state=f"speakers={ARCTIS}\nmic={YETI}\n"):
     clock = Clock()
-    lists = {"mics": mics, "speakers": speakers}
+    lists = {"sources": sources, "sinks": sinks}
 
-    def lister(kind):
-        def run():
-            value = lists[kind]
-            if isinstance(value, Exception):
-                raise value
-            return value
-        return run
+    def run_pactl(kind):
+        value = lists[kind]
+        if isinstance(value, Exception):
+            raise value
+        return value
 
-    status = MicStatus(list_mics=lister("mics"), list_speakers=lister("speakers"), clock=clock)
+    state_path = tmp_path / "echo-cancel.devices"
+    if state is not None:
+        state_path.write_text(state)
+    status = MicStatus(run_pactl=run_pactl, state_path=state_path, clock=clock)
     return status, clock, lists
 
 
-def test_parse_list():
-    devices, current, canceller = parse_list(MICS)
+def test_parse_devices_drops_monitors_and_canceller_nodes():
+    devices, names = parse_devices(SOURCES)
     assert devices == [
         {"name": YETI, "label": "Blue Microphones Analog Stereo"},
         {"name": "alsa_input.headset", "label": "Headset Mic"},
     ]
-    assert current == YETI and canceller is True
-    assert parse_list(None) == ([], "", False)
+    assert "friday-ec-source" in names
+    assert parse_devices(None) == ([], set())
+    assert parse_devices("not json") == ([], set())
 
 
-def test_working_when_chunks_have_sound():
-    status, clock, _ = make()
+def test_read_state(tmp_path):
+    path = tmp_path / "state"
+    path.write_text(f"speakers={ARCTIS}\nmic={YETI}\n")
+    assert read_state(path) == {"speakers": ARCTIS, "mic": YETI}
+    assert read_state(tmp_path / "missing") == {}
+
+
+def test_pactl_lister_runs_pactl_directly():
+    calls = []
+
+    class Result:
+        returncode, stdout = 0, SOURCES
+
+    def runner(command, **kwargs):
+        calls.append((command, kwargs))
+        return Result()
+
+    assert pactl_lister(runner)("sources") == SOURCES
+    command, kwargs = calls[0]
+    assert command == ["pactl", "-f", "json", "list", "sources"]
+    assert kwargs["timeout"] == 2 and "shell" not in kwargs
+
+    Result.returncode = 1
+    assert pactl_lister(runner)("sinks") is None
+
+    def timing_out(command, **kwargs):
+        raise subprocess.TimeoutExpired(command, 2)
+
+    assert pactl_lister(timing_out)("sources") is None
+
+
+def test_working_when_chunks_have_sound(tmp_path):
+    status, clock, _ = make(tmp_path)
     status.feed_chunk(LOUD)
     result = status.check()
     assert result == {
@@ -60,18 +112,21 @@ def test_working_when_chunks_have_sound():
             {"name": YETI, "label": "Blue Microphones Analog Stereo"},
             {"name": "alsa_input.headset", "label": "Headset Mic"},
         ],
-        "speakers": [{"name": "arctis", "label": "Arctis Nova Pro"}, {"name": "hdmi", "label": "HDMI"}],
-        "current_speakers": "arctis",
+        "speakers": [
+            {"name": ARCTIS, "label": "Arctis Nova Pro Wireless Analog Stereo"},
+            {"name": "alsa_output.hdmi", "label": "HDMI"},
+        ],
+        "current_speakers": ARCTIS,
     }
 
 
-def test_no_blocks_yet_is_reconnecting():
-    status, _, _ = make()
+def test_no_blocks_yet_is_reconnecting(tmp_path):
+    status, _, _ = make(tmp_path)
     assert status.check()["status"] == "stalled"
 
 
-def test_all_zero_blocks_for_three_seconds_is_silent():
-    status, clock, _ = make()
+def test_all_zero_blocks_for_three_seconds_is_silent(tmp_path):
+    status, clock, _ = make(tmp_path)
     status.feed_chunk(LOUD)
     status.feed_chunk(ZERO)
     clock.now += 2.9
@@ -84,26 +139,52 @@ def test_all_zero_blocks_for_three_seconds_is_silent():
     assert status.check()["status"] == "working"
 
 
-def test_unplugged_when_the_mic_is_missing():
-    status, _, _ = make(mics=f"alsa_input.headset\tHeadset Mic\ncurrent\t{YETI}\ncanceller\tyes\n")
+def test_unplugged_when_the_mic_is_missing(tmp_path):
+    status, _, _ = make(tmp_path, sources=_pactl([("alsa_input.headset", "Headset Mic"), ("friday-ec-source", "x")]))
     status.feed_chunk(LOUD)
     result = status.check()
     assert result["status"] == "unplugged"
     assert result["device"] == YETI  # no label to show once it's gone
 
 
-def test_no_canceller_when_ec_source_is_missing():
-    status, _, lists = make(mics=MICS.replace("canceller\tyes", "canceller\tno"))
+def test_no_canceller_when_ec_source_is_missing(tmp_path):
+    status, _, lists = make(tmp_path, sources=_pactl([(YETI, "Blue Microphones Analog Stereo")]))
     status.feed_chunk(LOUD)
-    assert status.check()["status"] == "no_canceller"
-    lists["mics"] = None  # the script refused: the canceller is off
-    assert status.check()["status"] == "no_canceller"
-    lists["mics"] = OSError("no bash")
+    result = status.check()
+    assert result["status"] == "no_canceller"
+    assert result["mics"] == [{"name": YETI, "label": "Blue Microphones Analog Stereo"}]
+
+
+def test_pactl_failing_reads_as_no_canceller(tmp_path):
+    status, _, lists = make(tmp_path)
+    status.feed_chunk(LOUD)
+    lists["sources"] = None  # pactl exited non-zero
+    result = status.check()
+    assert result["status"] == "no_canceller" and result["mics"] == []
+    lists["sources"] = OSError("no pactl")
     assert status.check()["status"] == "no_canceller"
 
 
-def test_stalled_until_the_next_chunk():
-    status, _, _ = make()
+def test_no_state_file_means_no_current_device(tmp_path):
+    status, _, _ = make(tmp_path, state=None)
+    status.feed_chunk(LOUD)
+    result = status.check()
+    assert result["current"] == "" and result["current_speakers"] == "" and result["device"] == ""
+    assert result["status"] == "working"  # nothing chosen, so nothing is unplugged
+
+
+def test_state_file_is_read_on_every_check(tmp_path):
+    status, _, _ = make(tmp_path)
+    status.feed_chunk(LOUD)
+    assert status.check()["current"] == YETI
+    (tmp_path / "echo-cancel.devices").write_text("speakers=alsa_output.hdmi\nmic=alsa_input.headset\n")
+    result = status.check()
+    assert result["current"] == "alsa_input.headset" and result["device"] == "Headset Mic"
+    assert result["current_speakers"] == "alsa_output.hdmi"
+
+
+def test_stalled_until_the_next_chunk(tmp_path):
+    status, _, _ = make(tmp_path)
     status.feed_chunk(LOUD)
     status.on_event("stalled")
     assert status.check()["status"] == "stalled"
@@ -112,8 +193,8 @@ def test_stalled_until_the_next_chunk():
     assert status.check()["status"] == "working"
 
 
-def test_level_is_the_latest_chunks_rms():
-    status, _, _ = make()
+def test_level_is_the_latest_chunks_rms(tmp_path):
+    status, _, _ = make(tmp_path)
     assert status.level() == 0
     status.feed_chunk(LOUD)
     assert abs(status.level() - 1000 / 32768) < 1e-6

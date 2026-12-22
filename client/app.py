@@ -30,7 +30,8 @@ CONTROL_POLL_SECONDS = 0.1
 LEVEL_INTERVAL = 1 / 30  # how often her voice level goes to the window
 AUDIO_RESTART_COMMAND = ["systemctl", "--user", "restart", "pipewire", "pipewire-pulse", "wireplumber"]
 AUDIO_RESTART_TIMEOUT_SECONDS = 30
-MIC_CHECK_INTERVAL = 1.0   # how often the mic's status is checked
+MIC_CHECK_INTERVAL = 1.0        # how often the mic's status is checked while a window is open
+MIC_CHECK_IDLE_INTERVAL = 5.0   # ... and with no window (only the light and the log need it)
 MIC_LEVEL_INTERVAL = 0.1   # how often the mic's level goes to the window
 # Feed command -> (echo-cancel.sh command, the mic_status list its name must be in)
 DEVICE_COMMANDS = {"set_mic": ("set-mic", "mics"), "set_speakers": ("set-speakers", "speakers")}
@@ -820,12 +821,21 @@ class FridayApp:
             print(f"[{time.strftime('%H:%M:%S')}] Mic status: {report['status']} ({report['device']})")
             self._set_light()
 
+    def _mic_check_interval(self) -> float:
+        return MIC_CHECK_INTERVAL if self._feed.has_clients else MIC_CHECK_IDLE_INTERVAL
+
     def _mic_check_loop(self) -> None:
-        # Sleeps first: the helper's first block takes a moment, so an
-        # immediate check would flash "Reconnecting" at every start.
+        # Ticks every second so a window that opens gets fresh lists at once;
+        # checks only when the interval for now has passed. Never checks at
+        # once: the helper's first block takes a moment.
+        last = time.monotonic()
         while True:
             time.sleep(MIC_CHECK_INTERVAL)
             try:
+                now = time.monotonic()
+                if now - last < self._mic_check_interval():
+                    continue
+                last = now
                 self._check_mic_once()
             except Exception as exc:  # noqa: BLE001 - keep checking
                 print(f"Mic status check failed ({exc})")
