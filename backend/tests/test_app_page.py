@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 
 from fastapi import FastAPI
@@ -97,5 +98,10 @@ def test_import_map_addresses_are_valid_and_served():
             assert c.get("/app/" + addr.removeprefix("./")).status_code == 200, (key, addr)
 
 
-def test_page_has_avatar_loading_text():
-    assert 'id="avatar-loading"' in make_client().get("/app/").text
+def test_page_has_avatar_loading_progress():
+    html = make_client().get("/app/").text
+    assert 'id="avatar-box"' in html
+    assert 'id="avatar-fill"' in html
+    tag = re.search(r'<div[^>]*id="avatar-loading"[^>]*>', html)
+    assert tag, "avatar-loading overlay missing"
+    assert "hidden" not in tag.group(0)

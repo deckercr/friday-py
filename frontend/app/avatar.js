@@ -17,9 +17,24 @@ const JOINTS = { Proximal: 0.9, Intermediate: 1.0, Distal: 0.7 };
 export function startAvatar(canvas, { url }) {
   const off = { setLevel() {} };
   const loading = document.getElementById("avatar-loading");
+  const box = document.getElementById("avatar-box");
+  const fill = document.getElementById("avatar-fill");
+  const pct = document.getElementById("avatar-pct");
   const showLoading = (on) => { if (loading) loading.hidden = !on; };
+  const mb = (n) => (n / 1048576).toFixed(1);
+  const showProgress = (ev) => {
+    if (!ev) return;
+    if (ev.lengthComputable && ev.total) {
+      if (fill) { fill.style.opacity = "1"; fill.style.width = Math.min(100, ev.loaded / ev.total * 100) + "%"; }
+      if (pct) pct.textContent = mb(ev.loaded) + " of " + mb(ev.total) + " MB";
+    } else {
+      if (fill) { fill.style.opacity = "0.4"; fill.style.width = "100%"; }
+      if (pct) pct.textContent = mb(ev.loaded || 0) + " MB";
+    }
+  };
   const giveUp = () => {
     showLoading(false);
+    if (box) box.hidden = true, box.style.display = "none";
     canvas.hidden = true;
     canvas.style.display = "none";
     return off;
@@ -96,7 +111,7 @@ export function startAvatar(canvas, { url }) {
       set("leftLowerArm", -0.15); set("rightLowerArm", 0.15);
       relaxHands();
     },
-    undefined,
+    showProgress,
     () => { failed = true; giveUp(); }
   );
 
