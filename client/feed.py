@@ -11,7 +11,7 @@ from websockets.asyncio.server import serve
 
 FEED_PORT = 8765
 HISTORY_TYPES = {"user", "reply", "reply_end", "dropped", "conversation_end", "pending", "sent", "failed"}
-COMMAND_TYPES = {"say", "end_conversation"}
+COMMAND_TYPES = {"say", "end_conversation", "mute", "restart_audio"}
 _CLIENT_QUEUE_LIMIT = 1000  # a client this far behind is dropped
 
 
@@ -30,6 +30,7 @@ class LocalFeed:
         self._history_limit = history_limit
         self._history: list[dict] = []
         self._state = "idle"
+        self._muted = False
         self._clients: dict = {}  # connection -> asyncio.Queue
         self._loop: asyncio.AbstractEventLoop | None = None
         self._stop: asyncio.Event | None = None
@@ -98,6 +99,19 @@ class LocalFeed:
         except RuntimeError:
             pass
 
+    def set_mic(self, muted: bool) -> None:
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+        try:
+            loop.call_soon_threadsafe(self._set_mic, bool(muted))
+        except RuntimeError:
+            pass
+
+    def _set_mic(self, muted: bool) -> None:
+        self._muted = muted
+        self._broadcast({"type": "mic", "muted": muted})
+
     def _set_state(self, state: str) -> None:
         self._state = state
         self._broadcast({"type": "state", "state": state})
@@ -122,6 +136,7 @@ class LocalFeed:
         queue: asyncio.Queue = asyncio.Queue()
         queue.put_nowait(json.dumps({"type": "history", "events": list(self._history)}))
         queue.put_nowait(json.dumps({"type": "state", "state": self._state}))
+        queue.put_nowait(json.dumps({"type": "mic", "muted": self._muted}))
         self._clients[connection] = queue
         sender = asyncio.ensure_future(self._send_loop(connection, queue))
         try:

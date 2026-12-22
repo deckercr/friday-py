@@ -54,6 +54,7 @@ def test_new_client_gets_history_then_live_events(feed):
         assert history["type"] == "history"
         assert [e["type"] for e in history["events"]] == ["user", "reply"]
         assert recv_json(client)["type"] == "state"
+        assert recv_json(client)["type"] == "mic"
         feed.publish({"type": "reply", "text": "again"})
         assert recv_json(client) == {"type": "reply", "text": "again"}
     with open_client(feed) as second:
@@ -96,6 +97,7 @@ def test_say_reaches_on_command(feed):
     with open_client(feed) as client:
         recv_json(client)
         recv_json(client)
+        recv_json(client)
         client.send(json.dumps({"type": "nonsense"}))
         client.send("not json")
         client.send(json.dumps({"type": "say", "text": "hi"}))
@@ -111,8 +113,10 @@ def test_broadcast_never_blocks_on_dead_client(feed):
     dead = open_client(feed)
     recv_json(dead)
     recv_json(dead)
+    recv_json(dead)
     dead.socket.close()
     live = open_client(feed)
+    recv_json(live)
     recv_json(live)
     recv_json(live)
     start = time.time()
@@ -161,3 +165,31 @@ def test_level_events_are_not_history(feed):
     assert history["type"] == "history"
     assert [e["type"] for e in history["events"]] == ["user"]
     client.close()
+
+
+def test_new_window_gets_the_mic_state(feed):
+    feed.set_state("muted")
+    feed.set_mic(True)
+    time.sleep(0.2)
+    with open_client(feed) as client:
+        assert recv_json(client)["type"] == "history"
+        assert recv_json(client) == {"type": "state", "state": "muted"}
+        assert recv_json(client) == {"type": "mic", "muted": True}
+        feed.set_mic(False)
+        assert recv_json(client) == {"type": "mic", "muted": False}
+
+
+def test_mic_and_audio_events_are_not_history(feed):
+    feed.set_mic(True)
+    feed.publish({"type": "audio", "state": "done", "detail": ""})
+    time.sleep(0.2)
+    with open_client(feed) as client:
+        assert recv_json(client) == {"type": "history", "events": []}
+
+
+def test_mute_and_restart_commands_reach_the_app(feed):
+    with open_client(feed) as client:
+        client.send(json.dumps({"type": "mute", "on": True}))
+        client.send(json.dumps({"type": "restart_audio"}))
+        assert wait_for(lambda: len(feed.commands) == 2)
+    assert feed.commands == [{"type": "mute", "on": True}, {"type": "restart_audio"}]

@@ -120,6 +120,7 @@ class WakeWordListener:
         self._probe_sent = False
         self._barge_in_count = 0    # barge-in N is the Nth on_barge_in() call
         self._turn_id = 0           # the current (or last) recording's turn; counts up from 1
+        self._muted = False         # the mic is ignored entirely
 
         pre_roll_len = max(1, round(pre_roll_seconds / self._chunk_seconds))
         self._pre_roll = collections.deque(maxlen=pre_roll_len)
@@ -142,6 +143,34 @@ class WakeWordListener:
             self._playing = playing
             self._onset_seconds = 0.0
             self._pre_roll.clear()
+
+    @property
+    def muted(self) -> bool:
+        return self._muted
+
+    def set_muted(self, muted: bool) -> None:
+        """While muted every mic chunk is ignored: no wake word, no turn, no
+        barge-in. Muting during a recording drops that turn (nothing is sent
+        as a question) and ends conversation mode; a reply already playing
+        finishes."""
+        with self._lock:
+            if muted == self._muted:
+                return
+            self._muted = muted
+            self._onset_seconds = 0.0
+            self._pre_roll.clear()
+            self._reset_wake_models()
+            if not muted:
+                return
+            self._conversation_deadline = None
+            if self._state == RECORDING:
+                if self._barge_in:
+                    self.cancel_barge_in()  # back to SENDING, she carries on
+                else:
+                    self._end_recording(send=False, source="local")
+            elif self._state == CONVERSATION:
+                self._on_event("conversation mode off (muted)")
+                self._set_state(LISTENING)
 
     def cancel_barge_in(self, barge_in_id: "int | None" = None) -> bool:
         """The barge-in was not speech: drop its recording and go back to
@@ -201,6 +230,10 @@ class WakeWordListener:
             if not answered:
                 self._resume_window_or_listen()
                 return
+            if self._muted:
+                self._conversation_deadline = None
+                self._set_state(LISTENING)
+                return
             self._conversation_deadline = self._clock() + self._conversation_window_seconds
             self._on_event(f"conversation mode on ({self._conversation_window_seconds:.0f}s)")
             self._set_state(CONVERSATION)
@@ -246,6 +279,8 @@ class WakeWordListener:
 
     def process_chunk(self, chunk: bytes) -> None:
         with self._lock:
+            if self._muted:
+                return
             if self._state == SENDING:
                 if self._playing:
                     self._check_barge_in_onset(chunk)

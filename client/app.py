@@ -27,6 +27,8 @@ PROBE_ANSWER_TIMEOUT_SECONDS = 3.0
 # the reply's stream has ended.
 CONTROL_POLL_SECONDS = 0.1
 LEVEL_INTERVAL = 1 / 30  # how often her voice level goes to the window
+AUDIO_RESTART_COMMAND = ["systemctl", "--user", "restart", "pipewire", "pipewire-pulse", "wireplumber"]
+AUDIO_RESTART_TIMEOUT_SECONDS = 30
 
 _ICON_COLORS = {
     "listening": "gray",
@@ -72,8 +74,14 @@ class WindowLauncher:
 
 
 class FridayApp:
-    def __init__(self, server_url: str, wake_models, window_launcher=None, feed=None):
+    def __init__(self, server_url: str, wake_models, window_launcher=None, feed=None, audio_runner=subprocess.run):
         self._server_url = server_url
+        self._audio_runner = audio_runner
+        self._muted = False
+        # A restart of the audio system asked for while she was busy; only the latest is kept.
+        self._restart_lock = threading.Lock()
+        self._restart_wanted = False
+        self._restart_running = False
         # Typed messages from the window wait here (id, text) until she is idle.
         self._typed_lock = threading.Lock()
         self._typed_queue = collections.deque()
@@ -114,6 +122,7 @@ class FridayApp:
             title="Friday",
             menu=pystray.Menu(
                 pystray.MenuItem("Open Friday", self._open_window, default=True),
+                pystray.MenuItem("Mute mic", self._toggle_mute, checked=lambda item: self._muted),
                 pystray.MenuItem("End conversation", self._end_conversation),
                 pystray.MenuItem("Quit Friday", self._quit),
             ),
@@ -151,6 +160,8 @@ class FridayApp:
     def _set_light(self) -> None:
         if self._speaking:
             light = "speaking"
+        elif self._muted and self._listener_state != "sending":
+            light = "muted"
         else:
             light = {
                 "listening": "idle",
@@ -188,6 +199,10 @@ class FridayApp:
         kind = command.get("type")
         if kind == "end_conversation":
             self._end_conversation()
+        elif kind == "mute":
+            self._set_muted(command.get("on") is True)
+        elif kind == "restart_audio":
+            self._request_audio_restart()
         elif kind == "say":
             text = command.get("text")
             text = text.strip() if isinstance(text, str) else ""
@@ -204,6 +219,77 @@ class FridayApp:
                 self._publish({"type": "failed", "id": message_id})
                 return
             self._send_next_typed()
+
+    def _toggle_mute(self, icon=None, item=None) -> None:
+        self._set_muted(not self._muted)
+
+    def _set_muted(self, muted: bool) -> None:
+        if muted == self._muted:
+            return
+        self._muted = muted
+        if muted and self._barge_state() == "pending":
+            # The user was talking over her: let her carry on, then drop that recording.
+            self._settle_barge_in("resume", from_backend=False)
+        self._listener.set_muted(muted)
+        try:
+            self._feed.set_mic(muted)
+        except Exception as exc:  # noqa: BLE001
+            print(f"Chat feed mic state failed ({exc})")
+        self._set_light()
+        try:
+            self._icon.update_menu()
+        except Exception as exc:  # noqa: BLE001 - the menu refreshes on its next open anyway
+            print(f"Tray menu refresh failed ({exc})")
+
+    # -- restarting the laptop's audio (PipeWire). Waits for the same idle
+    # moment typed messages wait for, then holds her in SENDING meanwhile.
+
+    def _audio_status(self, state: str, detail: str = "") -> None:
+        self._publish({"type": "audio", "state": state, "detail": detail})
+
+    def _request_audio_restart(self) -> None:
+        with self._restart_lock:
+            if self._restart_running:
+                self._audio_status("restarting")
+                return
+            self._restart_wanted = True
+        if not self._try_audio_restart():
+            self._audio_status("waiting")
+
+    def _try_audio_restart(self) -> bool:
+        """Start the restart if one is wanted and she is idle. Returns False
+        only when one is wanted but she is busy."""
+        with self._restart_lock:
+            if not self._restart_wanted or self._restart_running:
+                return True
+            if not self._listener.begin_typed_turn():
+                return False
+            self._restart_wanted = False
+            self._restart_running = True
+        self._audio_status("restarting")
+        threading.Thread(target=self._run_audio_restart, daemon=True, name="friday-audio-restart").start()
+        return True
+
+    def _run_audio_restart(self) -> None:
+        state, detail = "done", ""
+        try:
+            result = self._audio_runner(
+                AUDIO_RESTART_COMMAND,
+                timeout=AUDIO_RESTART_TIMEOUT_SECONDS,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if result.returncode != 0:
+                state = "error"
+                detail = (result.stderr or "").strip() or f"exit code {result.returncode}"
+        except Exception as exc:  # noqa: BLE001 - reported to the window
+            state, detail = "error", str(exc) or type(exc).__name__
+        finally:
+            with self._restart_lock:
+                self._restart_running = False
+            self._listener.mark_sending_finished(answered=False)
+        self._audio_status(state, detail)
 
     def _send_next_typed(self) -> None:
         """Send the oldest typed message if she is idle. Not holding the
@@ -286,6 +372,8 @@ class FridayApp:
                 # Not from inside the listener's state change: the listener is
                 # still mid-method, and moving its state here would corrupt it.
                 threading.Thread(target=self._send_next_typed, daemon=True).start()
+        if state in ("listening", "conversation") and self._restart_wanted:
+            threading.Thread(target=self._try_audio_restart, daemon=True).start()
 
     # -- streamed turns. The listener calls these on the mic thread while
     # holding its lock, so they never block: queue puts and a thread start.
