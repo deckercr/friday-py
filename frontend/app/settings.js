@@ -172,6 +172,216 @@ function startSettings({ root, tray }) {
       else trayState();
     });
   }
+
+  // ---- Backups ----
+  const $ = (id) => root.querySelector("#" + id);
+  const bNow = $("backup-now"), bAuto = $("backup-auto"), bTime = $("backup-time"), bKeep = $("backup-keep");
+  const bErr = $("backup-error"), bLast = $("backup-last"), bWhere = $("backup-where"), bNext = $("backup-next");
+  const bList = $("backup-list"), rPanel = $("restore-panel"), rConfirm = $("restore-confirm");
+  const rStatus = $("restore-status"), rErr = $("restore-error");
+  let bState = null;          // latest GET /api/backups answer
+  let bBusy = false;          // a Back up now call is in flight
+  let restoring = null;       // { name, before, started } while a restore is awaited
+  let restorePick = null;     // backup name shown in the confirm panel
+  let restoreTimer = null;
+
+  function fmtSize(n) {
+    n = Number(n) || 0;
+    if (n >= 1048576) return (n / 1048576).toFixed(1) + " MB";
+    return Math.max(1, Math.round(n / 1024)) + " KB";
+  }
+  function fmtTime(iso) {
+    const d = new Date(iso);
+    return isNaN(d) ? String(iso || "—") : d.toLocaleString();
+  }
+  function labelOf(name) {
+    const m = /^friday-\d{8}-\d{6}-([a-z-]+)\.dump$/.exec(name);
+    return m ? m[1] : "";
+  }
+  function backupsBusy() { return bBusy || !!restoring || !!(bState && bState.running); }
+  function paintBackupButtons() {
+    const busy = backupsBusy();
+    bNow.disabled = busy;
+    bNow.textContent = bBusy || (bState && bState.running && !restoring) ? "Backing up…" : "Back up now";
+    rConfirm.disabled = busy || !restorePick;
+    bList.querySelectorAll("button").forEach((b) => { b.disabled = busy; });
+  }
+  function paintBackups(s) {
+    bState = s;
+    const dumps = s.dumps || [];
+    const real = dumps.find((d) => !labelOf(d.name)) || dumps[0];
+    bLast.textContent = real ? "Last backup: " + fmtTime(real.time) + " (" + fmtSize(real.size) + ")" : "No backups yet";
+    bWhere.textContent = (s.folder || "") + " — " + s.count + " backup" + (s.count === 1 ? "" : "s") + ", " + fmtSize(s.total_size) + " in all";
+    const sch = s.schedule || {};
+    bAuto.setAttribute("aria-checked", sch.enabled ? "true" : "false");
+    if (document.activeElement !== bTime && sch.time) bTime.value = sch.time;
+    if (document.activeElement !== bKeep && s.keep) bKeep.value = s.keep;
+    bNext.textContent = sch.enabled && sch.next_run ? "Next backup: " + fmtTime(sch.next_run) : "Automatic backups are off";
+    bList.textContent = "";
+    dumps.forEach((d) => {
+      const row = document.createElement("div");
+      row.className = "brow";
+      const when = document.createElement("span");
+      when.className = "when";
+      when.textContent = fmtTime(d.time);
+      const size = document.createElement("span");
+      size.className = "size";
+      size.textContent = fmtSize(d.size);
+      row.append(when);
+      if (labelOf(d.name)) {
+        const tag = document.createElement("span");
+        tag.className = "tag";
+        tag.textContent = labelOf(d.name) === "before-restore" ? "before restore" : labelOf(d.name);
+        row.append(tag);
+      }
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.textContent = "Restore…";
+      btn.addEventListener("click", () => openRestore(d));
+      row.append(size, btn);
+      bList.appendChild(row);
+    });
+    paintBackupButtons();
+  }
+  async function msgOf(r, fallback) {
+    let body = {};
+    try { body = await r.json(); } catch (e) { /* no body */ }
+    if (r.status === 409) return "Another backup or restore is running.";
+    return body.message || body.detail || fallback + " (" + r.status + ")";
+  }
+  async function loadBackups() {
+    try {
+      const r = await fetch("/api/backups");
+      if (!r.ok) return null;
+      const s = await r.json();
+      paintBackups(s);
+      return s;
+    } catch (e) { return null; }  // backend unreachable; keep what is shown
+  }
+  bNow.addEventListener("click", async () => {
+    bBusy = true;
+    showErr(bErr, "");
+    paintBackupButtons();
+    try {
+      const r = await fetch("/api/backups/run", { method: "POST" });
+      if (!r.ok) showErr(bErr, await msgOf(r, "Backup failed"));
+      else {
+        const b = await r.json().catch(() => ({}));
+        if (b.ok === false) showErr(bErr, b.message || "Backup failed");
+      }
+    } catch (e) { showErr(bErr, "Backup failed"); }
+    bBusy = false;
+    await loadBackups();
+    paintBackupButtons();
+  });
+  async function saveSchedule() {
+    showErr(bErr, "");
+    const keep = Number(bKeep.value);
+    try {
+      const r = await fetch("/api/backups/schedule", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled: bAuto.getAttribute("aria-checked") === "true", time: bTime.value, keep }),
+      });
+      if (!r.ok) throw new Error(await msgOf(r, "Couldn't save"));
+      const b = await r.json().catch(() => ({}));
+      if (b.ok === false) throw new Error(b.message || "Couldn't save");
+    } catch (e) {
+      showErr(bErr, e.message || "Couldn't save");
+      if (bState) { bTime.value = bState.schedule.time; bKeep.value = bState.keep; }
+    }
+    await loadBackups();  // repaints the saved values (or puts the old ones back)
+  }
+  bAuto.addEventListener("click", () => {
+    bAuto.setAttribute("aria-checked", bAuto.getAttribute("aria-checked") === "true" ? "false" : "true");
+    saveSchedule();
+  });
+  bTime.addEventListener("change", saveSchedule);
+  bKeep.addEventListener("change", saveSchedule);
+
+  async function openRestore(d) {
+    restorePick = d.name;
+    showErr(rErr, "");
+    rStatus.hidden = true;
+    rPanel.hidden = false;
+    $("restore-which").textContent = "Restore the backup from " + fmtTime(d.time) + (labelOf(d.name) === "before-restore" ? " (before restore)" : "") + ".";
+    $("restore-now").textContent = "Checking her memory…";
+    $("restore-lost").textContent = "";
+    rConfirm.disabled = true;
+    try {
+      const r = await fetch("/api/backups/" + encodeURIComponent(d.name) + "/compare");
+      if (!r.ok) throw new Error(await msgOf(r, "Couldn't compare"));
+      const c = await r.json();
+      if (restorePick !== d.name) return;
+      const n = c.now || {}, s = c.since || {};
+      $("restore-now").textContent = "Her memory now: " + n.messages + " messages, " + n.facts + " facts" + (n.newest_message ? " (newest " + fmtTime(n.newest_message) + ")" : "");
+      $("restore-lost").textContent = "Since this backup, " + s.messages + " messages and " + s.facts + " facts were added or changed. They will be lost.";
+      paintBackupButtons();
+    } catch (e) {
+      if (restorePick !== d.name) return;
+      $("restore-now").textContent = "";
+      showErr(rErr, e.message || "Couldn't compare");
+    }
+  }
+  function closeRestore() { restorePick = null; rPanel.hidden = true; paintBackupButtons(); }
+  $("restore-cancel").addEventListener("click", closeRestore);
+
+  function finishRestore(text, isErr) {
+    restoring = null;
+    if (restoreTimer) { clearInterval(restoreTimer); restoreTimer = null; }
+    if (isErr) showErr(rErr, text);
+    else { rStatus.textContent = text; rStatus.hidden = false; }
+    loadBackups();
+    paintBackupButtons();
+  }
+  async function pollRestore() {
+    if (!restoring) return;
+    let s = null;
+    try {
+      const r = await fetch("/api/backups");
+      if (r.ok) s = await r.json();
+    } catch (e) { /* backend is offline during the restore; keep polling */ }
+    if (!restoring) return;
+    if (s) {
+      restoring.lastAnswer = Date.now();
+      paintBackups(s);
+      const lr = s.last_restore;
+      if (lr && lr.at !== restoring.before && lr.state !== "running") {
+        if (lr.state === "ok") finishRestore("Restored. Undo: restore " + restoring.safety, false);
+        else finishRestore(lr.message || "The restore failed.", true);
+        return;
+      }
+    }
+    if (Date.now() - restoring.lastAnswer > 120000) {
+      finishRestore("The restore may have failed and Friday's backend is stopped. On Mindforge: journalctl --user -u friday-restore", true);
+    }
+  }
+  rConfirm.addEventListener("click", async () => {
+    const name = restorePick;
+    if (!name || backupsBusy()) return;
+    showErr(rErr, "");
+    const before = bState && bState.last_restore ? bState.last_restore.at : null;
+    restoring = { name, before, started: Date.now(), lastAnswer: Date.now(), safety: "the before-restore backup" };
+    rPanel.hidden = true;
+    restorePick = null;
+    rStatus.textContent = "Restoring… Friday is offline for a moment";
+    rStatus.hidden = false;
+    paintBackupButtons();
+    try {
+      const r = await fetch("/api/backups/" + encodeURIComponent(name) + "/restore", { method: "POST" });
+      let body = {};
+      try { body = await r.json(); } catch (e) { /* no body */ }
+      if (!r.ok || body.ok === false) {
+        const m = r.status === 409 ? "Another backup or restore is running." : (body.message || "Restore failed (" + r.status + ")");
+        finishRestore(m + (body.safety_backup ? " Safety backup: " + body.safety_backup : ""), true);
+        rStatus.hidden = true;
+        return;
+      }
+      if (body.safety_backup && restoring) restoring.safety = body.safety_backup;
+    } catch (e) { /* the backend may already be going down; the poll decides */ }
+    if (restoring && !restoreTimer) restoreTimer = setInterval(pollRestore, 2000);
+  });
+
   // The tray lists devices and sends the mic level only while Settings is shown.
   function tellTray() { if (tray) tray.send({ type: "settings_open", on: visible }); }
   trayState();
@@ -182,7 +392,7 @@ function startSettings({ root, tray }) {
       visible = v;
       tellTray();
       setPolling();
-      if (v) load();
+      if (v) { load(); loadBackups(); }
     },
   };
 }

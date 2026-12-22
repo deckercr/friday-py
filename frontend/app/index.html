@@ -94,6 +94,33 @@
           <button type="button" id="restart-audio" disabled>Restart audio</button></div>
         <div class="hint" id="tray-note" hidden>This needs the tray app.</div>
       </div>
+      <div class="group" id="backups">
+        <h3>Backups</h3>
+        <div class="row"><span class="grow" id="backup-last">—</span>
+          <button type="button" id="backup-now">Back up now</button></div>
+        <div class="hint" id="backup-where"></div>
+        <div class="row"><span class="grow">Automatic backups</span>
+          <button type="button" id="backup-auto" class="switch" role="switch" aria-checked="false" aria-label="Automatic backups"><span class="knob"></span></button></div>
+        <div class="row"><label for="backup-time">Time</label>
+          <input type="time" id="backup-time" value="03:30">
+          <label for="backup-keep" class="keeplabel">Keep</label>
+          <input type="number" id="backup-keep" min="3" max="60" value="14">
+          <span class="grow hint" id="backup-next"></span></div>
+        <div class="err" id="backup-error" hidden></div>
+        <h3>Restore</h3>
+        <div class="backuplist" id="backup-list"></div>
+        <div class="restorepanel" id="restore-panel" hidden>
+          <div id="restore-which"></div>
+          <div id="restore-now"></div>
+          <div class="warn" id="restore-lost"></div>
+          <div id="restore-forget" class="hint">Anything you asked her to forget stays forgotten.</div>
+          <div id="restore-safety" class="hint">A backup of her memory as it is now is made first, so you can undo this.</div>
+          <div class="row"><button type="button" id="restore-cancel">Cancel</button>
+            <button type="button" id="restore-confirm" disabled>Replace her memory</button></div>
+        </div>
+        <div class="hint" id="restore-status" hidden></div>
+        <div class="err" id="restore-error" hidden></div>
+      </div>
     </div></section>
   </div>
   <aside class="side" id="side">

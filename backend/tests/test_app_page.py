@@ -145,3 +145,12 @@ def test_page_has_mic_status_and_device_pickers():
     assert "settings_open" in js
     chat = make_client().get("/app/chat.js").text
     assert '"nomic"' in chat and '"no mic"' in chat
+
+
+def test_page_has_backup_controls():
+    html = make_client().get("/app/").text
+    for needle in ('id="backup-now"', 'id="backup-auto"', 'id="backup-time"', 'id="backup-keep"', 'id="restore-confirm"'):
+        assert needle in html
+    js = make_client().get("/app/settings.js").text
+    assert "/api/backups" in js
+    assert "innerHTML" not in js

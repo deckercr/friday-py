@@ -91,3 +91,14 @@ body { background: #14161c; color: #dfe3ea; font: 13px system-ui, sans-serif; }
 .settings button.switch .knob { position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 50%; background: #dfe3ea; transition: left .15s; }
 .settings button.switch[aria-checked=true] { background: #5c7a99; }
 .settings button.switch[aria-checked=true] .knob { left: 21px; }
+.settings input[type=time], .settings input[type=number] { background: #171a21; color: #dfe3ea; border: 1px solid #262b36; border-radius: 6px; padding: 3px 6px; font: inherit; }
+.settings input[type=number] { width: 56px; }
+.settings label.keeplabel { width: auto; }
+.backuplist { max-height: 180px; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; }
+.backuplist .brow { display: flex; align-items: center; gap: 8px; padding: 2px 4px; font-size: 12px; }
+.backuplist .brow .when { flex: 1; }
+.backuplist .brow .size, .backuplist .brow .tag { color: #9aa3b2; font-size: 11px; }
+.backuplist .brow button { padding: 2px 10px; font-size: 11px; }
+.restorepanel { background: #171a21; border-radius: 8px; padding: 10px; display: flex; flex-direction: column; gap: 6px; }
+.restorepanel .warn { color: #e5c07b; font-weight: 600; }
+.restorepanel[hidden], .settings .hint[hidden] { display: none; }
