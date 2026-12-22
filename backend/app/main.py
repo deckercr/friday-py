@@ -11,6 +11,7 @@ from app.logging_setup import configure_logging
 from app.memory import build_memory
 from app.memory.embedder import DEFAULT_EMBED_URL
 from app.server import create_app
+from app.services import ServiceChecks, services_router
 from app.settings import SETTINGS_PATH, Settings, settings_router
 from app.status import SystemStatus, status_router
 from app.stt import SpeechToText
@@ -56,6 +57,12 @@ def build_app():
     )
     app.include_router(status_router(SystemStatus()))
     app.include_router(settings_router(settings))
+    app.include_router(services_router(ServiceChecks(
+        os.environ.get("FRIDAY_LLM_URL", DEFAULT_URL),
+        os.environ.get("FRIDAY_VOICE_URL", DEFAULT_VOICE_URL),
+        os.environ.get("FRIDAY_EMBED_URL", DEFAULT_EMBED_URL),
+        os.environ.get("FRIDAY_DATABASE_URL"),
+    )))
     app.include_router(avatar_router(AVATAR_PATH))
     app.mount("/app", StaticFiles(directory=str(BASE_DIR.parent / "frontend" / "app"), html=True), name="app")
     app.mount("/", StaticFiles(directory=str(BASE_DIR.parent / "frontend"), html=True), name="frontend")
