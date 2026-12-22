@@ -30,9 +30,11 @@ CONTROL_POLL_SECONDS = 0.1
 LEVEL_INTERVAL = 1 / 30  # how often her voice level goes to the window
 AUDIO_RESTART_COMMAND = ["systemctl", "--user", "restart", "pipewire", "pipewire-pulse", "wireplumber"]
 AUDIO_RESTART_TIMEOUT_SECONDS = 30
-MIC_CHECK_INTERVAL = 1.0        # how often the mic's status is checked while a window is open
-MIC_CHECK_IDLE_INTERVAL = 5.0   # ... and with no window (only the light and the log need it)
-MIC_LEVEL_INTERVAL = 0.1   # how often the mic's level goes to the window
+# How often the mic's status is checked. The devices (pactl, the canceller's
+# state file) are only listed while a window shows Settings; otherwise the
+# check is the sound alone and costs nothing.
+MIC_CHECK_INTERVAL = 1.0
+MIC_LEVEL_INTERVAL = 0.1   # how often the mic's level goes to an open Settings pane
 # Feed command -> (echo-cancel.sh command, the mic_status list its name must be in)
 DEVICE_COMMANDS = {"set_mic": ("set-mic", "mics"), "set_speakers": ("set-speakers", "speakers")}
 
@@ -86,6 +88,7 @@ class FridayApp:
         self._last_mic_event = None
         self._mic_status = mic_status or MicStatus()
         self._mic_report = None   # the last check() result published (None until the first check)
+        self._device_lists = None  # {"mics": [...], "speakers": [...]} from the last device check
         self._mic_state = None    # its status word, read by _set_light
         self._server_url = server_url
         self._audio_runner = audio_runner
@@ -268,8 +271,8 @@ class FridayApp:
         """Switch the canceller's mic or speakers, only to a device the latest
         check listed."""
         script_command, list_key = DEVICE_COMMANDS[kind]
-        report = self._mic_report or {}
-        known = {device["name"] for device in report.get(list_key, [])}
+        lists = self._device_lists or {}  # never listed (Settings never opened): nothing is known
+        known = {device["name"] for device in lists.get(list_key, [])}
         if not isinstance(name, str) or name not in known:
             self._audio_status("error", "That device isn't connected")
             return
@@ -808,7 +811,10 @@ class FridayApp:
     # (never the mic, feed or tray threads: check() runs a subprocess).
 
     def _check_mic_once(self) -> None:
-        report = self._mic_status.check()
+        devices = bool(self._feed.settings_open)
+        report = self._mic_status.check(devices=devices)
+        if devices:
+            self._device_lists = {"mics": report.get("mics", []), "speakers": report.get("speakers", [])}
         if report == self._mic_report:
             return
         self._mic_report = report
@@ -821,27 +827,18 @@ class FridayApp:
             print(f"[{time.strftime('%H:%M:%S')}] Mic status: {report['status']} ({report['device']})")
             self._set_light()
 
-    def _mic_check_interval(self) -> float:
-        return MIC_CHECK_INTERVAL if self._feed.has_clients else MIC_CHECK_IDLE_INTERVAL
-
     def _mic_check_loop(self) -> None:
-        # Ticks every second so a window that opens gets fresh lists at once;
-        # checks only when the interval for now has passed. Never checks at
-        # once: the helper's first block takes a moment.
-        last = time.monotonic()
+        # Sleeps first: the helper's first block takes a moment, so an
+        # immediate check would flash "Reconnecting" at every start.
         while True:
             time.sleep(MIC_CHECK_INTERVAL)
             try:
-                now = time.monotonic()
-                if now - last < self._mic_check_interval():
-                    continue
-                last = now
                 self._check_mic_once()
             except Exception as exc:  # noqa: BLE001 - keep checking
                 print(f"Mic status check failed ({exc})")
 
     def _publish_mic_level(self) -> None:
-        if self._feed.has_clients:
+        if self._feed.settings_open:  # the level bar is on the Settings pane
             self._publish({"type": "mic_level", "value": round(self._mic_status.level(), 3)})
 
     def _mic_level_loop(self) -> None:

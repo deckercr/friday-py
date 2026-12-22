@@ -5,9 +5,15 @@ zero test); a separate thread calls check() now and then, which asks pactl
 which mics and speakers exist and reads the echo canceller's state file for
 the ones it uses (the same file deploy/laptop/echo-cancel.sh writes).
 
+The devices are only listed while a window has Settings open (check with
+devices=True); otherwise the status comes from the sound alone, and the facts
+of the last device check are not used (a stale "unplugged" would outlive a
+replug).
+
 Status, first match wins:
-  no_canceller  the canceller's mic node (friday-ec-source) is missing, or pactl failed
-  unplugged     the canceller's chosen mic is not among the inputs
+  no_canceller  the canceller's mic node (friday-ec-source) is missing, or pactl
+                failed (device check only)
+  unplugged     the canceller's chosen mic is not among the inputs (device check only)
   stalled       the mic helper is being replaced (no block since it stalled)
   silent        blocks arrive but every sample has been exactly 0 for 3 s
   working       otherwise
@@ -22,6 +28,13 @@ from pathlib import Path
 import numpy as np
 
 SILENT_SECONDS = 3.0
+# The mic level meter: the latest block's RMS in dB below full scale, mapped
+# linearly from LEVEL_FLOOR_DB (0) to LEVEL_CEILING_DB (1) and clamped. Measured
+# on the Yeti through the canceller: a quiet room is RMS ~96 (-51 dB -> 0),
+# normal speech a few thousand (3000: -21 dB -> ~0.62), shouting -3 dB or more
+# -> 1. This is the only place the level is scaled; the page shows it as is.
+LEVEL_FLOOR_DB = -50.0
+LEVEL_CEILING_DB = -3.0
 PACTL_TIMEOUT_SECONDS = 2
 CANCELLER_SOURCE = "friday-ec-source"
 ECHO_CANCEL_SCRIPT = Path(__file__).resolve().parent.parent / "deploy/laptop/echo-cancel.sh"
@@ -95,6 +108,8 @@ class MicStatus:
         self._stalled = True      # no block yet
         self._zero_since = None   # when the current run of all-zero blocks began
         self._latest = b""
+        # The last device check, kept for the pickers (never for the status).
+        self._devices = {"device": "", "current": "", "mics": [], "speakers": [], "current_speakers": ""}
 
     # -- mic thread
 
@@ -114,12 +129,16 @@ class MicStatus:
     # -- any other thread
 
     def level(self) -> float:
-        """RMS of the latest block, 0..1 (scaled like the speakers' level)."""
+        """Where the level meter stands for the latest block, 0..1 (see LEVEL_FLOOR_DB)."""
         chunk = self._latest
         if len(chunk) < 2:
             return 0.0
         samples = np.frombuffer(chunk[: len(chunk) // 2 * 2], dtype=np.int16).astype(np.float32)
-        return float(np.sqrt(np.mean(samples ** 2)) / 32768)
+        rms = float(np.sqrt(np.mean(samples ** 2)))
+        if rms < 1:
+            return 0.0
+        db = 20 * np.log10(rms / 32768)
+        return float(min(1.0, max(0.0, (db - LEVEL_FLOOR_DB) / (LEVEL_CEILING_DB - LEVEL_FLOOR_DB))))
 
     def _list(self, kind: str):
         try:
@@ -128,29 +147,34 @@ class MicStatus:
             print(f"Mic status: listing {kind} failed ({exc!r})")
             return None
 
-    def check(self) -> dict:
-        mics, source_names = parse_devices(self._list("sources"))
-        speakers, _ = parse_devices(self._list("sinks"))
-        state = read_state(self._state_path)
-        current, current_speakers = state.get("mic", ""), state.get("speakers", "")
-        canceller = CANCELLER_SOURCE in source_names
-        labels = {m["name"]: m["label"] for m in mics}
+    def check(self, devices: bool = True) -> dict:
+        """The status and the device lists. devices=False never runs pactl:
+        the status comes from the sound, the lists from the last device check."""
+        status = None
+        if devices:
+            mics, source_names = parse_devices(self._list("sources"))
+            speakers, _ = parse_devices(self._list("sinks"))
+            state = read_state(self._state_path)
+            current, current_speakers = state.get("mic", ""), state.get("speakers", "")
+            labels = {m["name"]: m["label"] for m in mics}
+            self._devices = {
+                "device": labels.get(current, current),
+                "current": current,
+                "mics": mics,
+                "speakers": speakers,
+                "current_speakers": current_speakers,
+            }
+            if CANCELLER_SOURCE not in source_names:
+                status = "no_canceller"
+            elif current and current not in labels:
+                status = "unplugged"
         zero_since = self._zero_since
-        if not canceller:
-            status = "no_canceller"
-        elif current and current not in labels:
-            status = "unplugged"
+        if status is not None:
+            pass
         elif self._stalled:
             status = "stalled"
         elif zero_since is not None and self._clock() - zero_since >= SILENT_SECONDS:
             status = "silent"
         else:
             status = "working"
-        return {
-            "status": status,
-            "device": labels.get(current, current),
-            "current": current,
-            "mics": mics,
-            "speakers": speakers,
-            "current_speakers": current_speakers,
-        }
+        return {"status": status, **self._devices}

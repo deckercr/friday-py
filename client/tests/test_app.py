@@ -1346,6 +1346,7 @@ class FakeFeed:
         self.states = []
         self.mics = []
         self.mic_statuses = []
+        self.settings_open = False
         self.start_ok = start_ok
         self.publish_raises = publish_raises
         self.has_clients = False
@@ -1875,8 +1876,10 @@ class FakeMicStatus:
         }
         self.chunks = []
         self.events = []
+        self.checks = []
 
-    def check(self):
+    def check(self, devices=True):
+        self.checks.append(devices)
         return dict(self.result)
 
     def feed_chunk(self, chunk):
@@ -1889,9 +1892,10 @@ class FakeMicStatus:
         return 0.25
 
 
-def _mic_app(monkeypatch, status="working", runner=None, state="listening"):
+def _mic_app(monkeypatch, status="working", runner=None, state="listening", settings_open=True):
     monkeypatch.setattr("app.Player", _player_from(lambda chunk: None))
     feed = FakeFeed()
+    feed.settings_open = settings_open
     mic = FakeMicStatus(status)
     app = FridayApp(server_url="ws://test", wake_models=[], feed=feed,
                     audio_runner=runner or AudioRunner(), mic_status=mic)
@@ -1939,11 +1943,12 @@ def test_light_is_nomic_when_the_mic_fails_and_not_when_muted(monkeypatch):
     assert feed.states[-1] == "idle"
 
 
-def test_mic_level_published_only_with_a_window(monkeypatch):
-    app, feed, mic = _mic_app(monkeypatch)
+def test_mic_level_published_only_with_settings_open(monkeypatch):
+    app, feed, mic = _mic_app(monkeypatch, settings_open=False)
+    feed.has_clients = True
     app._publish_mic_level()
     assert [e for e in feed.events if e["type"] == "mic_level"] == []
-    feed.has_clients = True
+    feed.settings_open = True
     app._publish_mic_level()
     assert [e for e in feed.events if e["type"] == "mic_level"] == [{"type": "mic_level", "value": 0.25}]
 
@@ -1963,12 +1968,14 @@ def test_set_mic_rejects_an_unknown_name(monkeypatch):
     assert [state for state, _ in _audio_events(feed)] == ["error"] * 5
 
 
-def test_set_mic_before_any_check_is_rejected(monkeypatch):
+def test_set_mic_before_any_device_check_is_rejected(monkeypatch):
     runner = AudioRunner()
-    app, feed, mic = _mic_app(monkeypatch, runner=runner)
+    app, feed, mic = _mic_app(monkeypatch, runner=runner, settings_open=False)
+    app._check_mic_once()  # sound only: no device list yet
     app._on_feed_command({"type": "set_mic", "name": "headset"})
     time.sleep(0.05)
     assert runner.calls == []
+    assert _audio_events(feed) == [("error", "That device isn't connected")]
 
 
 def test_set_mic_waits_until_idle_and_runs_the_script(monkeypatch):
@@ -2021,35 +2028,31 @@ def test_a_picker_change_during_another_runs_after_it(monkeypatch):
     assert [c[-1] for c in _set_commands(runner)] == ["headset", "hdmi"]
 
 
-def test_mic_check_runs_every_second_with_a_window_else_every_five(monkeypatch):
-    app, feed, mic = _mic_app(monkeypatch)
-    feed.has_clients = False
-    assert app._mic_check_interval() == 5.0
-    feed.has_clients = True
-    assert app._mic_check_interval() == 1.0
+def test_devices_are_checked_only_while_settings_is_open(monkeypatch):
+    app, feed, mic = _mic_app(monkeypatch, settings_open=False)
+    app._check_mic_once()
+    assert mic.checks == [False]
+    feed.settings_open = True
+    app._check_mic_once()
+    assert mic.checks == [False, True]
 
 
-def test_mic_check_loop_follows_the_window(monkeypatch):
+def test_mic_check_loop_checks_every_second(monkeypatch):
     app, feed, mic = _mic_app(monkeypatch)
-    checks = []
-    monkeypatch.setattr(app, "_check_mic_once", lambda: checks.append(clock[0]))
-    clock = [0.0]
+    checks, sleeps = [], []
+    monkeypatch.setattr(app, "_check_mic_once", lambda: checks.append(1))
 
     class _Stop(BaseException):
         pass
 
     def fake_sleep(seconds):
-        clock[0] += seconds
-        if clock[0] == 6.0:
-            feed.has_clients = True  # a window opens
-        if clock[0] >= 9.0:
+        sleeps.append(seconds)
+        if len(sleeps) > 3:
             raise _Stop()
 
     monkeypatch.setattr("app.time.sleep", fake_sleep)
-    monkeypatch.setattr("app.time.monotonic", lambda: clock[0])
     try:
         app._mic_check_loop()
     except _Stop:
         pass
-    # no window: every 5 s; once the window opens, at the next 1 s tick and every second after
-    assert checks == [5.0, 6.0, 7.0, 8.0]
+    assert sleeps == [1.0] * 4 and len(checks) == 3

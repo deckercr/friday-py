@@ -193,10 +193,47 @@ def test_stalled_until_the_next_chunk(tmp_path):
     assert status.check()["status"] == "working"
 
 
-def test_level_is_the_latest_chunks_rms(tmp_path):
+def _tone(rms):
+    """A block whose RMS is `rms` (a square wave of +/- rms)."""
+    return (np.array([rms, -rms] * 640, dtype=np.int16)).tobytes()
+
+
+def test_level_maps_the_latest_block_to_a_meter_position(tmp_path):
     status, _, _ = make(tmp_path)
     assert status.level() == 0
-    status.feed_chunk(LOUD)
-    assert abs(status.level() - 1000 / 32768) < 1e-6
     status.feed_chunk(ZERO)
     assert status.level() == 0
+    status.feed_chunk(_tone(96))      # a quiet room
+    assert status.level() < 0.05
+    status.feed_chunk(_tone(3000))    # normal speech
+    assert 0.3 < status.level() < 0.8
+    status.feed_chunk(_tone(25000))   # shouting
+    assert status.level() == 1.0
+    status.feed_chunk(_tone(32767))
+    assert status.level() == 1.0
+
+
+def test_without_a_device_check_the_status_comes_from_the_sound(tmp_path):
+    no_canceller = _pactl([(YETI, "Blue Microphones Analog Stereo")])
+    status, clock, lists = make(tmp_path, sources=no_canceller)
+    status.feed_chunk(LOUD)
+    assert status.check(devices=True)["status"] == "no_canceller"
+    result = status.check(devices=False)  # the device facts are not kept
+    assert result["status"] == "working"
+    assert result["mics"] == [{"name": YETI, "label": "Blue Microphones Analog Stereo"}]  # last lists kept
+    lists["sources"] = None  # pactl would fail now, but it is not asked
+    status.feed_chunk(ZERO)
+    clock.now += 3.0
+    status.feed_chunk(ZERO)
+    result = status.check(devices=False)
+    assert result["status"] == "silent"
+    assert result["mics"] == [{"name": YETI, "label": "Blue Microphones Analog Stereo"}]
+    status.on_event("stalled")
+    assert status.check(devices=False)["status"] == "stalled"
+
+
+def test_sound_only_never_reports_unplugged(tmp_path):
+    status, _, _ = make(tmp_path, sources=_pactl([("alsa_input.headset", "Headset Mic"), ("friday-ec-source", "x")]))
+    status.feed_chunk(LOUD)
+    assert status.check(devices=True)["status"] == "unplugged"
+    assert status.check(devices=False)["status"] == "working"

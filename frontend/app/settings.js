@@ -153,12 +153,13 @@ function startSettings({ root, tray }) {
   if (tray) {
     tray.on("connection", (up) => {
       if (!up) { setMuted(false); micReport = null; paintMic(); }
+      else tellTray();  // a new connection starts out "closed" in the tray
       trayState();
     });
     tray.on("mic_status", (ev) => { micReport = ev; paintMic(); });
     tray.on("mic_level", (ev) => {
-      // Speech sits around 0.01-0.1 RMS; a square root makes it visible.
-      const v = Math.max(0, Math.min(1, Math.sqrt(Number(ev.value) || 0) * 2));
+      // Already a meter position 0..1 (the tray scales it: mic_status.py LEVEL_FLOOR_DB).
+      const v = Math.max(0, Math.min(1, Number(ev.value) || 0));
       micLevel.style.width = Math.round(v * 100) + "%";
     });
     tray.on("mic", (ev) => setMuted(!!ev.muted));
@@ -171,12 +172,15 @@ function startSettings({ root, tray }) {
       else trayState();
     });
   }
+  // The tray lists devices and sends the mic level only while Settings is shown.
+  function tellTray() { if (tray) tray.send({ type: "settings_open", on: visible }); }
   trayState();
   load();
 
   return {
     setVisible(v) {
       visible = v;
+      tellTray();
       setPolling();
       if (v) load();
     },

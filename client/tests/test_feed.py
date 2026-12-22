@@ -213,3 +213,21 @@ def test_set_mic_and_set_speakers_commands_reach_the_app(feed):
         client.send(json.dumps({"type": "set_speakers", "name": "b"}))
         assert wait_for(lambda: len(feed.commands) == 2)
     assert feed.commands == [{"type": "set_mic", "name": "a"}, {"type": "set_speakers", "name": "b"}]
+
+
+def test_settings_open_follows_each_window(feed):
+    first, second = open_client(feed), open_client(feed)
+    assert feed.settings_open is False
+    first.send(json.dumps({"type": "settings_open", "on": True}))
+    assert wait_for(lambda: feed.settings_open)
+    second.send(json.dumps({"type": "settings_open", "on": True}))
+    first.send(json.dumps({"type": "settings_open", "on": False}))
+    time.sleep(0.2)
+    assert feed.settings_open is True  # the second window still has it open
+    second.close()  # a window that goes away counts as closed
+    assert wait_for(lambda: not feed.settings_open)
+    first.send(json.dumps({"type": "settings_open", "on": "yes"}))  # only true opens it
+    time.sleep(0.2)
+    assert feed.settings_open is False
+    first.close()
+    assert feed.commands == []  # handled by the feed, not passed on

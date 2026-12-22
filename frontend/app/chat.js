@@ -1,6 +1,7 @@
 // The Chat tab: shows the tray's local feed (history, then live events) and sends typed messages.
 const NO_FEED_NOTE = "Voice, chat and settings need the Friday tray app running on this computer.";
 const LIGHT_WORDS = ["idle", "listening", "thinking", "speaking", "muted", "nomic"];
+const LIGHT_TEXT = { nomic: "no mic" }; // shown instead of the state word; the CSS class stays the word
 
 function startChat({ chat, input, send, light, codeTab }, { port }) {
   let ws = null;
@@ -60,7 +61,7 @@ function startChat({ chat, input, send, light, codeTab }, { port }) {
     state(ev) {
       const state = LIGHT_WORDS.includes(ev.state) ? ev.state : "idle";
       light.className = "light " + state;
-      light.querySelector(".word").textContent = state;
+      light.querySelector(".word").textContent = LIGHT_TEXT[state] || state;
     },
     level(ev) {
       window.fridayAvatar && window.fridayAvatar.setLevel(ev.value);

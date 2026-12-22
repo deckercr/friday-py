@@ -142,5 +142,6 @@ def test_page_has_mic_status_and_device_pickers():
     js = make_client().get("/app/settings.js").text
     assert "set_mic" in js and "set_speakers" in js and "mic_status" in js and "mic_level" in js
     assert "innerHTML" not in js  # tray text goes in as text only
+    assert "settings_open" in js
     chat = make_client().get("/app/chat.js").text
-    assert '"nomic"' in chat
+    assert '"nomic"' in chat and '"no mic"' in chat
