@@ -9,7 +9,7 @@ set -euo pipefail
 
 DIR="${BACKUP_DIR:-$HOME/backups/friday}"
 # KEEP comes from ~/.config/friday/backup.env (see friday-backup.service).
-if [[ "${KEEP:-}" =~ ^[0-9]+$ && "$KEEP" -ge 3 ]]; then KEEP=$((10#$KEEP)); else KEEP=14; fi
+if [[ "${KEEP:-}" =~ ^[0-9]{1,3}$ && "$KEEP" -ge 3 ]]; then KEEP=$((10#$KEEP)); else KEEP=14; fi
 label="${BACKUP_LABEL:-}"
 if [[ -n "$label" && ! "$label" =~ ^[a-z-]+$ ]]; then
   echo "backup.sh: BACKUP_LABEL must be lowercase letters and dashes" >&2

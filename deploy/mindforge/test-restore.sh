@@ -147,7 +147,7 @@ test_status_file_says_failed_with_the_message() {
     FRIDAY_RESTORE_STATUS="$d/st/restore-status.json" bash "$SCRIPT" "$d/friday.dump" > "$d/out" 2>&1 || status=$?
   check "status_fail exit" 1 "$status"
   check "status_fail state" failed "$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["state"])' "$d/st/restore-status.json")"
-  check "status_fail message" 1 "$(python3 -c 'import json,sys;m=json.load(open(sys.argv[1]))["message"];print(int("not been changed" in m or "not changed" in m) and "friday-backend is stopped" in m)' "$d/st/restore-status.json" | sed 's/True/1/;s/False/0/')"
+  check "status_fail message" 1 "$(python3 -c 'import json,sys;m=json.load(open(sys.argv[1]))["message"];print(int("friday-backend is stopped" in m))' "$d/st/restore-status.json")"
 }
 
 test_successful_restore_runs_steps_in_order

@@ -18,6 +18,8 @@ class Recorder:
         self.on_call = on_call
 
     def __call__(self, cmd, **kwargs):
+        if "is-active" in cmd:  # status polling is not what these tests assert on
+            return subprocess.CompletedProcess(cmd, 3, "inactive\n", "")
         self.calls.append((cmd, kwargs))
         if self.on_call:
             self.on_call(cmd, kwargs)
@@ -195,18 +197,18 @@ def test_restore_makes_a_labelled_safety_backup_then_starts_systemd_run(tmp_path
     run = Recorder(on_call=on_call)
     b = make(tmp_path, run=run)
     assert b.restore(name) == (True, "restore starting", "friday-20261221-090000-before-restore.dump")
-    safety, reset, start = run.calls[0], run.calls[1], run.calls[2]
+    safety, reset = run.calls[0], run.calls[1]
     assert safety[0] == [str(tmp_path / "repo" / "deploy" / "mindforge" / "backup.sh")]
     assert safety[1]["env"]["BACKUP_LABEL"] == "before-restore"
     assert safety[1]["env"]["BACKUP_DIR"] == str(tmp_path / "dumps")
-    assert reset[0] == ["systemctl", "--user", "reset-failed", "friday-restore"]
+    assert reset[0] == ["systemctl", "--user", "stop", "friday-restore.timer"]
+    assert run.calls[2][0] == ["systemctl", "--user", "reset-failed", "friday-restore.service", "friday-restore.timer"]
+    start = run.calls[3]
     assert start[0] == [
-        "systemd-run", "--user", "--unit=friday-restore", "--on-active=2s",
+        "systemd-run", "--user", "--unit=friday-restore", "--on-active=2s", "--timer-property=AccuracySec=100ms",
         f"--setenv=FRIDAY_RESTORE_STATUS={tmp_path / 'state' / 'restore-status.json'}",
         str(tmp_path / "repo" / "deploy" / "mindforge" / "restore.sh"), str(tmp_path / "dumps" / name)]
-    assert b.last_restore()["state"] == "running"
-    response = TestClient(_app(b)).post(f"/api/backups/{name}/restore")
-    assert response.status_code == 409  # a restore is now marked running
+    assert b._raw_status()["state"] == "running"
 
 
 def test_restore_route_answers_202(tmp_path):
@@ -227,3 +229,86 @@ def test_restore_stops_if_the_safety_backup_fails(tmp_path):
     assert not any("systemd-run" in c[0] for c in run.calls)
     response = TestClient(_app(make(tmp_path, run=run))).post(f"/api/backups/{name}/restore")
     assert response.status_code == 500
+
+
+def active_for(*units_active):
+    """A run fake where `systemctl --user is-active` reports the given units active."""
+    def run(cmd, **kwargs):
+        if "is-active" in cmd:
+            lines = [("active" if u in units_active else "inactive") for u in cmd[3:]]
+            return subprocess.CompletedProcess(cmd, 0, "\n".join(lines) + "\n", "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+    return run
+
+
+def write_running(tmp_path):
+    (tmp_path / "state").mkdir(exist_ok=True)
+    (tmp_path / "state" / "restore-status.json").write_text(
+        '{"state": "running", "dump": "friday-20261221-033000.dump", "message": "x", "at": "t"}')
+
+
+def test_stale_running_status_is_failed_and_does_not_block(tmp_path):
+    name = "friday-20261221-033000.dump"
+    dump(tmp_path, name)
+    write_running(tmp_path)
+    b = make(tmp_path, run=active_for())
+    summary = b.summary()
+    assert summary["running"] is False
+    assert summary["last_restore"]["state"] == "failed"
+    assert summary["last_restore"]["message"] == "restore stopped without finishing"
+    assert b.restore(name)[0] is True
+
+
+def test_running_status_with_active_restore_unit_blocks(tmp_path):
+    name = "friday-20261221-033000.dump"
+    dump(tmp_path, name)
+    write_running(tmp_path)
+    for unit in ("friday-restore.service", "friday-restore.timer"):
+        b = make(tmp_path, run=active_for(unit))
+        assert b.summary()["running"] is True and b.summary()["last_restore"]["state"] == "running"
+        assert b.restore(name) == (False, "a backup or restore is already running", None)
+        assert b.run_backup() == (False, "a backup or restore is already running")
+
+
+def test_timer_started_backup_blocks_everything(tmp_path):
+    name = "friday-20261221-033000.dump"
+    dump(tmp_path, name)
+    b = make(tmp_path, run=active_for("friday-backup.service"))
+    assert b.summary()["running"] is True
+    assert b.run_backup() == (False, "a backup or restore is already running")
+    assert b.restore(name) == (False, "a backup or restore is already running", None)
+    assert TestClient(_app(b)).post(f"/api/backups/{name}/restore").status_code == 409
+    assert TestClient(_app(b)).post("/api/backups/run").status_code == 409
+
+
+def test_systemd_run_raising_writes_failed_status(tmp_path):
+    name = "friday-20261221-033000.dump"
+    dump(tmp_path, name)
+
+    def run(cmd, **kwargs):
+        if cmd[0] == "systemd-run":
+            raise OSError("no systemd")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    b = make(tmp_path, run=run)
+    ok, message, _ = b.restore(name)
+    assert not ok and "no systemd" in message
+    assert b.last_restore()["state"] == "failed" and "no systemd" in b.last_restore()["message"]
+    assert b.summary()["running"] is False
+
+
+def test_systemd_run_failure_still_reports_the_safety_backup(tmp_path):
+    name = "friday-20261221-033000.dump"
+    dump(tmp_path, name)
+
+    def run(cmd, **kwargs):
+        if cmd[0].endswith("backup.sh"):
+            dump(tmp_path, "friday-20261221-090000-before-restore.dump")
+        if cmd[0] == "systemd-run":
+            return subprocess.CompletedProcess(cmd, 1, "", "boom")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    response = TestClient(_app(make(tmp_path, run=run))).post(f"/api/backups/{name}/restore")
+    assert response.status_code == 500
+    assert response.json()["safety_backup"] == "friday-20261221-090000-before-restore.dump"
+    assert "boom" in response.json()["message"]

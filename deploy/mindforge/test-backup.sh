@@ -42,7 +42,7 @@ test_keep_from_env() {
 
 test_bad_keep_keeps_14() {
   local v
-  for v in abc 2 "" -5; do
+  for v in abc 2 "" -5 99999999999999999999; do
     local d="$TMP/badkeep-$RANDOM"; setup "$d" 20
     check "badkeep [$v] exit" 0 "$(run "$d" KEEP="$v")"
     check "badkeep [$v] count" 14 "$(count "$d")"

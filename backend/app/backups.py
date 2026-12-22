@@ -28,7 +28,7 @@ def default_backup_dir() -> Path:
 
 
 def _dump_time(name: str) -> datetime:
-    """The timestamp in a dump's name is Mindforge local time."""
+    """The timestamp in a dump's name is Mindforge local time (an hour repeated by DST resolves arbitrarily)."""
     match = DUMP_NAME.match(name)
     return datetime.strptime(match.group(1) + match.group(2), "%Y%m%d%H%M%S").astimezone()
 
@@ -88,22 +88,37 @@ class Backups:
         text = (done.stdout or "").strip()
         if done.returncode != 0 or not text:
             return None
-        for fmt in ("%a %Y-%m-%d %H:%M:%S",):
-            try:
-                return datetime.strptime(" ".join(text.split()[:3]), fmt).astimezone().isoformat()
-            except ValueError:
-                continue
-        return None
-
-    def last_restore(self):
         try:
-            return json.loads(self._status_path.read_text())
-        except (OSError, ValueError):
+            return datetime.strptime(" ".join(text.split()[:3]), "%a %Y-%m-%d %H:%M:%S").astimezone().isoformat()
+        except ValueError:
             return None
 
-    def _restore_running(self) -> bool:
-        status = self.last_restore()
-        return isinstance(status, dict) and status.get("state") == "running"
+    def _active(self, *units) -> bool:
+        """True when systemd says any of the units is active or activating."""
+        done = self._systemctl("is-active", *units)
+        return any(line.strip() in ("active", "activating") for line in (done.stdout or "").splitlines())
+
+    def _raw_status(self):
+        try:
+            status = json.loads(self._status_path.read_text())
+        except (OSError, ValueError):
+            return None
+        return status if isinstance(status, dict) else None
+
+    def _restore_active(self) -> bool:
+        """A restore is running only while the status file says so and systemd agrees."""
+        status = self._raw_status()
+        return bool(status and status.get("state") == "running"
+                    and self._active("friday-restore.service", "friday-restore.timer"))
+
+    def _backup_active(self) -> bool:
+        return self._active("friday-backup.service")
+
+    def last_restore(self):
+        status = self._raw_status()
+        if status and status.get("state") == "running" and not self._lock.locked() and not self._restore_active():
+            return {**status, "state": "failed", "message": "restore stopped without finishing"}
+        return status
 
     def _folder(self) -> str:
         try:
@@ -122,7 +137,7 @@ class Backups:
             "schedule": {"enabled": enabled, "time": self._schedule_time(),
                          "next_run": self._next_run() if enabled else None},
             "keep": self._keep(),
-            "running": self._lock.locked() or self._restore_running(),
+            "running": self._lock.locked() or self._backup_active() or self._restore_active(),
             "last_restore": self.last_restore(),
         }
 
@@ -132,7 +147,7 @@ class Backups:
         if not self._lock.acquire(blocking=False):
             return False, BUSY
         try:
-            if self._restore_running():
+            if self._restore_active() or self._backup_active():
                 return False, BUSY
             done = self._systemctl("start", "friday-backup.service", timeout=BACKUP_TIMEOUT)
             if done.returncode != 0:
@@ -218,8 +233,9 @@ class Backups:
         dump = self._checked(name)
         if not self._lock.acquire(blocking=False):
             return False, BUSY, None
+        safety = None
         try:
-            if self._restore_running():
+            if self._restore_active() or self._backup_active():
                 return False, BUSY, None
             before = {d["name"] for d in self._dumps()}
             env = {**os.environ, "BACKUP_DIR": str(self._dir), "BACKUP_LABEL": SAFETY_LABEL}
@@ -235,9 +251,10 @@ class Backups:
                             if d["name"] not in before and d["name"].endswith(f"-{SAFETY_LABEL}.dump")), reverse=True)
             safety = fresh[0] if fresh else None
             self._write_status("running", name, "starting")
-            self._systemctl("reset-failed", "friday-restore")
+            self._systemctl("stop", "friday-restore.timer")
+            self._systemctl("reset-failed", "friday-restore.service", "friday-restore.timer")
             started = self._run(
-                ["systemd-run", "--user", "--unit=friday-restore", "--on-active=2s",
+                ["systemd-run", "--user", "--unit=friday-restore", "--on-active=2s", "--timer-property=AccuracySec=100ms",
                  f"--setenv=FRIDAY_RESTORE_STATUS={self._status_path}",
                  str(self._repo_dir / "deploy" / "mindforge" / "restore.sh"), str(dump)],
                 capture_output=True, text=True, timeout=30)
@@ -247,7 +264,13 @@ class Backups:
                 return False, f"could not start the restore: {detail}", safety
             return True, "restore starting", safety
         except Exception as error:
-            return False, f"restore failed to start: {error}", None
+            status = self._raw_status()
+            if status and status.get("state") == "running":
+                try:
+                    self._write_status("failed", name, f"could not start the restore: {error}")
+                except OSError:
+                    pass
+            return False, f"restore failed to start: {error}", safety
         finally:
             self._lock.release()
 
@@ -295,6 +318,9 @@ def backups_router(backups: Backups) -> APIRouter:
             return error(str(problem), 404)
         if ok:
             return {"ok": True, "safety_backup": safety}
-        return error(message, 409 if message == BUSY else 500)
+        failure = {"ok": False, "message": message}
+        if safety:
+            failure["safety_backup"] = safety
+        return JSONResponse(failure, status_code=409 if message == BUSY else 500)
 
     return router
