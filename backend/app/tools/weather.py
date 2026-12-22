@@ -1,0 +1,133 @@
+import time
+from datetime import date
+
+import httpx
+
+from app.tools import Tool, ToolContext
+
+FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
+GEOCODING_URL = "https://geocoding-api.open-meteo.com/v1/search"
+CACHE_SECONDS = 600
+TIMEOUT = 5.0
+NO_HOME = "No home location is set. Ask the user to set it in Settings, under Weather."
+NO_ANSWER = "The weather service didn't answer."
+
+_CODES = [
+    (range(0, 1), "clear"),
+    (range(1, 2), "mainly clear"),
+    (range(2, 3), "partly cloudy"),
+    (range(3, 4), "overcast"),
+    (range(45, 49), "fog"),
+    (range(51, 58), "drizzle"),
+    (range(61, 68), "rain"),
+    (range(71, 78), "snow"),
+    (range(80, 83), "rain showers"),
+    (range(85, 87), "snow showers"),
+    (range(95, 100), "thunderstorm"),
+]
+
+
+def describe_code(code: int) -> str:
+    for codes, words in _CODES:
+        if code in codes:
+            return words
+    return "unknown conditions"
+
+
+class OpenMeteo:
+    def __init__(self, transport: httpx.BaseTransport | None = None, clock=time.monotonic):
+        self._transport = transport
+        self._clock = clock
+        self._cache: dict = {}
+
+    def _get(self, url: str, params: dict) -> dict:
+        with httpx.Client(timeout=TIMEOUT, transport=self._transport) as http:
+            response = http.get(url, params=params)
+            response.raise_for_status()
+            return response.json()
+
+    def forecast(self, lat: float, lon: float, units: str) -> dict:
+        key = (round(lat, 3), round(lon, 3), units)
+        hit = self._cache.get(key)
+        now = self._clock()
+        if hit is not None and now - hit[0] <= CACHE_SECONDS:
+            return hit[1]
+        params = {
+            "latitude": lat,
+            "longitude": lon,
+            "current": "temperature_2m,apparent_temperature,weather_code,wind_speed_10m",
+            "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max",
+            "timezone": "auto",
+            "forecast_days": 7,
+        }
+        if units == "imperial":
+            params.update(temperature_unit="fahrenheit", wind_speed_unit="mph")
+        data = self._get(FORECAST_URL, params)
+        self._cache[key] = (now, data)
+        return data
+
+    def search(self, name: str) -> list[dict]:
+        data = self._get(GEOCODING_URL, {"name": name, "count": 5, "language": "en", "format": "json"})
+        found = []
+        for item in (data.get("results") or [])[:5]:
+            parts = [item.get(k) for k in ("name", "admin1", "country")]
+            found.append({
+                "name": ", ".join(p for p in parts if p),
+                "latitude": float(item["latitude"]),
+                "longitude": float(item["longitude"]),
+            })
+        return found
+
+
+def _day(daily: dict, i: int) -> str:
+    return (
+        f"{describe_code(daily['weather_code'][i])}, high {round(daily['temperature_2m_max'][i])}°{{t}}, "
+        f"low {round(daily['temperature_2m_min'][i])}°{{t}}, "
+        f"{round(daily['precipitation_probability_max'][i])}% chance of precipitation."
+    )
+
+
+def _report(data: dict, name: str, when: str, units: str) -> str:
+    degree, speed = ("F", "mph") if units == "imperial" else ("C", "km/h")
+    if when == "now":
+        cur = data["current"]
+        return (
+            f"{name}: {describe_code(cur['weather_code'])}, {round(cur['temperature_2m'])}°{degree} "
+            f"(feels like {round(cur['apparent_temperature'])}°{degree}), "
+            f"wind {round(cur['wind_speed_10m'])} {speed}."
+        )
+    daily = data["daily"]
+    if when == "week":
+        lines = []
+        for i, day in enumerate(daily["time"][:7]):
+            weekday = date.fromisoformat(day).strftime("%A")
+            lines.append(f"{weekday}: {_day(daily, i).format(t=degree)}")
+        return " ".join(lines)
+    i = 0 if when == "today" else 1
+    return f"{name} {when}: {_day(daily, i).format(t=degree)}"
+
+
+def weather_tool(settings, client: OpenMeteo) -> Tool:
+    def handler(args: dict, ctx: ToolContext) -> str:
+        when = args.get("when", "now")
+        current = settings.get()
+        home = current.get("home")
+        if not home:
+            return NO_HOME
+        units = current.get("units", "imperial")
+        try:
+            data = client.forecast(home["latitude"], home["longitude"], units)
+            return _report(data, home["name"], when, units)
+        except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError):
+            return NO_ANSWER
+
+    return Tool(
+        name="weather",
+        description="Get the weather at the user's home: now, today, tomorrow, or the next 7 days.",
+        parameters={
+            "type": "object",
+            "properties": {"when": {"type": "string", "enum": ["now", "today", "tomorrow", "week"]}},
+        },
+        handler=handler,
+        note="checked the weather",
+    )

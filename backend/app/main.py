@@ -16,6 +16,7 @@ from app.services import ServiceChecks, services_router
 from app.settings import SETTINGS_PATH, Settings, settings_router
 from app.status import SystemStatus, status_router
 from app.stt import SpeechToText
+from app.tools.weather import OpenMeteo
 from app.tts import TextToSpeech
 from app.voice import FallbackVoice
 from app.voiceid import VoiceId, VoiceIdClient
@@ -33,6 +34,7 @@ def build_app():
     partial_stt = SpeechToText(PARTIAL_STT_MODEL)
     piper = TextToSpeech(model_path=str(BASE_DIR / "models" / "en_GB-southern_english_female-low.onnx"))
     settings = Settings(SETTINGS_PATH)
+    open_meteo = OpenMeteo()
     voice_server = VoiceServerTTS(os.environ.get("FRIDAY_VOICE_URL", DEFAULT_VOICE_URL))
     tts = FallbackVoice(voice_server, piper, settings)
     llm = StrataChat(
@@ -66,7 +68,7 @@ def build_app():
         store=memory.store if memory is not None else None,
     )
     app.include_router(status_router(SystemStatus()))
-    app.include_router(settings_router(settings))
+    app.include_router(settings_router(settings, places=open_meteo.search))
     app.include_router(services_router(ServiceChecks(
         os.environ.get("FRIDAY_LLM_URL", DEFAULT_URL),
         os.environ.get("FRIDAY_VOICE_URL", DEFAULT_VOICE_URL),
