@@ -1,0 +1,152 @@
+"""Who is speaking: voiced-audio selection, voiceprint scoring, and the voiceid service client."""
+import logging
+import os
+from dataclasses import dataclass
+
+import httpx
+import numpy as np
+
+from app.memory.voiceprints import StoredPrint, VoicePrints
+from app.turn_stream import CHUNK_BYTES, CHUNK_SAMPLES, TURN_SILENCE_RMS
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_URL = os.environ.get("FRIDAY_VOICEID_URL", "http://127.0.0.1:8082")
+SAMPLE_RATE = 16000
+MIN_SCORE_SPEECH_SECONDS = 1.5
+ANCHOR_MIN_SPEECH_SECONDS = 2.0
+PROVISIONAL_MATCH_SCORE = 0.5
+SCORE_RETENTION_DAYS = 14
+TOP_PRINTS = 3
+
+
+def voiced_audio(pcm: bytes) -> tuple[bytes, float]:
+    """The voiced chunks (RMS >= the turn threshold) plus one chunk either side, and the
+    seconds of voiced chunks themselves."""
+    usable = len(pcm) - len(pcm) % CHUNK_BYTES
+    if usable == 0:
+        return b"", 0.0
+    samples = np.frombuffer(pcm[:usable], dtype="<i2").astype(np.float64).reshape(-1, CHUNK_SAMPLES)
+    voiced = np.sqrt((samples**2).mean(axis=1)) >= TURN_SILENCE_RMS
+    keep = voiced.copy()
+    keep[1:] |= voiced[:-1]
+    keep[:-1] |= voiced[1:]
+    chunks = [pcm[i * CHUNK_BYTES:(i + 1) * CHUNK_BYTES] for i in np.flatnonzero(keep)]
+    return b"".join(chunks), float(voiced.sum()) * CHUNK_SAMPLES / SAMPLE_RATE
+
+
+class VoiceIdClient:
+    def __init__(self, base_url: str = DEFAULT_URL, timeout: float = 3.0, post=httpx.post):
+        self._base_url = base_url.rstrip("/")
+        self._timeout = timeout
+        self._post = post
+        self.model: str | None = None
+
+    def embed(self, pcm: bytes) -> list[float]:
+        response = self._post(
+            f"{self._base_url}/embed",
+            content=pcm,
+            headers={"Content-Type": "application/octet-stream"},
+            timeout=self._timeout,
+        )
+        response.raise_for_status()
+        body = response.json()
+        self.model = body.get("model")
+        return [float(x) for x in body["embedding"]]
+
+    def health_model(self) -> str | None:
+        try:
+            response = httpx.get(f"{self._base_url}/health", timeout=self._timeout)
+            response.raise_for_status()
+            return response.json().get("model")
+        except Exception:
+            return None
+
+
+@dataclass(frozen=True)
+class VoiceMatch:
+    reason: str  # "scored" | "too_short" | "unavailable" | "no_prints"
+    speech_seconds: float
+    mic: str
+    best_person_id: int | None = None
+    best_name: str | None = None
+    best_score: float | None = None
+    second_person_id: int | None = None
+    second_name: str | None = None
+    second_score: float | None = None
+    scores: dict[int, float] | None = None
+    embedding: list[float] | None = None
+
+    def __post_init__(self):
+        if self.scores is None:
+            object.__setattr__(self, "scores", {})
+
+    @property
+    def known(self) -> bool:
+        return (
+            self.reason == "scored"
+            and self.best_score is not None
+            and self.best_score >= PROVISIONAL_MATCH_SCORE
+        )
+
+
+def score_people(embedding: list[float], prints: list[StoredPrint], mic: str) -> dict[int, float]:
+    """Per person, the mean of their top 3 cosine similarities, from this mic's prints
+    when they have any there, otherwise from all of theirs."""
+    query = np.asarray(embedding, dtype=np.float64)
+    query = query / (np.linalg.norm(query) or 1.0)
+    by_person: dict[int, list[StoredPrint]] = {}
+    for stored in prints:
+        by_person.setdefault(stored.person_id, []).append(stored)
+    scores: dict[int, float] = {}
+    for person_id, owned in by_person.items():
+        usable = [p for p in owned if p.mic == mic] or owned
+        sims = []
+        for stored in usable:
+            vec = np.asarray(stored.embedding, dtype=np.float64)
+            sims.append(float(query @ vec / (np.linalg.norm(vec) or 1.0)))
+        sims.sort(reverse=True)
+        top = sims[:TOP_PRINTS]
+        scores[person_id] = sum(top) / len(top)
+    return scores
+
+
+class VoiceId:
+    def __init__(self, client: VoiceIdClient, store: VoicePrints):
+        self._client = client
+        self._store = store
+
+    @property
+    def model(self) -> str | None:
+        return getattr(self._client, "model", None)
+
+    def identify(self, pcm: bytes, mic: str) -> VoiceMatch:
+        """Blocking; never raises."""
+        audio, seconds = voiced_audio(pcm)
+        if seconds < MIN_SCORE_SPEECH_SECONDS:
+            return VoiceMatch("too_short", seconds, mic)
+        try:
+            embedding = self._client.embed(audio)
+        except Exception as error:
+            logger.warning("voice id service unavailable: %s", error)
+            return VoiceMatch("unavailable", seconds, mic)
+        try:
+            prints = self._store.all_prints()
+        except Exception as error:
+            logger.warning("voice id could not read voiceprints: %s", error)
+            return VoiceMatch("unavailable", seconds, mic)
+        if not prints:
+            return VoiceMatch("no_prints", seconds, mic, embedding=embedding)
+        scores = score_people(embedding, prints, mic)
+        names = {p.person_id: p.name for p in prints}
+        ranked = sorted(scores.items(), key=lambda item: item[1], reverse=True)
+        best = ranked[0]
+        second = ranked[1] if len(ranked) > 1 else (None, None)
+        return VoiceMatch(
+            "scored", seconds, mic,
+            best_person_id=best[0], best_name=names[best[0]], best_score=best[1],
+            second_person_id=second[0],
+            second_name=names.get(second[0]) if second[0] is not None else None,
+            second_score=second[1],
+            scores=scores, embedding=embedding,
+        )
