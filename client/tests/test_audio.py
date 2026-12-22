@@ -1,49 +1,97 @@
+import queue
+import threading
 import time
 from unittest.mock import MagicMock, patch
 
 import numpy as np
+import pytest
 
-from audio import QUEUE_MAXSIZE, Player, listen_chunks
-
-
-class _FakeInputStream:
-    def __init__(self, chunks_to_deliver, **kwargs):
-        self._chunks = chunks_to_deliver
-        self._callback = kwargs["callback"]
-
-    def __enter__(self):
-        for chunk in self._chunks:
-            self._callback(chunk, len(chunk), None, None)
-        return self
-
-    def __exit__(self, *exc_info):
-        return False
+from audio import QUEUE_MAXSIZE, MicStalled, Player, _read_chunks, listen_chunks
 
 
-@patch("audio.sd.InputStream")
-def test_listen_chunks_yields_callback_data_as_bytes(mock_input_stream_cls):
-    chunks = [b"\x01\x02", b"\x03\x04"]
-    mock_input_stream_cls.side_effect = lambda **kwargs: _FakeInputStream(chunks, **kwargs)
+class _FakeStdout:
+    """Hands out the given pieces one read at a time, then blocks (or ends)."""
 
-    generator = listen_chunks(chunk_samples=1, sample_rate=16000, channels=1)
-    received = [next(generator), next(generator)]
+    def __init__(self, pieces, then_eof=False):
+        self._pieces = list(pieces)
+        self._then_eof = then_eof
 
-    assert received == chunks
+    def read(self, n):
+        if self._pieces:
+            piece = self._pieces.pop(0)
+            if len(piece) > n:
+                self._pieces.insert(0, piece[n:])
+            return piece[:n]
+        if self._then_eof:
+            return b""
+        threading.Event().wait()  # a stalled helper: never answers
 
 
-@patch("audio.sd.InputStream")
-def test_listen_chunks_drops_oldest_when_queue_is_full(mock_input_stream_cls):
-    # One more chunk than the queue can hold; each is distinguishable by
-    # its own bytes so we can tell which ones survived.
-    chunks = [bytes([i]) for i in range(QUEUE_MAXSIZE + 1)]
-    mock_input_stream_cls.side_effect = lambda **kwargs: _FakeInputStream(chunks, **kwargs)
+class _FakeProcess:
+    def __init__(self, stdout):
+        self.stdout = stdout
+        self.killed = False
+        self.waited = False
 
-    generator = listen_chunks(chunk_samples=1, sample_rate=16000, channels=1)
-    received = [next(generator) for _ in range(QUEUE_MAXSIZE)]
+    def kill(self):
+        self.killed = True
 
-    # The oldest chunk (index 0) was dropped to make room for the last one;
-    # everything from index 1 onward survived, in order.
-    assert received == chunks[1:]
+    def wait(self, timeout=None):
+        self.waited = True
+
+
+def test_listen_chunks_reads_whole_chunks_from_the_helper():
+    # chunk = 2 samples = 4 bytes; pieces split at odd byte boundaries
+    process = _FakeProcess(_FakeStdout([b"\x01", b"\x02\x03", b"\x04\x05\x06", b"\x07\x08"]))
+    generator = listen_chunks(chunk_samples=2, sample_rate=16000, channels=1, start_helper=lambda *_: process)
+
+    assert next(generator) == b"\x01\x02\x03\x04"
+    assert next(generator) == b"\x05\x06\x07\x08"
+    generator.close()
+
+
+def test_reader_drops_oldest_when_queue_is_full():
+    chunks = [bytes([i, i]) for i in range(QUEUE_MAXSIZE + 1)]
+    chunk_queue = queue.Queue(maxsize=QUEUE_MAXSIZE)
+
+    _read_chunks(_FakeStdout(chunks, then_eof=True), 2, chunk_queue)
+
+    received = []
+    while not chunk_queue.empty():
+        received.append(chunk_queue.get_nowait())
+    # the oldest chunks made room for the newest and for the end marker
+    assert received == chunks[2:] + [None]
+
+
+def test_stalled_helper_is_killed_and_replaced():
+    process = _FakeProcess(_FakeStdout([b"\x01\x02"]))
+    generator = listen_chunks(
+        chunk_samples=1, sample_rate=16000, channels=1, stall_seconds=0.1, start_helper=lambda *_: process
+    )
+
+    assert next(generator) == b"\x01\x02"
+    with pytest.raises(MicStalled):
+        next(generator)
+    assert process.killed and process.waited
+
+
+def test_helper_that_ends_is_an_error_and_is_reaped():
+    process = _FakeProcess(_FakeStdout([], then_eof=True))
+    generator = listen_chunks(chunk_samples=1, sample_rate=16000, channels=1, start_helper=lambda *_: process)
+
+    with pytest.raises(RuntimeError):
+        next(generator)
+    assert process.killed and process.waited
+
+
+def test_helper_is_killed_when_the_generator_closes():
+    process = _FakeProcess(_FakeStdout([b"\x01\x02"]))
+    generator = listen_chunks(chunk_samples=1, sample_rate=16000, channels=1, start_helper=lambda *_: process)
+    next(generator)
+
+    generator.close()
+
+    assert process.killed and process.waited
 
 
 @patch("audio.sd")

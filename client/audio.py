@@ -4,8 +4,11 @@ uses everywhere: 16kHz mono int16 PCM.
 """
 import collections
 import queue
+import subprocess
+import sys
 import threading
 import time
+from pathlib import Path
 
 import numpy as np
 import sounddevice as sd
@@ -19,45 +22,104 @@ CHUNK_SIZE = 1024
 # memory and processing increasingly stale chunks. At ~80ms/chunk this is
 # roughly 4s of headroom.
 QUEUE_MAXSIZE = 50
+# No block from the mic helper for this long means it is stuck (e.g. after an
+# audio restart); the tray kills and replaces it.
+MIC_STALL_SECONDS = 2.0
 
 
-def listen_chunks(chunk_samples: int = CHUNK_SIZE, sample_rate: int = SAMPLE_RATE, channels: int = CHANNELS):
-    """
-    Yields raw int16 mono PCM chunks from the default input device,
-    chunk_samples samples at a time, forever. Replaces the old
-    AudioRecorder start()/stop() pattern used for push-to-talk - the
-    caller now drives how long to keep pulling from this generator
-    (e.g. `for chunk in listen_chunks(): ...`), since wake-word listening
-    needs the mic open continuously rather than only while a key is held.
-    """
-    chunk_queue: "queue.Queue[bytes]" = queue.Queue(maxsize=QUEUE_MAXSIZE)
+class MicStalled(Exception):
+    """The mic helper delivered no audio for MIC_STALL_SECONDS."""
 
-    def _callback(indata, frames, time_info, status):
-        chunk = bytes(indata)
+
+def _start_mic_helper(chunk_samples: int, sample_rate: int):
+    return subprocess.Popen(
+        [
+            sys.executable,
+            "-u",
+            str(Path(__file__).with_name("mic_helper.py")),
+            "--rate",
+            str(sample_rate),
+            "--block",
+            str(chunk_samples),
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,  # PortAudio prints floods of ALSA warnings
+        start_new_session=True,
+    )
+
+
+def _kill_helper(process) -> None:
+    try:
+        process.kill()
+    except Exception:  # noqa: BLE001 - already gone
+        pass
+    try:
+        process.wait()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _put_dropping_oldest(chunk_queue: "queue.Queue", item) -> None:
+    while True:
         try:
-            chunk_queue.put_nowait(chunk)
+            chunk_queue.put_nowait(item)
+            return
         except queue.Full:
-            # Consumer can't keep up - drop the oldest chunk rather than
-            # growing unbounded or blocking this real-time audio callback.
             try:
                 chunk_queue.get_nowait()
             except queue.Empty:
                 pass
-            print("Warning: audio capture queue full, dropping oldest chunk")
-            try:
-                chunk_queue.put_nowait(chunk)
-            except queue.Full:
-                pass  # lost the race to another callback invocation; drop this one too
+            if item is not None:
+                print("Warning: audio capture queue full, dropping oldest chunk")
 
-    with sd.InputStream(
-        samplerate=sample_rate,
-        channels=channels,
-        dtype="int16",
-        blocksize=chunk_samples,
-        callback=_callback,
-    ):
+
+def _read_chunks(stdout, size: int, chunk_queue: "queue.Queue") -> None:
+    """Reader thread: whole chunks from the helper's stdout into the bounded
+    queue (oldest dropped when full); None marks the end of the stream."""
+    try:
         while True:
-            yield chunk_queue.get()
+            buffer = b""
+            while len(buffer) < size:
+                part = stdout.read(size - len(buffer))
+                if not part:
+                    _put_dropping_oldest(chunk_queue, None)
+                    return
+                buffer += part
+            _put_dropping_oldest(chunk_queue, buffer)
+    except Exception:  # noqa: BLE001 - a killed helper's pipe may raise
+        _put_dropping_oldest(chunk_queue, None)
+
+
+def listen_chunks(
+    chunk_samples: int = CHUNK_SIZE,
+    sample_rate: int = SAMPLE_RATE,
+    channels: int = CHANNELS,
+    *,
+    stall_seconds: float = MIC_STALL_SECONDS,
+    start_helper=_start_mic_helper,
+):
+    """
+    Yields raw int16 mono PCM chunks (chunk_samples samples each) from the
+    default input device, forever. The mic is read by a helper child process
+    (mic_helper.py); raises MicStalled when no chunk arrives for stall_seconds,
+    and always kills and reaps the helper when the generator ends or raises.
+    """
+    size = chunk_samples * 2 * channels
+    process = start_helper(chunk_samples, sample_rate)
+    try:
+        chunk_queue: "queue.Queue[bytes | None]" = queue.Queue(maxsize=QUEUE_MAXSIZE)
+        threading.Thread(target=_read_chunks, args=(process.stdout, size, chunk_queue), daemon=True).start()
+        while True:
+            try:
+                chunk = chunk_queue.get(timeout=stall_seconds)
+            except queue.Empty:
+                raise MicStalled(f"no audio for {stall_seconds:g}s") from None
+            if chunk is None:
+                raise RuntimeError("the mic helper stopped")
+            yield chunk
+    finally:
+        _kill_helper(process)
 
 
 class _Segment:

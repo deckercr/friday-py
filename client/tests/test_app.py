@@ -3,6 +3,8 @@ import time
 
 import numpy as np
 
+from audio import MicStalled
+
 from app import FridayApp, _create_icon_image, _ICON_COLORS
 from turn_outbox import CANCEL, END, TurnOutbox
 
@@ -203,41 +205,62 @@ def test_stream_and_report_recovers_from_missing_protocol_key(monkeypatch):
     assert app._client is None
 
 
-def test_listen_forever_retries_with_backoff_when_capture_fails(monkeypatch):
-    app = FridayApp(server_url="ws://test", wake_models=[])
-    monkeypatch.setattr(app._listener, "process_chunk", lambda chunk: None)
-
-    call_count = 0
-
-    def _failing_listen_chunks(chunk_samples, sample_rate):
-        nonlocal call_count
-        call_count += 1
-        raise OSError("no such device")
-        yield  # pragma: no cover - unreachable; makes this a generator function
-
-    monkeypatch.setattr("app.listen_chunks", _failing_listen_chunks)
-
-    class _StopTest(Exception):
+def _run_listen_forever(app, monkeypatch, listen_chunks, stop_after_sleeps=None, stop_after_calls=None):
+    class _StopTest(BaseException):
         pass
 
     sleeps = []
+    calls = []
+
+    def _listen(chunk_samples, sample_rate):
+        calls.append(1)
+        if stop_after_calls is not None and len(calls) > stop_after_calls:
+            raise _StopTest()
+        return listen_chunks()
 
     def _fake_sleep(seconds):
         sleeps.append(seconds)
-        if len(sleeps) >= 3:
+        if stop_after_sleeps is not None and len(sleeps) >= stop_after_sleeps:
             raise _StopTest()
 
+    monkeypatch.setattr("app.listen_chunks", _listen)
     monkeypatch.setattr("app.time.sleep", _fake_sleep)
-
     try:
         app._listen_forever()
     except _StopTest:
         pass
+    return sleeps, len(calls)
 
-    # Every attempt fails before yielding a single chunk (e.g. no device at
-    # all), so backoff keeps doubling rather than resetting.
-    assert sleeps == [1.0, 2.0, 4.0]
-    assert call_count == 3
+
+def test_helper_that_fails_to_start_is_retried_with_backoff(monkeypatch):
+    app = FridayApp(server_url="ws://test", wake_models=[])
+
+    def _failing():
+        raise OSError("no such device")
+        yield  # pragma: no cover
+
+    sleeps, _ = _run_listen_forever(app, monkeypatch, _failing, stop_after_sleeps=4)
+
+    assert sleeps == [0.5, 1.0, 2.0, 2.0]
+
+
+def test_listen_forever_reopens_at_once_after_a_stall(monkeypatch):
+    app = FridayApp(server_url="ws://test", wake_models=[])
+    events = []
+    app.on_mic_event = events.append
+    monkeypatch.setattr(app._listener, "process_chunk", lambda chunk: None)
+
+    def _one_chunk_then_stall():
+        yield b"\x00\x00"
+        yield b"\x00\x00"
+        raise MicStalled("no audio")
+
+    sleeps, calls = _run_listen_forever(app, monkeypatch, _one_chunk_then_stall, stop_after_calls=2)
+
+    assert sleeps == []
+    assert calls == 3  # two opens ran, the third was the stop
+    # reported once per change, never per chunk
+    assert events == ["chunk", "stalled", "chunk", "stalled"]
 
 
 def test_turn_start_dispatches_to_background_thread(monkeypatch):

@@ -11,7 +11,7 @@ import pystray
 from PIL import Image, ImageDraw
 from websockets.exceptions import WebSocketException
 
-from audio import Player, listen_chunks
+from audio import MicStalled, Player, listen_chunks
 from feed import FEED_PORT, LocalFeed, origin_of
 from turn_outbox import TurnOutbox
 from wake_listener import CHUNK_SAMPLES, SAMPLE_RATE, WakeWordListener
@@ -74,7 +74,9 @@ class WindowLauncher:
 
 
 class FridayApp:
-    def __init__(self, server_url: str, wake_models, window_launcher=None, feed=None, audio_runner=subprocess.run):
+    def __init__(self, server_url: str, wake_models, window_launcher=None, feed=None, audio_runner=subprocess.run, on_mic_event=None):
+        self.on_mic_event = on_mic_event or (lambda kind: None)
+        self._last_mic_event = None
         self._server_url = server_url
         self._audio_runner = audio_runner
         self._muted = False
@@ -759,30 +761,44 @@ class FridayApp:
         except Exception:  # noqa: BLE001 - already broken; closing is best effort
             pass
 
+    def _mic_event(self, kind: str) -> None:
+        """Tell on_mic_event about "stalled" / "chunk", once per change."""
+        if kind == self._last_mic_event:
+            return
+        self._last_mic_event = kind
+        try:
+            self.on_mic_event(kind)
+        except Exception as exc:  # noqa: BLE001 - status must never break listening
+            print(f"Warning: mic status callback failed ({exc})")
+
     def _listen_forever(self) -> None:
-        backoff_seconds = 1.0
+        # Helper start failures wait 0.5 s, 1 s, then 2 s between tries; a
+        # stall (MicStalled) reopens straight away.
+        backoff_seconds = 0.5
         while True:
             got_any_chunk = False
             try:
                 for chunk in listen_chunks(chunk_samples=CHUNK_SAMPLES, sample_rate=SAMPLE_RATE):
                     got_any_chunk = True
+                    self._mic_event("chunk")
                     try:
                         self._listener.process_chunk(chunk)
                     except Exception as exc:  # noqa: BLE001 - keep the mic thread alive at all costs
                         print(f"Warning: error processing audio chunk ({exc}); still listening")
+            except MicStalled as exc:
+                print(f"Warning: mic stalled ({exc}); restarting the mic helper")
+                self._mic_event("stalled")
+                backoff_seconds = 0.5
             except Exception as exc:
-                # listen_chunks itself failed (e.g. device disconnected,
-                # stream creation error) - the mic thread would otherwise
-                # die silently here, leaving the app permanently deaf while
-                # the tray icon still shows "listening". Retry with bounded
-                # backoff instead; reset the backoff once the stream had
-                # been delivering chunks (a real, if transient, failure)
-                # rather than failing immediately (e.g. no device at all).
+                # The helper would not start or died - the mic thread would
+                # otherwise die silently, leaving the app permanently deaf
+                # while the tray icon still shows "listening".
                 if got_any_chunk:
-                    backoff_seconds = 1.0
-                print(f"Warning: audio capture failed ({exc}); retrying in {backoff_seconds:.0f}s")
+                    backoff_seconds = 0.5
+                print(f"Warning: audio capture failed ({exc}); retrying in {backoff_seconds:g}s")
+                self._mic_event("stalled")
                 time.sleep(backoff_seconds)
-                backoff_seconds = min(backoff_seconds * 2, 30.0)
+                backoff_seconds = min(backoff_seconds * 2, 2.0)
 
     def run(self) -> None:
         try:
