@@ -95,7 +95,7 @@ def _pct(values: list[float], q: float) -> float:
     return float(np.percentile(values, q))
 
 
-def summarise(rows: list[ScoreRow], labels: list[Label], names: dict[int, str | None]) -> Report:
+def summarise(rows: list[ScoreRow], labels: list[Label]) -> Report:
     all_genuine: list[float] = []
     all_impostor: list[float] = []
     label_reports = []
@@ -162,7 +162,7 @@ def format_report(report: Report) -> str:
     lines.append(f"Overall: {report.genuine_count} genuine scores, {report.impostor_count} impostor scores")
     lines.append(f"  genuine 5th pct: {_f(report.genuine_p5)}")
     if report.impostor_max is None:
-        lines.append("  no impostor scores (only one person enrolled), so no thresholds to suggest")
+        lines.append("  no other enrolled person scored on these turns")
         return "\n".join(lines)
     lines.append(f"  impostor max: {_f(report.impostor_max)}, 95th pct: {_f(report.impostor_p95)}")
     lines.append(f"  suggested strong: {report.strong:.2f} (impostor max + 0.05, rounded up)")
@@ -197,7 +197,7 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
-    print(format_report(summarise(rows, labels, names)))
+    print(format_report(summarise(rows, labels)))
     return 0
 
 
