@@ -8,11 +8,12 @@ from dataclasses import dataclass
 from typing import Callable
 
 from app.memory.archive import PRIMARY_PERSON_ID
-from app.voiceid import ANCHOR_MIN_SPEECH_SECONDS, VoiceMatch
+from app.voiceid import ANCHOR_MIN_SPEECH_SECONDS, PROVISIONAL_MATCH_SCORE, VoiceMatch
 
 logger = logging.getLogger(__name__)
 
 LAPSE_SECONDS = 120.0
+NEW_MIC_ENROL_SCORE = 0.3
 SENTENCES = (
     "The quick brown fox jumps over the lazy dog near the riverbank.",
     "Please call Stella and ask her to bring these things with her from the store.",
@@ -20,6 +21,9 @@ SENTENCES = (
 )
 NOT_ENROLLED_TEXT = "I need to know your voice first. Say: Friday, learn my voice."
 SAVE_FAILED_TEXT = "Sorry, I couldn't save that. Please try again later."
+NOT_SURE_TEXT = "I'm not sure that's you, so I won't change how I know your voice."
+THATS_YOU_TEXT = "That's you. Say: Friday, learn my voice."
+DIDNT_CATCH_TEXT = "Sorry, I didn't catch that. Please say it again."
 STOPPED_TEXT = "Okay, I've stopped."
 
 _SELF = re.compile(
@@ -30,7 +34,7 @@ _INTRODUCE = re.compile(
     r"|brother|sister|friend)\s+)?(?P<name>[a-z][a-z'-]+)\b", re.I)
 _NOT_NAMES = frozenset(
     "a an the it is it's that this what my me your our great fine good okay ok not just so"
-    " really very actually".split())
+    " really very actually you them everyone everybody why how where when who there here".split())
 _STOP = re.compile(r"^\s*(friday[,.!]?\s+)?(stop|cancel|never\s*mind)\s*[.!]?\s*$", re.I)
 
 
@@ -49,7 +53,7 @@ def parse_command(text: str) -> EnrolCommand | None:
     if found is None:
         return None
     name = found.group("name")
-    if name.lower() in _NOT_NAMES:
+    if name.lower() in _NOT_NAMES or name.lower() == "friday" or not name[0].isupper():
         return None
     rel = found.group("rel")
     return EnrolCommand("introduce", name.title(), rel.lower() if rel else "family")
@@ -85,13 +89,27 @@ class Enrolment:
 
     def begin(self, command: EnrolCommand, match: VoiceMatch) -> str:
         if command.kind == "introduce":
-            admin = self._prints.person_name(PRIMARY_PERSON_ID) or "the admin"
+            admin = self._prints.person_name(PRIMARY_PERSON_ID)
             if not self._prints.has_anchors(PRIMARY_PERSON_ID):
                 return NOT_ENROLLED_TEXT
+            if match.reason == "too_short":
+                return DIDNT_CATCH_TEXT
             if not (match.known and match.best_person_id == PRIMARY_PERSON_ID):
-                return f"Sorry, only {admin} can introduce someone, and I'm not sure that's you."
+                return (f"Sorry, only {admin or 'the admin'} can introduce someone, "
+                        "and I'm not sure that's you.")
+            if admin is not None and admin.lower() == command.name.lower():
+                return THATS_YOU_TEXT
             opening = f"Hi {command.name}."
         else:
+            if match.reason == "too_short":
+                return DIDNT_CATCH_TEXT
+            if self._prints.has_anchors(PRIMARY_PERSON_ID):
+                # Only the user may change how Friday knows the user's voice.
+                needed = PROVISIONAL_MATCH_SCORE if self._prints.has_anchors_on(
+                    PRIMARY_PERSON_ID, match.mic) else NEW_MIC_ENROL_SCORE
+                if (match.reason != "scored" or match.best_person_id != PRIMARY_PERSON_ID
+                        or match.best_score is None or match.best_score < needed):
+                    return NOT_SURE_TEXT
             opening = "Okay."
         self._command = command
         self._embeddings, self._seconds = [], []
@@ -122,6 +140,9 @@ class Enrolment:
                 person_id = PRIMARY_PERSON_ID
             else:
                 person_id = self._store.find_or_create_person(command.name, command.relationship)
+                if person_id == PRIMARY_PERSON_ID:
+                    self.end()
+                    return THATS_YOU_TEXT
             self._prints.replace_anchors(
                 person_id, match.mic, self._embeddings, self._seconds, self._model())
         except Exception:

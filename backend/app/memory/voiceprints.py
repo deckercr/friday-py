@@ -69,6 +69,15 @@ class VoicePrints:
             ).fetchone()
         return row is not None
 
+    def has_anchors_on(self, person_id: int, mic: str) -> bool:
+        with self._pool.connection() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM voice_prints WHERE person_id = %s AND mic = %s"
+                " AND kind = 'anchor' LIMIT 1",
+                (person_id, mic),
+            ).fetchone()
+        return row is not None
+
     def record_score(self, match: VoiceMatch, conversation_id: int | None, model: str) -> None:
         scores = {str(pid): score for pid, score in match.scores.items()}
         with self._pool.connection() as conn, conn.transaction():

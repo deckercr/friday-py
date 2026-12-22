@@ -43,7 +43,7 @@ from app.memory.prompt import format_memory_block
 from app.memory.recall import RecallResult
 from app.sentence_chunker import SentenceChunker
 from app.speech import FenceFilter, ToolCallFilter, strip_tool_calls, to_speech
-from app.enrolment import Enrolment, parse_command
+from app.enrolment import STOPPED_TEXT, Enrolment, parse_command
 from app.voiceid import VoiceMatch
 from app.turn_stream import (
     CHUNK_SECONDS,
@@ -757,9 +757,9 @@ class _Session:
         if text is None or not sounds_finished(text):
             return
         # Enrolment turns are fixed replies that save voiceprints: never drafted.
-        if self._enrolment is not None and (
-                self._enrolment.active
-                or any(t is not None and parse_command(t) is not None for t in (accurate, fast))):
+        if self._enrolment is not None and any(
+                t is not None and self._enrolment.wants_draft_blocked(t)
+                for t in (accurate, fast)):
             return
         if any(done and t is not None and wants_correction(t)
                for done, t in ((accurate_done, accurate), (fast_done, fast))):
@@ -1192,7 +1192,11 @@ async def _speak_fixed(websocket: WebSocket, tts, text: str) -> None:
 
 
 async def _enrol_reply(enrolment: Enrolment, transcript: str,
-                       identify: asyncio.Task | None) -> str:
+                       identify: asyncio.Task | None) -> str | None:
+    if enrolment.active and identify is None:
+        # A typed message: nothing to listen to, so it ends the enrolment.
+        enrolment.end()
+        return STOPPED_TEXT
     match = None
     if identify is not None:
         await asyncio.wait({identify}, timeout=ENROL_WAIT_SECONDS)
@@ -1203,9 +1207,15 @@ async def _enrol_reply(enrolment: Enrolment, transcript: str,
     if match is None or match.reason == "unavailable":
         enrolment.end()
         return NO_VOICES_TEXT
+    # Read once: the enrolment may lapse during the wait above.
+    command = parse_command(transcript)
     if enrolment.active:
-        return await asyncio.to_thread(enrolment.take, transcript, match)
-    return await asyncio.to_thread(enrolment.begin, parse_command(transcript), match)
+        reply = await asyncio.to_thread(enrolment.take, transcript, match)
+    elif command is not None:
+        reply = await asyncio.to_thread(enrolment.begin, command, match)
+    else:
+        return None
+    return reply or None
 
 
 async def _run_correction(corrector, recorder, transcript: str, recent: list) -> CorrectionOutcome:
@@ -1303,9 +1313,11 @@ async def _handle_utterance(
             # the history, the archive or the corrector.
             if not await commit():
                 return None
-            await _speak_fixed(
-                websocket, tts, await _enrol_reply(enrolment, transcript, identify))
-            return None
+            reply = await _enrol_reply(enrolment, transcript, identify)
+            if reply is not None:
+                await _speak_fixed(websocket, tts, reply)
+                return None
+            # The enrolment lapsed while waiting and this is no command: ordinary turn.
 
         outcome = None
         # A draft never corrects: a correction writes memory, which a cancelled

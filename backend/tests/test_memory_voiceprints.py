@@ -74,3 +74,10 @@ def test_record_score_prunes_rows_older_than_14_days(pool, prints):
     with pool.connection() as conn:
         rows = conn.execute("SELECT best_person_id, model FROM voice_scores").fetchall()
     assert rows == [(pid, "m")]
+
+
+def test_has_anchors_on_is_per_mic(pool, prints):
+    pid = add_person(pool, "Zed")
+    prints.replace_anchors(pid, "mic-a", [vec(0)], [3.0], "m")
+    assert prints.has_anchors_on(pid, "mic-a")
+    assert not prints.has_anchors_on(pid, "mic-b")

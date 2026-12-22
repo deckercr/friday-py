@@ -3559,6 +3559,9 @@ class EnrolPrints:
     def has_anchors(self, person_id):
         return True
 
+    def has_anchors_on(self, person_id, mic):
+        return True
+
     def person_name(self, person_id):
         return "Rick"
 
@@ -3655,3 +3658,40 @@ def test_command_transcript_is_never_drafted(caplog):
     assert texts[0].startswith("Okay. Please repeat three sentences after me. First:")
     assert llm.calls == []
     assert not any("drafted" in r.getMessage() for r in caplog.records)
+
+
+def test_typed_message_ends_an_active_enrolment():
+    llm = FakeLlm(["Hi there."])
+    stt = ScriptedStt("learn my voice")
+    with _enrol_app(stt, llm).websocket_connect("/ws/session") as ws:
+        ws.send_bytes(_pcm(1000, 1.0))
+        ws.send_text(json.dumps({"type": "end_utterance"}))
+        assert _spoken_texts(ws)[0].startswith("Okay.")
+        ws.send_text(json.dumps({"type": "text_turn", "text": "hello"}))
+        assert _spoken_texts(ws) == ["Okay, I've stopped."]
+    assert llm.calls == []
+
+
+def test_lapse_during_the_wait_makes_an_ordinary_turn():
+    from app.enrolment import Enrolment, parse_command as pc
+
+    class Never(Enrolment):
+        calls = 0
+
+        @property
+        def active(self):
+            Never.calls += 1
+            return Never.calls == 1  # active for the check, lapsed after the wait
+
+    enrolment = Never(EnrolPrints(), EnrolStore())
+
+    async def run():
+        import asyncio
+        from app.server import _enrol_reply
+        task = asyncio.get_running_loop().create_future()
+        task.set_result(VoiceMatch("scored", 3.0, "mic-a", best_person_id=1, best_score=0.9,
+                                   embedding=[1.0]))
+        return await _enrol_reply(enrolment, "what time is it", task)
+
+    import asyncio
+    assert asyncio.run(run()) is None

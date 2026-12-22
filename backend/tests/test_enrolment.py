@@ -7,10 +7,14 @@ from app.voiceid import VoiceMatch
 class FakePrints:
     def __init__(self, anchors=True, name="Rick", fail=False):
         self.anchors, self.name, self.fail = anchors, name, fail
+        self.mics = {"mic-a"}
         self.saved = []
 
     def has_anchors(self, person_id):
         return self.anchors
+
+    def has_anchors_on(self, person_id, mic):
+        return mic in self.mics
 
     def person_name(self, person_id):
         return self.name
@@ -51,14 +55,17 @@ def test_parse_self_command():
 
 
 def test_parse_introduce_with_relation():
-    c = parse_command("Friday this is my son Jaden")
+    c = parse_command("Friday, this is my son Jaden.")
     assert (c.kind, c.name, c.relationship) == ("introduce", "Jaden", "son")
-    c = parse_command("meet carrie")
+    c = parse_command("Meet Carrie.")
     assert (c.name, c.relationship) == ("Carrie", "family")
 
 
 @pytest.mark.parametrize("text", ["this is great", "this is fine", "meet me there",
-                                  "this is my dog", "what time is it"])
+                                  "this is my dog", "what time is it", "this is awesome",
+                                  "this is wrong", "this is why it fails", "meet you there",
+                                  "say hi to everyone", "meet them at noon",
+                                  "This is weird, Friday", "this is Friday"])
 def test_this_is_great_is_not_a_command(text):
     assert parse_command(text) is None
 
@@ -137,4 +144,48 @@ def test_save_failure_speaks_apology():
     e.take("x", reading())
     e.take("x", reading())
     assert e.take("x", reading()) == "Sorry, I couldn't save that. Please try again later."
+    assert not e.active
+
+
+def test_self_enrol_bootstrap_open_with_no_anchors():
+    e, _, _ = make(FakePrints(anchors=False))
+    assert e.begin(parse_command("learn my voice"), reading(person=None, score=None)).startswith("Okay.")
+
+
+def test_impostor_cannot_replace_the_users_voice():
+    e, _, _ = make()
+    for m in (reading(person=3, score=0.9), reading(person=1, score=0.45)):
+        assert e.begin(parse_command("learn my voice"), m) == (
+            "I'm not sure that's you, so I won't change how I know your voice.")
+        assert not e.active
+
+
+def test_user_on_a_new_mic_needs_only_point_three():
+    e, _, _ = make()
+    assert e.begin(parse_command("learn my voice"), reading(mic="mic-new", score=0.35)).startswith("Okay.")
+    e, _, _ = make()
+    assert e.begin(parse_command("learn my voice"), reading(mic="mic-new", score=0.25)).startswith("I'm not sure")
+
+
+def test_introducing_the_user_changes_nothing():
+    e, prints, _ = make()
+    assert e.begin(parse_command("this is Rick"), reading()) == "That's you. Say: Friday, learn my voice."
+    assert not e.active
+
+
+def test_introduce_resolving_to_person_one_saves_nothing():
+    e, prints, store = make(FakePrints(name=None))
+    store.find_or_create_person = lambda n, r: 1
+    e.begin(parse_command("this is Ricky"), reading())
+    e.take("x", reading())
+    e.take("x", reading())
+    assert e.take("x", reading()) == "That's you. Say: Friday, learn my voice."
+    assert prints.saved == []
+
+
+@pytest.mark.parametrize("text", ["learn my voice", "this is Carrie"])
+def test_too_short_command_asks_again(text):
+    e, _, _ = make()
+    short = VoiceMatch("too_short", 0.8, "mic-a")
+    assert e.begin(parse_command(text), short) == "Sorry, I didn't catch that. Please say it again."
     assert not e.active
