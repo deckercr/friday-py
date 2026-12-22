@@ -33,6 +33,7 @@ class Memory:
     extractor: ExtractionWorker | None = None
     corrector: Corrector | None = None
     voiceprints: VoicePrints | None = None
+    store: Store | None = None
 
 
 def build_memory(
@@ -71,6 +72,7 @@ def build_memory(
             extractor=extractor,
             corrector=Corrector(store, EmbeddingClient(embed_url), llm) if llm is not None else None,
             voiceprints=VoicePrints(pool),
+            store=store,
         )
     except Exception as exc:
         logger.warning("Conversation memory is off: %s", exc)

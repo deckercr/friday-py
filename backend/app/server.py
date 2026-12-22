@@ -43,6 +43,7 @@ from app.memory.prompt import format_memory_block
 from app.memory.recall import RecallResult
 from app.sentence_chunker import SentenceChunker
 from app.speech import FenceFilter, ToolCallFilter, strip_tool_calls, to_speech
+from app.enrolment import Enrolment, parse_command
 from app.voiceid import VoiceMatch
 from app.turn_stream import (
     CHUNK_SECONDS,
@@ -65,6 +66,8 @@ NOT_CAUGHT_TEXT = "I didn't catch that."
 ARCHIVE_CLOSE_TIMEOUT_SECONDS = 5
 # How long a finished reply waits for the turn's voice id before it is filed without one.
 VOICE_ID_WAIT_SECONDS = 1.0
+ENROL_WAIT_SECONDS = 5.0
+NO_VOICES_TEXT = "Sorry, I can't learn voices right now."
 RECALL_TIMEOUT_SECONDS = 0.3
 # Sentences shorter than this are joined to the next before they are spoken:
 # the voice garbles a name at the end of a very short one ("Sure, Rick.").
@@ -314,7 +317,8 @@ class _Session:
     once, and the archive files it at the time it ended."""
 
     def __init__(self, websocket, stt, tts, llm, llm_lock, history, recorder, gate, corrector,
-                 activity, reports_played: bool = False, partial_stt=None, voiceid=None):
+                 activity, reports_played: bool = False, partial_stt=None, voiceid=None,
+                 enrolment: Enrolment | None = None):
         self.socket = _LockedSocket(websocket)
         self._reports_played = reports_played
         self._stt, self._tts, self._llm, self._llm_lock = stt, tts, llm, llm_lock
@@ -358,6 +362,7 @@ class _Session:
         self._pending: PendingTurn | None = None
         self._early_played: tuple[int, bool] | None = None
         self._voiceid = voiceid
+        self._enrolment = enrolment
         self._mic = "unknown"  # the open streamed turn's microphone
         self._identifies: set[asyncio.Task] = set()
 
@@ -398,7 +403,7 @@ class _Session:
                         self._history, follow_up=follow_up, recorder=self._recorder,
                         gate=self._gate, corrector=self._corrector, cancel=cancel,
                         transcript=text, on_commit=on_commit, on_first_audio=on_first_audio,
-                        confirm=confirm, identify=identify,
+                        confirm=confirm, identify=identify, enrolment=self._enrolment,
                     )
                 if pending is None and identify is not None:
                     identify.cancel()  # a cancelled draft or a dropped turn: no voice id to show
@@ -751,6 +756,11 @@ class _Session:
             text, source = (fast if fast_done else None), "fast"
         if text is None or not sounds_finished(text):
             return
+        # Enrolment turns are fixed replies that save voiceprints: never drafted.
+        if self._enrolment is not None and (
+                self._enrolment.active
+                or any(t is not None and parse_command(t) is not None for t in (accurate, fast))):
+            return
         if any(done and t is not None and wants_correction(t)
                for done, t in ((accurate_done, accurate), (fast_done, fast))):
             return
@@ -952,7 +962,7 @@ class _Session:
 
 def create_app(stt, tts, llm, archive: Archive | None = None, recall=None,
                activity: TurnActivity | None = None, corrector=None, partial_stt=None,
-               voiceid=None) -> FastAPI:
+               voiceid=None, voiceprints=None, store=None) -> FastAPI:
     app = FastAPI()
     llm_lock = asyncio.Lock()
     gate = RecallGate(recall) if recall is not None else None
@@ -970,6 +980,8 @@ def create_app(stt, tts, llm, archive: Archive | None = None, recall=None,
             websocket, stt, tts, llm, llm_lock, [], recorder, gate, corrector, activity,
             reports_played=websocket.query_params.get("played") == "1",
             partial_stt=partial_stt, voiceid=voiceid,
+            enrolment=Enrolment(voiceprints, store, model=lambda: getattr(voiceid, "model", None) or "")
+            if voiceprints is not None and store is not None else None,
         )
         try:
             while True:
@@ -1179,6 +1191,23 @@ async def _speak_fixed(websocket: WebSocket, tts, text: str) -> None:
     await websocket.send_text(encode(ResponseCompleteMessage()))
 
 
+async def _enrol_reply(enrolment: Enrolment, transcript: str,
+                       identify: asyncio.Task | None) -> str:
+    match = None
+    if identify is not None:
+        await asyncio.wait({identify}, timeout=ENROL_WAIT_SECONDS)
+        if identify.done() and not identify.cancelled() and identify.exception() is None:
+            match = identify.result()
+    if enrolment.is_stop(transcript):
+        return await asyncio.to_thread(enrolment.take, transcript, match)
+    if match is None or match.reason == "unavailable":
+        enrolment.end()
+        return NO_VOICES_TEXT
+    if enrolment.active:
+        return await asyncio.to_thread(enrolment.take, transcript, match)
+    return await asyncio.to_thread(enrolment.begin, parse_command(transcript), match)
+
+
 async def _run_correction(corrector, recorder, transcript: str, recent: list) -> CorrectionOutcome:
     stop = threading.Event()
 
@@ -1206,6 +1235,7 @@ async def _handle_utterance(
     on_first_audio: Callable[[], None] | None = None,
     confirm: Callable[[], Awaitable[str | None]] | None = None,
     identify: asyncio.Task | None = None,
+    enrolment: Enrolment | None = None,
 ) -> PendingTurn | None:
     """Answer one utterance. Returns the finished reply as a PendingTurn for the
     session to finalize once it knows how much played, or None when there is
@@ -1266,6 +1296,15 @@ async def _handle_utterance(
                 await websocket.send_text(encode(ResponseCompleteMessage()))
             else:
                 await _speak_fixed(websocket, tts, NOT_CAUGHT_TEXT)
+            return None
+
+        if enrolment is not None and (enrolment.active or parse_command(transcript)):
+            # Teaching a voice: fixed replies only, nothing reaches the model,
+            # the history, the archive or the corrector.
+            if not await commit():
+                return None
+            await _speak_fixed(
+                websocket, tts, await _enrol_reply(enrolment, transcript, identify))
             return None
 
         outcome = None

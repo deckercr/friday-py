@@ -62,6 +62,8 @@ def build_app():
         corrector=memory.corrector if memory is not None else None,
         partial_stt=partial_stt,
         voiceid=voiceid,
+        voiceprints=memory.voiceprints if memory is not None else None,
+        store=memory.store if memory is not None else None,
     )
     app.include_router(status_router(SystemStatus()))
     app.include_router(settings_router(settings))

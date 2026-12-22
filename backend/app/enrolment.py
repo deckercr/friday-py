@@ -1,0 +1,134 @@
+"""Teaching Friday a voice by talking: three read sentences become anchors."""
+from __future__ import annotations
+
+import logging
+import re
+import time
+from dataclasses import dataclass
+from typing import Callable
+
+from app.memory.archive import PRIMARY_PERSON_ID
+from app.voiceid import ANCHOR_MIN_SPEECH_SECONDS, VoiceMatch
+
+logger = logging.getLogger(__name__)
+
+LAPSE_SECONDS = 120.0
+SENTENCES = (
+    "The quick brown fox jumps over the lazy dog near the riverbank.",
+    "Please call Stella and ask her to bring these things with her from the store.",
+    "On sunny mornings we like to walk to the park and watch the boats go by.",
+)
+NOT_ENROLLED_TEXT = "I need to know your voice first. Say: Friday, learn my voice."
+SAVE_FAILED_TEXT = "Sorry, I couldn't save that. Please try again later."
+STOPPED_TEXT = "Okay, I've stopped."
+
+_SELF = re.compile(
+    r"^(friday[,.!]?\s+)?(please\s+)?(learn|remember|enrol|enroll)\s+my\s+voice\b", re.I)
+_INTRODUCE = re.compile(
+    r"^(friday[,.!]?\s+)?(this\s+is|meet|say\s+(hi|hello)\s+to)\s+"
+    r"(my\s+(?P<rel>wife|husband|partner|son|daughter|kid|child|mom|mother|dad|father"
+    r"|brother|sister|friend)\s+)?(?P<name>[a-z][a-z'-]+)\b", re.I)
+_NOT_NAMES = frozenset(
+    "a an the it is it's that this what my me your our great fine good okay ok not just so"
+    " really very actually".split())
+_STOP = re.compile(r"^\s*(friday[,.!]?\s+)?(stop|cancel|never\s*mind)\s*[.!]?\s*$", re.I)
+
+
+@dataclass(frozen=True)
+class EnrolCommand:
+    kind: str  # "self" | "introduce"
+    name: str | None
+    relationship: str
+
+
+def parse_command(text: str) -> EnrolCommand | None:
+    text = text.strip()
+    if _SELF.match(text):
+        return EnrolCommand("self", None, "")
+    found = _INTRODUCE.match(text)
+    if found is None:
+        return None
+    name = found.group("name")
+    if name.lower() in _NOT_NAMES:
+        return None
+    rel = found.group("rel")
+    return EnrolCommand("introduce", name.title(), rel.lower() if rel else "family")
+
+
+class Enrolment:
+    """One session's enrolment in progress. Readings stay in memory until the
+    third; only then is anything saved."""
+
+    def __init__(self, prints, store, clock: Callable[[], float] = time.monotonic,
+                 model: Callable[[], str] = lambda: ""):
+        self._prints, self._store, self._clock, self._model = prints, store, clock, model
+        self._command: EnrolCommand | None = None
+        self._embeddings: list[list[float]] = []
+        self._seconds: list[float] = []
+        self._last = 0.0
+
+    @property
+    def active(self) -> bool:
+        if self._command is not None and self._clock() - self._last > LAPSE_SECONDS:
+            self.end()
+        return self._command is not None
+
+    def end(self) -> None:
+        self._command = None
+        self._embeddings, self._seconds = [], []
+
+    def is_stop(self, text: str) -> bool:
+        return self.active and _STOP.match(text) is not None
+
+    def wants_draft_blocked(self, text: str) -> bool:
+        return self.active or parse_command(text) is not None
+
+    def begin(self, command: EnrolCommand, match: VoiceMatch) -> str:
+        if command.kind == "introduce":
+            admin = self._prints.person_name(PRIMARY_PERSON_ID) or "the admin"
+            if not self._prints.has_anchors(PRIMARY_PERSON_ID):
+                return NOT_ENROLLED_TEXT
+            if not (match.known and match.best_person_id == PRIMARY_PERSON_ID):
+                return f"Sorry, only {admin} can introduce someone, and I'm not sure that's you."
+            opening = f"Hi {command.name}."
+        else:
+            opening = "Okay."
+        self._command = command
+        self._embeddings, self._seconds = [], []
+        self._last = self._clock()
+        return f"{opening} Please repeat three sentences after me. First: {SENTENCES[0]}"
+
+    def take(self, transcript: str, match: VoiceMatch | None) -> str:
+        command = self._command
+        if command is None:
+            return ""
+        if _STOP.match(transcript):
+            self.end()
+            return STOPPED_TEXT
+        if match is None:
+            return ""
+        self._last = self._clock()
+        index = len(self._embeddings)
+        if match.speech_seconds < ANCHOR_MIN_SPEECH_SECONDS or not match.embedding:
+            return f"I didn't catch enough of that. Please say it again: {SENTENCES[index]}"
+        self._embeddings.append(match.embedding)
+        self._seconds.append(match.speech_seconds)
+        if len(self._embeddings) == 1:
+            return f"Thanks. Next: {SENTENCES[1]}"
+        if len(self._embeddings) == 2:
+            return f"Thanks. Last one: {SENTENCES[2]}"
+        try:
+            if command.kind == "self":
+                person_id = PRIMARY_PERSON_ID
+            else:
+                person_id = self._store.find_or_create_person(command.name, command.relationship)
+            self._prints.replace_anchors(
+                person_id, match.mic, self._embeddings, self._seconds, self._model())
+        except Exception:
+            logger.exception("Could not save the voice anchors")
+            self.end()
+            return SAVE_FAILED_TEXT
+        self.end()
+        if command.kind == "self":
+            return "Thanks. I'll know your voice now."
+        return f"Thanks, {command.name}. I'll know your voice now."

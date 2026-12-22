@@ -3545,3 +3545,113 @@ def test_correction_runs_when_the_voice_id_is_not_ready(monkeypatch):
         assert len(corrector.calls) == 1
     finally:
         block.set()
+
+
+# ---- Enrolment by voice (Task 5)
+
+from app.enrolment import SENTENCES as ENROL_SENTENCES
+
+
+class EnrolPrints:
+    def __init__(self):
+        self.saved = []
+
+    def has_anchors(self, person_id):
+        return True
+
+    def person_name(self, person_id):
+        return "Rick"
+
+    def replace_anchors(self, person_id, mic, embeddings, seconds, model):
+        self.saved.append((person_id, mic, len(embeddings), model))
+
+
+class EnrolStore:
+    def find_or_create_person(self, name, relationship):
+        return 9
+
+
+class EnrolVoiceId(FakeVoiceId):
+    model = "wespeaker"
+
+    def identify(self, pcm, mic):
+        super().identify(pcm, mic)
+        return VoiceMatch("scored", 3.0, "mic-a", best_person_id=1, best_score=0.9,
+                          scores={1: 0.9}, embedding=[0.5] * 4)
+
+
+def _enrol_app(stt, llm, archive=None, voiceid=None, prints=None):
+    return TestClient(create_app(
+        stt, FakeTts(), llm, archive, voiceid=voiceid or EnrolVoiceId(),
+        voiceprints=prints or EnrolPrints(), store=EnrolStore()))
+
+
+def _spoken_texts(ws):
+    texts = []
+    while True:
+        message = ws.receive()
+        if message.get("bytes") is not None:
+            continue
+        parsed = json.loads(message["text"])
+        if parsed["type"] == "response_text":
+            texts.append(parsed["text"])
+        if parsed["type"] == "response_complete":
+            return texts
+
+
+def test_enrolment_turns_skip_llm_history_and_archive():
+    llm, archive, prints = FakeLlm(["Hi there."]), FakeArchive(), EnrolPrints()
+    stt = ScriptedStt("Friday, learn my voice.", "one", "two", "three", "what time is it")
+    with _enrol_app(stt, llm, archive, prints=prints).websocket_connect(
+            "/ws/session?client=tray") as ws:
+        for _ in range(4):
+            ws.send_bytes(_pcm(1000, 1.0))
+            ws.send_text(json.dumps({"type": "end_utterance"}))
+            texts = _spoken_texts(ws)
+        assert texts == ["Thanks. I'll know your voice now."]
+        assert llm.calls == []
+        ws.send_bytes(_pcm(1000, 1.0))
+        ws.send_text(json.dumps({"type": "end_utterance"}))
+        _spoken_texts(ws)
+    assert len(llm.calls) == 1
+    assert llm.calls[0] == [{"role": "user", "content": "what time is it"}]
+    assert prints.saved == [(1, "mic-a", 3, "wespeaker")]
+    assert _wait_until(lambda: ("end", "tray") in archive.calls)
+    assert [c[2] for c in archive.calls if c[0] == "record"] == ["what time is it"]
+
+
+def test_enrolment_needs_voice_id():
+    llm = FakeLlm(["Hi there."])
+    client = TestClient(create_app(
+        ScriptedStt("learn my voice"), FakeTts(), llm, None,
+        voiceprints=EnrolPrints(), store=EnrolStore()))
+    with client.websocket_connect("/ws/session") as ws:
+        ws.send_bytes(_pcm(1000, 1.0))
+        ws.send_text(json.dumps({"type": "end_utterance"}))
+        assert _spoken_texts(ws) == ["Sorry, I can't learn voices right now."]
+    assert llm.calls == []
+
+
+def test_command_transcript_is_never_drafted(caplog):
+    caplog.set_level(logging.INFO, logger="app.server")
+    llm = HeldLlm()
+    client = TestClient(create_app(
+        TextStt("Friday, learn my voice."), FakeTts(), llm, None,
+        partial_stt=FixedPartialStt("Friday, learn my voice."),
+        voiceid=EnrolVoiceId(), voiceprints=EnrolPrints(), store=EnrolStore()))
+    try:
+        with client.websocket_connect("/ws/session") as ws:
+            _stream_start(ws, 1)
+            ws.send_bytes(_pcm(1000, VOICED))
+            _send_chunks(ws, 0, FALLBACK_CHUNKS - 1)
+            time.sleep(0.3)
+            assert llm.calls == []
+            _send_chunks(ws, 0, 1)
+            assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": False}
+            assert _next_message(ws)["type"] == "transcript"
+            texts = _spoken_texts(ws)
+    finally:
+        llm.release.set()
+    assert texts[0].startswith("Okay. Please repeat three sentences after me. First:")
+    assert llm.calls == []
+    assert not any("drafted" in r.getMessage() for r in caplog.records)
