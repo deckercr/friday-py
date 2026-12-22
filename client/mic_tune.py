@@ -5,7 +5,10 @@ room that is RMS ~9800 per block against ~10 at 10%, and barge-in fires above
 RMS 300, so she paused every second. After a mic is picked the tray measures
 the room noise (median block RMS over 2 s of the chunks it already reads from
 the canceller) and, while that is above MIC_TUNE_MAX_RMS, lowers the mic's
-volume to 70% of what it is, waits, and measures 1 s again.
+volume to 70% of what it is, waits, and measures 1 s again. Finally it raises
+the volume a little (BUMP_FACTOR) if the room stays quiet, because short soft
+questions ("Friday, are you ready?") fell under the 0.5 s speech count once a
+mic was tuned down; the bump is undone if the room then passes BUMP_MAX_RMS.
 """
 import collections
 import statistics
@@ -24,6 +27,8 @@ SETTLE_SECONDS = 0.3
 MAX_STEPS = 8
 STEP_FACTOR = 0.7
 MIN_PERCENT = 1
+BUMP_FACTOR = 1.15            # pactl percent is cubic: +15% is about +3.6 dB
+BUMP_MAX_RMS = 200            # two-thirds of the barge-in threshold (300)
 # After a mic switch the helper may take a few seconds to deliver again.
 MEASURE_GRACE_SECONDS = 8.0
 CHUNK_SAMPLES = 1280
@@ -121,7 +126,18 @@ class MicTuner:
             if again is None:
                 return f"Mic set to {percent}%, but it stopped delivering sound"
             noise = again
+        too_loud = noise > MIC_TUNE_MAX_RMS
+        if percent is not None and not too_loud and not self.stop.is_set():
+            bumped = min(100, max(percent + 1, round(percent * BUMP_FACTOR)))
+            if bumped > percent:
+                self._set_volume(name, bumped)
+                self._sleep(SETTLE_SECONDS)
+                louder = median_rms(self._tap.collect(REMEASURE_SECONDS, self.stop))
+                if louder is not None and louder <= BUMP_MAX_RMS:
+                    percent, noise = bumped, louder
+                else:
+                    self._set_volume(name, percent)
         level = f"Mic set to {percent}%, " if percent is not None else "Mic "
-        if noise > MIC_TUNE_MAX_RMS:
+        if too_loud:
             return f"{level}room noise still {noise} — it may interrupt her"
         return f"{level}room noise {noise}"

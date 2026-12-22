@@ -40,24 +40,24 @@ def make(volume, per_percent, floor=0):
 
 def test_quiet_room_changes_nothing():
     tuner, tap, sets, _ = make(10, 1)  # noise 10
-    assert tuner.tune("mic") == "Mic set to 10%, room noise 10"
-    assert sets == [] and tap.seconds == [2.0]
+    assert tuner.tune("mic") == "Mic set to 12%, room noise 12"
+    assert sets == [("mic", 12)] and tap.seconds == [2.0, 1.0]
 
 
 def test_loud_room_steps_down_until_under_the_limit():
     tuner, tap, sets, sleeps = make(100, 20)  # 2000 at 100%
     text = tuner.tune("mic")
     percents = [p for _, p in sets]
-    assert percents == [70, 49, 34, 23, 16, 11, 7]
+    assert percents == [70, 49, 34, 23, 16, 11, 7, 8]
     assert tap.seconds == [2.0] + [1.0] * len(sets)
     assert sleeps == [0.3] * len(sets)
-    assert text == "Mic set to 7%, room noise 140"
+    assert text == "Mic set to 8%, room noise 160"
 
 
 def test_stops_when_quiet_enough_and_reports_noise():
     tuner, _, sets, _ = make(100, 2)  # 200 at 100%, 140 at 70%
-    assert tuner.tune("mic") == "Mic set to 70%, room noise 140"
-    assert sets == [("mic", 70)]
+    assert tuner.tune("mic") == "Mic set to 80%, room noise 160"
+    assert sets == [("mic", 70), ("mic", 80)]
 
 
 def test_never_below_one_percent_and_says_so_when_still_loud():
@@ -90,6 +90,56 @@ def test_stop_ends_the_loop():
     tuner.stop.set()
     tuner.tune("mic")
     assert sets == []
+
+
+def test_bump_kept_when_the_room_stays_under_the_bump_limit():
+    tuner, _, sets, _ = make(40, 4.4)  # 176 at 40%: stepped to 28% (123), bumped to 32% (140)
+    assert tuner.tune("mic") == "Mic set to 32%, room noise 140"
+    assert sets == [("mic", 28), ("mic", 32)]
+
+
+def test_bump_reverted_when_the_room_gets_too_loud():
+    # Noise jumps above 200 once the volume is raised: put it back, keep the old noise.
+    state = {"v": 50}
+    sets = []
+
+    def set_volume(name, percent):
+        sets.append((name, percent))
+        state["v"] = percent
+
+    class Jumpy:
+        def collect(self, seconds, stop, grace=0):
+            return [block(120 if state["v"] <= 50 else 250)] * 3
+
+    tuner = MicTuner(Jumpy(), get_volume=lambda n: state["v"], set_volume=set_volume, sleep=lambda s: None)
+    assert tuner.tune("mic") == "Mic set to 50%, room noise 120"
+    assert sets == [("mic", 57), ("mic", 50)]
+
+
+def test_no_bump_when_noise_still_high_after_max_steps():
+    tuner, _, sets, _ = make(100, 0, floor=9000)
+    tuner.tune("mic")
+    assert len(sets) == 8
+
+
+def test_no_bump_when_volume_unknown():
+    sets = []
+    tap = FakeTap({"v": 10}, 1)
+    tuner = MicTuner(tap, get_volume=lambda n: None, set_volume=lambda n, p: sets.append(p), sleep=lambda s: None)
+    assert tuner.tune("mic") == "Mic room noise 10"
+    assert sets == []
+
+
+def test_bump_capped_at_100():
+    tuner, _, sets, _ = make(95, 1)
+    assert tuner.tune("mic") == "Mic set to 100%, room noise 100"
+    assert sets == [("mic", 100)]
+
+
+def test_bump_always_adds_at_least_one_percent():
+    tuner, _, sets, _ = make(2, 1)  # 2 * 1.15 rounds to 2
+    tuner.tune("mic")
+    assert sets == [("mic", 3)]
 
 
 def test_median_rms():
