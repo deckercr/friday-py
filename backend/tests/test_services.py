@@ -157,7 +157,8 @@ def test_routes():
     app.include_router(services_router(make()))
     client = TestClient(app)
     assert client.get("/api/services").json() == {
-        "services": {"model": "up", "voice": "up", "embed": "up", "database": "up"}
+        "services": {"model": "up", "voice": "up", "embed": "up", "database": "up"},
+        "details": {"model": None, "embed": None, "database": None},
     }
     failing = FastAPI()
     failing.include_router(services_router(make(run=lambda cmd, **k: subprocess.CompletedProcess(cmd, 1, "", "nope"))))
@@ -169,3 +170,91 @@ def test_only_the_voice_restart_route_exists():
     app = FastAPI()
     app.include_router(services_router(make()))
     assert TestClient(app).post("/api/services/model/restart").status_code in (404, 405)
+
+
+class JsonResponse(FakeResponse):
+    def __init__(self, body):
+        super().__init__()
+        self._body = body
+
+    def json(self):
+        return self._body
+
+
+class RowConn(FakeConn):
+    def __init__(self, rows):
+        super().__init__()
+        self.rows = rows
+
+    def execute(self, sql):
+        row = self.rows.get(sql)
+        return type("Cursor", (), {"fetchone": lambda self_: row})()
+
+
+def models_get(llm_id, embed_id):
+    def get(url, timeout):
+        if url == "http://llm/v1/models":
+            return JsonResponse({"data": [{"id": llm_id}]})
+        if url == "http://embed/v1/models":
+            return JsonResponse({"data": [{"id": embed_id}]})
+        return FakeResponse()
+
+    return get
+
+
+DB_ROWS = {"show server_version": ("18.1 (Debian 18.1-1)",),
+           "select extversion from pg_extension where extname = 'vector'": ("0.8.1",)}
+
+
+def test_details_show_readable_names_and_database():
+    checks = make(get=models_get("/home/x/models/qwen4/Qwen4-35B-A3B-Balanced.strata", "Qwen3-Embedding-0.6B-Q8_0.gguf"),
+                  connect=lambda url, connect_timeout: RowConn(DB_ROWS))
+    assert checks.details() == {"model": "Qwen4-35B-A3B-Balanced", "embed": "Qwen3-Embedding-0.6B-Q8_0",
+                                "database": "PostgreSQL 18.1 + pgvector 0.8.1"}
+
+
+def test_details_database_without_pgvector():
+    rows = {**DB_ROWS, "select extversion from pg_extension where extname = 'vector'": None}
+    checks = make(connect=lambda url, connect_timeout: RowConn(rows))
+    assert checks.details()["database"] == "PostgreSQL 18.1"
+
+
+def test_details_null_when_down_off_or_unexpected():
+    def bad_get(url, timeout):
+        if "/v1/models" in url and "llm" in url:
+            raise httpx.ConnectTimeout("slow")
+        return JsonResponse({"unexpected": 1})
+
+    checks = make(get=bad_get, connect=lambda url, connect_timeout: FakeConn(fail=True))
+    assert checks.details() == {"model": None, "embed": None, "database": None}
+    assert make(database_url="").details()["database"] is None
+
+
+def test_details_are_cached_for_a_minute_and_never_change_status():
+    calls = []
+    clock = Clock()
+
+    def get(url, timeout):
+        calls.append(url)
+        return JsonResponse({"data": [{"id": "m"}]})
+
+    checks = make(get=get, clock=clock)
+    checks.details()
+    checks.details()
+    assert len(calls) == 2  # llm and embed once each
+    clock.now += 61
+    checks.details()
+    assert len(calls) == 4
+    # a details failure leaves the dots alone
+    failing = make(get=lambda url, timeout: FakeResponse())  # no json(): details null, status up
+    assert failing.details()["model"] is None
+    assert failing.status()["model"] == "up"
+
+
+def test_services_endpoint_includes_details():
+    app = FastAPI()
+    app.include_router(services_router(make(get=models_get("a/b/c.gguf", "e.gguf"),
+                                            connect=lambda url, connect_timeout: RowConn(DB_ROWS))))
+    body = TestClient(app).get("/api/services").json()
+    assert body["services"]["model"] == "up"
+    assert body["details"]["model"] == "c" and body["details"]["embed"] == "e"

@@ -154,3 +154,16 @@ def test_page_has_backup_controls():
     js = make_client().get("/app/settings.js").text
     assert "/api/backups" in js
     assert "innerHTML" not in js
+
+
+def test_page_has_service_details_readable_pickers_and_mic_volume():
+    html = make_client().get("/app/").text
+    for key in ("model", "embed", "database"):
+        assert f'data-detail="{key}"' in html
+    assert 'data-detail="voice"' not in html
+    assert '<input type="range" id="mic-volume"' in html
+    js = make_client().get("/app/settings.js").text
+    assert "set_mic_volume" in js and "details" in js and "tuning" in js and "Normal level" in js
+    assert "innerHTML" not in js
+    css = make_client().get("/app/app.css").text
+    assert "color-scheme: dark" in css and "appearance: none" in css and ".settings select option" in css

@@ -70,6 +70,35 @@ def parse_devices(text: "str | None"):
     return devices, names
 
 
+def _percent(value) -> "int | None":
+    try:
+        return int(str(value).strip().rstrip("%"))
+    except ValueError:
+        return None
+
+
+def source_volume(text: "str | None", name: str):
+    """(volume percent, normal level percent) of the input called `name` from
+    `pactl -f json list sources` output: the volume is the average over its
+    channels, the normal level is base_volume (0 dB). None for what isn't there."""
+    try:
+        entries = json.loads(text) if text else []
+    except ValueError:
+        return None, None
+    for entry in entries if isinstance(entries, list) else []:
+        if not isinstance(entry, dict) or entry.get("name") != name:
+            continue
+        channels = entry.get("volume")
+        percents = [
+            _percent(c.get("value_percent")) for c in channels.values() if isinstance(c, dict)
+        ] if isinstance(channels, dict) else []
+        percents = [p for p in percents if p is not None]
+        volume = round(sum(percents) / len(percents)) if percents else None
+        base = entry.get("base_volume")
+        return volume, (_percent(base.get("value_percent")) if isinstance(base, dict) else None)
+    return None, None
+
+
 def read_state(path: Path) -> dict:
     """The canceller's state file ("speakers=...", "mic=...") as a dict; {} if missing."""
     try:
@@ -113,7 +142,8 @@ class MicStatus:
         self._zero_since = None   # when the current run of all-zero blocks began
         self._latest = b""
         # The last device check, kept for the pickers (never for the status).
-        self._devices = {"device": "", "current": "", "mics": [], "speakers": [], "current_speakers": ""}
+        self._devices = {"device": "", "current": "", "mics": [], "speakers": [], "current_speakers": "",
+                         "volume": None, "base_volume": None}
 
     # -- mic thread
 
@@ -147,6 +177,10 @@ class MicStatus:
         db = 20 * np.log10(rms / 32768)
         return float(min(1.0, max(0.0, (db - LEVEL_FLOOR_DB) / (LEVEL_CEILING_DB - LEVEL_FLOOR_DB))))
 
+    def current_mic(self) -> str:
+        """The mic the canceller uses, from its state file ("" when unknown)."""
+        return read_state(self._state_path).get("mic", "")
+
     def _list(self, kind: str):
         try:
             return self._run_pactl(kind)
@@ -159,17 +193,21 @@ class MicStatus:
         the status comes from the sound, the lists from the last device check."""
         status = None
         if devices:
-            mics, source_names = parse_devices(self._list("sources"))
+            sources_text = self._list("sources")
+            mics, source_names = parse_devices(sources_text)
             speakers, _ = parse_devices(self._list("sinks"))
             state = read_state(self._state_path)
             current, current_speakers = state.get("mic", ""), state.get("speakers", "")
             labels = {m["name"]: m["label"] for m in mics}
+            volume, base_volume = source_volume(sources_text, current) if current else (None, None)
             self._devices = {
                 "device": labels.get(current, current),
                 "current": current,
                 "mics": mics,
                 "speakers": speakers,
                 "current_speakers": current_speakers,
+                "volume": volume,
+                "base_volume": base_volume,
             }
             if CANCELLER_SOURCE not in source_names:
                 status = "no_canceller"

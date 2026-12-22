@@ -11,6 +11,7 @@ from fastapi.responses import JSONResponse
 
 CHECK_TIMEOUT = 1.0
 CACHE_SECONDS = 2.0
+DETAILS_CACHE_SECONDS = 60.0
 RESTART_TIMEOUT = 30
 VOICE_RESTART_COMMAND = ["systemctl", "--user", "restart", "friday-voice"]
 
@@ -30,6 +31,9 @@ class ServiceChecks:
         self._cached: dict[str, str] | None = None
         self._cached_at = 0.0
         self._restart_lock = threading.Lock()
+        self._details_lock = threading.Lock()
+        self._details_cached: dict[str, str | None] | None = None
+        self._details_at = 0.0
 
     def _http(self, url: str) -> str:
         try:
@@ -50,6 +54,57 @@ class ServiceChecks:
             return "up"
         except Exception:
             return "down"
+
+    @staticmethod
+    def _readable(model_id) -> str | None:
+        """A model id as a name to show: a path becomes its last part without .gguf/.strata."""
+        if not isinstance(model_id, str) or not model_id.strip():
+            return None
+        name = model_id.strip().replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+        for extension in (".gguf", ".strata"):
+            if name.lower().endswith(extension):
+                name = name[: -len(extension)]
+        return name or None
+
+    def _model_name(self, base_url: str) -> str | None:
+        try:
+            answer = self._get(f"{base_url}/v1/models", timeout=CHECK_TIMEOUT)
+            answer.raise_for_status()
+            return self._readable(answer.json()["data"][0]["id"])
+        except Exception:
+            return None
+
+    def _database_version(self) -> str | None:
+        if not self._database_url:
+            return None
+        try:
+            conn = self._connect(self._database_url, connect_timeout=1)
+            try:
+                server = conn.execute("show server_version").fetchone()[0]
+                vector = conn.execute("select extversion from pg_extension where extname = 'vector'").fetchone()
+            finally:
+                conn.close()
+            text = f"PostgreSQL {str(server).split()[0]}"
+            if vector and vector[0]:
+                text += f" + pgvector {vector[0]}"
+            return text
+        except Exception:
+            return None
+
+    def details(self) -> dict[str, str | None]:
+        """Which model, embedding model and database are behind the dots.
+        Cached for a minute; a lookup that fails is null and never touches status()."""
+        with self._details_lock:
+            now = self._clock()
+            if self._details_cached is not None and now - self._details_at < DETAILS_CACHE_SECONDS:
+                return dict(self._details_cached)
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                model = pool.submit(self._model_name, self._llm_url)
+                embed = pool.submit(self._model_name, self._embed_url)
+                database = pool.submit(self._database_version)
+                result = {"model": model.result(), "embed": embed.result(), "database": database.result()}
+            self._details_cached, self._details_at = result, self._clock()
+            return dict(result)
 
     def status(self) -> dict[str, str]:
         with self._cache_lock:
@@ -88,7 +143,12 @@ def services_router(checks: ServiceChecks) -> APIRouter:
 
     @router.get("/api/services")
     def services():
-        return {"services": checks.status()}
+        status = checks.status()
+        try:
+            details = checks.details()
+        except Exception:
+            details = {"model": None, "embed": None, "database": None}
+        return {"services": status, "details": details}
 
     @router.post("/api/services/voice/restart")
     def restart_voice():

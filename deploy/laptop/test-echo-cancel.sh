@@ -52,11 +52,19 @@ P
   cat > "$FAKE/bin/pactl" <<'A'
 #!/usr/bin/env bash
 echo "pactl $*" >> "$FAKE/log"
+if [[ "$1" == set-source-volume ]]; then exit 0; fi
 [[ "$1 $2 $3" == "-f json list" ]] || exit 1
 python3 -c '
-import json, sys
+import json, os, sys
 rows = [line.rstrip("\n").split("\t", 1) for line in open(sys.argv[1]) if line.strip()]
-print(json.dumps([{"index": i, "name": n, "description": d} for i, (n, d) in enumerate(rows)]))
+out = []
+for i, (n, d) in enumerate(rows):
+    entry = {"index": i, "name": n, "description": d}
+    base = os.path.join(os.environ["FAKE"], "base-" + n)
+    if os.path.exists(base):
+        entry["base_volume"] = {"value": 6554, "value_percent": open(base).read().strip() + "%", "db": "-60.00 dB"}
+    out.append(entry)
+print(json.dumps(out))
 ' "$FAKE/$4"
 A
   chmod +x "$FAKE/bin/"*
@@ -211,6 +219,26 @@ S
   check "failed set-mic: canceller default again" friday-ec-source "$(cat "$FAKE/default_source")"
 }
 
+test_set_mic_sets_the_mic_to_its_base_volume() {
+  setup t15
+  bash "$SCRIPT" on > /dev/null
+  echo 10 > "$FAKE/base-headset-mic"
+  bash "$SCRIPT" set-mic headset-mic > /dev/null
+  check "set-mic: volume set to base" "pactl set-source-volume headset-mic 10%" "$(grep 'set-source-volume' "$FAKE/log")"
+  bash "$SCRIPT" set-speakers headset-out > /dev/null
+  check "set-speakers: no volume change" 1 "$(grep -c 'set-source-volume' "$FAKE/log")"
+}
+
+test_set_mic_leaves_the_volume_when_base_is_missing_or_zero() {
+  setup t16
+  bash "$SCRIPT" on > /dev/null
+  bash "$SCRIPT" set-mic headset-mic > /dev/null
+  check "set-mic: no base, volume untouched" 0 "$(grep -c 'set-source-volume' "$FAKE/log" || true)"
+  echo 0 > "$FAKE/base-yeti-real"
+  bash "$SCRIPT" set-mic yeti-real > /dev/null
+  check "set-mic: zero base, volume untouched" 0 "$(grep -c 'set-source-volume' "$FAKE/log" || true)"
+}
+
 test_on_installs_conf_and_sets_defaults
 test_off_restores_saved_defaults
 test_on_twice_keeps_original_devices
@@ -225,6 +253,8 @@ test_set_mic_rewrites_config_and_state
 test_set_speakers_rewrites_config_and_state
 test_set_refuses_unknown_names
 test_set_mic_puts_the_old_mic_back_when_the_canceller_fails
+test_set_mic_sets_the_mic_to_its_base_volume
+test_set_mic_leaves_the_volume_when_base_is_missing_or_zero
 
 if ((failures)); then echo "$failures failure(s)"; exit 1; fi
 echo "all passed"

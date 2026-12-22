@@ -9,7 +9,8 @@
 #                                     then "current<TAB><mic in use>" and
 #                                     "canceller<TAB>yes|no" (its mic node exists)
 #   echo-cancel.sh speakers           the same for outputs
-#   echo-cancel.sh set-mic <name>     make the canceller use this input
+#   echo-cancel.sh set-mic <name>     make the canceller use this input, and set
+#                                     that input's volume to its 0 dB level
 #   echo-cancel.sh set-speakers <name>  make the canceller use this output
 set -euo pipefail
 
@@ -87,6 +88,27 @@ print("canceller\t" + ("yes" if seen else "no"))
 ' "$2"
 }
 
+reset_mic_volume() { # name: set the input's volume to its base_volume (0 dB); leave it if unknown
+  local percent
+  percent="$(pactl -f json list sources 2>/dev/null | python3 -c '
+import json, sys
+name = sys.argv[1]
+try:
+    for d in json.load(sys.stdin):
+        if d.get("name") == name:
+            value = int(str((d.get("base_volume") or {}).get("value_percent", "")).rstrip("%"))
+            if value > 0:
+                print(value)
+            break
+except Exception:
+    pass
+' "$1")" || true
+  if [[ -n "$percent" ]]; then
+    pactl set-source-volume "$1" "${percent}%" || echo "echo-cancel: could not set the volume of $1" >&2
+  fi
+  return 0
+}
+
 kind_of() { # mic|speakers -> pactl list kind and canceller node
   if [[ "$1" == mic ]]; then echo "sources $SOURCE_NODE"; else echo "sinks $SINK_NODE"; fi
 }
@@ -136,6 +158,7 @@ cmd_set() { # mic|speakers name
     return 1
   fi
   rm -rf "$backup"
+  if [[ "$key" == mic ]]; then reset_mic_volume "$name"; fi
   echo "echo-cancel: $key set to $name"
 }
 

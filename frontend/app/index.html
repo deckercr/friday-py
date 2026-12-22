@@ -72,11 +72,11 @@
       </div>
       <div class="group">
         <h3>Services</h3>
-        <div class="row svc" data-svc="model"><span class="sdot"></span><span class="grow">Model</span></div>
+        <div class="row svc" data-svc="model"><span class="sdot"></span><span class="grow">Model</span><span class="detail" data-detail="model">—</span></div>
         <div class="row svc" data-svc="voice"><span class="sdot"></span><span class="grow">Voice server</span>
           <button type="button" id="restart-voice">Restart</button></div>
-        <div class="row svc" data-svc="embed"><span class="sdot"></span><span class="grow">Embedding</span></div>
-        <div class="row svc" data-svc="database"><span class="sdot"></span><span class="grow">Database</span></div>
+        <div class="row svc" data-svc="embed"><span class="sdot"></span><span class="grow">Embedding</span><span class="detail" data-detail="embed">—</span></div>
+        <div class="row svc" data-svc="database"><span class="sdot"></span><span class="grow">Database</span><span class="detail" data-detail="database">—</span></div>
         <div class="err" id="svc-error" hidden></div>
       </div>
       <div class="group">
@@ -88,6 +88,10 @@
           <select id="mic-select" class="grow" disabled></select></div>
         <div class="row"><label for="speakers-select">Speakers</label>
           <select id="speakers-select" class="grow" disabled></select></div>
+        <div class="row"><label for="mic-volume">Volume</label>
+          <input type="range" id="mic-volume" min="0" max="100" step="1" disabled>
+          <span id="mic-volume-val">—</span></div>
+        <div class="hint" id="mic-volume-note" hidden></div>
         <div class="row"><span class="grow">Mute mic</span>
           <button type="button" id="mute-switch" class="switch" role="switch" aria-checked="false" aria-label="Mute mic" disabled><span class="knob"></span></button></div>
         <div class="row"><span class="grow" id="audio-status"></span>

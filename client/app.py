@@ -14,6 +14,7 @@ from websockets.exceptions import WebSocketException
 from audio import MicStalled, Player, listen_chunks
 from feed import FEED_PORT, LocalFeed, origin_of
 from mic_status import ECHO_CANCEL_SCRIPT, MicStatus
+from mic_tune import ChunkTap, MicTuner
 from turn_outbox import TurnOutbox
 from wake_listener import CHUNK_SAMPLES, SAMPLE_RATE, WakeWordListener
 from wake_word_model import OpenWakeWordModel
@@ -83,7 +84,7 @@ class WindowLauncher:
 
 class FridayApp:
     def __init__(self, server_url: str, wake_models, window_launcher=None, feed=None, audio_runner=subprocess.run,
-                 on_mic_event=None, mic_status=None):
+                 on_mic_event=None, mic_status=None, mic_tuner=None):
         self.on_mic_event = on_mic_event or (lambda kind: None)
         self._last_mic_event = None
         self._mic_status = mic_status or MicStatus()
@@ -92,6 +93,13 @@ class FridayApp:
         self._mic_state = None    # its status word, read by _set_light
         self._server_url = server_url
         self._audio_runner = audio_runner
+        # The tune step after a mic switch reads the chunks the mic thread
+        # already has. Tests that fake the audio runner get no tuner (the real
+        # one would call pactl) unless they pass one.
+        self._mic_tap = ChunkTap()
+        if mic_tuner is None and audio_runner is subprocess.run:
+            mic_tuner = MicTuner(self._mic_tap)
+        self._mic_tuner = mic_tuner
         self._muted = False
         # An audio job (restart, or switching the canceller's mic or speakers)
         # asked for while she was busy or another job ran; only the latest is kept.
@@ -223,6 +231,8 @@ class FridayApp:
             self._request_audio_restart()
         elif kind in DEVICE_COMMANDS:
             self._request_device_change(kind, command.get("name"))
+        elif kind == "set_mic_volume":
+            self._set_mic_volume(command.get("value"))
         elif kind == "say":
             text = command.get("text")
             text = text.strip() if isinstance(text, str) else ""
@@ -278,6 +288,29 @@ class FridayApp:
             return
         self._request_audio_restart(["bash", str(ECHO_CANCEL_SCRIPT), script_command, name])
 
+    def _set_mic_volume(self, value) -> None:
+        """The window's volume slider: set the canceller's mic to this percent
+        right away. It can't cut her off, so it doesn't wait for idle."""
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value:
+            self._audio_status("error", "That isn't a volume")
+            return
+        percent = max(0, min(100, int(round(value))))
+        name = self._mic_status.current_mic()
+        if not name:
+            self._audio_status("error", "No microphone is selected")
+            return
+        threading.Thread(target=self._run_set_mic_volume, args=(name, percent), daemon=True,
+                         name="friday-mic-volume").start()
+
+    def _run_set_mic_volume(self, name: str, percent: int) -> None:
+        try:
+            result = self._audio_runner(["pactl", "set-source-volume", name, f"{percent}%"], timeout=5,
+                                        capture_output=True, text=True, check=False)
+            if result.returncode != 0:
+                self._audio_status("error", (result.stderr or "").strip() or "Couldn't set the mic volume")
+        except Exception as exc:  # noqa: BLE001 - reported to the window
+            self._audio_status("error", str(exc) or type(exc).__name__)
+
     def _request_audio_restart(self, command=None) -> None:
         command = list(command or AUDIO_RESTART_COMMAND)
         with self._restart_lock:
@@ -317,6 +350,8 @@ class FridayApp:
             if result.returncode != 0:
                 state = "error"
                 detail = (result.stderr or "").strip() or f"exit code {result.returncode}"
+            elif command[-2:-1] == ["set-mic"] and self._mic_tuner is not None:
+                detail = self._tune_mic(command[-1])
         except Exception as exc:  # noqa: BLE001 - reported to the window
             state, detail = "error", str(exc) or type(exc).__name__
         finally:
@@ -327,6 +362,16 @@ class FridayApp:
         if self._restart_wanted:
             if not self._try_audio_restart():
                 self._audio_status("waiting")  # she got busy meanwhile; it goes when she's idle
+
+    def _tune_mic(self, name: str) -> str:
+        """After a mic switch: level the mic to its room. Runs inside the audio
+        job, so she is held idle meanwhile. A failure here never fails the switch."""
+        self._audio_status("tuning")
+        try:
+            return self._mic_tuner.tune(name)
+        except Exception as exc:  # noqa: BLE001
+            print(f"Mic tuning failed ({exc!r})")
+            return ""
 
     def _send_next_typed(self) -> None:
         """Send the oldest typed message if she is idle. Not holding the
@@ -393,6 +438,8 @@ class FridayApp:
     def _quit(self, icon=None, item=None) -> None:
         # Stopping the icon returns from run(); the mic and send threads are
         # daemons, so the process exits with it. The window goes with the tray.
+        if self._mic_tuner is not None:
+            self._mic_tuner.stop.set()  # a running tune stops at its next look
         self._window.close()
         self._icon.stop()
 
@@ -861,6 +908,7 @@ class FridayApp:
                     got_any_chunk = True
                     self._mic_event("chunk")
                     try:
+                        self._mic_tap.feed(chunk)
                         self._mic_status.feed_chunk(chunk)
                     except Exception as exc:  # noqa: BLE001 - status must never break listening
                         print(f"Warning: mic status failed ({exc})")

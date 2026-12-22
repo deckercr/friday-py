@@ -15,6 +15,10 @@ function startSettings({ root, tray }) {
   const micLevel = root.querySelector("#mic-level");
   const micSelect = root.querySelector("#mic-select");
   const speakersSelect = root.querySelector("#speakers-select");
+  const micVolume = root.querySelector("#mic-volume");
+  const micVolumeVal = root.querySelector("#mic-volume-val");
+  const micVolumeNote = root.querySelector("#mic-volume-note");
+  let draggingVolume = false;
   const MIC_WORDS = {
     working: "Working",
     unplugged: "Unplugged — plug it back in",
@@ -69,12 +73,17 @@ function startSettings({ root, tray }) {
     try {
       const r = await fetch("/api/services");
       if (!r.ok) return;
-      const { services } = await r.json();
+      const { services, details } = await r.json();
       root.querySelectorAll(".svc").forEach((row) => {
         const st = services[row.dataset.svc] || "off";
         const dot = row.querySelector(".sdot");
         dot.className = "sdot " + st;
         dot.title = st;
+      });
+      root.querySelectorAll("[data-detail]").forEach((el) => {
+        const text = details && details[el.dataset.detail];
+        el.textContent = typeof text === "string" && text ? text : "—";
+        el.title = el.textContent === "—" ? "" : el.textContent;
       });
     } catch (e) { /* leave the dots as they were */ }
   }
@@ -106,6 +115,7 @@ function startSettings({ root, tray }) {
     restartAudio.disabled = !on || audioBusy;
     micSelect.disabled = !on || audioBusy || !micSelect.options.length;
     speakersSelect.disabled = !on || audioBusy || !speakersSelect.options.length;
+    micVolume.disabled = !on || !(micReport && micReport.current);
     note.hidden = on;
     if (!on) { audioBusy = false; audioStatus.textContent = ""; }
   }
@@ -134,8 +144,26 @@ function startSettings({ root, tray }) {
     fillSelect(micSelect, r ? r.mics : [], r ? r.current : "");
     fillSelect(speakersSelect, r ? r.speakers : [], r ? r.current_speakers : "");
     if (!status) micLevel.style.width = "0%";
+    paintMicVolume();
     trayState();
   }
+  function paintMicVolume() {
+    const r = micReport;
+    const v = r && Number.isFinite(r.volume) ? r.volume : null;
+    if (!draggingVolume) {
+      micVolume.value = v === null ? 0 : v;
+      micVolumeVal.textContent = v === null ? "—" : v + "%";
+    }
+    const base = r && Number.isFinite(r.base_volume) ? r.base_volume : null;
+    micVolumeNote.textContent = base === null ? "" : "Normal level: " + base + "%";
+    micVolumeNote.hidden = base === null;
+  }
+  micVolume.addEventListener("pointerdown", () => { draggingVolume = true; });
+  micVolume.addEventListener("input", () => { draggingVolume = true; micVolumeVal.textContent = micVolume.value + "%"; });
+  micVolume.addEventListener("change", () => {
+    if (tray) tray.send({ type: "set_mic_volume", value: Number(micVolume.value) });
+    draggingVolume = false;
+  });
   micSelect.addEventListener("change", () => {
     if (tray && micSelect.value) tray.send({ type: "set_mic", name: micSelect.value });
   });
@@ -164,9 +192,9 @@ function startSettings({ root, tray }) {
     });
     tray.on("mic", (ev) => setMuted(!!ev.muted));
     tray.on("audio", (ev) => {
-      const words = { waiting: "Waiting…", restarting: "Restarting…", done: "Done", error: "Error" };
-      audioBusy = ev.state === "waiting" || ev.state === "restarting";
-      audioStatus.textContent = (words[ev.state] || "") + (ev.detail ? " " + ev.detail : "");
+      const words = { waiting: "Waiting…", restarting: "Restarting…", tuning: "Tuning the mic — stay quiet for a moment…", done: "Done", error: "Error" };
+      audioBusy = ev.state === "waiting" || ev.state === "restarting" || ev.state === "tuning";
+      audioStatus.textContent = (words[ev.state] || "") + (ev.state !== "tuning" && ev.detail ? " " + ev.detail : "");
       // A failed or refused switch leaves the pickers showing the old devices again.
       if (ev.state === "done" || ev.state === "error") paintMic();
       else trayState();

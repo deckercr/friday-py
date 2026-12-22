@@ -117,6 +117,8 @@ def test_working_when_chunks_have_sound(tmp_path):
             {"name": "alsa_output.hdmi", "label": "HDMI"},
         ],
         "current_speakers": ARCTIS,
+        "volume": None,
+        "base_volume": None,
     }
 
 
@@ -251,3 +253,36 @@ def test_a_long_stall_reads_as_silent(tmp_path):
     assert status.check()["status"] == "silent"
     status.feed_chunk(LOUD)
     assert status.check()["status"] == "working"
+
+
+def _with_volume(name, label, volumes, base):
+    return {"name": name, "description": label,
+            "volume": {f"ch{i}": {"value": 1, "value_percent": f"{v}%"} for i, v in enumerate(volumes)},
+            "base_volume": {"value": 1, "value_percent": f"{base}%", "db": "0 dB"}} if base is not None else \
+        {"name": name, "description": label}
+
+
+def test_check_reports_the_current_mics_volume_and_normal_level(tmp_path):
+    sources = json.dumps([
+        _with_volume(YETI, "Yeti", [100, 99], 10),
+        _with_volume("friday-ec-source", "ec", [100], 100),
+    ])
+    status, clock, lists = make(tmp_path, sources=sources)
+    report = status.check()
+    assert report["volume"] == 100 and report["base_volume"] == 10  # average of 100 and 99, rounded
+
+
+def test_volume_is_none_when_unknown(tmp_path):
+    status, clock, lists = make(tmp_path)  # no volume fields at all
+    report = status.check()
+    assert report["volume"] is None and report["base_volume"] is None
+    status, clock, lists = make(tmp_path, state=None)
+    assert status.check()["volume"] is None
+
+
+def test_current_mic_reads_the_state_file(tmp_path):
+    status, clock, lists = make(tmp_path)
+    assert status.current_mic() == YETI
+    (tmp_path / "other").mkdir()
+    status, clock, lists = make(tmp_path / "other", state=None)
+    assert status.current_mic() == ""
