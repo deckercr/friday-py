@@ -89,10 +89,10 @@ def test_three_readings_save_three_anchors_for_that_mic():
     e, prints, store = make()
     assert e.begin(parse_command("this is my wife Carrie"), reading()) == (
         f"Hi Carrie. Please repeat three sentences after me. First: {SENTENCES[0]}")
-    assert e.take("x", reading(embedding=(1.0,))) == f"Thanks. Next: {SENTENCES[1]}"
-    assert e.take("x", reading(embedding=(2.0,))) == f"Thanks. Last one: {SENTENCES[2]}"
+    assert e.take("x", reading(embedding=(1.0,), person=None, score=None)) == f"Thanks. Next: {SENTENCES[1]}"
+    assert e.take("x", reading(embedding=(2.0,), person=None, score=None)) == f"Thanks. Last one: {SENTENCES[2]}"
     assert prints.saved == []
-    assert e.take("x", reading(embedding=(3.0,), mic="mic-b")) == "Thanks, Carrie. I'll know your voice now."
+    assert e.take("x", reading(embedding=(3.0,), mic="mic-b", person=None, score=None)) == "Thanks, Carrie. I'll know your voice now."
     assert prints.saved == [(7, "mic-b", [[1.0], [2.0], [3.0]], [3.0, 3.0, 3.0], "m")]
     assert store.made == ("Carrie", "wife")
     assert not e.active
@@ -177,9 +177,9 @@ def test_introduce_resolving_to_person_one_saves_nothing():
     e, prints, store = make(FakePrints(name=None))
     store.find_or_create_person = lambda n, r: 1
     e.begin(parse_command("this is Ricky"), reading())
-    e.take("x", reading())
-    e.take("x", reading())
-    assert e.take("x", reading()) == "That's you. Say: Friday, learn my voice."
+    e.take("x", reading(person=None, score=None))
+    e.take("x", reading(person=None, score=None))
+    assert e.take("x", reading(person=None, score=None)) == "That's you. Say: Friday, learn my voice."
     assert prints.saved == []
 
 
@@ -189,3 +189,44 @@ def test_too_short_command_asks_again(text):
     short = VoiceMatch("too_short", 0.8, "mic-a")
     assert e.begin(parse_command(text), short) == "Sorry, I didn't catch that. Please say it again."
     assert not e.active
+
+
+@pytest.mark.parametrize("text", [
+    "This is Python code, can you check it?", "This is JavaScript not Python.",
+    "Meet Jaden at the bus stop.", "This is Mark's idea.", "This is Wednesday right?",
+    "Say hi to Mom for me", "Friday, remember my voice is hoarse today",
+    "Friday, learn my voice for the party"])
+def test_ordinary_sentences_are_not_commands(text):
+    assert parse_command(text) is None
+
+
+def test_introduction_must_end_the_utterance():
+    assert parse_command("Friday, this is my son Jaden.").name == "Jaden"
+    assert parse_command("Meet Carrie.").name == "Carrie"
+    assert parse_command("Say hi to Carrie").name == "Carrie"
+    assert parse_command("Friday, learn my voice.").kind == "self"
+    assert parse_command("Friday, learn my voice").kind == "self"
+
+
+@pytest.mark.parametrize("person,named,expected", [
+    (2, "Carrie", "Carrie"), (1, None, "you"), (3, "Sam", "Sam")])
+def test_introduction_reading_from_someone_else_is_rejected(person, named, expected):
+    e, prints, store = make()
+    e.begin(parse_command("this is Jaden"), reading())
+    other = VoiceMatch("scored", 3.0, "mic-a", best_person_id=person, best_name=named,
+                       best_score=0.9, embedding=[1.0])
+    assert e.take("x", other) == f"That sounded like {expected}. Please have Jaden read it."
+    assert e.active
+    # not counted: three good readings are still needed
+    assert e.take("x", reading(person=None, score=None)) == f"Thanks. Next: {SENTENCES[1]}"
+    e.take("x", reading(person=None, score=None))
+    e.take("x", reading(person=None, score=None))
+    assert len(prints.saved[0][2]) == 3
+
+
+def test_introduction_reading_from_the_introduced_person_is_accepted():
+    e, _, _ = make()
+    e.begin(parse_command("this is Jaden"), reading())
+    jaden = VoiceMatch("scored", 3.0, "mic-a", best_person_id=7, best_name="Jaden",
+                       best_score=0.9, embedding=[1.0])
+    assert e.take("x", jaden) == f"Thanks. Next: {SENTENCES[1]}"

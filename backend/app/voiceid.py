@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import httpx
 import numpy as np
 
+from app.memory.archive import PRIMARY_PERSON_ID
 from app.memory.voiceprints import StoredPrint, VoicePrints
 from app.turn_stream import CHUNK_BYTES, CHUNK_SAMPLES, TURN_SILENCE_RMS
 
@@ -88,6 +89,14 @@ class VoiceMatch:
             and self.best_score is not None
             and self.best_score >= PROVISIONAL_MATCH_SCORE
         )
+
+
+def spoken_name(match: VoiceMatch) -> str | None:
+    """What to call the person a known match found: their name, "you" for the
+    unnamed user, None when the match is unknown or the person has no name."""
+    if not match.known:
+        return None
+    return match.best_name or ("you" if match.best_person_id == PRIMARY_PERSON_ID else None)
 
 
 def score_people(embedding: list[float], prints: list[StoredPrint], mic: str) -> dict[int, float]:

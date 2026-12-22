@@ -3695,3 +3695,149 @@ def test_lapse_during_the_wait_makes_an_ordinary_turn():
 
     import asyncio
     assert asyncio.run(run()) is None
+
+
+class SequenceVoiceId(FakeVoiceId):
+    """Answers each turn with the next match in the list (the last one repeats)."""
+
+    def __init__(self, *matches):
+        super().__init__()
+        self.matches = list(matches)
+
+    def identify(self, pcm, mic):
+        self.identified.append((len(pcm), mic))
+        return self.matches.pop(0) if len(self.matches) > 1 else self.matches[0]
+
+
+CARRIE = _match(person_id=2, score=0.7, name="Carrie")
+RICK = _match(person_id=1, score=0.8)
+SHORT = VoiceMatch("too_short", 0.5, "mic-a")
+
+
+def _carry_turns(stt, voiceid, archive=None, corrector=None, recall=None, llm=None):
+    llm = llm or FakeLlm(["Hi there."])
+    archive = archive if archive is not None else FormArchive()
+    client = TestClient(create_app(stt, FakeTts(), llm, archive, voiceid=voiceid,
+                                   corrector=corrector, recall=recall))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        for _ in range(len(stt.texts)):
+            _turn_and_voice_id(ws)
+    return llm, archive
+
+
+def _recorded(archive):
+    time.sleep(0.3)
+    return [c[1] for c in archive.calls if c[0] == "record"]
+
+
+def test_short_turn_after_a_known_other_person_is_not_archived():
+    stt = ScriptedStt("tell me a story", "and another one")
+    _, archive = _carry_turns(stt, SequenceVoiceId(CARRIE, SHORT))
+    assert _recorded(archive) == []
+
+
+def test_short_turn_with_no_other_speaker_before_is_archived():
+    stt = ScriptedStt("tell me a story", "and another one")
+    _, archive = _carry_turns(stt, SequenceVoiceId(RICK, SHORT))
+    assert _recorded(archive) == ["tell me a story", "and another one"]
+
+
+def test_unavailable_voiceid_inherits_the_other_speaker():
+    stt = ScriptedStt("tell me a story", "and another one")
+    unavailable = VoiceMatch("unavailable", 3.0, "mic-a")
+    _, archive = _carry_turns(stt, SequenceVoiceId(CARRIE, unavailable))
+    assert _recorded(archive) == []
+
+
+def test_known_user_turn_ends_the_carry():
+    stt = ScriptedStt("tell me a story", "hello again", "and another one")
+    _, archive = _carry_turns(stt, SequenceVoiceId(CARRIE, RICK, SHORT))
+    assert _recorded(archive) == ["hello again", "and another one"]
+
+
+def test_short_correction_after_another_person_is_skipped_and_never_sees_her_exchange(caplog):
+    caplog.set_level(logging.INFO, logger="app.server")
+    corrector = FakeCorrector()
+    stt = ScriptedStt("my secret is blue", "Remember that.")
+    _, archive = _carry_turns(stt, SequenceVoiceId(CARRIE, SHORT), corrector=corrector)
+    assert corrector.calls == []
+    assert any("correction skipped" in r.getMessage() for r in caplog.records)
+    assert _recorded(archive) == []
+
+
+def test_skipped_exchange_is_not_in_the_correctors_recent_history():
+    corrector = FakeCorrector()
+    stt = ScriptedStt("my secret is blue", "Remember that.")
+    _carry_turns(stt, SequenceVoiceId(CARRIE, RICK), corrector=corrector)
+    assert len(corrector.calls) == 1
+    recent = corrector.calls[0][3]
+    assert all("secret is blue" not in m["content"] for m in recent)
+
+
+def test_speaker_carry_expires():
+    from app.server import SPEAKER_CARRY_SECONDS, SpeakerCarry
+
+    now = [100.0]
+    carry = SpeakerCarry(clock=lambda: now[0])
+    assert SPEAKER_CARRY_SECONDS == 600
+    assert carry.other_person() is None
+    carry.note(2)
+    now[0] += 599
+    assert carry.other_person() == 2
+    now[0] += 2
+    assert carry.other_person() is None
+    carry.note(2)
+    carry.note(1)
+    assert carry.other_person() is None
+
+
+def _recall_run(identify_match):
+    from app.server import RecallGate
+
+    recall = FakeRecall()
+    ws = RecordingWebSocket()
+    llm = FakeLlm(["Hi."])
+
+    async def go():
+        done = asyncio.get_running_loop().create_future()
+        done.set_result(identify_match)
+        return await _handle_utterance(
+            ws, b"\x00\x00" * 100, FakeStt(), FakeTts(), llm, asyncio.Lock(), [],
+            gate=RecallGate(recall), transcript="hello.", identify=done,
+        )
+
+    asyncio.run(go())
+    return recall, llm
+
+
+def test_other_person_turn_gets_no_memory_block():
+    recall, llm = _recall_run(_match(person_id=3, score=0.7, name="Sam"))
+    assert recall.calls == []
+    assert _system_entries(llm.calls[0]) == []
+
+
+def test_user_turn_still_gets_the_memory_block():
+    recall, llm = _recall_run(_match(person_id=1, score=0.8))
+    assert len(recall.calls) == 1
+    assert "remembered 1" in _system_entries(llm.calls[0])[0]["content"]
+
+
+def test_turn_start_mic_is_capped_at_200_characters():
+    voiceid = FakeVoiceId()
+    with TestClient(_voice_app(voiceid)).websocket_connect("/ws/session") as ws:
+        _stream_start(ws, 1, mic="m" * 500)
+        ws.send_bytes(_pcm(1000, 1.0))
+        ws.send_bytes(_pcm(0, SILENCE_TO_END))
+        while json.loads(ws.receive_text())["type"] != "voice_id":
+            pass
+    assert voiceid.identified[0][1] == "m" * 200
+
+
+def test_typed_sentence_that_looks_like_an_introduction_reaches_the_model():
+    llm = FakeLlm(["Sure."])
+    with _enrol_app(SttThatMustNotRun(), llm).websocket_connect("/ws/session") as ws:
+        _type(ws, "This is Python code, can you check it?")
+        _spoken_texts(ws)
+        _type(ws, "This is Carrie")
+        assert _spoken_texts(ws) == ["Sure."]
+    assert len(llm.calls) == 2

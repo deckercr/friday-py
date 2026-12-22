@@ -44,7 +44,7 @@ from app.memory.recall import RecallResult
 from app.sentence_chunker import SentenceChunker
 from app.speech import FenceFilter, ToolCallFilter, strip_tool_calls, to_speech
 from app.enrolment import STOPPED_TEXT, Enrolment, parse_command
-from app.voiceid import VoiceMatch
+from app.voiceid import VoiceMatch, spoken_name
 from app.turn_stream import (
     CHUNK_SECONDS,
     PAUSE_CHUNKS,
@@ -67,6 +67,8 @@ ARCHIVE_CLOSE_TIMEOUT_SECONDS = 5
 # How long a finished reply waits for the turn's voice id before it is filed without one.
 VOICE_ID_WAIT_SECONDS = 1.0
 ENROL_WAIT_SECONDS = 5.0
+SPEAKER_CARRY_SECONDS = 600  # a short or unscored turn inherits another person this long
+MAX_MIC_CHARS = 200
 NO_VOICES_TEXT = "Sorry, I can't learn voices right now."
 RECALL_TIMEOUT_SECONDS = 0.3
 # Sentences shorter than this are joined to the next before they are spoken:
@@ -363,6 +365,7 @@ class _Session:
         self._early_played: tuple[int, bool] | None = None
         self._voiceid = voiceid
         self._enrolment = enrolment
+        self._carry = SpeakerCarry()
         self._mic = "unknown"  # the open streamed turn's microphone
         self._identifies: set[asyncio.Task] = set()
 
@@ -404,6 +407,7 @@ class _Session:
                         gate=self._gate, corrector=self._corrector, cancel=cancel,
                         transcript=text, on_commit=on_commit, on_first_audio=on_first_audio,
                         confirm=confirm, identify=identify, enrolment=self._enrolment,
+                        carry=self._carry,
                     )
                 if pending is None and identify is not None:
                     identify.cancel()  # a cancelled draft or a dropped turn: no voice id to show
@@ -548,7 +552,7 @@ class _Session:
         self.finalize()
         self._close_stream()
         mic = parsed.get("mic")
-        self._mic = mic if isinstance(mic, str) and mic.strip() else "unknown"
+        self._mic = mic[:MAX_MIC_CHARS] if isinstance(mic, str) and mic.strip() else "unknown"
         self._stream = TurnStream(
             turn_id, follow_up=parsed.get("follow_up") is True,
             pre_roll_bytes=pre_roll_bytes, pre_roll_voiced_seconds=float(pre_roll_voiced),
@@ -944,8 +948,9 @@ class _Session:
                 self._recorder.record(turn.transcript, turn.written, forgotten=True, at=turn.at)
             self._score(turn.identify)
             return
-        self._history.append({"role": "user", "content": turn.transcript})
-        self._history.append({"role": "assistant", "content": said})
+        message = _SkippedMessage if turn.skip_archive else dict
+        self._history.append(message({"role": "user", "content": turn.transcript}))
+        self._history.append(message({"role": "assistant", "content": said}))
         _trim_history(self._history)
         if turn.skip_archive:
             logger.info("turn not archived: sounded like person %d", turn.other_person_id)
@@ -1054,20 +1059,51 @@ def create_app(stt, tts, llm, archive: Archive | None = None, recall=None,
     return app
 
 
-def _other_person(identify: asyncio.Task) -> int | None:
-    """The enrolled person other than the user a finished voice id matched, if any."""
-    if not identify.done() or identify.cancelled() or identify.exception() is not None:
+class SpeakerCarry:
+    """The last speaker a turn confirmed, kept for a while: a short or unscored
+    turn right after another enrolled person is taken to be that person."""
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic):
+        self._clock = clock
+        self._person_id: int | None = None
+        self._at = 0.0
+
+    def note(self, person_id: int | None) -> None:
+        self._person_id, self._at = person_id, self._clock()
+
+    def other_person(self) -> int | None:
+        if (self._person_id is not None and self._person_id != PRIMARY_PERSON_ID
+                and self._clock() - self._at <= SPEAKER_CARRY_SECONDS):
+            return self._person_id
         return None
-    match = identify.result()
-    if match is not None and match.known and match.best_person_id != PRIMARY_PERSON_ID:
-        return match.best_person_id
-    return None
+
+
+class _SkippedMessage(dict):
+    """A history message from a turn that sounded like another person: sent to
+    the model as usual, but never shown to the corrector."""
+
+
+def _other_person(identify: asyncio.Task | None, carry: SpeakerCarry) -> int | None:
+    """The enrolled person other than the user this turn sounded like, if any:
+    a finished voice id that is known says so (and updates the carry); any turn
+    not known (too short, unavailable, unfinished) takes the carried speaker."""
+    match = None
+    if identify is not None and identify.done() and not identify.cancelled() \
+            and identify.exception() is None:
+        match = identify.result()
+    if match is not None and match.known:
+        carry.note(match.best_person_id)
+        return match.best_person_id if match.best_person_id != PRIMARY_PERSON_ID else None
+    return carry.other_person()
+
+
+def _recent_for_corrector(history: list) -> list:
+    own = [m for m in history if not isinstance(m, _SkippedMessage)]
+    return own[-2 * RECENT_EXCHANGES:]
 
 
 def _voice_id_message(match: VoiceMatch, turn_id: int | None) -> VoiceIdMessage:
-    name = None
-    if match.known:
-        name = match.best_name or ("you" if match.best_person_id == PRIMARY_PERSON_ID else None)
+    name = spoken_name(match)
     return VoiceIdMessage(
         turn_id=turn_id, reason=match.reason, name=name, score=match.best_score,
         second_name=match.second_name, second_score=match.second_score, mic=match.mic,
@@ -1246,6 +1282,7 @@ async def _handle_utterance(
     confirm: Callable[[], Awaitable[str | None]] | None = None,
     identify: asyncio.Task | None = None,
     enrolment: Enrolment | None = None,
+    carry: SpeakerCarry | None = None,
 ) -> PendingTurn | None:
     """Answer one utterance. Returns the finished reply as a PendingTurn for the
     session to finalize once it knows how much played, or None when there is
@@ -1263,6 +1300,7 @@ async def _handle_utterance(
     if not isinstance(websocket, _LockedSocket):
         websocket = _LockedSocket(websocket)
     cancel = cancel if cancel is not None else threading.Event()
+    carry = carry if carry is not None else SpeakerCarry()
     committed = on_commit is None
 
     async def commit() -> bool:
@@ -1308,7 +1346,9 @@ async def _handle_utterance(
                 await _speak_fixed(websocket, tts, NOT_CAUGHT_TEXT)
             return None
 
-        if enrolment is not None and (enrolment.active or parse_command(transcript)):
+        # A typed turn (no audio) only ever ends an enrolment, never starts one.
+        if enrolment is not None and (
+                enrolment.active or (raw_audio and parse_command(transcript))):
             # Teaching a voice: fixed replies only, nothing reaches the model,
             # the history, the archive or the corrector.
             if not await commit():
@@ -1328,13 +1368,13 @@ async def _handle_utterance(
         if correcting and identify is not None:
             # Another enrolled person's words never change the user's memory.
             await asyncio.wait({identify}, timeout=VOICE_ID_WAIT_SECONDS)
-            other_person_id = _other_person(identify)
+            other_person_id = _other_person(identify, carry)
             if other_person_id is not None:
                 logger.info("correction skipped: sounded like person %d", other_person_id)
                 correcting = False
         if correcting:
             outcome = await _run_correction(
-                corrector, recorder, transcript, history[-2 * RECENT_EXCHANGES:]
+                corrector, recorder, transcript, _recent_for_corrector(history)
             )
             if (outcome.changed or outcome.failed) and gate is not None:
                 gate.forget_cached(PRIMARY_PERSON_ID)
@@ -1350,7 +1390,11 @@ async def _handle_utterance(
         leave_no_trace = outcome is not None and (outcome.forgot or outcome.failed)
 
         block = None
-        if gate is not None:
+        if identify is not None and other_person_id is None:
+            # No new wait: only a voice id that has already finished (or the
+            # carried speaker) can keep the user's memories out of this reply.
+            other_person_id = _other_person(identify, carry)
+        if gate is not None and other_person_id is None:
             block = await gate.memory_block(
                 PRIMARY_PERSON_ID, transcript,
                 recorder.conversation_id if recorder is not None else None,
@@ -1417,7 +1461,7 @@ async def _handle_utterance(
         if identify is not None and other_person_id is None:
             # Bounded: a slow voice id never holds up the next turn for long.
             await asyncio.wait({identify}, timeout=VOICE_ID_WAIT_SECONDS)
-            other_person_id = _other_person(identify)
+            other_person_id = _other_person(identify, carry)
         return PendingTurn(
             transcript=transcript, sentences=sentences, written=written_response,
             leave_no_trace=leave_no_trace, interrupted=cancel.is_set(),

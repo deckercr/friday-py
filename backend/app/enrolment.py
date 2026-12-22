@@ -8,7 +8,9 @@ from dataclasses import dataclass
 from typing import Callable
 
 from app.memory.archive import PRIMARY_PERSON_ID
-from app.voiceid import ANCHOR_MIN_SPEECH_SECONDS, PROVISIONAL_MATCH_SCORE, VoiceMatch
+from app.voiceid import (
+    ANCHOR_MIN_SPEECH_SECONDS, PROVISIONAL_MATCH_SCORE, VoiceMatch, spoken_name,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -27,11 +29,11 @@ DIDNT_CATCH_TEXT = "Sorry, I didn't catch that. Please say it again."
 STOPPED_TEXT = "Okay, I've stopped."
 
 _SELF = re.compile(
-    r"^(friday[,.!]?\s+)?(please\s+)?(learn|remember|enrol|enroll)\s+my\s+voice\b", re.I)
+    r"^(friday[,.!]?\s+)?(please\s+)?(learn|remember|enrol|enroll)\s+my\s+voice\s*[.!?]*\s*$", re.I)
 _INTRODUCE = re.compile(
     r"^(friday[,.!]?\s+)?(this\s+is|meet|say\s+(hi|hello)\s+to)\s+"
     r"(my\s+(?P<rel>wife|husband|partner|son|daughter|kid|child|mom|mother|dad|father"
-    r"|brother|sister|friend)\s+)?(?P<name>[a-z][a-z'-]+)\b", re.I)
+    r"|brother|sister|friend)\s+)?(?P<name>[a-z][a-z'-]+)\s*[.!?]*\s*$", re.I)
 _NOT_NAMES = frozenset(
     "a an the it is it's that this what my me your our great fine good okay ok not just so"
     " really very actually you them everyone everybody why how where when who there here".split())
@@ -126,6 +128,12 @@ class Enrolment:
         if match is None:
             return ""
         self._last = self._clock()
+        if (command.kind == "introduce" and match.known
+                and match.best_person_id is not None
+                and (match.best_name or "").lower() != command.name.lower()):
+            other = spoken_name(match) or self._prints.person_name(match.best_person_id) \
+                or "someone else"
+            return f"That sounded like {other}. Please have {command.name} read it."
         index = len(self._embeddings)
         if match.speech_seconds < ANCHOR_MIN_SPEECH_SECONDS or not match.embedding:
             return f"I didn't catch enough of that. Please say it again: {SENTENCES[index]}"

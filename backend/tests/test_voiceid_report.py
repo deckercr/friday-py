@@ -84,3 +84,9 @@ def test_in_between_floor_and_per_mic_lines_are_printed():
     text = vr.format_report(report)
     assert "suggested in-between floor: 0.29" in text
     assert "mic yeti: 2 turns" in text and "mic laptop: 1 turns" in text
+
+
+def test_parse_label_you_means_person_one_when_several_are_unnamed():
+    names = {1: None, 2: None, 3: "Sam"}
+    assert vr.parse_label("you=2026-12-23T19:00/2026-12-23T19:20", names).person_id == 1
+    assert vr.parse_label("YOU=2026-12-23T19:00/2026-12-23T19:20", {2: None, 1: None}).person_id == 1

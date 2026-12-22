@@ -77,10 +77,11 @@ def parse_label(text: str, names: dict[int, str | None]) -> Label:
         raise ValueError(f"label must look like Name=START/END, got {text!r}")
     wanted = name.strip().lower()
     person_id = None
+    if wanted == YOU.lower() and 1 in names and not names[1]:
+        person_id = 1
     for pid, known in names.items():
-        if (known or YOU).lower() == wanted:
+        if person_id is None and (known or YOU).lower() == wanted:
             person_id = pid
-            break
     if person_id is None:
         known_names = ", ".join(sorted(known or YOU for known in names.values()))
         raise ValueError(f"unknown person {name.strip()!r}; known people: {known_names}")
