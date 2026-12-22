@@ -1,9 +1,11 @@
 // Tab rail: show one pane at a time, then start the status strip.
+let settingsPane = null;
 function showTab(tab) {
   document.querySelectorAll("#tabs .tab").forEach((b) => b.classList.toggle("on", b.dataset.tab === tab));
   ["chat", "code", "settings"].forEach((name) => {
     document.getElementById("tab-" + name).hidden = name !== tab;
   });
+  if (settingsPane) settingsPane.setVisible(tab === "settings");
 }
 document.querySelectorAll("#tabs .tab").forEach((btn) => {
   btn.addEventListener("click", () => showTab(btn.dataset.tab));
@@ -23,3 +25,8 @@ startChat(
   },
   { port: new URLSearchParams(location.search).get("feed") || 8765 }
 );
+
+settingsPane = startSettings({
+  root: document.getElementById("settings"),
+  tray: window.fridayTray,
+});

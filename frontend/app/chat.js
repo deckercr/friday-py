@@ -1,9 +1,20 @@
 // The Chat tab: shows the tray's local feed (history, then live events) and sends typed messages.
 const NO_FEED_NOTE = "Voice, chat and settings need the Friday tray app running on this computer.";
-const LIGHT_WORDS = ["idle", "listening", "thinking", "speaking"];
+const LIGHT_WORDS = ["idle", "listening", "thinking", "speaking", "muted"];
 
 function startChat({ chat, input, send, light, codeTab }, { port }) {
   let ws = null;
+  const listeners = new Map(); // type -> [fn]; "connection" gets a bool
+  function emit(type, ev) { (listeners.get(type) || []).forEach((fn) => { try { fn(ev); } catch (e) { console.error(e); } }); }
+  window.fridayTray = {
+    send(obj) {
+      if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+      ws.send(JSON.stringify(obj));
+      return true;
+    },
+    connected() { return !!ws && ws.readyState === WebSocket.OPEN; },
+    on(type, fn) { if (!listeners.has(type)) listeners.set(type, []); listeners.get(type).push(fn); },
+  };
   let replyBubble = null;   // the left bubble the next `reply` text joins
   let partialBubble = null; // muted in-progress words
   const pending = new Map(); // id -> typed bubble not yet sent
@@ -138,6 +149,7 @@ function startChat({ chat, input, send, light, codeTab }, { port }) {
   }
 
   function onMessage(ev) {
+    if (ev.type === "mic" || ev.type === "audio") return emit(ev.type, ev); // not chat: no bubbles, no scrolling
     if (ev.type === "level") return apply(ev);  // no layout reads or scrolling
     const atBottom = chat.scrollHeight - chat.scrollTop - chat.clientHeight < 40;
     if (ev.type === "history") {
@@ -158,13 +170,14 @@ function startChat({ chat, input, send, light, codeTab }, { port }) {
       return;
     }
     ws = socket;
-    socket.onopen = () => setEnabled(true);
+    socket.onopen = () => { setEnabled(true); emit("connection", true); };
     socket.onmessage = (m) => {
       try { onMessage(JSON.parse(m.data)); } catch (e) { console.error("bad feed message", e); }
     };
     socket.onclose = () => {
       if (ws === socket) ws = null;
       setEnabled(false);
+      emit("connection", false);
       handlers.state({ state: "idle" });
       showNote();
       setTimeout(connect, 2000);

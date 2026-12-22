@@ -114,3 +114,20 @@ def test_page_hides_avatar_box_if_module_fails():
     assert "onerror=" in tag.group(0)
     assert "avatar-box" in tag.group(0)
     assert "setTimeout" in html and "window.fridayAvatar" in html
+
+
+def test_settings_script_is_served():
+    r = make_client().get("/app/settings.js")
+    assert r.status_code == 200
+    assert "/api/settings" in r.text and "/api/services" in r.text
+
+
+def test_page_has_settings_controls():
+    html = make_client().get("/app/").text
+    assert "settings.js" in html
+    assert 'id="voice-speed"' in html
+    assert 'name="voice"' in html
+    assert 'id="mute-switch"' in html
+    assert 'role="switch"' in html
+    assert 'id="restart-voice"' in html
+    assert "Settings come later" not in html
