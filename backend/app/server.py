@@ -314,6 +314,14 @@ def _running(task: asyncio.Task | None) -> bool:
 NAME_CALL = re.compile(r"\bfriday\b", re.I)
 
 
+def _asks_her_something(text: str) -> bool:
+    """True when the text names her and has at least one word besides the
+    name ("Friday, are you there?" yes; "Friday." no)."""
+    if not NAME_CALL.search(text):
+        return False
+    return re.search(r"\w+", re.sub(r"[^\w\s]", " ", NAME_CALL.sub(" ", text))) is not None
+
+
 class _Session:
     """One WebSocket session's turns. Each turn runs as a task so the session
     keeps receiving (barge-in probes, played reports) while Friday answers.
@@ -604,7 +612,10 @@ class _Session:
         finishes this is checked again (as its done callback), so a stale one
         is followed by a fresh one if still quiet. After the stream has ended
         only a draft waiting for confirmation gets one: it must always be
-        confirmed or dropped, so it never waits on a stale run alone."""
+        confirmed or dropped, so it never waits on a stale run alone.
+        A follow-up turn waits for speech past its opening; a wake-word turn
+        does not, since its pre-roll (which holds her name) counts as no
+        speech, so a bare "Friday." still gets an early transcript."""
         stream = self._stream
         if stream is None:
             return
@@ -612,8 +623,9 @@ class _Session:
         draft_waits = draft is not None and draft.stream is stream and draft.awaiting_confirmation
         if stream.ended and not draft_waits:
             return
-        if stream.voiced_seconds <= self._opening_voiced \
-                or stream.silence_seconds < PAUSE_CHUNKS * CHUNK_SECONDS - 1e-9:
+        if stream.follow_up and stream.voiced_seconds <= self._opening_voiced:
+            return
+        if stream.silence_seconds < PAUSE_CHUNKS * CHUNK_SECONDS - 1e-9:
             return
         voiced = stream.voiced_seconds
         if not _running(self._speculating) \
@@ -756,10 +768,16 @@ class _Session:
         accurate transcript if it has finished, else from the current fast one,
         to commit once the accurate one confirms it. A failed accurate one
         means no draft. A spoken correction (in either text) never drafts: it
-        writes memory, which a cancelled draft could not undo."""
+        writes memory, which a cancelled draft could not undo.
+        A wake-word turn with too little speech (its pre-roll counts as none)
+        still drafts when its text names her and asks something besides; a
+        bare name waits for the fallback, since a question often follows."""
         if self._draft is not None or self._stream is not stream or stream.ended:
             return
-        if stream.silence_seconds < QUICK_SILENCE_SECONDS or not stream.has_enough_speech():
+        if stream.silence_seconds < QUICK_SILENCE_SECONDS:
+            return
+        short = not stream.has_enough_speech()
+        if short and stream.follow_up:
             return
         accurate_done, accurate = self._current_result(self._accurate_result, stream)
         fast_done, fast = self._current_result(self._fast_result, stream)
@@ -768,6 +786,8 @@ class _Session:
         else:
             text, source = (fast if fast_done else None), "fast"
         if text is None or not sounds_finished(text):
+            return
+        if short and not _asks_her_something(text):
             return
         # Enrolment turns are fixed replies that save voiceprints: never drafted.
         if self._enrolment is not None and any(
@@ -903,11 +923,15 @@ class _Session:
         if dropped and reason not in ("cancel", "replaced") and not stream.follow_up:
             # The tray counts a wake-word turn's pre-roll (which holds the wake
             # word) as no speech, so "Friday, are you there?" can fall short.
-            # If it really names her, answer it.
+            # If it really names her, answer it. A current speculation's text
+            # is used when there is one; otherwise the turn is transcribed.
             try:
-                named = await asyncio.to_thread(
-                    self._stt.transcribe, pcm16_bytes_to_float32(stream.audio())
-                )
+                if speculation is not None:
+                    named = await speculation
+                if named is None:
+                    named = await asyncio.to_thread(
+                        self._stt.transcribe, pcm16_bytes_to_float32(stream.audio())
+                    )
             except Exception:
                 logger.exception("turn %d: transcribing a short turn failed", stream.turn_id)
                 named = None

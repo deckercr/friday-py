@@ -4411,3 +4411,132 @@ def test_barge_in_does_not_wait_for_a_running_tool():
     assert time.monotonic() - started < 2
     assert pending is not None and pending.interrupted
     assert len(llm.calls) == 1
+
+
+# ---- Short wake-word turns: an early transcript, and the quick path when
+# they ask something
+
+PRE_ROLL_CHUNKS = 7  # the wake word's pre-roll, counted as no speech
+
+
+def _wake_start(ws, turn_id=1, follow_up=False):
+    _stream_start(ws, turn_id, follow_up=follow_up,
+                  pre_roll_bytes=PRE_ROLL_CHUNKS * 2560, pre_roll_voiced_seconds=0.0)
+    ws.send_bytes(_pcm(5000, PRE_ROLL_CHUNKS * CHUNK_SECONDS))
+
+
+def test_bare_wake_turn_gets_an_early_transcript_and_ends_on_the_1_5_s_fallback(caplog):
+    caplog.set_level(logging.INFO, logger="app.server")
+    stt = TextStt("Friday.")
+    client = _quick_app(stt, FakeLlm(["Yes, what's up?"]),
+                        partial_stt=FixedPartialStt("Friday."))
+    with client.websocket_connect("/ws/session") as ws:
+        _wake_start(ws)
+        _send_chunks(ws, 0, 4)
+        assert _wait_until(lambda: stt.calls == 1, timeout=1.0)
+        _send_chunks(ws, 0, FALLBACK_CHUNKS - 4)
+        assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": False}
+        transcript, texts = _drain_reply(ws)
+    assert transcript == {"type": "transcript", "text": "Friday."}
+    assert texts == ["Yes, what's up?"]
+    # The name check reused the early transcript.
+    assert stt.calls == 1
+    messages = _messages(caplog)
+    assert not any("drafted" in m for m in messages)
+    assert any(m.startswith("turn 1 ended (silence)") for m in messages)
+
+
+def test_short_wake_turn_that_asks_something_takes_the_quick_path(caplog):
+    caplog.set_level(logging.INFO, logger="app.server")
+    stt = TextStt("Friday, are you there?")
+    client = _quick_app(stt, FakeLlm(["Yes, I'm here."]),
+                        partial_stt=FixedPartialStt("Friday, are you there?"))
+    with client.websocket_connect("/ws/session") as ws:
+        _wake_start(ws)
+        ws.send_bytes(_pcm(1000, 4 * CHUNK_SECONDS))  # 0.32 s: under the minimum
+        _send_chunks(ws, 0, FALLBACK_CHUNKS - 1)
+        # Never enough silence for the fallback: only a draft can end it.
+        assert _wait_until(lambda: any("ended (quick)" in m for m in _messages(caplog)),
+                           timeout=1.0)
+        assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": False}
+        transcript, texts = _drain_reply(ws)
+        _assert_no_more_replies(ws, 2)
+    assert transcript == {"type": "transcript", "text": "Friday, are you there?"}
+    assert texts == ["Yes, I'm here."]
+    messages = _messages(caplog)
+    assert any(m.startswith("turn 1 drafted after 0.") for m in messages)
+    assert any(m.startswith("turn 1: first audio ") and m.endswith("(quick)") for m in messages)
+
+
+def test_short_wake_turn_with_only_her_name_does_not_draft(caplog):
+    caplog.set_level(logging.INFO, logger="app.server")
+    stt = TextStt("Friday.")
+    client = _quick_app(stt, FakeLlm(["Yes, what's up?"]),
+                        partial_stt=FixedPartialStt("Friday."))
+    with client.websocket_connect("/ws/session") as ws:
+        _wake_start(ws)
+        ws.send_bytes(_pcm(1000, 4 * CHUNK_SECONDS))
+        _send_chunks(ws, 0, FALLBACK_CHUNKS - 1)
+        time.sleep(0.3)
+        assert not any("ended" in m for m in _messages(caplog))
+        _send_chunks(ws, 0, 1)
+        assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": False}
+        transcript, texts = _drain_reply(ws)
+    assert transcript["text"] == "Friday."
+    assert texts == ["Yes, what's up?"]
+    assert stt.calls == 1  # the name check reused the speculation
+    messages = _messages(caplog)
+    assert not any("drafted" in m for m in messages)
+    assert any(m.startswith("turn 1 ended (silence)") for m in messages)
+
+
+def test_follow_up_with_no_speech_past_its_opening_gets_no_early_transcript():
+    stt = TextStt("Friday.")
+    client = _quick_app(stt, FakeLlm(["Unused."]), partial_stt=FixedPartialStt("Friday."))
+    with client.websocket_connect("/ws/session") as ws:
+        _wake_start(ws, follow_up=True)
+        _send_chunks(ws, 0, 8)
+        time.sleep(0.3)
+        assert stt.calls == 0
+        _send_chunks(ws, 0, UNFINISHED_CHUNKS - 8)
+        assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": True}
+        assert _next_message(ws)["type"] == "response_complete"
+    assert stt.calls == 0
+
+
+def test_short_follow_up_that_asks_something_does_not_draft(caplog):
+    caplog.set_level(logging.INFO, logger="app.server")
+    llm = FakeLlm(["Unused."])
+    client = _quick_app(TextStt("Friday, are you there?"), llm,
+                        partial_stt=FixedPartialStt("Friday, are you there?"))
+    with client.websocket_connect("/ws/session") as ws:
+        _wake_start(ws, follow_up=True)
+        ws.send_bytes(_pcm(1000, 4 * CHUNK_SECONDS))
+        _send_chunks(ws, 0, FALLBACK_CHUNKS)
+        assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": True}
+        assert _next_message(ws)["type"] == "response_complete"
+    assert llm.calls == []
+    assert not any("drafted" in m for m in _messages(caplog))
+
+
+def test_short_wake_turn_name_check_transcribes_when_the_speculation_is_stale():
+    # The pause's transcript is stale (more speech came after it started):
+    # the name check transcribes the whole turn again.
+    stt = FirstCallBlocksStt("Uh.", "Hey Friday.")
+    client = _quick_app(stt, FakeLlm(["Yes?"]), partial_stt=FixedPartialStt("uh"))
+    try:
+        with client.websocket_connect("/ws/session") as ws:
+            _wake_start(ws)
+            ws.send_bytes(_pcm(1000, 2 * CHUNK_SECONDS))
+            _send_chunks(ws, 0, 3)
+            assert _wait_until(lambda: stt.calls == 1)
+            ws.send_bytes(_pcm(1000, 2 * CHUNK_SECONDS))
+            ws.send_bytes(_pcm(0, SILENCE_TO_END))
+            assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": False}
+            calls = stt.calls
+            stt.release.set()
+            transcript, _ = _drain_reply(ws)
+    finally:
+        stt.release.set()
+    assert transcript["text"] == "Hey Friday."
+    assert calls == 2
