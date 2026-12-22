@@ -3,7 +3,7 @@ import json
 import httpx
 import pytest
 
-from app.llm import SYSTEM_PROMPT, LlmInterrupted, LlmUnavailable, StrataChat
+from app.llm import SYSTEM_PROMPT, LlmInterrupted, LlmUnavailable, StrataChat, ToolCall
 
 
 def _sse(*payloads) -> bytes:
@@ -202,3 +202,80 @@ def test_prompt_asks_for_code_blocks_in_the_code_window():
     assert "code window" in SYSTEM_PROMPT
     assert "fenced code block" in SYSTEM_PROMPT
     assert "code blocks." not in SYSTEM_PROMPT
+
+
+def _tool_delta(index, id=None, name=None, arguments=None):
+    call = {"index": index}
+    if id is not None:
+        call["id"] = id
+        call["type"] = "function"
+    function = {}
+    if name is not None:
+        function["name"] = name
+    if arguments is not None:
+        function["arguments"] = arguments
+    if function:
+        call["function"] = function
+    return {"choices": [{"index": 0, "delta": {"tool_calls": [call]}}]}
+
+
+def _finish(reason):
+    return {"choices": [{"index": 0, "delta": {}, "finish_reason": reason}]}
+
+
+def test_generate_sends_tools_when_given():
+    tools = [{"type": "function", "function": {"name": "weather", "parameters": {}}}]
+    seen = []
+    list(_chat(_sse(_delta("ok"), "[DONE]"), seen=seen).generate([{"role": "user", "content": "hi"}], tools=tools))
+    assert json.loads(seen[0].content)["tools"] == tools
+
+    for empty in (None, []):
+        seen.clear()
+        list(_chat(_sse(_delta("ok"), "[DONE]"), seen=seen).generate([{"role": "user", "content": "hi"}], tools=empty))
+        assert "tools" not in json.loads(seen[0].content)
+
+
+def test_generate_yields_tool_calls_joined_by_index():
+    body = _sse(
+        _delta("Let me check."),
+        _tool_delta(0, id="call_1", name="weather", arguments=""),
+        _tool_delta(0, arguments='{"when":'),
+        _tool_delta(0, arguments=' "tomorrow"}'),
+        _finish("tool_calls"),
+        "[DONE]",
+    )
+    out = list(_chat(body).generate([{"role": "user", "content": "weather?"}]))
+    assert out == ["Let me check.", [ToolCall("call_1", "weather", '{"when": "tomorrow"}')]]
+
+
+def test_two_tool_calls_in_one_reply():
+    body = _sse(
+        _tool_delta(1, id="call_b", name="time", arguments="{}"),
+        _tool_delta(0, id="call_a", name="date"),
+        _tool_delta(0, arguments="{}"),
+        _finish("tool_calls"),
+        "[DONE]",
+    )
+    out = list(_chat(body).generate([{"role": "user", "content": "x"}]))
+    assert out == [[ToolCall("call_a", "date", "{}"), ToolCall("call_b", "time", "{}")]]
+
+
+def test_tool_call_without_text_is_not_an_error():
+    body = _sse(_tool_delta(0, id="call_1", name="voice_id_status", arguments="{}"), _finish("tool_calls"), "[DONE]")
+    out = list(_chat(body).generate([{"role": "user", "content": "x"}]))
+    assert out == [[ToolCall("call_1", "voice_id_status", "{}")]]
+
+
+def test_no_text_and_no_tool_calls_still_raises():
+    with pytest.raises(LlmUnavailable, match="model server returned no text"):
+        list(_chat(_sse(_finish("stop"), "[DONE]")).generate([{"role": "user", "content": "x"}]))
+
+
+def test_complete_ignores_tool_calls():
+    body = _sse(_delta("a"), _tool_delta(0, id="c", name="n", arguments="{}"), "[DONE]")
+    chat = _chat(body)
+    assert chat.complete("sys", [{"role": "user", "content": "x"}], 10) == "a"
+
+
+def test_system_prompt_mentions_tools():
+    assert "never guess them" in SYSTEM_PROMPT

@@ -3,6 +3,7 @@ OpenAI-compatible HTTP API (CLAUDE.md: models are reached over HTTP, never
 loaded in-process)."""
 import json
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 
 import httpx
 
@@ -40,8 +41,18 @@ SYSTEM_PROMPT = (
     "You can only change your long-term memory when a 'Memory change' note in "
     "your instructions says what was changed. Never say you saved, updated, "
     "moved or forgot something unless such a note says so; if the user asks "
-    "for a change and no note says it happened, tell them it didn't change."
+    "for a change and no note says it happened, tell them it didn't change. "
+    "Use your tools for live information such as the date, time and weather, "
+    "and for voice ID; never guess them. Before a tool call, say at most a "
+    "few words, such as 'Let me check.'"
 )
+
+
+@dataclass(frozen=True)
+class ToolCall:
+    id: str
+    name: str
+    arguments: str  # raw JSON text, as the model wrote it
 
 
 class LlmUnavailable(Exception):
@@ -66,9 +77,13 @@ class StrataChat:
         self._transport = transport
 
     def generate(
-        self, history: list[dict], should_stop: Callable[[], bool] = lambda: False
-    ) -> Iterator[str]:
-        """Stream the reply. Once should_stop() is true (checked before the
+        self,
+        history: list[dict],
+        should_stop: Callable[[], bool] = lambda: False,
+        tools: list[dict] | None = None,
+    ) -> Iterator[str | list[ToolCall]]:
+        """Stream the reply: text deltas, then, when the model called tools,
+        exactly one final list of ToolCall. Once should_stop() is true (checked before the
         request and on every line the server sends) it closes the connection,
         which frees Strata, and raises LlmInterrupted."""
         # Qwen's chat template allows a single system message, and only first:
@@ -84,6 +99,8 @@ class StrataChat:
             "max_tokens": LLM_MAX_TOKENS,
             **SAMPLING,
         }
+        if tools:
+            body["tools"] = tools
         yield from self._stream(body, require_text=True, should_stop=should_stop)
 
     def complete(
@@ -103,15 +120,17 @@ class StrataChat:
             "max_tokens": max_tokens,
             **EXTRACT_SAMPLING,
         }
-        return "".join(self._stream(body, require_text=False, should_stop=should_stop))
+        chunks = self._stream(body, require_text=False, should_stop=should_stop)
+        return "".join(c for c in chunks if isinstance(c, str))
 
     def _stream(
         self, body: dict, require_text: bool, should_stop: Callable[[], bool] = lambda: False
-    ) -> Iterator[str]:
+    ) -> Iterator[str | list[ToolCall]]:
         if should_stop():
             raise LlmInterrupted("stopped before the request was sent")
         yielded = False
         done = False
+        pending: dict[int, dict] = {}
         try:
             with httpx.Client(timeout=self._timeout_s, transport=self._transport) as client:
                 with client.stream("POST", f"{self._base_url}/v1/chat/completions", json=body) as response:
@@ -127,7 +146,9 @@ class StrataChat:
                             done = True
                             break
                         try:
-                            content = _content_of(json.loads(data))
+                            chunk = json.loads(data)
+                            content = _content_of(chunk)
+                            _collect_tool_calls(chunk, pending)
                         except (AttributeError, TypeError, KeyError, IndexError) as exc:
                             raise LlmUnavailable(
                                 f"model server sent an unexpected chunk: {type(exc).__name__}"
@@ -139,12 +160,17 @@ class StrataChat:
             raise LlmUnavailable(f"model server unreachable: {exc}") from exc
         except json.JSONDecodeError as exc:
             raise LlmUnavailable(f"model server sent malformed data: {exc}") from exc
-        if require_text and not yielded:
+        if require_text and not yielded and not pending:
             raise LlmUnavailable("model server returned no text")
         if not done:
             # A clean end without Strata's [DONE] marker means the answer was
             # cut off; don't let it pass as a complete turn.
             raise LlmUnavailable("model stream ended before the answer finished")
+        if pending:
+            yield [
+                ToolCall(call["id"], call["name"], call["arguments"])
+                for _, call in sorted(pending.items())
+            ]
 
 
 def _content_of(chunk: dict) -> str | None:
@@ -157,3 +183,26 @@ def _content_of(chunk: dict) -> str | None:
     if content is not None and not isinstance(content, str):
         raise TypeError(f"content is {type(content).__name__}, not text")
     return content
+
+
+def _collect_tool_calls(chunk: dict, pending: dict[int, dict]) -> None:
+    """Join the streamed tool-call pieces of one chunk into pending, by index:
+    the first non-empty id/name wins, argument text is concatenated."""
+    choices = chunk.get("choices") or []
+    if not choices:
+        return
+    for piece in (choices[0].get("delta") or {}).get("tool_calls") or []:
+        index = piece.get("index", 0)
+        if not isinstance(index, int):
+            raise TypeError(f"tool call index is {type(index).__name__}, not a number")
+        call = pending.setdefault(index, {"id": "", "name": "", "arguments": ""})
+        function = piece.get("function") or {}
+        if not call["id"] and piece.get("id"):
+            call["id"] = piece["id"]
+        if not call["name"] and function.get("name"):
+            call["name"] = function["name"]
+        arguments = function.get("arguments")
+        if arguments:
+            if not isinstance(arguments, str):
+                raise TypeError(f"arguments is {type(arguments).__name__}, not text")
+            call["arguments"] += arguments
