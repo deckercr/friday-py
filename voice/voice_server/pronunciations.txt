@@ -5,3 +5,10 @@ QWEN  K W EH1 N
 # Rick's daughter Allie, said like "alley". The word "ally" keeps its own sound.
 ALLIE  AE1 L IY0
 ALLIE'S  AE1 L IY0 Z
+# The dictionary has "reboot" but guesses these with the "ow" of "out" ("re-bouted").
+REBOOTED  R IY0 B UW1 T IH0 D
+REBOOTING  R IY0 B UW1 T IH0 NG
+# The dictionary's MEN-yoo came out like "main-u" once; a lighter first syllable
+# and a strong "yoo" sounded right in a listening check (2026-12-21).
+MENU  M EH2 N Y UW1
+MENUS  M EH2 N Y UW1 Z

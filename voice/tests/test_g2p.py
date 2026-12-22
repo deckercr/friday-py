@@ -54,3 +54,17 @@ def test_shipped_list_says_allie_like_alley():
     assert entries["allie"] == ["AE1", "L", "IY0"]
     assert entries["allie's"] == ["AE1", "L", "IY0", "Z"]
     assert "ally" not in entries  # the word "ally" keeps the dictionary's sound
+
+
+def test_shipped_list_says_rebooted_with_boo_not_bout():
+    entries = load_pronunciations(PRONUNCIATIONS, ARPABET)
+    # The dictionary has "reboot" but guessed the others with AW ("re-bouted").
+    assert entries["rebooted"] == ["R", "IY0", "B", "UW1", "T", "IH0", "D"]
+    assert entries["rebooting"] == ["R", "IY0", "B", "UW1", "T", "IH0", "NG"]
+    assert "reboot" not in entries  # already right in the dictionary
+
+
+def test_shipped_list_says_menu_with_a_strong_yoo():
+    entries = load_pronunciations(PRONUNCIATIONS, ARPABET)
+    assert entries["menu"] == ["M", "EH2", "N", "Y", "UW1"]
+    assert entries["menus"] == ["M", "EH2", "N", "Y", "UW1", "Z"]
