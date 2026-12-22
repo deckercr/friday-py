@@ -120,6 +120,10 @@ class VoiceId:
     def model(self) -> str | None:
         return getattr(self._client, "model", None)
 
+    def record(self, match: VoiceMatch, conversation_id: int | None) -> None:
+        """Keep a turn's score for the measurement (blocking; runs on the archive thread)."""
+        self._store.record_score(match, conversation_id, self.model or "")
+
     def identify(self, pcm: bytes, mic: str) -> VoiceMatch:
         """Blocking; never raises."""
         audio, seconds = voiced_audio(pcm)

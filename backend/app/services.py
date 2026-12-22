@@ -18,12 +18,13 @@ VOICE_RESTART_COMMAND = ["systemctl", "--user", "restart", "friday-voice"]
 
 
 class ServiceChecks:
-    def __init__(self, llm_url, voice_url, embed_url, database_url, get=httpx.get,
+    def __init__(self, llm_url, voice_url, embed_url, database_url, voiceid_url="", get=httpx.get,
                  connect=psycopg.connect, run=subprocess.run, clock=time.monotonic):
         self._llm_url = llm_url.rstrip("/")
         self._voice_url = voice_url.rstrip("/")
         self._embed_url = embed_url.rstrip("/")
         self._database_url = database_url
+        self._voiceid_url = voiceid_url.rstrip("/") if voiceid_url else ""
         self._get = get
         self._connect = connect
         self._run = run
@@ -75,6 +76,15 @@ class ServiceChecks:
         except Exception:
             return None
 
+    def _health_model(self, base_url: str) -> str | None:
+        try:
+            answer = self._get(f"{base_url}/health", timeout=CHECK_TIMEOUT)
+            answer.raise_for_status()
+            model = answer.json().get("model")
+            return model if isinstance(model, str) and model.strip() else None
+        except Exception:
+            return None
+
     def _database_version(self) -> str | None:
         if not self._database_url:
             return None
@@ -103,6 +113,8 @@ class ServiceChecks:
             lookups = {"model": lambda: self._model_name(self._llm_url),
                        "embed": lambda: self._model_name(self._embed_url),
                        "database": self._database_version}
+            if self._voiceid_url:
+                lookups["voiceid"] = lambda: self._health_model(self._voiceid_url)
             cached = self._details_cached or {}
             stale = {}
             for key, lookup in lookups.items():
@@ -113,7 +125,7 @@ class ServiceChecks:
                         continue
                 stale[key] = lookup
             if stale:
-                with ThreadPoolExecutor(max_workers=3) as pool:
+                with ThreadPoolExecutor(max_workers=4) as pool:
                     futures = {k: pool.submit(f) if up.get(k) == "up" else None for k, f in stale.items()}
                     fresh = {k: (fut.result() if fut else None) for k, fut in futures.items()}
                 self._details_cached = {**cached, **{k: (v, self._clock()) for k, v in fresh.items()}}
@@ -124,13 +136,17 @@ class ServiceChecks:
             now = self._clock()
             if self._cached is not None and now - self._cached_at < CACHE_SECONDS:
                 return dict(self._cached)
-            with ThreadPoolExecutor(max_workers=4) as pool:
+            with ThreadPoolExecutor(max_workers=5) as pool:
                 model = pool.submit(self._http, f"{self._llm_url}/v1/models")
                 voice = pool.submit(self._http, f"{self._voice_url}/health")
                 embed = pool.submit(self._http, f"{self._embed_url}/health")
                 database = pool.submit(self._database)
+                voiceid = (pool.submit(self._http, f"{self._voiceid_url}/health")
+                           if self._voiceid_url else None)
                 result = {"model": model.result(), "voice": voice.result(),
                           "embed": embed.result(), "database": database.result()}
+                if voiceid is not None:
+                    result["voiceid"] = voiceid.result()
             self._cached, self._cached_at = result, self._clock()
             return dict(result)
 

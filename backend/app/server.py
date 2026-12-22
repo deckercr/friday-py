@@ -26,6 +26,7 @@ from app.protocol import (
     ResponseTextMessage,
     TranscriptMessage,
     TurnEndMessage,
+    VoiceIdMessage,
     decode,
     encode,
 )
@@ -42,6 +43,7 @@ from app.memory.prompt import format_memory_block
 from app.memory.recall import RecallResult
 from app.sentence_chunker import SentenceChunker
 from app.speech import FenceFilter, ToolCallFilter, strip_tool_calls, to_speech
+from app.voiceid import VoiceMatch
 from app.turn_stream import (
     CHUNK_SECONDS,
     PAUSE_CHUNKS,
@@ -61,6 +63,8 @@ WORKER_JOIN_TIMEOUT_SECONDS = 120
 UNAVAILABLE_TEXT = "I can't reach my model right now."
 NOT_CAUGHT_TEXT = "I didn't catch that."
 ARCHIVE_CLOSE_TIMEOUT_SECONDS = 5
+# How long a finished reply waits for the turn's voice id before it is filed without one.
+VOICE_ID_WAIT_SECONDS = 1.0
 RECALL_TIMEOUT_SECONDS = 0.3
 # Sentences shorter than this are joined to the next before they are spoken:
 # the voice garbles a name at the end of a very short one ("Sure, Rick.").
@@ -228,6 +232,11 @@ class PendingTurn:
     leave_no_trace: bool
     interrupted: bool  # a barge-in was confirmed (or the client left) while it was being made
     at: datetime  # when the turn ended; the archive files it at this time
+    # The turn sounded like an enrolled person other than the user: kept in the
+    # session history, but neither archived nor extracted.
+    skip_archive: bool = False
+    # The turn's voice id task, to file its score once the conversation exists.
+    identify: asyncio.Task | None = None
 
 
 class _LockedSocket:
@@ -304,7 +313,7 @@ class _Session:
     once, and the archive files it at the time it ended."""
 
     def __init__(self, websocket, stt, tts, llm, llm_lock, history, recorder, gate, corrector,
-                 activity, reports_played: bool = False, partial_stt=None):
+                 activity, reports_played: bool = False, partial_stt=None, voiceid=None):
         self.socket = _LockedSocket(websocket)
         self._reports_played = reports_played
         self._stt, self._tts, self._llm, self._llm_lock = stt, tts, llm, llm_lock
@@ -347,6 +356,9 @@ class _Session:
         self._cancel: threading.Event | None = None
         self._pending: PendingTurn | None = None
         self._early_played: tuple[int, bool] | None = None
+        self._voiceid = voiceid
+        self._mic = "unknown"  # the open streamed turn's microphone
+        self._identifies: set[asyncio.Task] = set()
 
     def _turn_running(self) -> bool:
         return self._task is not None and not self._task.done()
@@ -357,6 +369,7 @@ class _Session:
         on_first_audio: Callable[[], None] | None = None,
         speculation: asyncio.Task | None = None,
         confirm: Callable[[], Awaitable[str | None]] | None = None,
+        turn_id: int | None = None, mic: str = "browser",
     ) -> threading.Event:
         """Answer a turn as a task; returns the event that cancels it. See
         _handle_utterance for transcript, on_commit (a draft), confirm and
@@ -366,6 +379,11 @@ class _Session:
         cancel = threading.Event()
         self._cancel = cancel
         self._early_played = None
+        identify = None
+        if self._voiceid is not None and raw_audio:
+            identify = asyncio.create_task(self._identify(raw_audio, mic, turn_id))
+            self._identifies.add(identify)
+            identify.add_done_callback(self._identifies.discard)
 
         async def run() -> None:
             try:
@@ -379,8 +397,10 @@ class _Session:
                         self._history, follow_up=follow_up, recorder=self._recorder,
                         gate=self._gate, corrector=self._corrector, cancel=cancel,
                         transcript=text, on_commit=on_commit, on_first_audio=on_first_audio,
-                        confirm=confirm,
+                        confirm=confirm, identify=identify,
                     )
+                if pending is None and identify is not None:
+                    identify.cancel()  # a cancelled draft or a dropped turn: no voice id to show
                 if pending is not None:
                     self._pending = pending
                     if not self._reports_played:
@@ -398,6 +418,61 @@ class _Session:
 
         self._task = self._track(asyncio.create_task(run()))
         return cancel
+
+    async def _identify(self, raw_audio: bytes, mic: str, turn_id: int | None) -> VoiceMatch | None:
+        """Who the turn sounded like: tell the window and log it. Never raises."""
+        try:
+            match = await asyncio.to_thread(self._voiceid.identify, raw_audio, mic)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("voice id failed")
+            return None
+        if match.known or match.best_score is not None:
+            logger.info(
+                "voice id turn %s: %s %.2f (second %s %.2f), %.1f s speech, mic %s",
+                turn_id, match.best_name or match.best_person_id, match.best_score,
+                match.second_name or match.second_person_id, match.second_score or 0.0,
+                match.speech_seconds, match.mic,
+            )
+        else:
+            logger.info("voice id turn %s: %s, %.1f s speech, mic %s",
+                        turn_id, match.reason, match.speech_seconds, match.mic)
+        try:
+            await self.socket.send_text(encode(_voice_id_message(match, turn_id)))
+        except Exception:
+            logger.exception("Failed to send the voice id to the client")
+        return match
+
+    def close_identifies(self) -> None:
+        """The session is closing: stop waiting for any voice id still running."""
+        for task in list(self._identifies):
+            task.cancel()
+
+    def _score(self, identify: asyncio.Task | None) -> None:
+        """File a turn's voice score on the archive thread, after the writes
+        already queued (so the turn's conversation exists). A voice id still
+        running files it when it finishes."""
+        if identify is None or self._recorder is None or self._voiceid is None:
+            return
+
+        def file(task: asyncio.Task) -> None:
+            if task.cancelled() or task.exception() is not None or task.result() is None:
+                return
+            match = task.result()
+            recorder, voiceid = self._recorder, self._voiceid
+            try:
+                recorder._submit(
+                    "Failed to record the voice score",
+                    lambda: voiceid.record(match, recorder.conversation_id),
+                )
+            except Exception:
+                logger.exception("Failed to queue the voice score")
+
+        if identify.done():
+            file(identify)
+        else:
+            identify.add_done_callback(file)
 
     def _track(self, task: asyncio.Task) -> asyncio.Task:
         self._tasks.add(task)
@@ -466,6 +541,8 @@ class _Session:
         await self.wait_for_turn()
         self.finalize()
         self._close_stream()
+        mic = parsed.get("mic")
+        self._mic = mic if isinstance(mic, str) and mic.strip() else "unknown"
         self._stream = TurnStream(
             turn_id, follow_up=parsed.get("follow_up") is True,
             pre_roll_bytes=pre_roll_bytes, pre_roll_voiced_seconds=float(pre_roll_voiced),
@@ -703,6 +780,7 @@ class _Session:
         cancel = self.start_turn(
             stream.audio(), follow_up=stream.follow_up, transcript=text, on_commit=on_commit,
             confirm=confirm if confirmed is not None else None,
+            turn_id=stream.turn_id, mic=self._mic,
         )
         draft = self._draft = _Draft(stream=stream, cancel=cancel, text=text, confirmed=confirmed)
 
@@ -811,7 +889,7 @@ class _Session:
 
             last_voice_at = self._last_voice_at
             self.start_turn(stream.audio(), follow_up=stream.follow_up, speculation=speculation,
-                            on_first_audio=log_first_audio)
+                            on_first_audio=log_first_audio, turn_id=stream.turn_id, mic=self._mic)
 
     def played(self, parsed: dict) -> None:
         sentences, complete = parsed.get("sentences"), parsed.get("complete")
@@ -851,13 +929,16 @@ class _Session:
         if turn.leave_no_trace:
             # A forget, or a correction that failed, stays out of the history
             # and is only a stub in the archive, however much of it played.
-            if self._recorder is not None:
+            if self._recorder is not None and not turn.skip_archive:
                 self._recorder.record(turn.transcript, turn.written, forgotten=True, at=turn.at)
+            self._score(turn.identify)
             return
         self._history.append({"role": "user", "content": turn.transcript})
         self._history.append({"role": "assistant", "content": said})
         _trim_history(self._history)
-        if self._recorder is not None:
+        if turn.skip_archive:
+            logger.info("turn not archived: sounded like another enrolled person")
+        elif self._recorder is not None:
             # The archive keeps everything she wrote (code included) for a reply
             # heard out, and only the sentences that played for one cut off. The
             # session history matches: the written reply for one heard in full,
@@ -865,10 +946,12 @@ class _Session:
             self._recorder.record(
                 turn.transcript, archived, interrupted=not complete, at=turn.at
             )
+        self._score(turn.identify)
 
 
 def create_app(stt, tts, llm, archive: Archive | None = None, recall=None,
-               activity: TurnActivity | None = None, corrector=None, partial_stt=None) -> FastAPI:
+               activity: TurnActivity | None = None, corrector=None, partial_stt=None,
+               voiceid=None) -> FastAPI:
     app = FastAPI()
     llm_lock = asyncio.Lock()
     gate = RecallGate(recall) if recall is not None else None
@@ -885,7 +968,7 @@ def create_app(stt, tts, llm, archive: Archive | None = None, recall=None,
         turns = _Session(
             websocket, stt, tts, llm, llm_lock, [], recorder, gate, corrector, activity,
             reports_played=websocket.query_params.get("played") == "1",
-            partial_stt=partial_stt,
+            partial_stt=partial_stt, voiceid=voiceid,
         )
         try:
             while True:
@@ -921,7 +1004,8 @@ def create_app(stt, tts, llm, archive: Archive | None = None, recall=None,
                         await turns.wait_for_turn()
                         turns.finalize()
                         raw_audio, buffer = bytes(buffer), bytearray()
-                        turns.start_turn(raw_audio, follow_up=parsed.get("follow_up") is True)
+                        turns.start_turn(raw_audio, follow_up=parsed.get("follow_up") is True,
+                                         mic="browser")
                     elif kind == "text_turn":
                         text = parsed.get("text")
                         text = text.strip() if isinstance(text, str) else ""
@@ -950,10 +1034,21 @@ def create_app(stt, tts, llm, archive: Archive | None = None, recall=None,
             finally:
                 # Also on server shutdown, when waiting raises CancelledError.
                 turns.finalize()
+                turns.close_identifies()
                 if recorder is not None:
                     await recorder.close()
 
     return app
+
+
+def _voice_id_message(match: VoiceMatch, turn_id: int | None) -> VoiceIdMessage:
+    name = None
+    if match.known:
+        name = match.best_name or ("you" if match.best_person_id == PRIMARY_PERSON_ID else None)
+    return VoiceIdMessage(
+        turn_id=turn_id, reason=match.reason, name=name, score=match.best_score,
+        second_name=match.second_name, second_score=match.second_score, mic=match.mic,
+    )
 
 
 def _trim_history(history: list) -> None:
@@ -1099,6 +1194,7 @@ async def _handle_utterance(
     on_commit: Callable[[str], Awaitable[None]] | None = None,
     on_first_audio: Callable[[], None] | None = None,
     confirm: Callable[[], Awaitable[str | None]] | None = None,
+    identify: asyncio.Task | None = None,
 ) -> PendingTurn | None:
     """Answer one utterance. Returns the finished reply as a PendingTurn for the
     session to finalize once it knows how much played, or None when there is
@@ -1247,10 +1343,19 @@ async def _handle_utterance(
         if not await commit():
             return None
         await websocket.send_text(encode(ResponseCompleteMessage(written=written_response)))
+        skip_archive = False
+        if identify is not None:
+            # Bounded: a slow voice id never holds up the next turn for long.
+            await asyncio.wait({identify}, timeout=VOICE_ID_WAIT_SECONDS)
+            if identify.done() and not identify.cancelled() and identify.exception() is None:
+                match = identify.result()
+                skip_archive = (
+                    match is not None and match.known and match.best_person_id != PRIMARY_PERSON_ID
+                )
         return PendingTurn(
             transcript=transcript, sentences=sentences, written=written_response,
             leave_no_trace=leave_no_trace, interrupted=cancel.is_set(),
-            at=datetime.now(timezone.utc),
+            at=datetime.now(timezone.utc), skip_archive=skip_archive, identify=identify,
         )
     except Exception as exc:
         logger.exception("Failed to handle utterance")

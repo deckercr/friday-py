@@ -3311,3 +3311,191 @@ def test_a_second_tool_call_only_reply_is_not_retried_again():
     assert [kind for kind, _, _ in items] == ["done"]
     assert items[-1][1] == ([], "")
     assert len(llm.calls) == 2
+
+
+# ---- Voice id (step 1, Task 4)
+
+from app.voiceid import VoiceMatch
+
+
+def _match(person_id=1, score=0.8, name=None, reason="scored", second=(2, 0.3, "Carrie")):
+    return VoiceMatch(
+        reason, 3.0, "mic-a", best_person_id=person_id, best_name=name, best_score=score,
+        second_person_id=second[0], second_name=second[2], second_score=second[1],
+        scores={person_id: score},
+    )
+
+
+class FakeVoiceId:
+    def __init__(self, match=None, block=None):
+        self.match = match or _match()
+        self.block = block
+        self.identified = []
+        self.recorded = []
+
+    def identify(self, pcm, mic):
+        self.identified.append((len(pcm), mic))
+        if self.block is not None:
+            self.block.wait(5)
+        return self.match
+
+    def record(self, match, conversation_id):
+        self.recorded.append((match, conversation_id))
+
+
+def _voice_app(voiceid, archive=None):
+    return create_app(FakeStt(), FakeTts(), FakeLlm(["Hi there."]), archive, voiceid=voiceid)
+
+
+def _turn_and_voice_id(ws, wait_for_voice_id=True):
+    """One end_utterance turn; returns (all messages, the voice_id message or None)."""
+    ws.send_bytes(_pcm(1000, 1.0))
+    ws.send_text(json.dumps({"type": "end_utterance"}))
+    messages, voice_id, complete = [], None, False
+    while not (complete and (voice_id is not None or not wait_for_voice_id)):
+        message = ws.receive()
+        if message.get("bytes") is not None:
+            continue
+        parsed = json.loads(message["text"])
+        messages.append(parsed)
+        complete = complete or parsed["type"] == "response_complete"
+        if parsed["type"] == "voice_id":
+            voice_id = parsed
+    return messages, voice_id
+
+
+def test_turn_sends_voice_id_with_name_and_score():
+    voiceid = FakeVoiceId(_match(person_id=2, score=0.71, name="Carrie", second=(1, 0.2, None)))
+    with TestClient(_voice_app(voiceid)).websocket_connect("/ws/session") as ws:
+        _, voice_id = _turn_and_voice_id(ws)
+    assert voice_id == {
+        "type": "voice_id", "turn_id": None, "reason": "scored", "name": "Carrie", "score": 0.71,
+        "second_name": None, "second_score": 0.2, "mic": "mic-a",
+    }
+
+
+def test_unnamed_user_is_you():
+    voiceid = FakeVoiceId(_match(person_id=1, score=0.9, name=None))
+    with TestClient(_voice_app(voiceid)).websocket_connect("/ws/session") as ws:
+        _, voice_id = _turn_and_voice_id(ws)
+    assert voice_id["name"] == "you"
+
+
+def test_turn_start_mic_reaches_identify():
+    voiceid = FakeVoiceId()
+    with TestClient(_voice_app(voiceid)).websocket_connect("/ws/session") as ws:
+        _stream_start(ws, 4, mic="alsa_input.usb-Blue")
+        ws.send_bytes(_pcm(1000, 1.0))
+        ws.send_bytes(_pcm(0, SILENCE_TO_END))
+        while True:
+            parsed = json.loads(ws.receive_text())
+            if parsed["type"] == "voice_id":
+                break
+    assert voiceid.identified[0][1] == "alsa_input.usb-Blue"
+    assert parsed["turn_id"] == 4 and parsed["mic"] == "mic-a"
+
+
+def test_turn_start_without_a_mic_is_unknown():
+    voiceid = FakeVoiceId()
+    with TestClient(_voice_app(voiceid)).websocket_connect("/ws/session") as ws:
+        _stream_start(ws, 1)
+        ws.send_bytes(_pcm(1000, 1.0))
+        ws.send_bytes(_pcm(0, SILENCE_TO_END))
+        while json.loads(ws.receive_text())["type"] != "voice_id":
+            pass
+    assert voiceid.identified[0][1] == "unknown"
+
+
+def test_old_end_utterance_flow_uses_mic_browser():
+    voiceid = FakeVoiceId()
+    with TestClient(_voice_app(voiceid)).websocket_connect("/ws/session") as ws:
+        _turn_and_voice_id(ws)
+    assert voiceid.identified == [(32000, "browser")]
+
+
+def test_unknown_voice_sends_null_name():
+    voiceid = FakeVoiceId(_match(person_id=3, score=0.42, name="Sam"))
+    with TestClient(_voice_app(voiceid)).websocket_connect("/ws/session") as ws:
+        _, voice_id = _turn_and_voice_id(ws)
+    assert voice_id["name"] is None and voice_id["score"] == 0.42
+
+
+def test_turn_sounding_like_another_enrolled_person_is_not_archived():
+    archive = FakeArchive()
+    voiceid = FakeVoiceId(_match(person_id=3, score=0.7, name="Sam"))
+    with TestClient(_voice_app(voiceid, archive)).websocket_connect("/ws/session?client=tray") as ws:
+        _turn_and_voice_id(ws)
+    assert _wait_until(lambda: ("end", "tray") in archive.calls)
+    assert [c for c in archive.calls if c[0] == "record"] == []
+
+
+def test_turn_sounding_like_another_person_still_reaches_the_history():
+    llm = FakeLlm(["Hi there."])
+    voiceid = FakeVoiceId(_match(person_id=3, score=0.7, name="Sam"))
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, FakeArchive(), voiceid=voiceid))
+    with client.websocket_connect("/ws/session") as ws:
+        _turn_and_voice_id(ws)
+        _turn_and_voice_id(ws)
+    assert [m["content"] for m in llm.calls[1] if m["role"] != "system"][:2] == [
+        "hello world", "Hi there."]
+
+
+def test_turn_sounding_like_the_user_is_archived():
+    archive = FakeArchive()
+    voiceid = FakeVoiceId(_match(person_id=1, score=0.7))
+    with TestClient(_voice_app(voiceid, archive)).websocket_connect("/ws/session?client=tray") as ws:
+        _turn_and_voice_id(ws)
+    assert _wait_until(lambda: ("record", "tray", "hello world", "Hi there.") in archive.calls)
+
+
+def test_voiceid_unavailable_turn_is_answered_and_archived():
+    archive = FakeArchive()
+    voiceid = FakeVoiceId(VoiceMatch("unavailable", 3.0, "mic-a"))
+    with TestClient(_voice_app(voiceid, archive)).websocket_connect("/ws/session?client=tray") as ws:
+        messages, voice_id = _turn_and_voice_id(ws)
+    assert voice_id["reason"] == "unavailable" and voice_id["name"] is None
+    assert any(m["type"] == "response_text" for m in messages)
+    assert _wait_until(lambda: ("record", "tray", "hello world", "Hi there.") in archive.calls)
+
+
+def test_slow_voiceid_does_not_delay_the_reply(monkeypatch):
+    monkeypatch.setattr("app.server.VOICE_ID_WAIT_SECONDS", 0.2)
+    block = threading.Event()
+    archive = FakeArchive()
+    voiceid = FakeVoiceId(block=block)
+    try:
+        with TestClient(_voice_app(voiceid, archive)).websocket_connect("/ws/session?client=tray") as ws:
+            messages, voice_id = _turn_and_voice_id(ws, wait_for_voice_id=False)
+            assert voice_id is None
+            assert messages[-1]["type"] == "response_complete"
+            assert _wait_until(lambda: ("record", "tray", "hello world", "Hi there.") in archive.calls)
+    finally:
+        block.set()
+
+
+def test_no_voiceid_service_turns_behave_as_before():
+    archive = FakeArchive()
+    with TestClient(_voice_app(None, archive)).websocket_connect("/ws/session?client=tray") as ws:
+        messages = _one_turn(ws)
+    assert not any(m[0] == "voice_id" for m in messages)
+    assert _wait_until(lambda: ("record", "tray", "hello world", "Hi there.") in archive.calls)
+
+
+def test_score_is_recorded_with_the_conversation_id():
+    archive = ConversationArchive()
+    voiceid = FakeVoiceId(_match(person_id=1, score=0.9))
+    with TestClient(_voice_app(voiceid, archive)).websocket_connect("/ws/session?client=tray") as ws:
+        _turn_and_voice_id(ws)
+    assert _wait_until(lambda: len(voiceid.recorded) == 1)
+    assert voiceid.recorded[0][0] is voiceid.match and voiceid.recorded[0][1] == 42
+
+
+def test_typed_turns_are_not_identified():
+    voiceid = FakeVoiceId()
+    with TestClient(_voice_app(voiceid)).websocket_connect("/ws/session") as ws:
+        ws.send_text(json.dumps({"type": "text_turn", "text": "hi"}))
+        while True:
+            message = ws.receive()
+            if message.get("text") and json.loads(message["text"])["type"] == "response_complete":
+                break
+    assert voiceid.identified == []
