@@ -1225,6 +1225,7 @@ def _generate_and_synthesize(
     With tools, a reply that ends in tool calls runs them (putting ("tool",
     note) for each that has a note) and asks again with the calls and results
     added, at most MAX_TOOL_ROUNDS times; those messages stay in this thread.
+    Only a tool that ran without error, refusal or timeout is noted.
     In a draft, a state-changing tool first puts ("await_commit") and waits on
     gate; it runs only once the turn has committed."""
     cancel = cancel if cancel is not None else threading.Event()
@@ -1331,8 +1332,8 @@ def _generate_and_synthesize(
             tool = tools.get(call.name)
             if not may_run(tool):
                 return False
-            result = tools.run(call, ctx)
-            if tool is not None and tool.note:
+            result, status = tools.run_with_status(call, ctx)
+            if status == "ok" and tool is not None and tool.note:
                 result_queue.put(("tool", tool.note, None))
             messages.append({"role": "tool", "tool_call_id": call_id, "content": result})
             if cancel.is_set():
@@ -1579,14 +1580,14 @@ async def _handle_utterance(
         ]
         messages = [*leading, *messages]
         ctx = ToolContext(typed=typed, draft=on_commit is not None)
-        gate = _CommitGate()
+        commit_gate = _CommitGate()
         tool_notes: list[str] = []
 
         async with llm_lock:
             result_queue: queue.Queue = queue.Queue()
             worker = threading.Thread(
                 target=_generate_and_synthesize,
-                args=(llm, tts, messages, result_queue, cancel, tools, ctx, gate),
+                args=(llm, tts, messages, result_queue, cancel, tools, ctx, commit_gate),
                 daemon=True,
             )
             worker.start()
@@ -1618,10 +1619,10 @@ async def _handle_utterance(
                         # A draft reached a state-changing tool: it runs only
                         # once the turn is committed.
                         if await commit():
-                            gate.approved = True
+                            commit_gate.approved = True
                         else:
                             cancel.set()
-                        gate.event.set()
+                        commit_gate.event.set()
                     elif kind == "done":
                         sentences, written_response = payload
                         # Sentences held back after a confirmed barge-in were never
@@ -1631,7 +1632,7 @@ async def _handle_utterance(
                     elif kind == "error":
                         raise RuntimeError(payload)
             finally:
-                gate.event.set()  # a worker waiting on the commit never hangs
+                commit_gate.event.set()  # a worker waiting on the commit never hangs
                 await asyncio.to_thread(worker.join, WORKER_JOIN_TIMEOUT_SECONDS)
                 if worker.is_alive():
                     logger.warning(

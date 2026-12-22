@@ -4079,6 +4079,17 @@ def test_barge_in_during_tool_round_stops():
     assert pending is not None and pending.interrupted
     assert pending.written == "Let me look."
 
+    # Finalized like any cut-off reply: the history's answer ends with the mark.
+    from app.server import CUT_OFF_MARK, _Session
+
+    history = []
+    session = _Session(RecordingWebSocket(), FakeStt(), FakeTts(), llm, asyncio.Lock(), history,
+                       None, None, None, None)
+    session._pending = pending
+    session.finalize()
+    assert history[-1]["role"] == "assistant"
+    assert history[-1]["content"].endswith(CUT_OFF_MARK)
+
 
 def test_typed_turn_offers_only_read_only_tools():
     events = []
@@ -4129,6 +4140,48 @@ def test_draft_pauses_before_state_changing_tool():
     assert pending is None
     assert ws.events == []
     assert len(llm.calls) == 1
+
+
+def test_draft_cancelled_while_waiting_at_the_commit_never_runs_the_tool():
+    events = []
+    cancel = threading.Event()
+    llm = ScriptedToolLlm([[ToolCall("w1", "writer", "{}")]], ["Done it for you."])
+    ws = RecordingWebSocket()
+
+    async def on_commit(text):
+        events.append("committed")
+
+    async def confirm():
+        # A voiced chunk arrives while the worker waits at the commit.
+        cancel.set()
+        return "change it."
+
+    async def go():
+        return await asyncio.wait_for(_handle_utterance(
+            ws, b"\x00\x00" * 100, FakeStt(), FakeTts(), llm, asyncio.Lock(), [],
+            cancel=cancel, transcript="change it.", on_commit=on_commit, confirm=confirm,
+            tools=ToolBox([_writer(events)]),
+        ), timeout=5)
+
+    pending = asyncio.run(go())
+    assert events == []
+    assert pending is None
+    assert ws.events == []
+    assert len(llm.calls) == 1
+
+
+def test_typed_turn_never_notes_a_refused_tool():
+    events = []
+    # The model calls the state-changing tool anyway, though it wasn't offered.
+    llm = ScriptedToolLlm([[ToolCall("w1", "writer", "{}")]], ["I can't do that from here."])
+    client = TestClient(create_app(SttThatMustNotRun(), FakeTts(), llm,
+                                   tools=ToolBox([current_time_tool(), _writer(events)])))
+    with client.websocket_connect("/ws/session") as ws:
+        _type(ws, "change it")
+        messages = _receive_until_complete(ws)
+    assert events == []
+    assert messages[-1][1]["tools"] == []
+    assert llm.calls[1][-1]["content"] == "That can't be done from a typed message."
 
 
 def test_draft_runs_read_only_tools_without_waiting():

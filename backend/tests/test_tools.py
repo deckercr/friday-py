@@ -128,3 +128,14 @@ def test_current_time_tool():
     out = tool.handler({}, CTX)
     assert out == "Now: Tuesday, December 22, 2026, 10:41 AM CST. Time zone: CST."
     assert tool.parameters["properties"] == {}
+
+
+def test_run_with_status_reports_how_it_went():
+    box = _box()
+    assert box.run_with_status(_call("echo", '{"text": "hi"}'), CTX) == ("echo hi", "ok")
+    assert box.run_with_status(_call("echo", "{}"), CTX)[1] == "error"
+    assert box.run_with_status(_call("nope", "{}"), CTX)[1] == "error"
+    assert box.run_with_status(_call("writer", "{}"), ToolContext(typed=True))[1] == "refused"
+    slow = ToolBox([Tool("slow", "d", {"type": "object", "properties": {}},
+                         lambda a, c: time.sleep(0.5) or "late", timeout_s=0.05)])
+    assert slow.run_with_status(_call("slow", "{}"), CTX) == ("slow took too long.", "timeout")

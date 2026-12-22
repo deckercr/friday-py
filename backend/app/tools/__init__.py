@@ -79,11 +79,15 @@ class ToolBox:
         return tool.note if tool else ""
 
     def run(self, call: ToolCall, ctx: ToolContext) -> str:
+        return self.run_with_status(call, ctx)[0]
+
+    def run_with_status(self, call: ToolCall, ctx: ToolContext) -> tuple[str, str]:
+        """The result string and how it went: ok, error, timeout or refused."""
         started = time.monotonic()
         result, status = self._run(call, ctx)
         ms = int((time.monotonic() - started) * 1000)
         logger.info("tool %s took %d ms: %s", call.name, ms, status)
-        return result
+        return result, status
 
     def _run(self, call: ToolCall, ctx: ToolContext) -> tuple[str, str]:
         name = call.name
