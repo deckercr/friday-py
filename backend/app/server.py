@@ -235,6 +235,7 @@ class PendingTurn:
     # The turn sounded like an enrolled person other than the user: kept in the
     # session history, but neither archived nor extracted.
     skip_archive: bool = False
+    other_person_id: int | None = None
     # The turn's voice id task, to file its score once the conversation exists.
     identify: asyncio.Task | None = None
 
@@ -937,7 +938,7 @@ class _Session:
         self._history.append({"role": "assistant", "content": said})
         _trim_history(self._history)
         if turn.skip_archive:
-            logger.info("turn not archived: sounded like another enrolled person")
+            logger.info("turn not archived: sounded like person %d", turn.other_person_id)
         elif self._recorder is not None:
             # The archive keeps everything she wrote (code included) for a reply
             # heard out, and only the sentences that played for one cut off. The
@@ -1039,6 +1040,16 @@ def create_app(stt, tts, llm, archive: Archive | None = None, recall=None,
                     await recorder.close()
 
     return app
+
+
+def _other_person(identify: asyncio.Task) -> int | None:
+    """The enrolled person other than the user a finished voice id matched, if any."""
+    if not identify.done() or identify.cancelled() or identify.exception() is not None:
+        return None
+    match = identify.result()
+    if match is not None and match.known and match.best_person_id != PRIMARY_PERSON_ID:
+        return match.best_person_id
+    return None
 
 
 def _voice_id_message(match: VoiceMatch, turn_id: int | None) -> VoiceIdMessage:
@@ -1260,8 +1271,17 @@ async def _handle_utterance(
         outcome = None
         # A draft never corrects: a correction writes memory, which a cancelled
         # draft could not undo (the session never drafts one; this is a backstop).
-        if corrector is not None and recorder is not None and on_commit is None \
-                and wants_correction(transcript):
+        other_person_id = None
+        correcting = corrector is not None and recorder is not None and on_commit is None \
+            and wants_correction(transcript)
+        if correcting and identify is not None:
+            # Another enrolled person's words never change the user's memory.
+            await asyncio.wait({identify}, timeout=VOICE_ID_WAIT_SECONDS)
+            other_person_id = _other_person(identify)
+            if other_person_id is not None:
+                logger.info("correction skipped: sounded like person %d", other_person_id)
+                correcting = False
+        if correcting:
             outcome = await _run_correction(
                 corrector, recorder, transcript, history[-2 * RECENT_EXCHANGES:]
             )
@@ -1343,19 +1363,15 @@ async def _handle_utterance(
         if not await commit():
             return None
         await websocket.send_text(encode(ResponseCompleteMessage(written=written_response)))
-        skip_archive = False
-        if identify is not None:
+        if identify is not None and other_person_id is None:
             # Bounded: a slow voice id never holds up the next turn for long.
             await asyncio.wait({identify}, timeout=VOICE_ID_WAIT_SECONDS)
-            if identify.done() and not identify.cancelled() and identify.exception() is None:
-                match = identify.result()
-                skip_archive = (
-                    match is not None and match.known and match.best_person_id != PRIMARY_PERSON_ID
-                )
+            other_person_id = _other_person(identify)
         return PendingTurn(
             transcript=transcript, sentences=sentences, written=written_response,
             leave_no_trace=leave_no_trace, interrupted=cancel.is_set(),
-            at=datetime.now(timezone.utc), skip_archive=skip_archive, identify=identify,
+            at=datetime.now(timezone.utc), skip_archive=other_person_id is not None,
+            other_person_id=other_person_id, identify=identify,
         )
     except Exception as exc:
         logger.exception("Failed to handle utterance")

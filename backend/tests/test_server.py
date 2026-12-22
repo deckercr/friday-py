@@ -3468,7 +3468,10 @@ def test_slow_voiceid_does_not_delay_the_reply(monkeypatch):
             messages, voice_id = _turn_and_voice_id(ws, wait_for_voice_id=False)
             assert voice_id is None
             assert messages[-1]["type"] == "response_complete"
-            assert _wait_until(lambda: ("record", "tray", "hello world", "Hi there.") in archive.calls)
+            # The identify is still blocked (5 s): the wait is what bounds the archive write.
+            assert _wait_until(lambda: ("record", "tray", "hello world", "Hi there.") in archive.calls,
+                               timeout=1.5)
+            assert not block.is_set()
     finally:
         block.set()
 
@@ -3499,3 +3502,46 @@ def test_typed_turns_are_not_identified():
             if message.get("text") and json.loads(message["text"])["type"] == "response_complete":
                 break
     assert voiceid.identified == []
+
+
+def _correction_voice_app(voiceid, corrector, archive):
+    stt = ScriptedStt("remember that I like tea")
+    return TestClient(create_app(
+        stt, FakeTts(), FakeLlm(["Hi there."]), archive, corrector=corrector, voiceid=voiceid))
+
+
+def test_another_persons_correction_is_not_run_and_not_archived(caplog):
+    caplog.set_level(logging.INFO)
+    corrector, archive = FakeCorrector(), FormArchive()
+    voiceid = FakeVoiceId(_match(person_id=3, score=0.7, name="Sam"))
+    with _correction_voice_app(voiceid, corrector, archive).websocket_connect(
+            "/ws/session?client=tray") as ws:
+        _turn_and_voice_id(ws)
+    assert _wait_until(lambda: ("end",) in archive.calls)
+    assert corrector.calls == []
+    assert [c for c in archive.calls if c[0] == "record"] == []
+    assert any("correction skipped: sounded like person 3" in r.getMessage() for r in caplog.records)
+    assert any("turn not archived: sounded like person 3" in r.getMessage() for r in caplog.records)
+
+
+def test_the_users_correction_still_runs():
+    corrector, archive = FakeCorrector(), FormArchive()
+    voiceid = FakeVoiceId(_match(person_id=1, score=0.9))
+    with _correction_voice_app(voiceid, corrector, archive).websocket_connect(
+            "/ws/session?client=tray") as ws:
+        _turn_and_voice_id(ws)
+    assert len(corrector.calls) == 1 and corrector.calls[0][0] == 1
+
+
+def test_correction_runs_when_the_voice_id_is_not_ready(monkeypatch):
+    monkeypatch.setattr("app.server.VOICE_ID_WAIT_SECONDS", 0.2)
+    block = threading.Event()
+    corrector, archive = FakeCorrector(), FormArchive()
+    voiceid = FakeVoiceId(_match(person_id=3, score=0.7, name="Sam"), block=block)
+    try:
+        with _correction_voice_app(voiceid, corrector, archive).websocket_connect(
+                "/ws/session?client=tray") as ws:
+            _turn_and_voice_id(ws, wait_for_voice_id=False)
+        assert len(corrector.calls) == 1
+    finally:
+        block.set()
