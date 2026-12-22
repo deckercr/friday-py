@@ -6,6 +6,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app.activity import TurnActivity
 from app.avatar import AVATAR_PATH, avatar_router
+from app.backups import Backups, backups_router, default_backup_dir
 from app.llm import DEFAULT_MODEL, DEFAULT_URL, StrataChat
 from app.logging_setup import configure_logging
 from app.memory import build_memory
@@ -62,6 +63,15 @@ def build_app():
         os.environ.get("FRIDAY_VOICE_URL", DEFAULT_VOICE_URL),
         os.environ.get("FRIDAY_EMBED_URL", DEFAULT_EMBED_URL),
         os.environ.get("FRIDAY_DATABASE_URL"),
+    )))
+    home = Path.home()
+    app.include_router(backups_router(Backups(
+        default_backup_dir(),
+        os.environ.get("FRIDAY_DATABASE_URL"),
+        BASE_DIR.parent,
+        home / ".config" / "systemd" / "user",
+        home / ".config" / "friday" / "backup.env",
+        home / ".local" / "state" / "friday" / "restore-status.json",
     )))
     app.include_router(avatar_router(AVATAR_PATH))
     app.mount("/app", StaticFiles(directory=str(BASE_DIR.parent / "frontend" / "app"), html=True), name="app")

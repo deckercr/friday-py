@@ -122,7 +122,37 @@ test_unreadable_live_log_with_flag_restores_without_import() {
     "$(steps "$d")"
 }
 
+test_status_file_goes_running_then_ok() {
+  local d="$TMP/status-ok"; setup "$d"
+  # pg_restore stub checks the status file while the restore is in flight.
+  cat > "$d/bin/pg_restore" <<'EOF2'
+#!/usr/bin/env bash
+if [[ "$1" != "-l" ]]; then cp "$FRIDAY_RESTORE_STATUS" "$STATUS_COPY"; fi
+exit 0
+EOF2
+  chmod +x "$d/bin/pg_restore"
+  local status=0
+  LOG="$d/log" HOME="$d/home" XDG_STATE_HOME="$d/state" PATH="$d/bin:$PATH" \
+    FRIDAY_RESTORE_STATUS="$d/st/restore-status.json" STATUS_COPY="$d/during.json" \
+    bash "$SCRIPT" "$d/friday.dump" > "$d/out" 2>&1 || status=$?
+  check "status_ok exit" 0 "$status"
+  check "status_ok during" running "$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["state"])' "$d/during.json")"
+  check "status_ok after" "ok|friday.dump" "$(python3 -c 'import json,sys;j=json.load(open(sys.argv[1]));print(j["state"]+"|"+j["dump"])' "$d/st/restore-status.json")"
+}
+
+test_status_file_says_failed_with_the_message() {
+  local d="$TMP/status-fail"; setup "$d"
+  local status=0
+  LOG="$d/log" HOME="$d/home" XDG_STATE_HOME="$d/state" PATH="$d/bin:$PATH" FAIL_RESTORE=1 \
+    FRIDAY_RESTORE_STATUS="$d/st/restore-status.json" bash "$SCRIPT" "$d/friday.dump" > "$d/out" 2>&1 || status=$?
+  check "status_fail exit" 1 "$status"
+  check "status_fail state" failed "$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["state"])' "$d/st/restore-status.json")"
+  check "status_fail message" 1 "$(python3 -c 'import json,sys;m=json.load(open(sys.argv[1]))["message"];print(int("not been changed" in m or "not changed" in m) and "friday-backend is stopped" in m)' "$d/st/restore-status.json" | sed 's/True/1/;s/False/0/')"
+}
+
 test_successful_restore_runs_steps_in_order
+test_status_file_goes_running_then_ok
+test_status_file_says_failed_with_the_message
 test_unreadable_dump_changes_nothing
 test_failed_restore_keeps_backend_stopped_and_snapshot
 test_failed_import_after_restore_says_finish_by_hand
