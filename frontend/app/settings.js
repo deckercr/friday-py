@@ -4,6 +4,12 @@ function startSettings({ root, tray }) {
   const speed = root.querySelector("#voice-speed");
   const speedVal = root.querySelector("#voice-speed-val");
   const voiceErr = root.querySelector("#voice-error");
+  const unitRadios = Array.from(root.querySelectorAll('input[name="units"]'));
+  const homeLine = root.querySelector("#weather-home");
+  const placeQ = root.querySelector("#place-q");
+  const placeSearch = root.querySelector("#place-search");
+  const placeResults = root.querySelector("#place-results");
+  const weatherErr = root.querySelector("#weather-error");
   const svcErr = root.querySelector("#svc-error");
   const restartVoice = root.querySelector("#restart-voice");
   const mute = root.querySelector("#mute-switch");
@@ -42,6 +48,8 @@ function startSettings({ root, tray }) {
     radios.forEach((r) => { r.checked = r.value === s.voice; });
     speed.value = s.speed;
     speedVal.textContent = fmt(s.speed);
+    homeLine.textContent = "Home: " + (s.home && s.home.name ? s.home.name : "not set");
+    unitRadios.forEach((r) => { r.checked = r.value === s.units; });
   }
   async function errorText(r) {
     try { const j = await r.json(); if (j && j.detail) return String(j.detail); } catch (e) { /* not JSON */ }
@@ -53,8 +61,8 @@ function startSettings({ root, tray }) {
       if (r.ok) paint(await r.json());
     } catch (e) { /* backend unreachable; keep what is shown */ }
   }
-  async function save(change) {
-    showErr(voiceErr, "");
+  async function save(change, errEl = voiceErr) {
+    showErr(errEl, "");
     try {
       const r = await fetch("/api/settings", {
         method: "PUT",
@@ -64,13 +72,43 @@ function startSettings({ root, tray }) {
       if (!r.ok) throw new Error(await errorText(r));
       paint(await r.json());
     } catch (e) {
-      showErr(voiceErr, e.message || "Couldn't save");
+      showErr(errEl, e.message || "Couldn't save");
       if (saved) paint(saved);
     }
   }
   radios.forEach((r) => r.addEventListener("change", () => { if (r.checked) save({ voice: r.value }); }));
   speed.addEventListener("input", () => { speedVal.textContent = fmt(speed.value); });
   speed.addEventListener("change", () => save({ speed: Number(speed.value) }));
+  unitRadios.forEach((r) => r.addEventListener("change", () => { if (r.checked) save({ units: r.value }, weatherErr); }));
+
+  async function searchPlaces() {
+    const q = placeQ.value.trim();
+    showErr(weatherErr, "");
+    placeResults.replaceChildren();
+    if (q.length < 2) { showErr(weatherErr, "Type at least 2 letters."); return; }
+    placeSearch.disabled = true;
+    try {
+      const r = await fetch("/api/settings/places?q=" + encodeURIComponent(q));
+      if (!r.ok) throw new Error(await errorText(r));
+      const { places } = await r.json();
+      if (!places || !places.length) showErr(weatherErr, "No places found.");
+      (places || []).slice(0, 5).forEach((p) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.textContent = p.name;
+        b.addEventListener("click", async () => {
+          await save({ home: { name: p.name, latitude: p.latitude, longitude: p.longitude } }, weatherErr);
+          placeResults.replaceChildren();
+        });
+        placeResults.appendChild(b);
+      });
+    } catch (e) {
+      showErr(weatherErr, e.message || "The place search didn't answer.");
+    }
+    placeSearch.disabled = false;
+  }
+  placeSearch.addEventListener("click", searchPlaces);
+  placeQ.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); searchPlaces(); } });
 
   async function refreshServices() {
     try {

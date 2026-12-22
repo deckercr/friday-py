@@ -113,6 +113,12 @@ function startChat({ chat, input, send, light, speaker, codeTab }, { port }) {
         view.addEventListener("click", () => codeTab.show(id));
         replyBubble.appendChild(view);
       }
+      if (Array.isArray(ev.tools) && ev.tools.length && replyBubble) {
+        const t = document.createElement("div");
+        t.className = "toolnote";
+        t.textContent = ev.tools.join(", ");
+        replyBubble.appendChild(t);
+      }
       if (ev.cut_off && replyBubble) {
         const m = document.createElement("span");
         m.className = "muted";

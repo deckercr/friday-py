@@ -438,6 +438,21 @@ def test_read_reply_yields_written_before_returning():
     assert events[-1] == ("written", text)
 
 
+def test_read_reply_yields_tools_before_returning():
+    connection = FakeConnection([
+        json.dumps({"type": "response_text", "text": "Hi."}),
+        json.dumps({"type": "response_complete", "written": "Hi.", "tools": ["checked the weather"]}),
+    ])
+    events = list(FridayClient(connection)._read_reply())
+    assert ("tools", ["checked the weather"]) in events
+    assert events.index(("tools", ["checked the weather"])) < len(events)
+
+
+def test_read_reply_without_tools_yields_no_tools_event():
+    connection = FakeConnection([json.dumps({"type": "response_complete", "written": "Hi.", "tools": []})])
+    assert [e for e in FridayClient(connection)._read_reply() if e[0] == "tools"] == []
+
+
 def test_read_reply_without_written_yields_nothing_extra():
     connection = FakeConnection([json.dumps({"type": "response_complete"})])
     assert list(FridayClient(connection)._read_reply()) == []
