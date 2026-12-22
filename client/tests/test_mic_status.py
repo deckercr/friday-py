@@ -119,6 +119,7 @@ def test_working_when_chunks_have_sound(tmp_path):
         "current_speakers": ARCTIS,
         "volume": None,
         "base_volume": None,
+        "speakers_volume": None,
     }
 
 
@@ -278,6 +279,24 @@ def test_volume_is_none_when_unknown(tmp_path):
     assert report["volume"] is None and report["base_volume"] is None
     status, clock, lists = make(tmp_path, state=None)
     assert status.check()["volume"] is None
+
+
+def test_check_reports_the_current_speakers_volume(tmp_path):
+    sinks = json.dumps([
+        _with_volume(ARCTIS, "Arctis", [42, 43, 44], 100),
+        _with_volume("friday-ec-sink", "ec", [100], 100),
+    ])
+    status, clock, lists = make(tmp_path, sinks=sinks)
+    assert status.check()["speakers_volume"] == 43  # average of the channels
+    status, clock, lists = make(tmp_path, sinks=json.dumps([_with_volume("other", "Other", [70], 100)]))
+    assert status.check()["speakers_volume"] is None  # the speakers aren't there
+    status, clock, lists = make(tmp_path, state=None)
+    assert status.check()["speakers_volume"] is None
+
+
+def test_current_speakers_reads_the_state_file(tmp_path):
+    status, clock, lists = make(tmp_path)
+    assert status.current_speakers() == ARCTIS
 
 
 def test_current_mic_reads_the_state_file(tmp_path):

@@ -86,12 +86,15 @@
           <span class="mlevel"><span class="fill" id="mic-level"></span></span></div>
         <div class="row"><label for="mic-select">Mic</label>
           <select id="mic-select" class="grow" disabled></select></div>
-        <div class="row"><label for="speakers-select">Speakers</label>
-          <select id="speakers-select" class="grow" disabled></select></div>
-        <div class="row"><label for="mic-volume">Volume</label>
+        <div class="row"><label for="mic-volume">Mic volume</label>
           <input type="range" id="mic-volume" min="0" max="100" step="1" disabled>
           <span id="mic-volume-val">—</span></div>
         <div class="hint" id="mic-volume-note" hidden></div>
+        <div class="row"><label for="speakers-select">Speakers</label>
+          <select id="speakers-select" class="grow" disabled></select></div>
+        <div class="row"><label for="speakers-volume">Speaker volume</label>
+          <input type="range" id="speakers-volume" min="0" max="100" step="1" disabled>
+          <span id="speakers-volume-val">—</span></div>
         <div class="row"><span class="grow">Mute mic</span>
           <button type="button" id="mute-switch" class="switch" role="switch" aria-checked="false" aria-label="Mute mic" disabled><span class="knob"></span></button></div>
         <div class="row"><span class="grow" id="audio-status"></span>

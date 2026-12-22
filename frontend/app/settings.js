@@ -18,7 +18,10 @@ function startSettings({ root, tray }) {
   const micVolume = root.querySelector("#mic-volume");
   const micVolumeVal = root.querySelector("#mic-volume-val");
   const micVolumeNote = root.querySelector("#mic-volume-note");
+  const speakersVolume = root.querySelector("#speakers-volume");
+  const speakersVolumeVal = root.querySelector("#speakers-volume-val");
   let draggingVolume = false;
+  let draggingSpeakersVolume = false;
   const MIC_WORDS = {
     working: "Working",
     unplugged: "Unplugged — plug it back in",
@@ -116,6 +119,7 @@ function startSettings({ root, tray }) {
     micSelect.disabled = !on || audioBusy || !micSelect.options.length;
     speakersSelect.disabled = !on || audioBusy || !speakersSelect.options.length;
     micVolume.disabled = !on || audioBusy || !(micReport && micReport.current && Number.isFinite(micReport.volume));
+    speakersVolume.disabled = !on || audioBusy || !(micReport && micReport.current_speakers && Number.isFinite(micReport.speakers_volume));
     note.hidden = on;
     if (!on) { audioBusy = false; audioStatus.textContent = ""; }
   }
@@ -145,6 +149,7 @@ function startSettings({ root, tray }) {
     fillSelect(speakersSelect, r ? r.speakers : [], r ? r.current_speakers : "");
     if (!status) micLevel.style.width = "0%";
     paintMicVolume();
+    paintSpeakersVolume();
     trayState();
   }
   function paintMicVolume() {
@@ -166,6 +171,23 @@ function startSettings({ root, tray }) {
   });
   ["pointerup", "pointercancel", "blur"].forEach((name) => {
     micVolume.addEventListener(name, () => { setTimeout(() => { draggingVolume = false; paintMicVolume(); }, 300); });  // after "change" has sent the value
+  });
+  function paintSpeakersVolume() {
+    const r = micReport;
+    const v = r && Number.isFinite(r.speakers_volume) ? r.speakers_volume : null;
+    if (!draggingSpeakersVolume) {
+      speakersVolume.value = v === null ? 0 : v;
+      speakersVolumeVal.textContent = v === null ? "—" : v + "%";
+    }
+  }
+  speakersVolume.addEventListener("pointerdown", () => { draggingSpeakersVolume = true; });
+  speakersVolume.addEventListener("input", () => { draggingSpeakersVolume = true; speakersVolumeVal.textContent = speakersVolume.value + "%"; });
+  speakersVolume.addEventListener("change", () => {
+    if (tray) tray.send({ type: "set_speakers_volume", value: Number(speakersVolume.value) });
+    draggingSpeakersVolume = false;
+  });
+  ["pointerup", "pointercancel", "blur"].forEach((name) => {
+    speakersVolume.addEventListener(name, () => { setTimeout(() => { draggingSpeakersVolume = false; paintSpeakersVolume(); }, 300); });
   });
   micSelect.addEventListener("change", () => {
     if (tray && micSelect.value) tray.send({ type: "set_mic", name: micSelect.value });

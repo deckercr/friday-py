@@ -77,9 +77,9 @@ def _percent(value) -> "int | None":
         return None
 
 
-def source_volume(text: "str | None", name: str):
-    """(volume percent, normal level percent) of the input called `name` from
-    `pactl -f json list sources` output: the volume is the average over its
+def device_volume(text: "str | None", name: str):
+    """(volume percent, normal level percent) of the input or output called `name`
+    from `pactl -f json list sources|sinks` output: the volume is the average over its
     channels, the normal level is base_volume (0 dB). None for what isn't there."""
     try:
         entries = json.loads(text) if text else []
@@ -97,6 +97,9 @@ def source_volume(text: "str | None", name: str):
         base = entry.get("base_volume")
         return volume, (_percent(base.get("value_percent")) if isinstance(base, dict) else None)
     return None, None
+
+
+source_volume = device_volume
 
 
 def read_state(path: Path) -> dict:
@@ -143,7 +146,7 @@ class MicStatus:
         self._latest = b""
         # The last device check, kept for the pickers (never for the status).
         self._devices = {"device": "", "current": "", "mics": [], "speakers": [], "current_speakers": "",
-                         "volume": None, "base_volume": None}
+                         "volume": None, "base_volume": None, "speakers_volume": None}
 
     # -- mic thread
 
@@ -181,6 +184,10 @@ class MicStatus:
         """The mic the canceller uses, from its state file ("" when unknown)."""
         return read_state(self._state_path).get("mic", "")
 
+    def current_speakers(self) -> str:
+        """The real speakers the canceller plays to, from its state file ("" when unknown)."""
+        return read_state(self._state_path).get("speakers", "")
+
     def _list(self, kind: str):
         try:
             return self._run_pactl(kind)
@@ -195,11 +202,13 @@ class MicStatus:
         if devices:
             sources_text = self._list("sources")
             mics, source_names = parse_devices(sources_text)
-            speakers, _ = parse_devices(self._list("sinks"))
+            sinks_text = self._list("sinks")
+            speakers, _ = parse_devices(sinks_text)
             state = read_state(self._state_path)
             current, current_speakers = state.get("mic", ""), state.get("speakers", "")
             labels = {m["name"]: m["label"] for m in mics}
-            volume, base_volume = source_volume(sources_text, current) if current else (None, None)
+            volume, base_volume = device_volume(sources_text, current) if current else (None, None)
+            speakers_volume = device_volume(sinks_text, current_speakers)[0] if current_speakers else None
             self._devices = {
                 "device": labels.get(current, current),
                 "current": current,
@@ -208,6 +217,7 @@ class MicStatus:
                 "current_speakers": current_speakers,
                 "volume": volume,
                 "base_volume": base_volume,
+                "speakers_volume": speakers_volume,
             }
             if CANCELLER_SOURCE not in source_names:
                 status = "no_canceller"

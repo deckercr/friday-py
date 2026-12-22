@@ -195,6 +195,13 @@ def test_mute_and_restart_commands_reach_the_app(feed):
     assert feed.commands == [{"type": "mute", "on": True}, {"type": "restart_audio"}]
 
 
+def test_set_speakers_volume_command_reaches_the_app(feed):
+    with open_client(feed) as client:
+        client.send(json.dumps({"type": "set_speakers_volume", "value": 40}))
+        assert wait_for(lambda: len(feed.commands) == 1)
+    assert feed.commands == [{"type": "set_speakers_volume", "value": 40}]
+
+
 def test_set_mic_volume_command_reaches_the_app(feed):
     with open_client(feed) as client:
         client.send(json.dumps({"type": "set_mic_volume", "value": 40}))

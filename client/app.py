@@ -234,6 +234,8 @@ class FridayApp:
             self._request_device_change(kind, command.get("name"))
         elif kind == "set_mic_volume":
             self._set_mic_volume(command.get("value"))
+        elif kind == "set_speakers_volume":
+            self._set_speakers_volume(command.get("value"))
         elif kind == "say":
             text = command.get("text")
             text = text.strip() if isinstance(text, str) else ""
@@ -290,34 +292,46 @@ class FridayApp:
         self._request_audio_restart(["bash", str(ECHO_CANCEL_SCRIPT), script_command, name])
 
     def _set_mic_volume(self, value) -> None:
-        """The window's volume slider: set the canceller's mic to this percent
-        right away. It can't cut her off, so it doesn't wait for idle."""
+        """The window's mic slider: set the canceller's mic to this percent right away."""
+        self._set_volume(value, "mic", "microphone", "mics", self._mic_status.current_mic(),
+                         "set-source-volume")
+
+    def _set_speakers_volume(self, value) -> None:
+        """The window's speaker slider: set the real speakers (not the canceller's node)."""
+        self._set_volume(value, "speakers", "speakers", "speakers", self._mic_status.current_speakers(),
+                         "set-sink-volume")
+
+    def _set_volume(self, value, noun: str, nice: str, list_key: str, name: str, pactl_command: str) -> None:
+        """Set a device's volume to `value` percent right away. It can't cut her
+        off, so it doesn't wait for idle."""
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
             self._audio_status("error", "That isn't a volume")
             return
         with self._restart_lock:
             busy = self._restart_running
         if busy:
-            self._audio_status("error", "The mic is being changed; try again in a moment")
+            verb = "is" if noun == "mic" else "are"
+            self._audio_status("error", f"The {noun} {verb} being changed; try again in a moment")
             return
         percent = max(0, min(100, int(round(value))))
-        name = self._mic_status.current_mic()
         if not name:
-            self._audio_status("error", "No microphone is selected")
+            verb = "is" if noun == "mic" else "are"
+            self._audio_status("error", f"No {nice} {verb} selected")
             return
-        known = {device["name"] for device in (self._device_lists or {}).get("mics", [])}
+        known = {device["name"] for device in (self._device_lists or {}).get(list_key, [])}
         if name not in known:
-            self._audio_status("error", "The microphone isn't connected")
+            verb = "isn't" if noun == "mic" else "aren't"
+            self._audio_status("error", f"The {nice} {verb} connected")
             return
-        threading.Thread(target=self._run_set_mic_volume, args=(name, percent), daemon=True,
-                         name="friday-mic-volume").start()
+        threading.Thread(target=self._run_set_volume, args=(pactl_command, name, percent, noun), daemon=True,
+                         name=f"friday-{noun}-volume").start()
 
-    def _run_set_mic_volume(self, name: str, percent: int) -> None:
+    def _run_set_volume(self, pactl_command: str, name: str, percent: int, noun: str) -> None:
         try:
-            result = self._audio_runner(["pactl", "set-source-volume", name, f"{percent}%"], timeout=5,
+            result = self._audio_runner(["pactl", pactl_command, name, f"{percent}%"], timeout=5,
                                         capture_output=True, text=True, check=False)
             if result.returncode != 0:
-                self._audio_status("error", (result.stderr or "").strip() or "Couldn't set the mic volume")
+                self._audio_status("error", (result.stderr or "").strip() or f"Couldn't set the {noun} volume")
         except Exception as exc:  # noqa: BLE001 - reported to the window
             self._audio_status("error", str(exc) or type(exc).__name__)
 

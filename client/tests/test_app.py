@@ -1892,9 +1892,13 @@ class FakeMicStatus:
         return 0.25
 
     current = "yeti"
+    current_out = "arctis"
 
     def current_mic(self):
         return self.current
+
+    def current_speakers(self):
+        return self.current_out
 
 
 def _mic_app(monkeypatch, status="working", runner=None, state="listening", settings_open=True):
@@ -2206,5 +2210,36 @@ def test_set_mic_volume_refuses_infinity_a_busy_audio_job_and_an_unplugged_mic(m
     mic.current = "gone"
     app._on_feed_command({"type": "set_mic_volume", "value": 40})
     assert _audio_events(feed)[-1] == ("error", "The microphone isn't connected")
+    time.sleep(0.05)
+    assert runner.calls == []
+
+
+def test_set_speakers_volume_clamps_and_uses_the_current_speakers(monkeypatch):
+    runner = AudioRunner()
+    app, feed, mic = _mic_app(monkeypatch, runner=runner, state="sending")
+    app._check_mic_once()
+    for value, expected in ((55, 55), (250, 100), (-5, 0), (33.6, 34)):
+        runner.calls.clear()
+        app._on_feed_command({"type": "set_speakers_volume", "value": value})
+        _wait_for(lambda: len(runner.calls) == 1)
+        assert runner.calls[0][0] == ["pactl", "set-sink-volume", "arctis", f"{expected}%"]
+
+
+def test_set_speakers_volume_refuses_bad_values_a_busy_audio_job_and_missing_speakers(monkeypatch):
+    runner = AudioRunner()
+    app, feed, mic = _mic_app(monkeypatch, runner=runner)
+    app._check_mic_once()
+    app._on_feed_command({"type": "set_speakers_volume", "value": float("inf")})
+    assert _audio_events(feed)[-1] == ("error", "That isn't a volume")
+    app._restart_running = True
+    app._on_feed_command({"type": "set_speakers_volume", "value": 40})
+    assert _audio_events(feed)[-1] == ("error", "The speakers are being changed; try again in a moment")
+    app._restart_running = False
+    mic.current_out = "gone"
+    app._on_feed_command({"type": "set_speakers_volume", "value": 40})
+    assert _audio_events(feed)[-1] == ("error", "The speakers aren't connected")
+    mic.current_out = ""
+    app._on_feed_command({"type": "set_speakers_volume", "value": 40})
+    assert _audio_events(feed)[-1] == ("error", "No speakers are selected")
     time.sleep(0.05)
     assert runner.calls == []

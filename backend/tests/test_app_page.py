@@ -162,7 +162,10 @@ def test_page_has_service_details_readable_pickers_and_mic_volume():
         assert f'data-detail="{key}"' in html
     assert 'data-detail="voice"' not in html
     assert '<input type="range" id="mic-volume"' in html
+    assert '<input type="range" id="speakers-volume"' in html
+    assert html.index('id="mic-select"') < html.index('id="mic-volume"') < html.index('id="speakers-select"') < html.index('id="speakers-volume"')
     js = make_client().get("/app/settings.js").text
+    assert "set_speakers_volume" in js
     assert "set_mic_volume" in js and "details" in js and "tuning" in js and "Normal level" in js
     assert "innerHTML" not in js
     css = make_client().get("/app/app.css").text
