@@ -245,3 +245,15 @@ def test_settings_open_follows_each_window(feed):
     assert feed.settings_open is False
     first.close()
     assert feed.commands == []  # handled by the feed, not passed on
+
+
+def test_feed_replays_last_speaker_on_connect(feed):
+    first = {"type": "speaker", "name": "Rick", "score": 0.71, "reason": "scored"}
+    feed.publish(first)
+    feed.publish({"type": "speaker", "name": None, "score": None, "reason": "too_short"})
+    time.sleep(0.2)
+    with open_client(feed) as client:
+        assert recv_json(client) == {"type": "history", "events": []}
+        assert recv_json(client)["type"] == "state"
+        assert recv_json(client)["type"] == "mic"
+        assert recv_json(client) == first

@@ -101,3 +101,17 @@ def encode(message) -> str:
 
 def decode(raw: str) -> dict:
     return json.loads(raw)
+
+
+@dataclass
+class VoiceIdMessage:
+    """Server -> client: who a turn sounded like. name is the best match (the
+    user is "you" when unnamed), or None when no enrolled voice matched well."""
+    turn_id: int | None
+    reason: str
+    name: str | None
+    score: float | None
+    second_name: str | None
+    second_score: float | None
+    mic: str
+    type: str = "voice_id"

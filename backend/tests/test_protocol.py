@@ -7,6 +7,7 @@ from app.protocol import (
     ResponseTextMessage,
     TextTurnMessage,
     TranscriptMessage,
+    VoiceIdMessage,
     decode,
     encode,
 )
@@ -50,3 +51,14 @@ def test_decode_round_trip():
 def test_text_turn_message_round_trip():
     raw = encode(TextTurnMessage(text="What day is Christmas?"))
     assert decode(raw) == {"type": "text_turn", "text": "What day is Christmas?"}
+
+
+def test_encode_voice_id_message():
+    result = encode(VoiceIdMessage(
+        turn_id=3, reason="scored", name="you", score=0.8, second_name=None, second_score=None,
+        mic="mic-a",
+    ))
+    assert json.loads(result) == {
+        "type": "voice_id", "turn_id": 3, "reason": "scored", "name": "you", "score": 0.8,
+        "second_name": None, "second_score": None, "mic": "mic-a",
+    }

@@ -18,12 +18,14 @@ from app.status import SystemStatus, status_router
 from app.stt import SpeechToText
 from app.tts import TextToSpeech
 from app.voice import FallbackVoice
+from app.voiceid import VoiceId, VoiceIdClient
 from app.voice_client import DEFAULT_URL as DEFAULT_VOICE_URL
 from app.voice_client import VoiceServerTTS
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 # In-progress transcripts while a streamed turn is spoken; the final one stays on small.en.
 PARTIAL_STT_MODEL = "tiny.en"
+DEFAULT_VOICEID_URL = "http://127.0.0.1:8082"
 
 
 def build_app():
@@ -48,6 +50,10 @@ def build_app():
         memory.worker.start()
         if memory.extractor is not None:
             memory.extractor.start()
+    voiceid_url = os.environ.get("FRIDAY_VOICEID_URL", DEFAULT_VOICEID_URL)
+    voiceid = None
+    if memory is not None and memory.voiceprints is not None:
+        voiceid = VoiceId(VoiceIdClient(voiceid_url), memory.voiceprints)
     app = create_app(
         stt, tts, llm,
         archive=memory.archive if memory is not None else None,
@@ -55,6 +61,9 @@ def build_app():
         activity=activity,
         corrector=memory.corrector if memory is not None else None,
         partial_stt=partial_stt,
+        voiceid=voiceid,
+        voiceprints=memory.voiceprints if memory is not None else None,
+        store=memory.store if memory is not None else None,
     )
     app.include_router(status_router(SystemStatus()))
     app.include_router(settings_router(settings))
@@ -63,6 +72,7 @@ def build_app():
         os.environ.get("FRIDAY_VOICE_URL", DEFAULT_VOICE_URL),
         os.environ.get("FRIDAY_EMBED_URL", DEFAULT_EMBED_URL),
         os.environ.get("FRIDAY_DATABASE_URL"),
+        voiceid_url,
     )))
     home = Path.home()
     app.include_router(backups_router(Backups(

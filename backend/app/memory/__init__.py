@@ -12,6 +12,7 @@ from app.memory.extractor import ExtractionWorker
 from app.memory.migrate import apply_migrations
 from app.memory.recall import Recall
 from app.memory.store import Store
+from app.memory.voiceprints import VoicePrints
 from app.memory.worker import EmbedWorker
 
 logger = logging.getLogger(__name__)
@@ -31,6 +32,8 @@ class Memory:
     pool: ConnectionPool
     extractor: ExtractionWorker | None = None
     corrector: Corrector | None = None
+    voiceprints: VoicePrints | None = None
+    store: Store | None = None
 
 
 def build_memory(
@@ -68,6 +71,8 @@ def build_memory(
             pool=pool,
             extractor=extractor,
             corrector=Corrector(store, EmbeddingClient(embed_url), llm) if llm is not None else None,
+            voiceprints=VoicePrints(pool),
+            store=store,
         )
     except Exception as exc:
         logger.warning("Conversation memory is off: %s", exc)

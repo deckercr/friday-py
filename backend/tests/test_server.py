@@ -3311,3 +3311,633 @@ def test_a_second_tool_call_only_reply_is_not_retried_again():
     assert [kind for kind, _, _ in items] == ["done"]
     assert items[-1][1] == ([], "")
     assert len(llm.calls) == 2
+
+
+# ---- Voice id (step 1, Task 4)
+
+from app.voiceid import VoiceMatch
+
+
+def _match(person_id=1, score=0.8, name=None, reason="scored", second=(2, 0.3, "Carrie")):
+    return VoiceMatch(
+        reason, 3.0, "mic-a", best_person_id=person_id, best_name=name, best_score=score,
+        second_person_id=second[0], second_name=second[2], second_score=second[1],
+        scores={person_id: score},
+    )
+
+
+class FakeVoiceId:
+    def __init__(self, match=None, block=None):
+        self.match = match or _match()
+        self.block = block
+        self.identified = []
+        self.recorded = []
+
+    def identify(self, pcm, mic):
+        self.identified.append((len(pcm), mic))
+        if self.block is not None:
+            self.block.wait(5)
+        return self.match
+
+    def record(self, match, conversation_id):
+        self.recorded.append((match, conversation_id))
+
+
+def _voice_app(voiceid, archive=None):
+    return create_app(FakeStt(), FakeTts(), FakeLlm(["Hi there."]), archive, voiceid=voiceid)
+
+
+def _turn_and_voice_id(ws, wait_for_voice_id=True):
+    """One end_utterance turn; returns (all messages, the voice_id message or None)."""
+    ws.send_bytes(_pcm(1000, 1.0))
+    ws.send_text(json.dumps({"type": "end_utterance"}))
+    messages, voice_id, complete = [], None, False
+    while not (complete and (voice_id is not None or not wait_for_voice_id)):
+        message = ws.receive()
+        if message.get("bytes") is not None:
+            continue
+        parsed = json.loads(message["text"])
+        messages.append(parsed)
+        complete = complete or parsed["type"] == "response_complete"
+        if parsed["type"] == "voice_id":
+            voice_id = parsed
+    return messages, voice_id
+
+
+def test_turn_sends_voice_id_with_name_and_score():
+    voiceid = FakeVoiceId(_match(person_id=2, score=0.71, name="Carrie", second=(1, 0.2, None)))
+    with TestClient(_voice_app(voiceid)).websocket_connect("/ws/session") as ws:
+        _, voice_id = _turn_and_voice_id(ws)
+    assert voice_id == {
+        "type": "voice_id", "turn_id": None, "reason": "scored", "name": "Carrie", "score": 0.71,
+        "second_name": None, "second_score": 0.2, "mic": "mic-a",
+    }
+
+
+def test_unnamed_user_is_you():
+    voiceid = FakeVoiceId(_match(person_id=1, score=0.9, name=None))
+    with TestClient(_voice_app(voiceid)).websocket_connect("/ws/session") as ws:
+        _, voice_id = _turn_and_voice_id(ws)
+    assert voice_id["name"] == "you"
+
+
+def test_turn_start_mic_reaches_identify():
+    voiceid = FakeVoiceId()
+    with TestClient(_voice_app(voiceid)).websocket_connect("/ws/session") as ws:
+        _stream_start(ws, 4, mic="alsa_input.usb-Blue")
+        ws.send_bytes(_pcm(1000, 1.0))
+        ws.send_bytes(_pcm(0, SILENCE_TO_END))
+        while True:
+            parsed = json.loads(ws.receive_text())
+            if parsed["type"] == "voice_id":
+                break
+    assert voiceid.identified[0][1] == "alsa_input.usb-Blue"
+    assert parsed["turn_id"] == 4 and parsed["mic"] == "mic-a"
+
+
+def test_turn_start_without_a_mic_is_unknown():
+    voiceid = FakeVoiceId()
+    with TestClient(_voice_app(voiceid)).websocket_connect("/ws/session") as ws:
+        _stream_start(ws, 1)
+        ws.send_bytes(_pcm(1000, 1.0))
+        ws.send_bytes(_pcm(0, SILENCE_TO_END))
+        while json.loads(ws.receive_text())["type"] != "voice_id":
+            pass
+    assert voiceid.identified[0][1] == "unknown"
+
+
+def test_old_end_utterance_flow_uses_mic_browser():
+    voiceid = FakeVoiceId()
+    with TestClient(_voice_app(voiceid)).websocket_connect("/ws/session") as ws:
+        _turn_and_voice_id(ws)
+    assert voiceid.identified == [(32000, "browser")]
+
+
+def test_unknown_voice_sends_null_name():
+    voiceid = FakeVoiceId(_match(person_id=3, score=0.42, name="Sam"))
+    with TestClient(_voice_app(voiceid)).websocket_connect("/ws/session") as ws:
+        _, voice_id = _turn_and_voice_id(ws)
+    assert voice_id["name"] is None and voice_id["score"] == 0.42
+
+
+def test_turn_sounding_like_another_enrolled_person_is_not_archived():
+    archive = FakeArchive()
+    voiceid = FakeVoiceId(_match(person_id=3, score=0.7, name="Sam"))
+    with TestClient(_voice_app(voiceid, archive)).websocket_connect("/ws/session?client=tray") as ws:
+        _turn_and_voice_id(ws)
+    assert _wait_until(lambda: ("end", "tray") in archive.calls)
+    assert [c for c in archive.calls if c[0] == "record"] == []
+
+
+def test_turn_sounding_like_another_person_still_reaches_the_history():
+    llm = FakeLlm(["Hi there."])
+    voiceid = FakeVoiceId(_match(person_id=3, score=0.7, name="Sam"))
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, FakeArchive(), voiceid=voiceid))
+    with client.websocket_connect("/ws/session") as ws:
+        _turn_and_voice_id(ws)
+        _turn_and_voice_id(ws)
+    assert [m["content"] for m in llm.calls[1] if m["role"] != "system"][:2] == [
+        "hello world", "Hi there."]
+
+
+def test_turn_sounding_like_the_user_is_archived():
+    archive = FakeArchive()
+    voiceid = FakeVoiceId(_match(person_id=1, score=0.7))
+    with TestClient(_voice_app(voiceid, archive)).websocket_connect("/ws/session?client=tray") as ws:
+        _turn_and_voice_id(ws)
+    assert _wait_until(lambda: ("record", "tray", "hello world", "Hi there.") in archive.calls)
+
+
+def test_voiceid_unavailable_turn_is_answered_and_archived():
+    archive = FakeArchive()
+    voiceid = FakeVoiceId(VoiceMatch("unavailable", 3.0, "mic-a"))
+    with TestClient(_voice_app(voiceid, archive)).websocket_connect("/ws/session?client=tray") as ws:
+        messages, voice_id = _turn_and_voice_id(ws)
+    assert voice_id["reason"] == "unavailable" and voice_id["name"] is None
+    assert any(m["type"] == "response_text" for m in messages)
+    assert _wait_until(lambda: ("record", "tray", "hello world", "Hi there.") in archive.calls)
+
+
+def test_slow_voiceid_does_not_delay_the_reply(monkeypatch):
+    monkeypatch.setattr("app.server.VOICE_ID_WAIT_SECONDS", 0.2)
+    block = threading.Event()
+    archive = FakeArchive()
+    voiceid = FakeVoiceId(block=block)
+    try:
+        with TestClient(_voice_app(voiceid, archive)).websocket_connect("/ws/session?client=tray") as ws:
+            messages, voice_id = _turn_and_voice_id(ws, wait_for_voice_id=False)
+            assert voice_id is None
+            assert messages[-1]["type"] == "response_complete"
+            # The identify is still blocked (5 s): the wait is what bounds the archive write.
+            assert _wait_until(lambda: ("record", "tray", "hello world", "Hi there.") in archive.calls,
+                               timeout=1.5)
+            assert not block.is_set()
+    finally:
+        block.set()
+
+
+def test_no_voiceid_service_turns_behave_as_before():
+    archive = FakeArchive()
+    with TestClient(_voice_app(None, archive)).websocket_connect("/ws/session?client=tray") as ws:
+        messages = _one_turn(ws)
+    assert not any(m[0] == "voice_id" for m in messages)
+    assert _wait_until(lambda: ("record", "tray", "hello world", "Hi there.") in archive.calls)
+
+
+def test_score_is_recorded_with_the_conversation_id():
+    archive = ConversationArchive()
+    voiceid = FakeVoiceId(_match(person_id=1, score=0.9))
+    with TestClient(_voice_app(voiceid, archive)).websocket_connect("/ws/session?client=tray") as ws:
+        _turn_and_voice_id(ws)
+    assert _wait_until(lambda: len(voiceid.recorded) == 1)
+    assert voiceid.recorded[0][0] is voiceid.match and voiceid.recorded[0][1] == 42
+
+
+def test_typed_turns_are_not_identified():
+    voiceid = FakeVoiceId()
+    with TestClient(_voice_app(voiceid)).websocket_connect("/ws/session") as ws:
+        ws.send_text(json.dumps({"type": "text_turn", "text": "hi"}))
+        while True:
+            message = ws.receive()
+            if message.get("text") and json.loads(message["text"])["type"] == "response_complete":
+                break
+    assert voiceid.identified == []
+
+
+def _correction_voice_app(voiceid, corrector, archive):
+    stt = ScriptedStt("remember that I like tea")
+    return TestClient(create_app(
+        stt, FakeTts(), FakeLlm(["Hi there."]), archive, corrector=corrector, voiceid=voiceid))
+
+
+def test_another_persons_correction_is_not_run_and_not_archived(caplog):
+    caplog.set_level(logging.INFO)
+    corrector, archive = FakeCorrector(), FormArchive()
+    voiceid = FakeVoiceId(_match(person_id=3, score=0.7, name="Sam"))
+    with _correction_voice_app(voiceid, corrector, archive).websocket_connect(
+            "/ws/session?client=tray") as ws:
+        _turn_and_voice_id(ws)
+    assert _wait_until(lambda: ("end",) in archive.calls)
+    assert corrector.calls == []
+    assert [c for c in archive.calls if c[0] == "record"] == []
+    assert any("correction skipped: sounded like person 3" in r.getMessage() for r in caplog.records)
+    assert any("turn not archived: sounded like person 3" in r.getMessage() for r in caplog.records)
+
+
+def test_the_users_correction_still_runs():
+    corrector, archive = FakeCorrector(), FormArchive()
+    voiceid = FakeVoiceId(_match(person_id=1, score=0.9))
+    with _correction_voice_app(voiceid, corrector, archive).websocket_connect(
+            "/ws/session?client=tray") as ws:
+        _turn_and_voice_id(ws)
+    assert len(corrector.calls) == 1 and corrector.calls[0][0] == 1
+
+
+def test_correction_runs_when_the_voice_id_is_not_ready(monkeypatch):
+    monkeypatch.setattr("app.server.VOICE_ID_WAIT_SECONDS", 0.2)
+    block = threading.Event()
+    corrector, archive = FakeCorrector(), FormArchive()
+    voiceid = FakeVoiceId(_match(person_id=3, score=0.7, name="Sam"), block=block)
+    try:
+        with _correction_voice_app(voiceid, corrector, archive).websocket_connect(
+                "/ws/session?client=tray") as ws:
+            _turn_and_voice_id(ws, wait_for_voice_id=False)
+        assert len(corrector.calls) == 1
+    finally:
+        block.set()
+
+
+# ---- Enrolment by voice (Task 5)
+
+from app.enrolment import SENTENCES as ENROL_SENTENCES
+
+
+class EnrolPrints:
+    def __init__(self):
+        self.saved = []
+
+    def has_anchors(self, person_id):
+        return True
+
+    def has_anchors_on(self, person_id, mic):
+        return True
+
+    def person_name(self, person_id):
+        return "Rick"
+
+    def replace_anchors(self, person_id, mic, embeddings, seconds, model):
+        self.saved.append((person_id, mic, len(embeddings), model))
+
+
+class EnrolStore:
+    def find_or_create_person(self, name, relationship):
+        return 9
+
+
+class EnrolVoiceId(FakeVoiceId):
+    model = "wespeaker"
+
+    def identify(self, pcm, mic):
+        super().identify(pcm, mic)
+        return VoiceMatch("scored", 3.0, "mic-a", best_person_id=1, best_score=0.9,
+                          scores={1: 0.9}, embedding=[0.5] * 4)
+
+
+def _enrol_app(stt, llm, archive=None, voiceid=None, prints=None):
+    return TestClient(create_app(
+        stt, FakeTts(), llm, archive, voiceid=voiceid or EnrolVoiceId(),
+        voiceprints=prints or EnrolPrints(), store=EnrolStore()))
+
+
+def _spoken_texts(ws):
+    texts = []
+    while True:
+        message = ws.receive()
+        if message.get("bytes") is not None:
+            continue
+        parsed = json.loads(message["text"])
+        if parsed["type"] == "response_text":
+            texts.append(parsed["text"])
+        if parsed["type"] == "response_complete":
+            return texts
+
+
+def test_enrolment_turns_skip_llm_history_and_archive():
+    llm, archive, prints = FakeLlm(["Hi there."]), FakeArchive(), EnrolPrints()
+    stt = ScriptedStt("Friday, learn my voice.", "one", "two", "three", "what time is it")
+    with _enrol_app(stt, llm, archive, prints=prints).websocket_connect(
+            "/ws/session?client=tray") as ws:
+        for _ in range(4):
+            ws.send_bytes(_pcm(1000, 1.0))
+            ws.send_text(json.dumps({"type": "end_utterance"}))
+            texts = _spoken_texts(ws)
+        assert texts == ["Thanks. I'll know your voice now."]
+        assert llm.calls == []
+        ws.send_bytes(_pcm(1000, 1.0))
+        ws.send_text(json.dumps({"type": "end_utterance"}))
+        _spoken_texts(ws)
+    assert len(llm.calls) == 1
+    assert llm.calls[0] == [{"role": "user", "content": "what time is it"}]
+    assert prints.saved == [(1, "mic-a", 3, "wespeaker")]
+    assert _wait_until(lambda: ("end", "tray") in archive.calls)
+    assert [c[2] for c in archive.calls if c[0] == "record"] == ["what time is it"]
+
+
+def test_enrolment_needs_voice_id():
+    llm = FakeLlm(["Hi there."])
+    client = TestClient(create_app(
+        ScriptedStt("learn my voice"), FakeTts(), llm, None,
+        voiceprints=EnrolPrints(), store=EnrolStore()))
+    with client.websocket_connect("/ws/session") as ws:
+        ws.send_bytes(_pcm(1000, 1.0))
+        ws.send_text(json.dumps({"type": "end_utterance"}))
+        assert _spoken_texts(ws) == ["Sorry, I can't learn voices right now."]
+    assert llm.calls == []
+
+
+def test_command_transcript_is_never_drafted(caplog):
+    caplog.set_level(logging.INFO, logger="app.server")
+    llm = HeldLlm()
+    client = TestClient(create_app(
+        TextStt("Friday, learn my voice."), FakeTts(), llm, None,
+        partial_stt=FixedPartialStt("Friday, learn my voice."),
+        voiceid=EnrolVoiceId(), voiceprints=EnrolPrints(), store=EnrolStore()))
+    try:
+        with client.websocket_connect("/ws/session") as ws:
+            _stream_start(ws, 1)
+            ws.send_bytes(_pcm(1000, VOICED))
+            _send_chunks(ws, 0, FALLBACK_CHUNKS - 1)
+            time.sleep(0.3)
+            assert llm.calls == []
+            _send_chunks(ws, 0, 1)
+            assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": False}
+            assert _next_message(ws)["type"] == "transcript"
+            texts = _spoken_texts(ws)
+    finally:
+        llm.release.set()
+    assert texts[0].startswith("Okay. Please repeat three sentences after me. First:")
+    assert llm.calls == []
+    assert not any("drafted" in r.getMessage() for r in caplog.records)
+
+
+def test_typed_message_ends_an_active_enrolment():
+    llm = FakeLlm(["Hi there."])
+    stt = ScriptedStt("learn my voice")
+    with _enrol_app(stt, llm).websocket_connect("/ws/session") as ws:
+        ws.send_bytes(_pcm(1000, 1.0))
+        ws.send_text(json.dumps({"type": "end_utterance"}))
+        assert _spoken_texts(ws)[0].startswith("Okay.")
+        ws.send_text(json.dumps({"type": "text_turn", "text": "hello"}))
+        assert _spoken_texts(ws) == ["Okay, I've stopped."]
+    assert llm.calls == []
+
+
+def test_lapse_during_the_wait_makes_an_ordinary_turn():
+    from app.enrolment import Enrolment, parse_command as pc
+
+    class Never(Enrolment):
+        calls = 0
+
+        @property
+        def active(self):
+            Never.calls += 1
+            return Never.calls == 1  # active for the check, lapsed after the wait
+
+    enrolment = Never(EnrolPrints(), EnrolStore())
+
+    async def run():
+        import asyncio
+        from app.server import _enrol_reply
+        task = asyncio.get_running_loop().create_future()
+        task.set_result(VoiceMatch("scored", 3.0, "mic-a", best_person_id=1, best_score=0.9,
+                                   embedding=[1.0]))
+        return await _enrol_reply(enrolment, "what time is it", task)
+
+    import asyncio
+    assert asyncio.run(run()) is None
+
+
+class SequenceVoiceId(FakeVoiceId):
+    """Answers each turn with the next match in the list (the last one repeats)."""
+
+    def __init__(self, *matches):
+        super().__init__()
+        self.matches = list(matches)
+
+    def identify(self, pcm, mic):
+        self.identified.append((len(pcm), mic))
+        return self.matches.pop(0) if len(self.matches) > 1 else self.matches[0]
+
+
+CARRIE = _match(person_id=2, score=0.7, name="Carrie")
+RICK = _match(person_id=1, score=0.8)
+SHORT = VoiceMatch("too_short", 0.5, "mic-a")
+
+
+def _carry_turns(stt, voiceid, archive=None, corrector=None, recall=None, llm=None):
+    llm = llm or FakeLlm(["Hi there."])
+    archive = archive if archive is not None else FormArchive()
+    client = TestClient(create_app(stt, FakeTts(), llm, archive, voiceid=voiceid,
+                                   corrector=corrector, recall=recall))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        for _ in range(len(stt.texts)):
+            _turn_and_voice_id(ws)
+    return llm, archive
+
+
+def _recorded(archive):
+    time.sleep(0.3)
+    return [c[1] for c in archive.calls if c[0] == "record"]
+
+
+def test_short_turn_after_a_known_other_person_is_not_archived():
+    stt = ScriptedStt("tell me a story", "and another one")
+    _, archive = _carry_turns(stt, SequenceVoiceId(CARRIE, SHORT))
+    assert _recorded(archive) == []
+
+
+def test_short_turn_with_no_other_speaker_before_is_archived():
+    stt = ScriptedStt("tell me a story", "and another one")
+    _, archive = _carry_turns(stt, SequenceVoiceId(RICK, SHORT))
+    assert _recorded(archive) == ["tell me a story", "and another one"]
+
+
+def test_unavailable_voiceid_inherits_the_other_speaker():
+    stt = ScriptedStt("tell me a story", "and another one")
+    unavailable = VoiceMatch("unavailable", 3.0, "mic-a")
+    _, archive = _carry_turns(stt, SequenceVoiceId(CARRIE, unavailable))
+    assert _recorded(archive) == []
+
+
+def test_known_user_turn_ends_the_carry():
+    stt = ScriptedStt("tell me a story", "hello again", "and another one")
+    _, archive = _carry_turns(stt, SequenceVoiceId(CARRIE, RICK, SHORT))
+    assert _recorded(archive) == ["hello again", "and another one"]
+
+
+def test_short_correction_after_another_person_is_skipped_and_never_sees_her_exchange(caplog):
+    caplog.set_level(logging.INFO, logger="app.server")
+    corrector = FakeCorrector()
+    stt = ScriptedStt("my secret is blue", "Remember that.")
+    _, archive = _carry_turns(stt, SequenceVoiceId(CARRIE, SHORT), corrector=corrector)
+    assert corrector.calls == []
+    assert any("correction skipped" in r.getMessage() for r in caplog.records)
+    assert _recorded(archive) == []
+
+
+def test_skipped_exchange_is_not_in_the_correctors_recent_history():
+    corrector = FakeCorrector()
+    stt = ScriptedStt("my secret is blue", "Remember that.")
+    _carry_turns(stt, SequenceVoiceId(CARRIE, RICK), corrector=corrector)
+    assert len(corrector.calls) == 1
+    recent = corrector.calls[0][3]
+    assert all("secret is blue" not in m["content"] for m in recent)
+
+
+def test_speaker_carry_expires():
+    from app.server import SPEAKER_CARRY_SECONDS, SpeakerCarry
+
+    now = [100.0]
+    carry = SpeakerCarry(clock=lambda: now[0])
+    assert SPEAKER_CARRY_SECONDS == 600
+    assert carry.other_person() is None
+    carry.note(2)
+    now[0] += 599
+    assert carry.other_person() == 2
+    now[0] += 2
+    assert carry.other_person() is None
+    carry.note(2)
+    carry.note(1)
+    assert carry.other_person() is None
+
+
+def _recall_run(identify_match):
+    from app.server import RecallGate
+
+    recall = FakeRecall()
+    ws = RecordingWebSocket()
+    llm = FakeLlm(["Hi."])
+
+    async def go():
+        done = asyncio.get_running_loop().create_future()
+        done.set_result(identify_match)
+        return await _handle_utterance(
+            ws, b"\x00\x00" * 100, FakeStt(), FakeTts(), llm, asyncio.Lock(), [],
+            gate=RecallGate(recall), transcript="hello.", identify=done,
+        )
+
+    asyncio.run(go())
+    return recall, llm
+
+
+def test_other_person_turn_gets_no_memory_block():
+    recall, llm = _recall_run(_match(person_id=3, score=0.7, name="Sam"))
+    assert recall.calls == []
+    assert _system_entries(llm.calls[0]) == []
+
+
+def test_user_turn_still_gets_the_memory_block():
+    recall, llm = _recall_run(_match(person_id=1, score=0.8))
+    assert len(recall.calls) == 1
+    assert "remembered 1" in _system_entries(llm.calls[0])[0]["content"]
+
+
+def test_turn_start_mic_is_capped_at_200_characters():
+    voiceid = FakeVoiceId()
+    with TestClient(_voice_app(voiceid)).websocket_connect("/ws/session") as ws:
+        _stream_start(ws, 1, mic="m" * 500)
+        ws.send_bytes(_pcm(1000, 1.0))
+        ws.send_bytes(_pcm(0, SILENCE_TO_END))
+        while json.loads(ws.receive_text())["type"] != "voice_id":
+            pass
+    assert voiceid.identified[0][1] == "m" * 200
+
+
+def test_typed_sentence_that_looks_like_an_introduction_reaches_the_model():
+    llm = FakeLlm(["Sure."])
+    with _enrol_app(SttThatMustNotRun(), llm).websocket_connect("/ws/session") as ws:
+        _type(ws, "This is Python code, can you check it?")
+        _spoken_texts(ws)
+        _type(ws, "This is Carrie")
+        assert _spoken_texts(ws) == ["Sure."]
+    assert len(llm.calls) == 2
+
+
+def _late_identify(match, delay):
+    async def finish():
+        await asyncio.sleep(delay)
+        return match
+
+    return asyncio.ensure_future(finish())
+
+
+def test_draft_turn_identified_as_user_after_recall_is_archived():
+    from app.server import SpeakerCarry
+
+    carry = SpeakerCarry()
+    carry.note(2)
+
+    async def go():
+        pending = await _handle_utterance(
+            RecordingWebSocket(), b"\x00\x00" * 100, FakeStt(), FakeTts(), FakeLlm(["Hi."]),
+            asyncio.Lock(), [], transcript="hello.",
+            identify=_late_identify(_match(person_id=1, score=0.8), 0.2), carry=carry,
+        )
+        return pending
+
+    pending = asyncio.run(go())
+    assert pending.skip_archive is False
+    assert pending.other_person_id is None
+    assert carry.other_person() is None
+
+
+def test_unknown_identify_right_after_another_person_still_inherits():
+    from app.server import SpeakerCarry
+
+    carry = SpeakerCarry()
+    carry.note(2)
+
+    async def go():
+        return await _handle_utterance(
+            RecordingWebSocket(), b"\x00\x00" * 100, FakeStt(), FakeTts(), FakeLlm(["Hi."]),
+            asyncio.Lock(), [], transcript="hello.",
+            identify=_late_identify(SHORT, 0.0), carry=carry,
+        )
+
+    pending = asyncio.run(go())
+    assert pending.other_person_id == 2
+    assert pending.skip_archive is True
+
+
+def test_late_known_identify_updates_carry():
+    import app.server as server
+
+    server_wait = server.VOICE_ID_WAIT_SECONDS
+    carry = server.SpeakerCarry()
+    carry.note(2)
+
+    async def go():
+        server.VOICE_ID_WAIT_SECONDS = 0.05
+        try:
+            identify = _late_identify(_match(person_id=1, score=0.8), 0.3)
+            server._note_when_known(identify, carry)
+            pending = await _handle_utterance(
+                RecordingWebSocket(), b"\x00\x00" * 100, FakeStt(), FakeTts(),
+                FakeLlm(["Hi."]), asyncio.Lock(), [], transcript="hello.",
+                identify=identify, carry=carry,
+            )
+            assert pending.other_person_id == 2  # not known within the wait
+            assert carry.other_person() == 2
+            await identify
+            await asyncio.sleep(0)
+        finally:
+            server.VOICE_ID_WAIT_SECONDS = server_wait
+
+    asyncio.run(go())
+    assert carry.other_person() is None
+
+
+def test_forget_that_skips_other_persons_exchange():
+    from app.memory.archive import SessionInfo
+    from app.server import TurnRecorder, _SkippedMessage
+
+    history = [
+        {"role": "user", "content": "own question"},
+        {"role": "assistant", "content": "own answer"},
+        _SkippedMessage(role="user", content="her question"),
+        _SkippedMessage(role="assistant", content="her answer"),
+    ]
+    corrector = FakeCorrector(_outcome(forgot_exchanges=1, forgot_last_exchange=True,
+                                       forget_requested=True))
+
+    async def go():
+        recorder = TurnRecorder(FakeArchive(), SessionInfo(client="tray"))
+        await _handle_utterance(
+            RecordingWebSocket(), b"", FakeStt(), FakeTts(), FakeLlm(["Okay."]),
+            asyncio.Lock(), history, recorder=recorder, corrector=corrector,
+            transcript="forget that",
+        )
+        await recorder.close()
+
+    asyncio.run(go())
+    assert [m["content"] for m in history] == ["her question", "her answer"]

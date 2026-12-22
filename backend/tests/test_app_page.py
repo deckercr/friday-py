@@ -170,3 +170,11 @@ def test_page_has_service_details_readable_pickers_and_mic_volume():
     assert "innerHTML" not in js
     css = make_client().get("/app/app.css").text
     assert "color-scheme: dark" in css and "appearance: none" in css and ".settings select option" in css
+
+
+def test_app_page_has_speaker_line_and_voiceid_service_row():
+    text = make_client().get("/app/").text
+    assert 'id="speaker"' in text
+    assert 'data-svc="voiceid"' in text
+    assert 'data-detail="voiceid"' in text
+    assert ">Voice ID<" in text

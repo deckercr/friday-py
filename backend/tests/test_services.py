@@ -38,9 +38,10 @@ class Clock:
         return self.now
 
 
-def make(get=None, connect=None, run=None, database_url="postgresql:///friday", clock=None):
+def make(get=None, connect=None, run=None, database_url="postgresql:///friday", clock=None,
+         voiceid_url=""):
     return ServiceChecks(
-        "http://llm", "http://voice", "http://embed", database_url,
+        "http://llm", "http://voice", "http://embed", database_url, voiceid_url,
         get=get or (lambda url, timeout: FakeResponse()),
         connect=connect or (lambda url, connect_timeout: FakeConn()),
         run=run or (lambda *a, **k: subprocess.CompletedProcess(a, 0, "", "")),
@@ -279,3 +280,29 @@ def test_null_details_are_retried_after_five_seconds_and_down_services_are_not_a
     clock.now += 30
     assert checks.details()["model"] == "m"
     assert JsonResponse.lookups == 2  # good values kept for a minute
+
+
+def test_services_reports_voiceid_up_and_its_model():
+    urls = []
+
+    def get(url, timeout):
+        urls.append(url)
+        if url == "http://voiceid/health":
+            return JsonResponse({"model": "wespeaker-resnet34-LM"})
+        return FakeResponse()
+
+    checks = make(get=get, voiceid_url="http://voiceid/")
+    assert checks.status()["voiceid"] == "up"
+    assert checks.details()["voiceid"] == "wespeaker-resnet34-LM"
+    assert "http://voiceid/health" in urls
+
+
+def test_services_reports_voiceid_down():
+    def get(url, timeout):
+        if "voiceid" in url:
+            raise httpx.ConnectError("refused")
+        return FakeResponse()
+
+    checks = make(get=get, voiceid_url="http://voiceid")
+    assert checks.status()["voiceid"] == "down"
+    assert checks.details()["voiceid"] is None

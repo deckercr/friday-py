@@ -295,6 +295,7 @@ def test_stream_turn_sends_turn_start_audio_then_end_utterance():
     assert events == [("turn_end", False)]
     assert json.loads(connection.sent[0]) == {
         "type": "turn_start", "turn_id": 4, "follow_up": True, "pre_roll_bytes": 2, "pre_roll_voiced_seconds": 0.32,
+        "mic": "unknown",
     }
     assert connection.sent[1:3] == [b"\x01\x01", b"\x02\x02"]
     assert json.loads(connection.sent[3]) == {"type": "end_utterance", "turn_id": 4}
@@ -460,3 +461,32 @@ def test_text_turn_sends_message_and_yields_reply():
         ("sample_rate", 32000),
         ("audio", b"pcm"),
     ]
+
+
+def test_turn_start_includes_the_mic():
+    outbox = _outbox(turn_id=6, chunks=[], end=True)
+    connection = ScriptedConnection(_reply({"type": "turn_end", "turn_id": 6, "dropped": True}) + _reply({"type": "response_complete"}))
+
+    list(FridayClient(connection).stream_turn(outbox, mic="Blue Yeti"))
+
+    assert json.loads(connection.sent[0])["mic"] == "Blue Yeti"
+
+
+def test_voice_id_message_is_yielded():
+    outbox = _outbox(turn_id=7, chunks=[b"\x01\x01"])
+    voice_id = {"type": "voice_id", "turn_id": 7, "reason": "scored", "name": "Rick", "score": 0.71,
+                "second_name": None, "second_score": None, "mic": "Blue Yeti"}
+    connection = ScriptedConnection(
+        _reply(
+            {"type": "turn_end", "turn_id": 7, "dropped": False},
+            {"type": "response_text", "text": "Hi."},
+            voice_id,
+            {"type": "response_complete"},
+            sends_before=2,
+        )
+    )
+
+    events = list(FridayClient(connection).stream_turn(outbox))
+
+    assert ("voice_id", voice_id) in events
+    assert events.index(("voice_id", voice_id)) > events.index(("response_text", "Hi."))

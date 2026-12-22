@@ -524,6 +524,14 @@ class FridayApp:
                 if self._outboxes.get(outbox.turn_id) is outbox:
                     del self._outboxes[outbox.turn_id]
 
+    def _on_voice_id(self, message: dict) -> None:
+        """Log who the backend heard and hand the result to the window."""
+        name, score, reason = message.get("name"), message.get("score"), message.get("reason")
+        shown = f"{name} {score:.2f}" if name and score is not None else (
+            f"unknown {score:.2f}" if score is not None else str(reason))
+        print(f"Voice ID: {shown} (mic {message.get('mic') or 'unknown'})")
+        self._publish({"type": "speaker", "name": name, "score": score, "reason": reason})
+
     def _await_turn_end(self, events, turn_id: int):
         """Read the stream until the backend ends the turn: True if it kept
         the turn, False if it dropped it, None if the stream ended first."""
@@ -534,6 +542,8 @@ class FridayApp:
             elif kind == "turn_end":
                 self._listener.turn_ended(turn_id, payload)
                 return not payload
+            elif kind == "voice_id":
+                self._on_voice_id(payload)
             elif kind in ("interrupt_confirmed", "resume"):
                 self._settle_barge_in(kind)  # owed to the last reply's timed-out probe
             elif kind == "error":
@@ -562,7 +572,7 @@ class FridayApp:
                     with self._barge_lock:
                         self._late_answers = 0
                 client = self._client
-                events = client.stream_turn(outbox)
+                events = client.stream_turn(outbox, mic=self._mic_status.current_mic() or "unknown")
                 kept = self._await_turn_end(events, outbox.turn_id)
             except (OSError, WebSocketException, ValueError, KeyError) as exc:
                 print(f"Disconnected ({exc}); will reconnect on next utterance")
@@ -634,6 +644,9 @@ class FridayApp:
             for kind, payload in events:
                 if kind in ("interrupt_confirmed", "resume"):
                     self._settle_barge_in(kind)
+                    continue
+                if kind == "voice_id":
+                    self._on_voice_id(payload)
                     continue
                 if kind == "written":
                     written = payload  # kept even after a barge-in: the page still shows the code
