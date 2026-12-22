@@ -76,6 +76,11 @@
 <script src="code.js"></script>
 <script src="chat.js"></script>
 <script src="app.js"></script>
-<script type="module" src="avatar.js"></script>
+<script type="module" src="avatar.js" onerror="document.getElementById('avatar-box').hidden=true"></script>
+<script>
+setTimeout(function () {
+  if (!window.fridayAvatar) { var b = document.getElementById("avatar-box"); if (b) b.hidden = true; }
+}, 30000);
+</script>
 </body>
 </html>

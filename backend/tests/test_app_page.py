@@ -105,3 +105,12 @@ def test_page_has_avatar_loading_progress():
     tag = re.search(r'<div[^>]*id="avatar-loading"[^>]*>', html)
     assert tag, "avatar-loading overlay missing"
     assert "hidden" not in tag.group(0)
+
+
+def test_page_hides_avatar_box_if_module_fails():
+    html = make_client().get("/app/").text
+    tag = re.search(r'<script type="module"[^>]*avatar\.js[^>]*>', html)
+    assert tag, "avatar module script missing"
+    assert "onerror=" in tag.group(0)
+    assert "avatar-box" in tag.group(0)
+    assert "setTimeout" in html and "window.fridayAvatar" in html

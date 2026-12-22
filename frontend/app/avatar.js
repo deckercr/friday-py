@@ -185,4 +185,10 @@ export function startAvatar(canvas, { url }) {
   };
 }
 
-window.fridayAvatar = startAvatar(document.getElementById("avatar"), { url: "/api/avatar" });
+try {
+  window.fridayAvatar = startAvatar(document.getElementById("avatar"), { url: "/api/avatar" });
+} catch (e) {
+  const box = document.getElementById("avatar-box");
+  if (box) box.hidden = true;
+  window.fridayAvatar = { setLevel() {} };
+}
