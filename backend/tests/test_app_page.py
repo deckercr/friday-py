@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 
 from fastapi import FastAPI
@@ -66,3 +67,50 @@ def test_code_tab_assets_are_served():
 
 def test_app_page_has_code_list():
     assert 'id="code-list"' in make_client().get("/app/").text
+
+
+def test_avatar_page_and_vendored_modules_are_served():
+    c = make_client()
+    page = c.get("/app/").text
+    assert 'id="avatar"' in page and "importmap" in page
+    for path in (
+        "/app/avatar.js",
+        "/app/vendor/three/build/three.module.js",
+        "/app/vendor/three/examples/jsm/loaders/GLTFLoader.js",
+        "/app/vendor/three/examples/jsm/controls/OrbitControls.js",
+        "/app/vendor/three/examples/jsm/utils/BufferGeometryUtils.js",
+        "/app/vendor/three-vrm/three-vrm.module.min.js",
+    ):
+        assert c.get(path).status_code == 200, path
+
+
+def test_import_map_addresses_are_valid_and_served():
+    import json
+    import re
+
+    c = make_client()
+    page = c.get("/app/").text
+    raw = re.search(r'<script type="importmap">(.*?)</script>', page, re.S).group(1)
+    imports = json.loads(raw)["imports"]
+    for key, addr in imports.items():
+        assert addr.startswith(("./", "../", "/", "http")), (key, addr)
+        if not key.endswith("/"):
+            assert c.get("/app/" + addr.removeprefix("./")).status_code == 200, (key, addr)
+
+
+def test_page_has_avatar_loading_progress():
+    html = make_client().get("/app/").text
+    assert 'id="avatar-box"' in html
+    assert 'id="avatar-fill"' in html
+    tag = re.search(r'<div[^>]*id="avatar-loading"[^>]*>', html)
+    assert tag, "avatar-loading overlay missing"
+    assert "hidden" not in tag.group(0)
+
+
+def test_page_hides_avatar_box_if_module_fails():
+    html = make_client().get("/app/").text
+    tag = re.search(r'<script type="module"[^>]*avatar\.js[^>]*>', html)
+    assert tag, "avatar module script missing"
+    assert "onerror=" in tag.group(0)
+    assert "avatar-box" in tag.group(0)
+    assert "setTimeout" in html and "window.fridayAvatar" in html

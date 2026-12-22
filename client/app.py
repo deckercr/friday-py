@@ -26,6 +26,7 @@ PROBE_ANSWER_TIMEOUT_SECONDS = 3.0
 # How often the app checks the player while waiting for probe answers after
 # the reply's stream has ended.
 CONTROL_POLL_SECONDS = 0.1
+LEVEL_INTERVAL = 1 / 30  # how often her voice level goes to the window
 
 _ICON_COLORS = {
     "listening": "gray",
@@ -161,6 +162,20 @@ class FridayApp:
             self._feed.set_state(light)
         except Exception as exc:  # noqa: BLE001
             print(f"Chat feed state failed ({exc})")
+
+    def _level_loop(self, player, stop: threading.Event) -> None:
+        """Publish the loudness of what the speakers get until `stop` is set."""
+        while not stop.wait(LEVEL_INTERVAL):
+            try:
+                if self._feed.has_clients:
+                    self._publish({"type": "level", "value": round(player.level, 3)})
+            except Exception as exc:  # noqa: BLE001 - never touches playback
+                print(f"Level feed failed ({exc})")
+        try:
+            if self._feed.has_clients:
+                self._publish({"type": "level", "value": 0})
+        except Exception:  # noqa: BLE001
+            pass
 
     def _set_playing(self, playing: bool) -> None:
         self._listener.set_playing(playing)
@@ -416,6 +431,8 @@ class FridayApp:
             self._late_answers = 0
         sentence = 0
         playing = False
+        level_stop = threading.Event()
+        level_thread = None
         written = ""
         try:
             for kind, payload in events:
@@ -446,6 +463,9 @@ class FridayApp:
                     if not playing:
                         playing = True
                         self._set_playing(True)
+                        level_thread = threading.Thread(
+                            target=self._level_loop, args=(player, level_stop), daemon=True)
+                        level_thread.start()
                 elif kind == "error":
                     failed = True
                     print(f"Error: {payload}")
@@ -482,6 +502,10 @@ class FridayApp:
                         player.wait_done(None)  # lets the last piece finish playing
                 finally:
                     heard = player.sentences_started()
+                    # Her mouth follows the sound until it really ends.
+                    level_stop.set()
+                    if level_thread is not None:
+                        level_thread.join(timeout=1)
                     player.close()
             except Exception as exc:  # noqa: BLE001 - a broken device mustn't block listening
                 print(f"Speaker error ({exc})")

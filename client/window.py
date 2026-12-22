@@ -13,6 +13,7 @@ from ws_client import SERVER_URL
 SIZE_PATH = Path.home() / ".config" / "friday" / "window.json"
 DEFAULT_SIZE = (1200, 800)
 MIN_SIZE = (900, 600)
+STORAGE_PATH = Path.home() / ".local" / "share" / "friday" / "webview"
 
 
 def window_url(server_url: str, feed_port: str | None = None) -> str:
@@ -62,6 +63,11 @@ class SizeTracker:
             print(f"Could not save the window size ({exc})")
 
 
+def start_options(storage_path: Path) -> dict:
+    """Keep the webview's cache between openings (the avatar model is 25 MB)."""
+    return {"gui": "gtk", "private_mode": False, "storage_path": str(storage_path)}
+
+
 def main() -> None:
     import webview  # imported here so tests need no display
 
@@ -71,7 +77,8 @@ def main() -> None:
     tracker = SizeTracker(SIZE_PATH, (width, height))
     window.events.resized += tracker.resized
     window.events.closing += tracker.closing
-    webview.start(gui="gtk")
+    STORAGE_PATH.mkdir(parents=True, exist_ok=True)
+    webview.start(**start_options(STORAGE_PATH))
 
 
 if __name__ == "__main__":

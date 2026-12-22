@@ -51,6 +51,9 @@ function startChat({ chat, input, send, light, codeTab }, { port }) {
       light.className = "light " + state;
       light.querySelector(".word").textContent = state;
     },
+    level(ev) {
+      window.fridayAvatar && window.fridayAvatar.setLevel(ev.value);
+    },
     partial(ev) {
       if (!partialBubble) partialBubble = bubble("user partial", "");
       partialBubble.firstChild.nodeValue = ev.text;
@@ -135,6 +138,7 @@ function startChat({ chat, input, send, light, codeTab }, { port }) {
   }
 
   function onMessage(ev) {
+    if (ev.type === "level") return apply(ev);  // no layout reads or scrolling
     const atBottom = chat.scrollHeight - chat.scrollTop - chat.clientHeight < 40;
     if (ev.type === "history") {
       clearChat();

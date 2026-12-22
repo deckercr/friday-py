@@ -76,6 +76,10 @@ class LocalFeed:
         if self._thread is not None:
             self._thread.join(timeout=3)
 
+    @property
+    def has_clients(self) -> bool:
+        return bool(self._clients)  # a racy read is fine here
+
     def publish(self, event: dict) -> None:
         loop = self._loop
         if loop is None or loop.is_closed():

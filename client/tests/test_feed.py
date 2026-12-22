@@ -143,3 +143,21 @@ def test_feed_start_survives_port_in_use():
 )
 def test_origin_of(url, origin):
     assert origin_of(url) == origin
+
+
+def test_has_clients_follows_connections(feed):
+    assert feed.has_clients is False
+    client = open_client(feed)
+    assert wait_for(lambda: feed.has_clients)
+    client.close()
+    assert wait_for(lambda: not feed.has_clients)
+
+
+def test_level_events_are_not_history(feed):
+    feed.publish({"type": "level", "value": 0.4})
+    feed.publish({"type": "user", "text": "hi"})
+    client = open_client(feed)
+    history = recv_json(client)
+    assert history["type"] == "history"
+    assert [e["type"] for e in history["events"]] == ["user"]
+    client.close()

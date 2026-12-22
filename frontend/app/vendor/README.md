@@ -7,3 +7,16 @@
   - https://cdn.jsdelivr.net/npm/@highlightjs/cdn-assets@11.13.0/highlight.min.js
   - https://cdn.jsdelivr.net/npm/@highlightjs/cdn-assets@11.13.0/styles/github-dark.min.css
   - https://cdn.jsdelivr.net/npm/@highlightjs/cdn-assets@11.13.0/LICENSE
+
+## three.js 0.170.0
+
+- Files: `three/build/three.module.js`, `three/examples/jsm/loaders/GLTFLoader.js`, `three/examples/jsm/controls/OrbitControls.js`, `three/examples/jsm/utils/BufferGeometryUtils.js` (imported by GLTFLoader), `three/LICENSE` (MIT). In this version `three.module.js` is self-contained.
+- Source: npm package `three@0.170.0`, fetched from https://cdn.jsdelivr.net/npm/three@0.170.0/ (same paths).
+
+## @pixiv/three-vrm 3.6.1
+
+- Files: `three-vrm/three-vrm.module.min.js`, `three-vrm/LICENSE` (MIT).
+- Source: npm package `@pixiv/three-vrm@3.6.1`, fetched from
+  - https://cdn.jsdelivr.net/npm/@pixiv/three-vrm@3.6.1/lib/three-vrm.module.min.js
+  - https://cdn.jsdelivr.net/npm/@pixiv/three-vrm@3.6.1/LICENSE
+- Imports only the bare specifier `three`; the page's import map points it at the vendored three.js.
