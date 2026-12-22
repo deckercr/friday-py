@@ -10,7 +10,7 @@ from fastapi import APIRouter, HTTPException, Request
 SETTINGS_PATH = Path(os.environ.get("FRIDAY_SETTINGS_PATH", "~/.config/friday/settings.json")).expanduser()
 
 VOICES = ("sovits", "piper")
-SPEED_MIN, SPEED_MAX, SPEED_STEP = 0.5, 1.5, 0.1
+SPEED_MIN, SPEED_MAX, SPEED_STEP = 0.7, 1.3, 0.05
 DEFAULTS = {"voice": "sovits", "speed": 0.9}
 
 
@@ -27,7 +27,7 @@ def _check(key, value) -> None:
             raise ValueError(f"voice must be one of {', '.join(VOICES)}")
     elif key == "speed":
         if not _valid_speed(value):
-            raise ValueError("speed must be between 0.5 and 1.5 in steps of 0.1")
+            raise ValueError("speed must be between 0.7 and 1.3 in steps of 0.05")
     else:
         raise ValueError(f"unknown setting: {key}")
 
@@ -50,7 +50,7 @@ class Settings:
                 _check(key, data.get(key))
             except ValueError:
                 continue
-            result[key] = round(float(data[key]), 1) if key == "speed" else data[key]
+            result[key] = round(float(data[key]), 2) if key == "speed" else data[key]
         return result
 
     def get(self) -> dict:
@@ -64,7 +64,7 @@ class Settings:
             _check(key, value)
         with self._lock:
             new = self._read()
-            new.update({k: round(float(v), 1) if k == "speed" else v for k, v in changes.items()})
+            new.update({k: round(float(v), 2) if k == "speed" else v for k, v in changes.items()})
             self._path.parent.mkdir(parents=True, exist_ok=True)
             fd, tmp = tempfile.mkstemp(dir=self._path.parent, prefix=".settings-")
             try:

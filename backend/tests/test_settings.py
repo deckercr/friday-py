@@ -13,10 +13,17 @@ def test_defaults_without_a_file(tmp_path):
 
 def test_update_saves_and_reloads(tmp_path):
     path = tmp_path / "s.json"
-    assert Settings(path).update({"voice": "piper", "speed": 1.2}) == {"voice": "piper", "speed": 1.2}
-    assert Settings(path).get() == {"voice": "piper", "speed": 1.2}
-    assert Settings(path).update({"speed": 0.5}) == {"voice": "piper", "speed": 0.5}
+    assert Settings(path).update({"voice": "piper", "speed": 1.25}) == {"voice": "piper", "speed": 1.25}
+    assert Settings(path).get() == {"voice": "piper", "speed": 1.25}
+    assert Settings(path).update({"speed": 0.7}) == {"voice": "piper", "speed": 0.7}
     assert [p.name for p in tmp_path.iterdir()] == ["s.json"]
+
+
+@pytest.mark.parametrize("speed", [0.7, 0.95, 1.3])
+def test_accepts_speeds_on_the_step(tmp_path, speed):
+    path = tmp_path / "s.json"
+    assert Settings(path).update({"speed": speed})["speed"] == speed
+    assert Settings(path).get()["speed"] == speed
 
 
 def test_rejects_unknown_voice(tmp_path):
@@ -26,7 +33,7 @@ def test_rejects_unknown_voice(tmp_path):
     assert settings.get()["voice"] == "sovits"
 
 
-@pytest.mark.parametrize("speed", [0.65, 1.35, 0.93, 0.4, 1.6, "fast", True, None])
+@pytest.mark.parametrize("speed", [0.65, 1.35, 0.93, 0.4, 0.5, 1.5, 1.6, "fast", True, None])
 def test_rejects_speed_out_of_range_or_off_step(tmp_path, speed):
     settings = Settings(tmp_path / "s.json")
     with pytest.raises(ValueError):
