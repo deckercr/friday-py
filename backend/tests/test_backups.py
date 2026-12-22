@@ -110,7 +110,43 @@ def test_save_schedule_writes_dropin_and_enables_timer(tmp_path):
     assert (tmp_path / "cfg" / "backup.env").read_text() == "OTHER=1\nKEEP=20\n"
     cmds = [c[0] for c in run.calls]
     assert cmds[0] == ["systemctl", "--user", "daemon-reload"]
-    assert cmds[1] == ["systemctl", "--user", "enable", "--now", "friday-backup.timer"]
+    assert cmds[1] == ["systemctl", "--user", "enable", "--now",
+                       str(tmp_path / "repo" / "deploy" / "mindforge" / "friday-backup.timer")]
+
+
+def test_save_schedule_off_then_on_enables_by_repo_path(tmp_path):
+    run = Recorder()
+    b = make(tmp_path, run=run)
+    b.save_schedule(False, "03:30", 14)
+    b.save_schedule(True, "03:30", 14)
+    last = [c[0] for c in run.calls if "enable" in c[0] or "disable" in c[0]]
+    assert last[0] == ["systemctl", "--user", "disable", "--now", "friday-backup.timer"]
+    assert last[1][3:] == ["--now", str(tmp_path / "repo" / "deploy" / "mindforge" / "friday-backup.timer")]
+
+
+def test_save_schedule_puts_files_back_when_systemctl_fails(tmp_path):
+    dropin = tmp_path / "units" / "friday-backup.timer.d" / "schedule.conf"
+    env = tmp_path / "cfg" / "backup.env"
+    dropin.parent.mkdir(parents=True)
+    env.parent.mkdir()
+    dropin.write_text("[Timer]\nOnCalendar=\nOnCalendar=*-*-* 01:00\n")
+    env.write_text("KEEP=9\n")
+    run = Recorder(fail=lambda cmd: "no unit" if "enable" in cmd else None)
+    with pytest.raises(RuntimeError, match="no unit"):
+        make(tmp_path, run=run).save_schedule(True, "05:00", 30)
+    assert "01:00" in dropin.read_text() and env.read_text() == "KEEP=9\n"
+    assert run.calls[-1][0] == ["systemctl", "--user", "daemon-reload"]
+    # with nothing there before, the failed save leaves nothing behind
+    dropin.unlink()
+    env.unlink()
+    with pytest.raises(RuntimeError):
+        make(tmp_path, run=run).save_schedule(True, "05:00", 30)
+    assert not dropin.exists() and not env.exists()
+
+
+def test_non_ascii_digits_are_not_dump_names(tmp_path):
+    dump(tmp_path, "friday-\u0662\u0660\u0662\u0666\u0661\u0662\u0662\u0661-033000.dump")
+    assert make(tmp_path).summary()["count"] == 0
 
 
 def test_save_schedule_off_disables_timer(tmp_path):

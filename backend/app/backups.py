@@ -17,7 +17,7 @@ SAFETY_LABEL = "before-restore"
 DEFAULT_TIME = "03:30"
 DEFAULT_KEEP = 14
 MIN_KEEP, MAX_KEEP = 3, 60
-DUMP_NAME = re.compile(r"^friday-(\d{8})-(\d{6})(-[a-z-]+)?\.dump$")
+DUMP_NAME = re.compile(r"^friday-([0-9]{8})-([0-9]{6})(-[a-z-]+)?\.dump$")
 TIME_FORMAT = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 ON_CALENDAR = re.compile(r"^OnCalendar=\*-\*-\* (\d\d:\d\d)\s*$", re.M)
 BUSY = "a backup or restore is already running"
@@ -163,24 +163,46 @@ class Backups:
             raise ValueError(f"keep must be a whole number from {MIN_KEEP} to {MAX_KEEP}")
         if not isinstance(enabled, bool):
             raise ValueError("enabled must be true or false")
+        dropin = self._unit_dir / "friday-backup.timer.d" / "schedule.conf"
+        previous = {path: self._read_or_none(path) for path in (dropin, self._env_path)}
         try:
-            dropin = self._unit_dir / "friday-backup.timer.d"
-            dropin.mkdir(parents=True, exist_ok=True)
-            self._write(dropin / "schedule.conf", f"[Timer]\nOnCalendar=\nOnCalendar=*-*-* {time}\n")
-            kept = []
-            try:
-                kept = [l for l in self._env_path.read_text().splitlines() if l.partition("=")[0].strip() != "KEEP"]
-            except OSError:
-                pass
+            dropin.parent.mkdir(parents=True, exist_ok=True)
+            self._write(dropin, f"[Timer]\nOnCalendar=\nOnCalendar=*-*-* {time}\n")
+            kept = [l for l in (previous[self._env_path] or "").splitlines()
+                    if l.partition("=")[0].strip() != "KEEP"]
             self._env_path.parent.mkdir(parents=True, exist_ok=True)
             self._write(self._env_path, "\n".join([*kept, f"KEEP={keep}"]) + "\n")
         except OSError as error:
+            self._put_back(previous)
             raise RuntimeError(f"could not save the schedule: {error}") from error
-        for args in (("daemon-reload",), ("enable" if enabled else "disable", "--now", "friday-backup.timer")):
+        # The timer is a symlink from the repo, and `disable` removes linked units, so
+        # enabling goes by absolute path (this also re-creates the link).
+        timer = str(self._repo_dir / "deploy" / "mindforge" / "friday-backup.timer")
+        turn = ("enable", "--now", timer) if enabled else ("disable", "--now", "friday-backup.timer")
+        for args in (("daemon-reload",), turn):
             done = self._systemctl(*args)
             if done.returncode != 0:
+                self._put_back(previous)
+                self._systemctl("daemon-reload")
                 raise RuntimeError((done.stderr or "").strip() or f"systemctl {args[0]} failed")
         return self.summary()
+
+    @staticmethod
+    def _read_or_none(path: Path):
+        try:
+            return path.read_text()
+        except OSError:
+            return None
+
+    def _put_back(self, previous: dict) -> None:
+        for path, text in previous.items():
+            try:
+                if text is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    self._write(path, text)
+            except OSError:
+                pass
 
     @staticmethod
     def _write(path: Path, text: str) -> None:

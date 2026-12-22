@@ -58,6 +58,14 @@ test_safety_backup_never_prunes() {
   check "safety name" 1 "$(find "$d/dumps" -name 'friday-*-before-restore.dump' | wc -l)"
 }
 
+test_plain_backup_prunes_only_plain_dumps() {
+  local d="$TMP/plainprune"; setup "$d" 10
+  printf 'x' > "$d/dumps/friday-20250101-000000-before-restore.dump"
+  check "plainprune exit" 0 "$(run "$d" KEEP=3)"
+  check "plainprune labelled kept" 1 "$(find "$d/dumps" -name '*-before-restore.dump' | wc -l)"
+  check "plainprune plain count" 3 "$(find "$d/dumps" -regex '.*/friday-[0-9]*-[0-9]*\.dump' | wc -l)"
+}
+
 test_bad_label_is_refused() {
   local d="$TMP/label"; setup "$d" 1
   check "label exit" 2 "$(run "$d" 'BACKUP_LABEL=../x')"
@@ -74,6 +82,7 @@ test_failed_dump_leaves_nothing() {
 test_keep_from_env
 test_bad_keep_keeps_14
 test_safety_backup_never_prunes
+test_plain_backup_prunes_only_plain_dumps
 test_bad_label_is_refused
 test_failed_dump_leaves_nothing
 exit $((failures > 0))

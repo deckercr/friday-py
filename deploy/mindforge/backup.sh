@@ -27,7 +27,8 @@ mv "$partial" "$DIR/$name"
 
 if [[ -n "$label" ]]; then exit 0; fi
 
-# Names carry the timestamp, so name order is age order.
-find "$DIR" -maxdepth 1 -type f -name 'friday-*.dump' -printf '%f\n' \
+# Names carry the timestamp, so name order is age order. Only plain dumps are pruned;
+# labelled ones (before-restore) stay until deleted by hand.
+find "$DIR" -maxdepth 1 -type f -regextype posix-extended -regex '.*/friday-[0-9]{8}-[0-9]{6}\.dump' -printf '%f\n' \
   | sort | head -n -"$KEEP" \
   | while IFS= read -r old; do rm -f -- "$DIR/$old"; done
