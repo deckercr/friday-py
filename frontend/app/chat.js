@@ -1,6 +1,6 @@
 // The Chat tab: shows the tray's local feed (history, then live events) and sends typed messages.
 const NO_FEED_NOTE = "Voice, chat and settings need the Friday tray app running on this computer.";
-const LIGHT_WORDS = ["idle", "listening", "thinking", "speaking", "muted"];
+const LIGHT_WORDS = ["idle", "listening", "thinking", "speaking", "muted", "nomic"];
 
 function startChat({ chat, input, send, light, codeTab }, { port }) {
   let ws = null;
@@ -149,7 +149,7 @@ function startChat({ chat, input, send, light, codeTab }, { port }) {
   }
 
   function onMessage(ev) {
-    if (ev.type === "mic" || ev.type === "audio") return emit(ev.type, ev); // not chat: no bubbles, no scrolling
+    if (["mic", "audio", "mic_status", "mic_level"].includes(ev.type)) return emit(ev.type, ev); // not chat: no bubbles, no scrolling
     if (ev.type === "level") return apply(ev);  // no layout reads or scrolling
     const atBottom = chat.scrollHeight - chat.scrollTop - chat.clientHeight < 40;
     if (ev.type === "history") {

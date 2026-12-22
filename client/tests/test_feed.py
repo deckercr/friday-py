@@ -193,3 +193,23 @@ def test_mute_and_restart_commands_reach_the_app(feed):
         client.send(json.dumps({"type": "restart_audio"}))
         assert wait_for(lambda: len(feed.commands) == 2)
     assert feed.commands == [{"type": "mute", "on": True}, {"type": "restart_audio"}]
+
+
+def test_new_window_gets_mic_status(feed):
+    feed.set_mic_status({"status": "unplugged", "device": "yeti"})
+    time.sleep(0.2)
+    with open_client(feed) as client:
+        assert recv_json(client) == {"type": "history", "events": []}  # not history
+        assert recv_json(client)["type"] == "state"
+        assert recv_json(client)["type"] == "mic"
+        assert recv_json(client) == {"type": "mic_status", "status": "unplugged", "device": "yeti"}
+        feed.set_mic_status({"status": "working", "device": "yeti"})
+        assert recv_json(client) == {"type": "mic_status", "status": "working", "device": "yeti"}
+
+
+def test_set_mic_and_set_speakers_commands_reach_the_app(feed):
+    with open_client(feed) as client:
+        client.send(json.dumps({"type": "set_mic", "name": "a"}))
+        client.send(json.dumps({"type": "set_speakers", "name": "b"}))
+        assert wait_for(lambda: len(feed.commands) == 2)
+    assert feed.commands == [{"type": "set_mic", "name": "a"}, {"type": "set_speakers", "name": "b"}]

@@ -81,6 +81,13 @@
       </div>
       <div class="group">
         <h3>This laptop</h3>
+        <div class="row" id="mic-row"><span class="mdot" id="mic-dot"></span>
+          <span class="grow"><span>Microphone: </span><span id="mic-text">—</span></span>
+          <span class="mlevel"><span class="fill" id="mic-level"></span></span></div>
+        <div class="row"><label for="mic-select">Mic</label>
+          <select id="mic-select" class="grow" disabled></select></div>
+        <div class="row"><label for="speakers-select">Speakers</label>
+          <select id="speakers-select" class="grow" disabled></select></div>
         <div class="row"><span class="grow">Mute mic</span>
           <button type="button" id="mute-switch" class="switch" role="switch" aria-checked="false" aria-label="Mute mic" disabled><span class="knob"></span></button></div>
         <div class="row"><span class="grow" id="audio-status"></span>

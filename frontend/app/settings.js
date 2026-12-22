@@ -10,6 +10,19 @@ function startSettings({ root, tray }) {
   const restartAudio = root.querySelector("#restart-audio");
   const audioStatus = root.querySelector("#audio-status");
   const note = root.querySelector("#tray-note");
+  const micDot = root.querySelector("#mic-dot");
+  const micText = root.querySelector("#mic-text");
+  const micLevel = root.querySelector("#mic-level");
+  const micSelect = root.querySelector("#mic-select");
+  const speakersSelect = root.querySelector("#speakers-select");
+  const MIC_WORDS = {
+    working: "Working",
+    unplugged: "Unplugged — plug it back in",
+    silent: "No sound — try replugging it",
+    no_canceller: "Echo canceller not running",
+    stalled: "Reconnecting…",
+  };
+  let micReport = null;  // the tray's latest mic_status
   let saved = null;     // last settings the server confirmed
   let timer = null;
   let visible = false;
@@ -91,9 +104,44 @@ function startSettings({ root, tray }) {
     const on = !!tray && tray.connected();
     mute.disabled = !on;
     restartAudio.disabled = !on || audioBusy;
+    micSelect.disabled = !on || audioBusy || !micSelect.options.length;
+    speakersSelect.disabled = !on || audioBusy || !speakersSelect.options.length;
     note.hidden = on;
     if (!on) { audioBusy = false; audioStatus.textContent = ""; }
   }
+
+  // Fill a picker with the devices (text only), the current one selected.
+  // A current device that has gone (unplugged) stays listed, marked.
+  function fillSelect(select, devices, current) {
+    const list = (devices || []).slice();
+    if (current && !list.some((d) => d.name === current)) list.push({ name: current, label: current + " (not connected)", gone: true });
+    select.textContent = "";
+    list.forEach((d) => {
+      const opt = document.createElement("option");
+      opt.value = d.name;
+      opt.textContent = d.label || d.name;
+      if (d.gone) opt.disabled = true;
+      select.appendChild(opt);
+    });
+    select.value = current || "";
+  }
+  function paintMic() {
+    const r = micReport;
+    const status = r && MIC_WORDS[r.status] ? r.status : "";
+    micDot.className = "mdot " + status;
+    micText.textContent = status ? MIC_WORDS[status] + (r.device ? " (" + r.device + ")" : "") : "—";
+    micText.title = r && r.current ? r.current : "";
+    fillSelect(micSelect, r ? r.mics : [], r ? r.current : "");
+    fillSelect(speakersSelect, r ? r.speakers : [], r ? r.current_speakers : "");
+    if (!status) micLevel.style.width = "0%";
+    trayState();
+  }
+  micSelect.addEventListener("change", () => {
+    if (tray && micSelect.value) tray.send({ type: "set_mic", name: micSelect.value });
+  });
+  speakersSelect.addEventListener("change", () => {
+    if (tray && speakersSelect.value) tray.send({ type: "set_speakers", name: speakersSelect.value });
+  });
   function setMuted(m) { mute.setAttribute("aria-checked", m ? "true" : "false"); }
   mute.addEventListener("click", () => {
     const on = mute.getAttribute("aria-checked") !== "true";
@@ -103,13 +151,24 @@ function startSettings({ root, tray }) {
     if (tray) tray.send({ type: "restart_audio" });
   });
   if (tray) {
-    tray.on("connection", (up) => { if (!up) setMuted(false); trayState(); });
+    tray.on("connection", (up) => {
+      if (!up) { setMuted(false); micReport = null; paintMic(); }
+      trayState();
+    });
+    tray.on("mic_status", (ev) => { micReport = ev; paintMic(); });
+    tray.on("mic_level", (ev) => {
+      // Speech sits around 0.01-0.1 RMS; a square root makes it visible.
+      const v = Math.max(0, Math.min(1, Math.sqrt(Number(ev.value) || 0) * 2));
+      micLevel.style.width = Math.round(v * 100) + "%";
+    });
     tray.on("mic", (ev) => setMuted(!!ev.muted));
     tray.on("audio", (ev) => {
       const words = { waiting: "Waiting…", restarting: "Restarting…", done: "Done", error: "Error" };
       audioBusy = ev.state === "waiting" || ev.state === "restarting";
       audioStatus.textContent = (words[ev.state] || "") + (ev.detail ? " " + ev.detail : "");
-      trayState();
+      // A failed or refused switch leaves the pickers showing the old devices again.
+      if (ev.state === "done" || ev.state === "error") paintMic();
+      else trayState();
     });
   }
   trayState();

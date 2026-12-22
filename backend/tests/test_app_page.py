@@ -131,3 +131,16 @@ def test_page_has_settings_controls():
     assert 'role="switch"' in html
     assert 'id="restart-voice"' in html
     assert "Settings come later" not in html
+
+
+def test_page_has_mic_status_and_device_pickers():
+    html = make_client().get("/app/").text
+    assert 'id="mic-row"' in html and 'id="mic-dot"' in html and 'id="mic-text"' in html
+    assert 'id="mic-level"' in html
+    assert '<select id="mic-select"' in html
+    assert '<select id="speakers-select"' in html
+    js = make_client().get("/app/settings.js").text
+    assert "set_mic" in js and "set_speakers" in js and "mic_status" in js and "mic_level" in js
+    assert "innerHTML" not in js  # tray text goes in as text only
+    chat = make_client().get("/app/chat.js").text
+    assert '"nomic"' in chat

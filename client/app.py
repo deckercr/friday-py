@@ -13,6 +13,7 @@ from websockets.exceptions import WebSocketException
 
 from audio import MicStalled, Player, listen_chunks
 from feed import FEED_PORT, LocalFeed, origin_of
+from mic_status import ECHO_CANCEL_SCRIPT, MicStatus
 from turn_outbox import TurnOutbox
 from wake_listener import CHUNK_SAMPLES, SAMPLE_RATE, WakeWordListener
 from wake_word_model import OpenWakeWordModel
@@ -29,6 +30,10 @@ CONTROL_POLL_SECONDS = 0.1
 LEVEL_INTERVAL = 1 / 30  # how often her voice level goes to the window
 AUDIO_RESTART_COMMAND = ["systemctl", "--user", "restart", "pipewire", "pipewire-pulse", "wireplumber"]
 AUDIO_RESTART_TIMEOUT_SECONDS = 30
+MIC_CHECK_INTERVAL = 1.0   # how often the mic's status is checked
+MIC_LEVEL_INTERVAL = 0.1   # how often the mic's level goes to the window
+# Feed command -> (echo-cancel.sh command, the mic_status list its name must be in)
+DEVICE_COMMANDS = {"set_mic": ("set-mic", "mics"), "set_speakers": ("set-speakers", "speakers")}
 
 _ICON_COLORS = {
     "listening": "gray",
@@ -74,15 +79,20 @@ class WindowLauncher:
 
 
 class FridayApp:
-    def __init__(self, server_url: str, wake_models, window_launcher=None, feed=None, audio_runner=subprocess.run, on_mic_event=None):
+    def __init__(self, server_url: str, wake_models, window_launcher=None, feed=None, audio_runner=subprocess.run,
+                 on_mic_event=None, mic_status=None):
         self.on_mic_event = on_mic_event or (lambda kind: None)
         self._last_mic_event = None
+        self._mic_status = mic_status or MicStatus()
+        self._mic_report = None   # the last check() result published (None until the first check)
+        self._mic_state = None    # its status word, read by _set_light
         self._server_url = server_url
         self._audio_runner = audio_runner
         self._muted = False
-        # A restart of the audio system asked for while she was busy; only the latest is kept.
+        # An audio job (restart, or switching the canceller's mic or speakers)
+        # asked for while she was busy or another job ran; only the latest is kept.
         self._restart_lock = threading.Lock()
-        self._restart_wanted = False
+        self._restart_wanted = None   # the command to run, or None
         self._restart_running = False
         # Typed messages from the window wait here (id, text) until she is idle.
         self._typed_lock = threading.Lock()
@@ -164,6 +174,8 @@ class FridayApp:
             light = "speaking"
         elif self._muted and self._listener_state != "sending":
             light = "muted"
+        elif self._mic_state not in (None, "working") and self._listener_state != "sending":
+            light = "nomic"
         else:
             light = {
                 "listening": "idle",
@@ -205,6 +217,8 @@ class FridayApp:
             self._set_muted(command.get("on") is True)
         elif kind == "restart_audio":
             self._request_audio_restart()
+        elif kind in DEVICE_COMMANDS:
+            self._request_device_change(kind, command.get("name"))
         elif kind == "say":
             text = command.get("text")
             text = text.strip() if isinstance(text, str) else ""
@@ -249,13 +263,26 @@ class FridayApp:
     def _audio_status(self, state: str, detail: str = "") -> None:
         self._publish({"type": "audio", "state": state, "detail": detail})
 
-    def _request_audio_restart(self) -> None:
+    def _request_device_change(self, kind: str, name) -> None:
+        """Switch the canceller's mic or speakers, only to a device the latest
+        check listed."""
+        script_command, list_key = DEVICE_COMMANDS[kind]
+        report = self._mic_report or {}
+        known = {device["name"] for device in report.get(list_key, [])}
+        if not isinstance(name, str) or name not in known:
+            self._audio_status("error", "That device isn't connected")
+            return
+        self._request_audio_restart(["bash", str(ECHO_CANCEL_SCRIPT), script_command, name])
+
+    def _request_audio_restart(self, command=None) -> None:
+        command = list(command or AUDIO_RESTART_COMMAND)
         with self._restart_lock:
-            if self._restart_running:
-                self._audio_status("restarting")
+            if self._restart_running and command == AUDIO_RESTART_COMMAND:
+                self._audio_status("restarting")  # the running job restarts the audio anyway
                 return
-            self._restart_wanted = True
-        if not self._try_audio_restart():
+            self._restart_wanted = command
+            running = self._restart_running
+        if running or not self._try_audio_restart():
             self._audio_status("waiting")
 
     def _try_audio_restart(self) -> bool:
@@ -266,17 +293,18 @@ class FridayApp:
                 return True
             if not self._listener.begin_typed_turn():
                 return False
-            self._restart_wanted = False
+            command, self._restart_wanted = self._restart_wanted, None
             self._restart_running = True
         self._audio_status("restarting")
-        threading.Thread(target=self._run_audio_restart, daemon=True, name="friday-audio-restart").start()
+        threading.Thread(target=self._run_audio_restart, args=(command,), daemon=True,
+                         name="friday-audio-restart").start()
         return True
 
-    def _run_audio_restart(self) -> None:
+    def _run_audio_restart(self, command) -> None:
         state, detail = "done", ""
         try:
             result = self._audio_runner(
-                AUDIO_RESTART_COMMAND,
+                command,
                 timeout=AUDIO_RESTART_TIMEOUT_SECONDS,
                 capture_output=True,
                 text=True,
@@ -292,6 +320,9 @@ class FridayApp:
                 self._restart_running = False
             self._listener.mark_sending_finished(answered=False)
         self._audio_status(state, detail)
+        if self._restart_wanted:
+            if not self._try_audio_restart():
+                self._audio_status("waiting")  # she got busy meanwhile; it goes when she's idle
 
     def _send_next_typed(self) -> None:
         """Send the oldest typed message if she is idle. Not holding the
@@ -767,9 +798,49 @@ class FridayApp:
             return
         self._last_mic_event = kind
         try:
+            self._mic_status.on_event(kind)
             self.on_mic_event(kind)
         except Exception as exc:  # noqa: BLE001 - status must never break listening
             print(f"Warning: mic status callback failed ({exc})")
+
+    # -- the mic's status and level for the window, on their own threads
+    # (never the mic, feed or tray threads: check() runs a subprocess).
+
+    def _check_mic_once(self) -> None:
+        report = self._mic_status.check()
+        if report == self._mic_report:
+            return
+        self._mic_report = report
+        try:
+            self._feed.set_mic_status(report)
+        except Exception as exc:  # noqa: BLE001
+            print(f"Chat feed mic status failed ({exc})")
+        if report["status"] != self._mic_state:
+            self._mic_state = report["status"]
+            print(f"[{time.strftime('%H:%M:%S')}] Mic status: {report['status']} ({report['device']})")
+            self._set_light()
+
+    def _mic_check_loop(self) -> None:
+        # Sleeps first: the helper's first block takes a moment, so an
+        # immediate check would flash "Reconnecting" at every start.
+        while True:
+            time.sleep(MIC_CHECK_INTERVAL)
+            try:
+                self._check_mic_once()
+            except Exception as exc:  # noqa: BLE001 - keep checking
+                print(f"Mic status check failed ({exc})")
+
+    def _publish_mic_level(self) -> None:
+        if self._feed.has_clients:
+            self._publish({"type": "mic_level", "value": round(self._mic_status.level(), 3)})
+
+    def _mic_level_loop(self) -> None:
+        while True:
+            try:
+                self._publish_mic_level()
+            except Exception as exc:  # noqa: BLE001
+                print(f"Mic level feed failed ({exc})")
+            time.sleep(MIC_LEVEL_INTERVAL)
 
     def _listen_forever(self) -> None:
         # Helper start failures wait 0.5 s, 1 s, then 2 s between tries; a
@@ -781,6 +852,10 @@ class FridayApp:
                 for chunk in listen_chunks(chunk_samples=CHUNK_SAMPLES, sample_rate=SAMPLE_RATE):
                     got_any_chunk = True
                     self._mic_event("chunk")
+                    try:
+                        self._mic_status.feed_chunk(chunk)
+                    except Exception as exc:  # noqa: BLE001 - status must never break listening
+                        print(f"Warning: mic status failed ({exc})")
                     try:
                         self._listener.process_chunk(chunk)
                     except Exception as exc:  # noqa: BLE001 - keep the mic thread alive at all costs
@@ -806,6 +881,8 @@ class FridayApp:
         except Exception as exc:  # noqa: BLE001 - the tray works without the feed
             print(f"Chat feed did not start ({exc})")
         threading.Thread(target=self._listen_forever, daemon=True).start()
+        threading.Thread(target=self._mic_check_loop, daemon=True, name="friday-mic-status").start()
+        threading.Thread(target=self._mic_level_loop, daemon=True, name="friday-mic-level").start()
         self._send_next_typed()
         self._icon.run()
 
