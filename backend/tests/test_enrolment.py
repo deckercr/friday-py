@@ -1,6 +1,6 @@
 import pytest
 
-from app.enrolment import SENTENCES, Enrolment, parse_command
+from app.enrolment import CHECK_SENTENCE, SENTENCES, Enrolment, parse_command
 from app.voiceid import VoiceMatch
 
 
@@ -183,11 +183,88 @@ def test_introduce_resolving_to_person_one_saves_nothing():
     assert prints.saved == []
 
 
-@pytest.mark.parametrize("text", ["learn my voice", "this is Carrie"])
-def test_too_short_command_asks_again(text):
+SHORT = VoiceMatch("too_short", 0.8, "mic-a")
+CHECK_PROMPT = f"To make sure it's you, please say: {CHECK_SENTENCE}"
+CATCH_PROMPT = f"I didn't catch enough of that. Please say: {CHECK_SENTENCE}"
+NOT_ADMIN = "Sorry, only Rick can introduce someone, and I'm not sure that's you."
+
+
+def test_first_self_enrolment_starts_from_a_short_command():
+    e, _, _ = make(FakePrints(anchors=False))
+    assert e.begin(parse_command("learn my voice"), SHORT) == (
+        f"Okay. Please repeat three sentences after me. First: {SENTENCES[0]}")
+    assert e.active
+
+
+def test_self_with_anchors_and_short_command_asks_for_a_check_sentence():
+    e, prints, _ = make()
+    assert e.begin(parse_command("learn my voice"), SHORT) == CHECK_PROMPT
+    assert e.active
+    assert e.take("x", reading(score=0.9)) == (
+        f"Okay. Please repeat three sentences after me. First: {SENTENCES[0]}")
+    e.take("x", reading(embedding=(1.0,)))
+    e.take("x", reading(embedding=(2.0,)))
+    assert e.take("x", reading(embedding=(3.0,))) == "Thanks. I'll know your voice now."
+    assert prints.saved[0][2] == [[1.0], [2.0], [3.0]]
+
+
+@pytest.mark.parametrize("person,score", [(3, 0.9), (1, 0.4)])
+def test_self_check_turn_from_someone_else_is_refused(person, score):
     e, _, _ = make()
-    short = VoiceMatch("too_short", 0.8, "mic-a")
-    assert e.begin(parse_command(text), short) == "Sorry, I didn't catch that. Please say it again."
+    e.begin(parse_command("learn my voice"), SHORT)
+    assert e.take("x", reading(person=person, score=score)) == (
+        "I'm not sure that's you, so I won't change how I know your voice.")
+    assert not e.active
+
+
+def test_introduce_with_short_command_asks_for_a_check_sentence():
+    e, _, _ = make()
+    assert e.begin(parse_command("this is Allie"), SHORT) == CHECK_PROMPT
+    assert e.active
+    assert e.take("x", reading(score=0.9)) == (
+        f"Hi Allie. Please repeat three sentences after me. First: {SENTENCES[0]}")
+
+
+def test_introduce_check_turn_not_the_admin_is_refused():
+    e, _, _ = make()
+    e.begin(parse_command("this is Allie"), SHORT)
+    assert e.take("x", reading(person=3, score=0.9)) == NOT_ADMIN
+    assert not e.active
+
+
+def test_introduce_names_are_checked_before_the_check_sentence():
+    e, _, _ = make(FakePrints(anchors=False))
+    assert e.begin(parse_command("this is Allie"), SHORT) == (
+        "I need to know your voice first. Say: Friday, learn my voice.")
+    e, _, _ = make()
+    assert e.begin(parse_command("this is Rick"), SHORT) == (
+        "That's you. Say: Friday, learn my voice.")
+    assert not e.active
+
+
+def test_unscored_command_match_also_asks_for_a_check_sentence():
+    e, _, _ = make()
+    assert e.begin(parse_command("learn my voice"), reading(embedding=None)) == CHECK_PROMPT
+
+
+def test_short_check_turn_asks_again_and_stays_checking():
+    e, _, _ = make()
+    e.begin(parse_command("learn my voice"), SHORT)
+    assert e.take("x", reading(seconds=1.0)) == CATCH_PROMPT
+    assert e.take("x", reading(embedding=None)) == CATCH_PROMPT
+    assert e.take("x", SHORT) == CATCH_PROMPT
+    assert e.active
+
+
+def test_stop_and_lapse_end_checking():
+    clock = Clock()
+    e, _, _ = make(clock=clock)
+    e.begin(parse_command("learn my voice"), SHORT)
+    assert e.is_stop("never mind") and e.wants_draft_blocked("hello")
+    assert e.take("never mind", reading()) == "Okay, I've stopped."
+    assert not e.active
+    e.begin(parse_command("learn my voice"), SHORT)
+    clock.now = 240
     assert not e.active
 
 

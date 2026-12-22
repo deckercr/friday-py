@@ -9,7 +9,8 @@ from typing import Callable
 
 from app.memory.archive import PRIMARY_PERSON_ID
 from app.voiceid import (
-    ANCHOR_MIN_SPEECH_SECONDS, PROVISIONAL_MATCH_SCORE, VoiceMatch, spoken_name,
+    ANCHOR_MIN_SPEECH_SECONDS, MIN_SCORE_SPEECH_SECONDS, PROVISIONAL_MATCH_SCORE, VoiceMatch,
+    spoken_name,
 )
 
 logger = logging.getLogger(__name__)
@@ -25,7 +26,7 @@ NOT_ENROLLED_TEXT = "I need to know your voice first. Say: Friday, learn my voic
 SAVE_FAILED_TEXT = "Sorry, I couldn't save that. Please try again later."
 NOT_SURE_TEXT = "I'm not sure that's you, so I won't change how I know your voice."
 THATS_YOU_TEXT = "That's you. Say: Friday, learn my voice."
-DIDNT_CATCH_TEXT = "Sorry, I didn't catch that. Please say it again."
+CHECK_SENTENCE = "Today is a good day to check that this is really me."
 STOPPED_TEXT = "Okay, I've stopped."
 
 _SELF = re.compile(
@@ -71,6 +72,7 @@ class Enrolment:
         self._command: EnrolCommand | None = None
         self._embeddings: list[list[float]] = []
         self._seconds: list[float] = []
+        self._checking = False
         self._last = 0.0
 
     @property
@@ -81,6 +83,7 @@ class Enrolment:
 
     def end(self) -> None:
         self._command = None
+        self._checking = False
         self._embeddings, self._seconds = [], []
 
     def is_stop(self, text: str) -> bool:
@@ -89,34 +92,47 @@ class Enrolment:
     def wants_draft_blocked(self, text: str) -> bool:
         return self.active or parse_command(text) is not None
 
+    def _refusal(self, command: EnrolCommand, match: VoiceMatch) -> str | None:
+        """Why this voice may not start the enrolment, or None if it may."""
+        if command.kind == "introduce":
+            if not (match.known and match.best_person_id == PRIMARY_PERSON_ID):
+                admin = self._prints.person_name(PRIMARY_PERSON_ID)
+                return (f"Sorry, only {admin or 'the admin'} can introduce someone, "
+                        "and I'm not sure that's you.")
+            return None
+        # Only the user may change how Friday knows the user's voice.
+        needed = PROVISIONAL_MATCH_SCORE if self._prints.has_anchors_on(
+            PRIMARY_PERSON_ID, match.mic) else NEW_MIC_ENROL_SCORE
+        if (match.reason != "scored" or match.best_person_id != PRIMARY_PERSON_ID
+                or match.best_score is None or match.best_score < needed):
+            return NOT_SURE_TEXT
+        return None
+
+    def _start_readings(self, command: EnrolCommand) -> str:
+        opening = f"Hi {command.name}." if command.kind == "introduce" else "Okay."
+        self._command = command
+        self._checking = False
+        self._embeddings, self._seconds = [], []
+        self._last = self._clock()
+        return f"{opening} Please repeat three sentences after me. First: {SENTENCES[0]}"
+
     def begin(self, command: EnrolCommand, match: VoiceMatch) -> str:
         if command.kind == "introduce":
             admin = self._prints.person_name(PRIMARY_PERSON_ID)
             if not self._prints.has_anchors(PRIMARY_PERSON_ID):
                 return NOT_ENROLLED_TEXT
-            if match.reason == "too_short":
-                return DIDNT_CATCH_TEXT
-            if not (match.known and match.best_person_id == PRIMARY_PERSON_ID):
-                return (f"Sorry, only {admin or 'the admin'} can introduce someone, "
-                        "and I'm not sure that's you.")
             if admin is not None and admin.lower() == command.name.lower():
                 return THATS_YOU_TEXT
-            opening = f"Hi {command.name}."
-        else:
-            if match.reason == "too_short":
-                return DIDNT_CATCH_TEXT
-            if self._prints.has_anchors(PRIMARY_PERSON_ID):
-                # Only the user may change how Friday knows the user's voice.
-                needed = PROVISIONAL_MATCH_SCORE if self._prints.has_anchors_on(
-                    PRIMARY_PERSON_ID, match.mic) else NEW_MIC_ENROL_SCORE
-                if (match.reason != "scored" or match.best_person_id != PRIMARY_PERSON_ID
-                        or match.best_score is None or match.best_score < needed):
-                    return NOT_SURE_TEXT
-            opening = "Okay."
-        self._command = command
-        self._embeddings, self._seconds = [], []
-        self._last = self._clock()
-        return f"{opening} Please repeat three sentences after me. First: {SENTENCES[0]}"
+        elif not self._prints.has_anchors(PRIMARY_PERSON_ID):
+            return self._start_readings(command)
+        if match.reason != "scored" or not match.embedding:
+            # Too short to score: ask for a longer sentence to check instead.
+            self._command = command
+            self._checking = True
+            self._embeddings, self._seconds = [], []
+            self._last = self._clock()
+            return f"To make sure it's you, please say: {CHECK_SENTENCE}"
+        return self._refusal(command, match) or self._start_readings(command)
 
     def take(self, transcript: str, match: VoiceMatch | None) -> str:
         command = self._command
@@ -128,6 +144,15 @@ class Enrolment:
         if match is None:
             return ""
         self._last = self._clock()
+        if self._checking:
+            if (match.reason != "scored" or not match.embedding
+                    or match.speech_seconds < MIN_SCORE_SPEECH_SECONDS):
+                return f"I didn't catch enough of that. Please say: {CHECK_SENTENCE}"
+            refusal = self._refusal(command, match)
+            if refusal is not None:
+                self.end()
+                return refusal
+            return self._start_readings(command)
         if (command.kind == "introduce" and match.known
                 and match.best_person_id is not None
                 and (match.best_name or "").lower() != command.name.lower()):
