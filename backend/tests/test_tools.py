@@ -1,0 +1,130 @@
+import logging
+import time
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+from app.llm import ToolCall
+from app.tools import Tool, ToolBox, ToolContext
+from app.tools.clock import current_time_tool, now_line
+
+CTX = ToolContext()
+
+
+def _echo(args, ctx):
+    return "echo " + str(args.get("text", ""))
+
+
+def _box(**extra):
+    echo = Tool(
+        name="echo",
+        description="Echo text.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "text": {"type": "string"},
+                "n": {"type": "integer"},
+                "mode": {"type": "string", "enum": ["a", "b"]},
+                "flag": {"type": "boolean"},
+                "x": {"type": "number"},
+            },
+            "required": ["text"],
+        },
+        handler=_echo,
+        note="echoed",
+    )
+    writer = Tool("writer", "Changes things.", {"type": "object", "properties": {}}, lambda a, c: "done", changes_state=True)
+    return ToolBox([echo, writer])
+
+
+def _call(name, args):
+    return ToolCall(id="1", name=name, arguments=args)
+
+
+def test_schemas_shape_and_typed_filter():
+    box = _box()
+    names = [s["function"]["name"] for s in box.schemas(typed=False)]
+    assert names == ["echo", "writer"]
+    s = box.schemas(typed=False)[0]
+    assert s["type"] == "function"
+    assert set(s["function"]) == {"name", "description", "parameters"}
+    assert [s["function"]["name"] for s in box.schemas(typed=True)] == ["echo"]
+
+
+def test_get_and_note():
+    box = _box()
+    assert box.get("echo").name == "echo"
+    assert box.get("nope") is None
+    assert box.note("echo") == "echoed"
+    assert box.note("nope") == ""
+
+
+def test_run_ok():
+    assert _box().run(_call("echo", '{"text": "hi"}'), CTX) == "echo hi"
+
+
+def test_unknown_tool():
+    assert _box().run(_call("nope", "{}"), CTX) == "Unknown tool: nope."
+    assert _box().run(_call("", ""), CTX) == "Unknown tool: ."
+
+
+def test_not_json_object():
+    for raw in ["not json", "[1]", "3"]:
+        assert _box().run(_call("echo", raw), CTX) == "The arguments for echo were not valid JSON."
+
+
+def test_validation():
+    box = _box()
+    assert box.run(_call("echo", "{}"), CTX) == "Invalid arguments for echo: text is required."
+    assert box.run(_call("echo", '{"text": 3}'), CTX) == "Invalid arguments for echo: text must be a string."
+    assert box.run(_call("echo", '{"text": "a", "mode": "c"}'), CTX) == "Invalid arguments for echo: mode must be one of a, b."
+    assert box.run(_call("echo", '{"text": "a", "zzz": 1}'), CTX) == "Invalid arguments for echo: zzz is not allowed."
+    assert box.run(_call("echo", '{"text": "a", "n": 1.5}'), CTX) == "Invalid arguments for echo: n must be an integer."
+    assert box.run(_call("echo", '{"text": "a", "n": true}'), CTX) == "Invalid arguments for echo: n must be an integer."
+    assert box.run(_call("echo", '{"text": "a", "flag": 1}'), CTX) == "Invalid arguments for echo: flag must be a boolean."
+    assert box.run(_call("echo", '{"text": "a", "x": 1.5, "n": 2, "flag": true}'), CTX) == "echo a"
+
+
+def test_typed_refuses_state_change(caplog):
+    caplog.set_level(logging.INFO)
+    out = _box().run(_call("writer", "{}"), ToolContext(typed=True))
+    assert out == "That can't be done from a typed message."
+    assert "refused" in caplog.text
+    assert _box().run(_call("writer", "{}"), CTX) == "done"
+
+
+def test_handler_exception():
+    def boom(a, c):
+        raise RuntimeError("secret")
+
+    box = ToolBox([Tool("boom", "d", {"type": "object", "properties": {}}, boom)])
+    assert box.run(_call("boom", "{}"), CTX) == "boom failed."
+
+
+def test_timeout():
+    box = ToolBox([Tool("slow", "d", {"type": "object", "properties": {}}, lambda a, c: time.sleep(0.5) or "late", timeout_s=0.05)])
+    start = time.monotonic()
+    assert box.run(_call("slow", "{}"), CTX) == "slow took too long."
+    assert time.monotonic() - start < 0.4
+
+
+def test_log_line(caplog):
+    caplog.set_level(logging.INFO)
+    box = _box()
+    box.run(_call("echo", '{"text": "hi"}'), CTX)
+    assert any(r.getMessage().startswith("tool echo took ") and r.getMessage().endswith(" ms: ok") for r in caplog.records)
+    assert "hi" not in caplog.text
+
+
+def test_now_line():
+    now = datetime(2026, 12, 22, 10, 41, tzinfo=ZoneInfo("America/Chicago"))
+    assert now_line(now) == "Now: Tuesday, December 22, 2026, 10:41 AM CST."
+
+
+def test_current_time_tool():
+    now = datetime(2026, 12, 22, 10, 41, tzinfo=ZoneInfo("America/Chicago"))
+    tool = current_time_tool(lambda: now)
+    assert tool.name == "current_time"
+    assert tool.note == "checked the time"
+    out = tool.handler({}, CTX)
+    assert out == "Now: Tuesday, December 22, 2026, 10:41 AM CST. Time zone: CST."
+    assert tool.parameters["properties"] == {}
