@@ -2173,6 +2173,7 @@ def test_mic_chunks_reach_the_tuner_tap(monkeypatch):
 def test_set_mic_volume_clamps_and_uses_the_current_mic(monkeypatch):
     runner = AudioRunner()
     app, feed, mic = _mic_app(monkeypatch, runner=runner, state="sending")  # busy: it still goes
+    app._check_mic_once()
     for value, expected in ((55, 55), (250, 100), (-5, 0), (33.6, 34)):
         runner.calls.clear()
         app._on_feed_command({"type": "set_mic_volume", "value": value})
@@ -2190,3 +2191,20 @@ def test_set_mic_volume_refused_without_a_current_mic_or_a_number(monkeypatch):
     time.sleep(0.05)
     assert runner.calls == []
     assert [s for s, _ in _audio_events(feed)] == ["error"] * 5
+
+
+def test_set_mic_volume_refuses_infinity_a_busy_audio_job_and_an_unplugged_mic(monkeypatch):
+    runner = AudioRunner()
+    app, feed, mic = _mic_app(monkeypatch, runner=runner)
+    app._check_mic_once()
+    app._on_feed_command({"type": "set_mic_volume", "value": float("inf")})
+    assert _audio_events(feed)[-1] == ("error", "That isn't a volume")
+    app._restart_running = True
+    app._on_feed_command({"type": "set_mic_volume", "value": 40})
+    assert _audio_events(feed)[-1] == ("error", "The mic is being changed; try again in a moment")
+    app._restart_running = False
+    mic.current = "gone"
+    app._on_feed_command({"type": "set_mic_volume", "value": 40})
+    assert _audio_events(feed)[-1] == ("error", "The microphone isn't connected")
+    time.sleep(0.05)
+    assert runner.calls == []

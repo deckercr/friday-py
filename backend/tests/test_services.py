@@ -173,11 +173,14 @@ def test_only_the_voice_restart_route_exists():
 
 
 class JsonResponse(FakeResponse):
+    lookups = 0  # json() is only read by detail lookups, never by status checks
+
     def __init__(self, body):
         super().__init__()
         self._body = body
 
     def json(self):
+        JsonResponse.lookups += 1
         return self._body
 
 
@@ -231,21 +234,15 @@ def test_details_null_when_down_off_or_unexpected():
 
 
 def test_details_are_cached_for_a_minute_and_never_change_status():
-    calls = []
+    JsonResponse.lookups = 0
     clock = Clock()
-
-    def get(url, timeout):
-        calls.append(url)
-        return JsonResponse({"data": [{"id": "m"}]})
-
-    checks = make(get=get, clock=clock)
+    checks = make(get=lambda url, timeout: JsonResponse({"data": [{"id": "m"}]}), clock=clock)
     checks.details()
     checks.details()
-    assert len(calls) == 2  # llm and embed once each
+    assert JsonResponse.lookups == 2  # llm and embed once each
     clock.now += 61
     checks.details()
-    assert len(calls) == 4
-    # a details failure leaves the dots alone
+    assert JsonResponse.lookups == 4
     failing = make(get=lambda url, timeout: FakeResponse())  # no json(): details null, status up
     assert failing.details()["model"] is None
     assert failing.status()["model"] == "up"
@@ -258,3 +255,27 @@ def test_services_endpoint_includes_details():
     body = TestClient(app).get("/api/services").json()
     assert body["services"]["model"] == "up"
     assert body["details"]["model"] == "c" and body["details"]["embed"] == "e"
+
+
+def test_null_details_are_retried_after_five_seconds_and_down_services_are_not_asked():
+    JsonResponse.lookups = 0
+    clock = Clock()
+    state = {"llm_up": False}
+
+    def get(url, timeout):
+        if "llm" in url and not state["llm_up"]:
+            raise httpx.ConnectTimeout("down")
+        return JsonResponse({"data": [{"id": "m.gguf"}]})
+
+    checks = make(get=get, clock=clock)
+    assert checks.details()["model"] is None
+    assert JsonResponse.lookups == 1  # only embed was asked; the down model was not
+    state["llm_up"] = True
+    clock.now += 1
+    assert checks.details()["model"] is None  # null cached a few seconds
+    clock.now += 6
+    assert checks.details()["model"] == "m"
+    assert JsonResponse.lookups == 2
+    clock.now += 30
+    assert checks.details()["model"] == "m"
+    assert JsonResponse.lookups == 2  # good values kept for a minute

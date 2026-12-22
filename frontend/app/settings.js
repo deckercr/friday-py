@@ -115,7 +115,7 @@ function startSettings({ root, tray }) {
     restartAudio.disabled = !on || audioBusy;
     micSelect.disabled = !on || audioBusy || !micSelect.options.length;
     speakersSelect.disabled = !on || audioBusy || !speakersSelect.options.length;
-    micVolume.disabled = !on || !(micReport && micReport.current);
+    micVolume.disabled = !on || audioBusy || !(micReport && micReport.current && Number.isFinite(micReport.volume));
     note.hidden = on;
     if (!on) { audioBusy = false; audioStatus.textContent = ""; }
   }
@@ -163,6 +163,9 @@ function startSettings({ root, tray }) {
   micVolume.addEventListener("change", () => {
     if (tray) tray.send({ type: "set_mic_volume", value: Number(micVolume.value) });
     draggingVolume = false;
+  });
+  ["pointerup", "pointercancel", "blur"].forEach((name) => {
+    micVolume.addEventListener(name, () => { setTimeout(() => { draggingVolume = false; paintMicVolume(); }, 300); });  // after "change" has sent the value
   });
   micSelect.addEventListener("change", () => {
     if (tray && micSelect.value) tray.send({ type: "set_mic", name: micSelect.value });

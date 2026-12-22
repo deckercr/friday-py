@@ -1,5 +1,6 @@
 import base64
 import collections
+import math
 import os
 import subprocess
 import sys
@@ -291,13 +292,22 @@ class FridayApp:
     def _set_mic_volume(self, value) -> None:
         """The window's volume slider: set the canceller's mic to this percent
         right away. It can't cut her off, so it doesn't wait for idle."""
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value:
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
             self._audio_status("error", "That isn't a volume")
+            return
+        with self._restart_lock:
+            busy = self._restart_running
+        if busy:
+            self._audio_status("error", "The mic is being changed; try again in a moment")
             return
         percent = max(0, min(100, int(round(value))))
         name = self._mic_status.current_mic()
         if not name:
             self._audio_status("error", "No microphone is selected")
+            return
+        known = {device["name"] for device in (self._device_lists or {}).get("mics", [])}
+        if name not in known:
+            self._audio_status("error", "The microphone isn't connected")
             return
         threading.Thread(target=self._run_set_mic_volume, args=(name, percent), daemon=True,
                          name="friday-mic-volume").start()

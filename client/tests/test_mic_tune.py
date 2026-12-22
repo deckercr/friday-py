@@ -45,14 +45,13 @@ def test_quiet_room_changes_nothing():
 
 
 def test_loud_room_steps_down_until_under_the_limit():
-    tuner, tap, sets, sleeps = make(100, 98)  # 9800 at 100%
+    tuner, tap, sets, sleeps = make(100, 20)  # 2000 at 100%
     text = tuner.tune("mic")
     percents = [p for _, p in sets]
-    assert percents[0] == 70 and all(b < a for a, b in zip(percents, percents[1:]))
-    assert percents[-1] <= 1 or int(percents[-1] * 98) <= 150 or len(percents) == 8
+    assert percents == [70, 49, 34, 23, 16, 11, 7]
     assert tap.seconds == [2.0] + [1.0] * len(sets)
     assert sleeps == [0.3] * len(sets)
-    assert text.startswith(f"Mic set to {percents[-1]}%")
+    assert text == "Mic set to 7%, room noise 140"
 
 
 def test_stops_when_quiet_enough_and_reports_noise():

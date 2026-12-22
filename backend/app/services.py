@@ -12,6 +12,7 @@ from fastapi.responses import JSONResponse
 CHECK_TIMEOUT = 1.0
 CACHE_SECONDS = 2.0
 DETAILS_CACHE_SECONDS = 60.0
+DETAILS_NULL_CACHE_SECONDS = 5.0
 RESTART_TIMEOUT = 30
 VOICE_RESTART_COMMAND = ["systemctl", "--user", "restart", "friday-voice"]
 
@@ -93,18 +94,30 @@ class ServiceChecks:
 
     def details(self) -> dict[str, str | None]:
         """Which model, embedding model and database are behind the dots.
-        Cached for a minute; a lookup that fails is null and never touches status()."""
+        Good answers are cached a minute, nulls only a few seconds (so a service
+        that just started gets its name soon). Only services status() reports as
+        up are asked, and a failed lookup never touches status()."""
+        up = self.status()
         with self._details_lock:
             now = self._clock()
-            if self._details_cached is not None and now - self._details_at < DETAILS_CACHE_SECONDS:
-                return dict(self._details_cached)
-            with ThreadPoolExecutor(max_workers=3) as pool:
-                model = pool.submit(self._model_name, self._llm_url)
-                embed = pool.submit(self._model_name, self._embed_url)
-                database = pool.submit(self._database_version)
-                result = {"model": model.result(), "embed": embed.result(), "database": database.result()}
-            self._details_cached, self._details_at = result, self._clock()
-            return dict(result)
+            lookups = {"model": lambda: self._model_name(self._llm_url),
+                       "embed": lambda: self._model_name(self._embed_url),
+                       "database": self._database_version}
+            cached = self._details_cached or {}
+            stale = {}
+            for key, lookup in lookups.items():
+                entry = cached.get(key)
+                if entry is not None:
+                    value, at = entry
+                    if now - at < (DETAILS_CACHE_SECONDS if value is not None else DETAILS_NULL_CACHE_SECONDS):
+                        continue
+                stale[key] = lookup
+            if stale:
+                with ThreadPoolExecutor(max_workers=3) as pool:
+                    futures = {k: pool.submit(f) if up.get(k) == "up" else None for k, f in stale.items()}
+                    fresh = {k: (fut.result() if fut else None) for k, fut in futures.items()}
+                self._details_cached = {**cached, **{k: (v, self._clock()) for k, v in fresh.items()}}
+            return {k: self._details_cached[k][0] for k in lookups}
 
     def status(self) -> dict[str, str]:
         with self._cache_lock:
