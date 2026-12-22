@@ -393,6 +393,7 @@ class _Session:
             identify = asyncio.create_task(self._identify(raw_audio, mic, turn_id))
             self._identifies.add(identify)
             identify.add_done_callback(self._identifies.discard)
+            _note_when_known(identify, self._carry)
 
         async def run() -> None:
             try:
@@ -1083,15 +1084,36 @@ class _SkippedMessage(dict):
     the model as usual, but never shown to the corrector."""
 
 
+def _known_match(identify: asyncio.Task | None) -> VoiceMatch | None:
+    """This turn's finished voice id when it named a known person, else None."""
+    if identify is None or not identify.done() or identify.cancelled() \
+            or identify.exception() is not None:
+        return None
+    match = identify.result()
+    return match if match is not None and match.known else None
+
+
+def _note_when_known(identify: asyncio.Task, carry: SpeakerCarry) -> None:
+    """Move the carry to this turn's speaker if its voice id names one, however
+    late it finishes. Never raises."""
+
+    def note(task: asyncio.Task) -> None:
+        try:
+            match = _known_match(task)
+            if match is not None:
+                carry.note(match.best_person_id)
+        except Exception:
+            logger.exception("Failed to update the speaker carry")
+
+    identify.add_done_callback(note)
+
+
 def _other_person(identify: asyncio.Task | None, carry: SpeakerCarry) -> int | None:
     """The enrolled person other than the user this turn sounded like, if any:
     a finished voice id that is known says so (and updates the carry); any turn
     not known (too short, unavailable, unfinished) takes the carried speaker."""
-    match = None
-    if identify is not None and identify.done() and not identify.cancelled() \
-            and identify.exception() is None:
-        match = identify.result()
-    if match is not None and match.known:
+    match = _known_match(identify)
+    if match is not None:
         carry.note(match.best_person_id)
         return match.best_person_id if match.best_person_id != PRIMARY_PERSON_ID else None
     return carry.other_person()
@@ -1379,10 +1401,14 @@ async def _handle_utterance(
             if (outcome.changed or outcome.failed) and gate is not None:
                 gate.forget_cached(PRIMARY_PERSON_ID)
             if outcome.forgot:
-                if outcome.forgot_last_exchange and len(history) >= 2 \
-                        and history[-1].get("role") == "assistant" \
-                        and history[-2].get("role") == "user":
-                    del history[-2:]
+                if outcome.forgot_last_exchange:
+                    # The user's own last exchange, not another person's.
+                    own = [i for i, m in enumerate(history)
+                           if not isinstance(m, _SkippedMessage)]
+                    if len(own) >= 2 and own[-1] == own[-2] + 1 \
+                            and history[own[-1]].get("role") == "assistant" \
+                            and history[own[-2]].get("role") == "user":
+                        del history[own[-2]:own[-1] + 1]
                 drop_exchanges_mentioning(history, outcome.terms)
         # A turn that deleted something, or whose correction failed (it may have
         # been a forget, and a timed-out one may still finish), leaves no trace:
@@ -1390,7 +1416,7 @@ async def _handle_utterance(
         leave_no_trace = outcome is not None and (outcome.forgot or outcome.failed)
 
         block = None
-        if identify is not None and other_person_id is None:
+        if identify is not None and (other_person_id is None or _known_match(identify) is None):
             # No new wait: only a voice id that has already finished (or the
             # carried speaker) can keep the user's memories out of this reply.
             other_person_id = _other_person(identify, carry)
@@ -1458,7 +1484,7 @@ async def _handle_utterance(
         if not await commit():
             return None
         await websocket.send_text(encode(ResponseCompleteMessage(written=written_response)))
-        if identify is not None and other_person_id is None:
+        if identify is not None and _known_match(identify) is None:
             # Bounded: a slow voice id never holds up the next turn for long.
             await asyncio.wait({identify}, timeout=VOICE_ID_WAIT_SECONDS)
             other_person_id = _other_person(identify, carry)

@@ -3841,3 +3841,103 @@ def test_typed_sentence_that_looks_like_an_introduction_reaches_the_model():
         _type(ws, "This is Carrie")
         assert _spoken_texts(ws) == ["Sure."]
     assert len(llm.calls) == 2
+
+
+def _late_identify(match, delay):
+    async def finish():
+        await asyncio.sleep(delay)
+        return match
+
+    return asyncio.ensure_future(finish())
+
+
+def test_draft_turn_identified_as_user_after_recall_is_archived():
+    from app.server import SpeakerCarry
+
+    carry = SpeakerCarry()
+    carry.note(2)
+
+    async def go():
+        pending = await _handle_utterance(
+            RecordingWebSocket(), b"\x00\x00" * 100, FakeStt(), FakeTts(), FakeLlm(["Hi."]),
+            asyncio.Lock(), [], transcript="hello.",
+            identify=_late_identify(_match(person_id=1, score=0.8), 0.2), carry=carry,
+        )
+        return pending
+
+    pending = asyncio.run(go())
+    assert pending.skip_archive is False
+    assert pending.other_person_id is None
+    assert carry.other_person() is None
+
+
+def test_unknown_identify_right_after_another_person_still_inherits():
+    from app.server import SpeakerCarry
+
+    carry = SpeakerCarry()
+    carry.note(2)
+
+    async def go():
+        return await _handle_utterance(
+            RecordingWebSocket(), b"\x00\x00" * 100, FakeStt(), FakeTts(), FakeLlm(["Hi."]),
+            asyncio.Lock(), [], transcript="hello.",
+            identify=_late_identify(SHORT, 0.0), carry=carry,
+        )
+
+    pending = asyncio.run(go())
+    assert pending.other_person_id == 2
+    assert pending.skip_archive is True
+
+
+def test_late_known_identify_updates_carry():
+    import app.server as server
+
+    server_wait = server.VOICE_ID_WAIT_SECONDS
+    carry = server.SpeakerCarry()
+    carry.note(2)
+
+    async def go():
+        server.VOICE_ID_WAIT_SECONDS = 0.05
+        try:
+            identify = _late_identify(_match(person_id=1, score=0.8), 0.3)
+            server._note_when_known(identify, carry)
+            pending = await _handle_utterance(
+                RecordingWebSocket(), b"\x00\x00" * 100, FakeStt(), FakeTts(),
+                FakeLlm(["Hi."]), asyncio.Lock(), [], transcript="hello.",
+                identify=identify, carry=carry,
+            )
+            assert pending.other_person_id == 2  # not known within the wait
+            assert carry.other_person() == 2
+            await identify
+            await asyncio.sleep(0)
+        finally:
+            server.VOICE_ID_WAIT_SECONDS = server_wait
+
+    asyncio.run(go())
+    assert carry.other_person() is None
+
+
+def test_forget_that_skips_other_persons_exchange():
+    from app.memory.archive import SessionInfo
+    from app.server import TurnRecorder, _SkippedMessage
+
+    history = [
+        {"role": "user", "content": "own question"},
+        {"role": "assistant", "content": "own answer"},
+        _SkippedMessage(role="user", content="her question"),
+        _SkippedMessage(role="assistant", content="her answer"),
+    ]
+    corrector = FakeCorrector(_outcome(forgot_exchanges=1, forgot_last_exchange=True,
+                                       forget_requested=True))
+
+    async def go():
+        recorder = TurnRecorder(FakeArchive(), SessionInfo(client="tray"))
+        await _handle_utterance(
+            RecordingWebSocket(), b"", FakeStt(), FakeTts(), FakeLlm(["Okay."]),
+            asyncio.Lock(), history, recorder=recorder, corrector=corrector,
+            transcript="forget that",
+        )
+        await recorder.close()
+
+    asyncio.run(go())
+    assert [m["content"] for m in history] == ["her question", "her answer"]
