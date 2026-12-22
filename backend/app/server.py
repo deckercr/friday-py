@@ -30,7 +30,7 @@ from app.protocol import (
     decode,
     encode,
 )
-from app.llm import LlmInterrupted, LlmUnavailable
+from app.llm import LlmInterrupted, LlmUnavailable, ToolCall
 from app.memory.archive import PRIMARY_PERSON_ID, Archive, SessionInfo, client_type
 from app.memory.corrections import (
     CorrectionOutcome,
@@ -44,6 +44,8 @@ from app.memory.recall import RecallResult
 from app.sentence_chunker import SentenceChunker
 from app.speech import FenceFilter, ToolCallFilter, strip_tool_calls, to_speech
 from app.enrolment import STOPPED_TEXT, Enrolment, parse_command
+from app.tools import ToolBox, ToolContext
+from app.tools.clock import now_line
 from app.voiceid import VoiceMatch, spoken_name
 from app.turn_stream import (
     CHUNK_SECONDS,
@@ -81,6 +83,8 @@ PROBE_MAX_NO_SPEECH_PROB = 0.15
 MAX_PROBE_BYTES = SAMPLE_RATE * 2 * 5
 # Ends a cut-off reply in the session history, so the model knows it wasn't heard out.
 CUT_OFF_MARK = "(cut off)"
+# Rounds of tool calls one reply may make; the request after the last offers no tools.
+MAX_TOOL_ROUNDS = 3
 
 
 class RecallGate:
@@ -320,8 +324,9 @@ class _Session:
 
     def __init__(self, websocket, stt, tts, llm, llm_lock, history, recorder, gate, corrector,
                  activity, reports_played: bool = False, partial_stt=None, voiceid=None,
-                 enrolment: Enrolment | None = None):
+                 enrolment: Enrolment | None = None, tools: ToolBox | None = None):
         self.socket = _LockedSocket(websocket)
+        self._tools = tools
         self._reports_played = reports_played
         self._stt, self._tts, self._llm, self._llm_lock = stt, tts, llm, llm_lock
         self._partial_stt = partial_stt if partial_stt is not None else stt
@@ -408,7 +413,7 @@ class _Session:
                         gate=self._gate, corrector=self._corrector, cancel=cancel,
                         transcript=text, on_commit=on_commit, on_first_audio=on_first_audio,
                         confirm=confirm, identify=identify, enrolment=self._enrolment,
-                        carry=self._carry,
+                        carry=self._carry, tools=self._tools,
                     )
                 if pending is None and identify is not None:
                     identify.cancel()  # a cancelled draft or a dropped turn: no voice id to show
@@ -968,7 +973,8 @@ class _Session:
 
 def create_app(stt, tts, llm, archive: Archive | None = None, recall=None,
                activity: TurnActivity | None = None, corrector=None, partial_stt=None,
-               voiceid=None, voiceprints=None, store=None) -> FastAPI:
+               voiceid=None, voiceprints=None, store=None,
+               tools: ToolBox | None = None) -> FastAPI:
     app = FastAPI()
     llm_lock = asyncio.Lock()
     gate = RecallGate(recall) if recall is not None else None
@@ -988,6 +994,7 @@ def create_app(stt, tts, llm, archive: Archive | None = None, recall=None,
             partial_stt=partial_stt, voiceid=voiceid,
             enrolment=Enrolment(voiceprints, store, model=lambda: getattr(voiceid, "model", None) or "")
             if voiceprints is not None and store is not None else None,
+            tools=tools,
         )
         try:
             while True:
@@ -1093,6 +1100,40 @@ def _known_match(identify: asyncio.Task | None) -> VoiceMatch | None:
     return match if match is not None and match.known else None
 
 
+def _finished_match(identify: asyncio.Task | None) -> tuple[bool, VoiceMatch | None]:
+    """Whether this turn's voice id has finished, and its match (None when it
+    failed, was cancelled or found nothing)."""
+    if identify is None or not identify.done():
+        return False, None
+    if identify.cancelled() or identify.exception() is not None:
+        return True, None
+    return True, identify.result()
+
+
+def voice_line(match: VoiceMatch | None, *, typed: bool, done: bool) -> str:
+    """One line for her instructions: what voice ID made of this turn, so she
+    never needs to guess a match number."""
+    prefix = "Voice ID this turn: "
+    if typed:
+        return prefix + "typed message, no voice."
+    if not done:
+        return prefix + "voice not checked yet."
+    if match is None:
+        return prefix + "voice ID is unavailable."
+    if match.reason == "scored" and match.best_score is not None \
+            and (match.best_name or match.best_person_id is not None):
+        name = match.best_name or f"person {match.best_person_id}"
+        pct = round(match.best_score * 100)
+        if match.known:
+            return prefix + f"{name}, {pct}% match."
+        return prefix + f"not sure who is speaking (closest {name}, {pct}%)."
+    if match.reason == "too_short":
+        return prefix + "too short to score."
+    if match.reason == "no_prints":
+        return prefix + "no voices enrolled yet."
+    return prefix + "voice ID is unavailable."
+
+
 def _note_when_known(identify: asyncio.Task, carry: SpeakerCarry) -> None:
     """Move the carry to this turn's speaker if its voice id names one, however
     late it finishes. Never raises."""
@@ -1151,18 +1192,50 @@ NO_TOOLS_NOTE = (
 )
 
 
+class _CommitGate:
+    """Where a draft's worker waits before a state-changing tool: the handler
+    sets approved once the turn commits, or sets the turn's cancel instead,
+    then sets the event (always, also when it exits, so no worker hangs)."""
+
+    def __init__(self):
+        self.event = threading.Event()
+        self.approved = False
+
+
+def _join_rounds(texts: list[str]) -> str:
+    """The reply written across tool rounds, each round's text joined by a space."""
+    written = ""
+    for text in texts:
+        if not text.strip():
+            continue
+        written = f"{written.rstrip()} {text.lstrip()}" if written.strip() else text
+    return written
+
+
 def _generate_and_synthesize(
-    llm, tts, history, result_queue: queue.Queue, cancel: threading.Event | None = None
+    llm, tts, history, result_queue: queue.Queue, cancel: threading.Event | None = None,
+    tools: ToolBox | None = None, ctx: ToolContext | None = None,
+    gate: _CommitGate | None = None,
 ) -> None:
     """Stream the model's reply and voice it sentence by sentence onto
     result_queue. Once cancel is set it stops between deltas (and between
     pieces of a sentence's audio), closes the model stream, and still reports
-    done with what was produced."""
+    done with what was produced.
+
+    With tools, a reply that ends in tool calls runs them (putting ("tool",
+    note) for each that has a note) and asks again with the calls and results
+    added, at most MAX_TOOL_ROUNDS times; those messages stay in this thread.
+    In a draft, a state-changing tool first puts ("await_commit") and waits on
+    gate; it runs only once the turn has committed."""
     cancel = cancel if cancel is not None else threading.Event()
+    ctx = ctx if ctx is not None else ToolContext()
+    schemas = (tools.schemas(ctx.typed) or None) if tools is not None else None
     fences = FenceFilter()
     chunker = SentenceChunker(min_words=MIN_SPOKEN_WORDS)
     spoken: list[str] = []
-    raw: list[str] = []  # everything the model wrote, code included, for the archive
+    # Everything the model wrote, code included, for the archive: one list of
+    # deltas per request.
+    rounds: list[list[str]] = []
     started = time.monotonic()
     first_audio_logged = False
 
@@ -1193,50 +1266,113 @@ def _generate_and_synthesize(
 
     stream = None
 
-    def run(messages) -> bool:
-        """One model reply, spoken as it streams. True when it was nothing
-        but a tool call (so nothing to say)."""
-        nonlocal stream
-        tool_calls = ToolCallFilter()
-        stream = llm.generate(messages, should_stop=cancel.is_set)
-        for delta in stream:
-            if cancel.is_set():
-                return False
-            raw.append(delta)
-            speak(chunker.feed(fences.feed(tool_calls.feed(delta))))
-            if cancel.is_set():
-                return False
-        speak(chunker.feed(fences.feed(tool_calls.flush())))
-        speak(chunker.feed(fences.flush()))
-        remainder = chunker.flush()
-        speak([remainder] if remainder else [])
-        return tool_calls.dropped and not spoken
-
-    try:
-        if run(history) and not cancel.is_set():
-            logger.info("reply was only a tool call; asking again without tools")
-            close = getattr(stream, "close", None)
-            if close is not None:
-                with contextlib.suppress(Exception):
-                    close()
-            raw.clear()
-            run([{"role": "system", "content": NO_TOOLS_NOTE}, *history])
-        if cancel.is_set():
-            logger.info("reply stopped by a barge-in after %d sentences", len(spoken))
-        result_queue.put(("done", (list(spoken), strip_tool_calls("".join(raw))), None))
-    except LlmInterrupted:
-        # Stopped by cancel before the next delta (even before the first one).
-        logger.info("reply stopped by a barge-in after %d sentences", len(spoken))
-        result_queue.put(("done", (list(spoken), strip_tool_calls("".join(raw))), None))
-    except Exception as exc:
-        logger.exception("LLM generation / synthesis failed")
-        result_queue.put(("error", _error_text(exc), None))
-    finally:
+    def close_stream() -> None:
         # Closing the stream drops the model connection, which frees Strata.
         close = getattr(stream, "close", None)
         if close is not None:
             with contextlib.suppress(Exception):
                 close()
+
+    def run(messages, offer) -> tuple[bool, list[ToolCall]]:
+        """One model reply, spoken as it streams. Returns whether it was
+        nothing but raw tool-call text (so nothing to say), and the tool calls
+        it ended with."""
+        nonlocal stream
+        close_stream()
+        tool_calls = ToolCallFilter()
+        spoken_before = len(spoken)
+        text: list[str] = []
+        rounds.append(text)
+        calls: list[ToolCall] = []
+        stream = llm.generate(messages, should_stop=cancel.is_set, tools=offer)
+        for delta in stream:
+            if cancel.is_set():
+                return False, []
+            if isinstance(delta, list):
+                calls = delta
+                continue
+            text.append(delta)
+            speak(chunker.feed(fences.feed(tool_calls.feed(delta))))
+            if cancel.is_set():
+                return False, []
+        speak(chunker.feed(fences.feed(tool_calls.flush())))
+        speak(chunker.feed(fences.flush()))
+        remainder = chunker.flush()
+        speak([remainder] if remainder else [])
+        return tool_calls.dropped and len(spoken) == spoken_before, calls
+
+    def may_run(tool) -> bool:
+        """A draft runs a state-changing tool only once the turn commits."""
+        if tool is None or not tool.changes_state or not ctx.draft:
+            return True
+        if gate is None:
+            logger.warning("a draft has no commit gate; not running %s", tool.name)
+            return False
+        if not gate.approved:
+            result_queue.put(("await_commit", None, None))
+            gate.event.wait()
+        return gate.approved and not cancel.is_set()
+
+    def run_tools(round_no: int, calls: list[ToolCall], messages: list) -> bool:
+        """Run one round's calls, adding the assistant message and the results
+        to messages. False when the reply must stop."""
+        ids = [call.id or f"call_{round_no}_{n}" for n, call in enumerate(calls)]
+        messages.append({
+            "role": "assistant", "content": "".join(rounds[-1]),
+            "tool_calls": [
+                {"id": call_id, "type": "function",
+                 "function": {"name": call.name, "arguments": call.arguments}}
+                for call_id, call in zip(ids, calls)
+            ],
+        })
+        for call_id, call in zip(ids, calls):
+            if cancel.is_set():
+                return False
+            tool = tools.get(call.name)
+            if not may_run(tool):
+                return False
+            result = tools.run(call, ctx)
+            if tool is not None and tool.note:
+                result_queue.put(("tool", tool.note, None))
+            messages.append({"role": "tool", "tool_call_id": call_id, "content": result})
+            if cancel.is_set():
+                return False
+        return True
+
+    def done() -> None:
+        written = _join_rounds([strip_tool_calls("".join(text)) for text in rounds])
+        result_queue.put(("done", (list(spoken), written), None))
+
+    try:
+        messages = list(history)
+        round_no = 0
+        while not cancel.is_set():
+            offer = schemas if round_no < MAX_TOOL_ROUNDS else None
+            only_tool_call, calls = run(messages, offer)
+            if cancel.is_set():
+                break
+            if calls and offer is not None:
+                if not run_tools(round_no, calls, messages):
+                    break
+                round_no += 1
+                continue
+            if only_tool_call:
+                logger.info("reply was only a tool call; asking again without tools")
+                rounds.pop()
+                run([{"role": "system", "content": NO_TOOLS_NOTE}, *messages], None)
+            break
+        if cancel.is_set():
+            logger.info("reply stopped by a barge-in after %d sentences", len(spoken))
+        done()
+    except LlmInterrupted:
+        # Stopped by cancel before the next delta (even before the first one).
+        logger.info("reply stopped by a barge-in after %d sentences", len(spoken))
+        done()
+    except Exception as exc:
+        logger.exception("LLM generation / synthesis failed")
+        result_queue.put(("error", _error_text(exc), None))
+    finally:
+        close_stream()
 
 
 async def _speak_fixed(websocket: WebSocket, tts, text: str) -> None:
@@ -1305,6 +1441,7 @@ async def _handle_utterance(
     identify: asyncio.Task | None = None,
     enrolment: Enrolment | None = None,
     carry: SpeakerCarry | None = None,
+    tools: ToolBox | None = None,
 ) -> PendingTurn | None:
     """Answer one utterance. Returns the finished reply as a PendingTurn for the
     session to finalize once it knows how much played, or None when there is
@@ -1318,7 +1455,9 @@ async def _handle_utterance(
     `on_first_audio()` runs once, right before the reply's first sentence goes out.
     With `confirm` (a draft from a fast transcript) the commit first awaits it:
     its text replaces the transcript (history, archive, transcript message);
-    None means the draft is cancelled and sends nothing."""
+    None means the draft is cancelled and sends nothing.
+    `tools` are offered to the model (only read-only ones on a typed turn,
+    which comes with no audio)."""
     if not isinstance(websocket, _LockedSocket):
         websocket = _LockedSocket(websocket)
     cancel = cancel if cancel is not None else threading.Event()
@@ -1427,19 +1566,27 @@ async def _handle_utterance(
             )
 
         messages = [*history, {"role": "user", "content": transcript}]
-        # The model sees the memories and the correction note for this turn
-        # only; history never keeps them.
+        # The model sees the date and voice ID line, the memories and the
+        # correction note for this turn only; history never keeps them.
         note = describe(outcome) if outcome is not None else None
+        typed = not raw_audio
+        checked, match = _finished_match(identify)
+        now = f"{now_line(datetime.now().astimezone())}\n" \
+            f"{voice_line(match, typed=typed, done=checked)}"
         leading = [
-            {"role": "system", "content": text} for text in (block, note) if text is not None
+            {"role": "system", "content": text}
+            for text in (now, block, note) if text is not None
         ]
         messages = [*leading, *messages]
+        ctx = ToolContext(typed=typed, draft=on_commit is not None)
+        gate = _CommitGate()
+        tool_notes: list[str] = []
 
         async with llm_lock:
             result_queue: queue.Queue = queue.Queue()
             worker = threading.Thread(
                 target=_generate_and_synthesize,
-                args=(llm, tts, messages, result_queue, cancel),
+                args=(llm, tts, messages, result_queue, cancel, tools, ctx, gate),
                 daemon=True,
             )
             worker.start()
@@ -1464,6 +1611,17 @@ async def _handle_utterance(
                     elif kind == "audio":
                         if committed:
                             await websocket.send_bytes(payload, unless=cancel)
+                    elif kind == "tool":
+                        if payload not in tool_notes:
+                            tool_notes.append(payload)
+                    elif kind == "await_commit":
+                        # A draft reached a state-changing tool: it runs only
+                        # once the turn is committed.
+                        if await commit():
+                            gate.approved = True
+                        else:
+                            cancel.set()
+                        gate.event.set()
                     elif kind == "done":
                         sentences, written_response = payload
                         # Sentences held back after a confirmed barge-in were never
@@ -1473,6 +1631,7 @@ async def _handle_utterance(
                     elif kind == "error":
                         raise RuntimeError(payload)
             finally:
+                gate.event.set()  # a worker waiting on the commit never hangs
                 await asyncio.to_thread(worker.join, WORKER_JOIN_TIMEOUT_SECONDS)
                 if worker.is_alive():
                     logger.warning(
@@ -1483,7 +1642,9 @@ async def _handle_utterance(
 
         if not await commit():
             return None
-        await websocket.send_text(encode(ResponseCompleteMessage(written=written_response)))
+        await websocket.send_text(
+            encode(ResponseCompleteMessage(written=written_response, tools=tool_notes))
+        )
         if identify is not None and _known_match(identify) is None:
             # Bounded: a slow voice id never holds up the next turn for long.
             await asyncio.wait({identify}, timeout=VOICE_ID_WAIT_SECONDS)

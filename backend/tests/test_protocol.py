@@ -35,12 +35,19 @@ def test_encode_end_utterance_message():
 
 def test_encode_response_complete_message():
     result = encode(ResponseCompleteMessage())
-    assert json.loads(result) == {"type": "response_complete", "written": ""}
+    assert json.loads(result) == {"type": "response_complete", "written": "", "tools": []}
+
+
+def test_encode_response_complete_message_with_tools():
+    result = encode(ResponseCompleteMessage(written="x", tools=["checked the weather"]))
+    assert json.loads(result) == {
+        "type": "response_complete", "written": "x", "tools": ["checked the weather"],
+    }
 
 
 def test_encode_response_complete_message_with_written_reply():
     result = encode(ResponseCompleteMessage(written="x"))
-    assert json.loads(result) == {"type": "response_complete", "written": "x"}
+    assert json.loads(result) == {"type": "response_complete", "written": "x", "tools": []}
 
 
 def test_decode_round_trip():

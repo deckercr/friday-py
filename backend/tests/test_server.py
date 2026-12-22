@@ -13,6 +13,15 @@ from fastapi.testclient import TestClient
 from app.server import MAX_HISTORY_MESSAGES, MAX_UTTERANCE_BYTES, _handle_utterance, create_app
 
 
+def _model_view(history):
+    """The messages a turn sent, without the per-turn date and voice ID line
+    (tested on its own), so tests can compare the rest exactly."""
+    return [
+        m for m in history
+        if not (m.get("role") == "system" and str(m.get("content", "")).startswith("Now: "))
+    ]
+
+
 class FakeStt:
     def transcribe(self, audio, max_no_speech_prob=None):
         return "hello world"
@@ -35,13 +44,13 @@ class FakeLlm:
         self._deltas = deltas
         self.calls = []
 
-    def generate(self, history, should_stop=None):
-        self.calls.append(list(history))
+    def generate(self, history, should_stop=None, tools=None):
+        self.calls.append(_model_view(history))
         yield from self._deltas
 
 
 class FakeLlmThatFails:
-    def generate(self, history, should_stop=None):
+    def generate(self, history, should_stop=None, tools=None):
         raise RuntimeError("model failed")
         yield  # pragma: no cover - unreachable; makes this a generator function
 
@@ -56,9 +65,9 @@ class LlmThatFailsFirstCallOnly:
         self.calls = []
         self._call_count = 0
 
-    def generate(self, history, should_stop=None):
+    def generate(self, history, should_stop=None, tools=None):
         self._call_count += 1
-        self.calls.append(list(history))
+        self.calls.append(_model_view(history))
         if self._call_count == 1:
             raise RuntimeError("model failed")
             yield  # pragma: no cover - unreachable; makes this a generator function
@@ -99,7 +108,7 @@ class LlmThatBlocksMidStreamOnFirstCall:
         self.mid_stream_reached = threading.Event()
         self.release_mid_stream = threading.Event()
 
-    def generate(self, history, should_stop=None):
+    def generate(self, history, should_stop=None, tools=None):
         self.call_count += 1
         call_number = self.call_count
         yield "First. "
@@ -481,8 +490,8 @@ class LlmUnavailableOnce:
         self._deltas = deltas
         self.calls = []
 
-    def generate(self, history, should_stop=None):
-        self.calls.append(list(history))
+    def generate(self, history, should_stop=None, tools=None):
+        self.calls.append(_model_view(history))
         if len(self.calls) == 1:
             raise LlmUnavailable("connection refused")
         yield from self._deltas
@@ -596,7 +605,7 @@ def test_blank_follow_up_gets_no_spoken_reply():
         ws.send_bytes(b"\x00\x00" * 100)
         ws.send_text(json.dumps({"type": "end_utterance", "follow_up": True}))
         assert json.loads(ws.receive_text()) == {"type": "transcript", "text": "   "}
-        assert json.loads(ws.receive_text()) == {"type": "response_complete", "written": ""}
+        assert json.loads(ws.receive_text()) == {"type": "response_complete", "written": "", "tools": []}
 
         _utter(ws)
         _drain_utterance(ws)
@@ -1058,7 +1067,7 @@ def test_turn_is_marked_busy_while_the_model_answers():
     class BusyCheckingLlm(FakeLlm):
         saw_busy = False
 
-        def generate(self, history, should_stop=None):
+        def generate(self, history, should_stop=None, tools=None):
             BusyCheckingLlm.saw_busy = activity.busy()
             yield from super().generate(history)
 
@@ -1483,8 +1492,8 @@ class GatedLlm:
         self.finished = False
         self.calls = []
 
-    def generate(self, history, should_stop=None):
-        self.calls.append(list(history))
+    def generate(self, history, should_stop=None, tools=None):
+        self.calls.append(_model_view(history))
         try:
             yield self.first
             deadline = time.monotonic() + 5
@@ -1856,7 +1865,7 @@ def test_cancel_before_the_first_delta_stops_generation():
     class ThinkingLlm:
         """Takes long to write its first word, stopping when asked, like Strata."""
 
-        def generate(self, history, should_stop=None):
+        def generate(self, history, should_stop=None, tools=None):
             deadline = time.monotonic() + 5
             while time.monotonic() < deadline:
                 if should_stop():
@@ -2036,7 +2045,7 @@ def test_streamed_turn_with_too_little_speech_is_dropped():
         ws.send_bytes(_pcm(1000, 0.4))
         ws.send_bytes(_pcm(0, SILENCE_TO_END))
         assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": True}
-        assert _next_message(ws) == {"type": "response_complete", "written": ""}
+        assert _next_message(ws) == {"type": "response_complete", "written": "", "tools": []}
     assert stt.seconds == []
 
 
@@ -2050,7 +2059,7 @@ def test_partial_transcripts_arrive_while_speaking():
         }
         ws.send_text(json.dumps({"type": "turn_cancel", "turn_id": 1}))
         assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": True}
-        assert _next_message(ws) == {"type": "response_complete", "written": ""}
+        assert _next_message(ws) == {"type": "response_complete", "written": "", "tools": []}
 
 
 def test_blank_partial_transcript_is_not_sent():
@@ -2086,7 +2095,7 @@ def test_turn_cancel_drops_the_stream():
         ws.send_bytes(_pcm(1000, 0.3))
         ws.send_text(json.dumps({"type": "turn_cancel", "turn_id": 1}))
         assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": True}
-        assert _next_message(ws) == {"type": "response_complete", "written": ""}
+        assert _next_message(ws) == {"type": "response_complete", "written": "", "tools": []}
     assert stt.seconds == []
 
 
@@ -2166,7 +2175,7 @@ def test_pre_roll_wake_word_alone_is_dropped():
         ws.send_bytes(_pcm(5000, 0.5))
         ws.send_bytes(_pcm(0, SILENCE_TO_END))
         assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": True}
-        assert _next_message(ws) == {"type": "response_complete", "written": ""}
+        assert _next_message(ws) == {"type": "response_complete", "written": "", "tools": []}
     assert stt.seconds == []
 
 
@@ -2178,7 +2187,7 @@ def test_new_turn_start_drops_the_open_stream():
         ws.send_bytes(_pcm(1000, 0.3))
         _stream_start(ws, 2)
         assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": True}
-        assert _next_message(ws) == {"type": "response_complete", "written": ""}
+        assert _next_message(ws) == {"type": "response_complete", "written": "", "tools": []}
         ws.send_bytes(_pcm(1000, 1.0) + _pcm(0, SILENCE_TO_END))
         assert _next_message(ws) == {"type": "turn_end", "turn_id": 2, "dropped": False}
         _drain_reply(ws)
@@ -2278,7 +2287,7 @@ def test_draft_cancelled_before_commit_sends_nothing():
     cancel = threading.Event()
 
     class CancellingLlm:
-        def generate(self, history, should_stop=None):
+        def generate(self, history, should_stop=None, tools=None):
             cancel.set()
             yield "Hello there, friend."
 
@@ -2296,7 +2305,7 @@ def test_draft_error_before_commit_commits_then_reports_unless_cancelled():
     cancel = threading.Event()
 
     class CancelThenFail:
-        def generate(self, history, should_stop=None):
+        def generate(self, history, should_stop=None, tools=None):
             cancel.set()
             raise RuntimeError("boom")
             yield  # pragma: no cover
@@ -2351,8 +2360,8 @@ class HeldLlm:
         self.calls = []
         self.closed_early = 0
 
-    def generate(self, history, should_stop=None):
-        self.calls.append(list(history))
+    def generate(self, history, should_stop=None, tools=None):
+        self.calls.append(_model_view(history))
         try:
             deadline = time.monotonic() + 5
             while not self.release.is_set() and time.monotonic() < deadline:
@@ -2544,7 +2553,7 @@ def test_turn_cancel_during_draft_drops_turn():
             assert _silence_until(ws, lambda: len(llm.calls) == 1)
             ws.send_text(json.dumps({"type": "turn_cancel", "turn_id": 1}))
             assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": True}
-            assert _next_message(ws) == {"type": "response_complete", "written": ""}
+            assert _next_message(ws) == {"type": "response_complete", "written": "", "tools": []}
             assert _wait_until(lambda: llm.closed_early == 1)
             _assert_no_more_replies(ws, 2)
     finally:
@@ -2760,7 +2769,7 @@ def test_draft_that_ends_without_answering_drops_the_turn(monkeypatch, caplog):
         # Ignored once the turn was dropped; otherwise it drops it here.
         ws.send_text(json.dumps({"type": "turn_cancel", "turn_id": 1}))
         assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": True}
-        assert _next_message(ws) == {"type": "response_complete", "written": ""}
+        assert _next_message(ws) == {"type": "response_complete", "written": "", "tools": []}
         _assert_no_more_replies(ws, 2)
     messages = [r.getMessage() for r in caplog.records]
     assert "turn 1 dropped: its draft ended without answering" in messages
@@ -3242,7 +3251,7 @@ def test_text_turn_ignores_blank_and_oversized(text):
     with client.websocket_connect("/ws/session") as ws:
         _type(ws, text)
         # The ignored one answers response_complete alone, so a client never waits.
-        assert json.loads(ws.receive_text()) == {"type": "response_complete", "written": ""}
+        assert json.loads(ws.receive_text()) == {"type": "response_complete", "written": "", "tools": []}
         _type(ws, "real question")
         transcript_msg, _ = _drain_utterance(ws)
 
@@ -3258,8 +3267,8 @@ class ToolCallingLlm:
         self.replies = list(replies)
         self.calls = []
 
-    def generate(self, history, should_stop=lambda: False):
-        self.calls.append(list(history))
+    def generate(self, history, should_stop=lambda: False, tools=None):
+        self.calls.append(_model_view(history))
         yield from self.replies.pop(0)
 
 
@@ -3941,3 +3950,250 @@ def test_forget_that_skips_other_persons_exchange():
 
     asyncio.run(go())
     assert [m["content"] for m in history] == ["her question", "her answer"]
+
+
+# ---- Tools step 1: the tool loop, backstop lines, response note
+
+from datetime import datetime as _datetime, timezone as _timezone  # noqa: E402
+
+from app.llm import ToolCall  # noqa: E402
+from app.tools import Tool, ToolBox  # noqa: E402
+from app.tools.clock import current_time_tool  # noqa: E402
+
+TEN_FORTY = _datetime(2026, 12, 22, 10, 40, tzinfo=_timezone.utc)
+
+
+class ScriptedToolLlm:
+    """Each generate() call plays the next round's script (strings and, for a
+    tool call, a final list of ToolCall); the last script repeats. Records each
+    call's messages (as sent) and tools."""
+
+    def __init__(self, *rounds):
+        self.rounds = list(rounds)
+        self.calls = []
+        self.tools = []
+
+    def generate(self, history, should_stop=None, tools=None):
+        self.calls.append([dict(m) for m in history])
+        self.tools.append(tools)
+        script = self.rounds.pop(0) if len(self.rounds) > 1 else self.rounds[0]
+        yield from script
+
+
+def _writer(events, name="writer"):
+    def handler(args, ctx):
+        events.append("ran")
+        return "written"
+
+    return Tool(name, "Changes things.", {"type": "object", "properties": {}}, handler,
+                changes_state=True, note="changed things")
+
+
+def _tool_names(schemas):
+    return [s["function"]["name"] for s in schemas]
+
+
+def test_tool_round_runs_tool_and_speaks_continuation():
+    llm = ScriptedToolLlm(
+        ["Let me check.", [ToolCall("c1", "current_time", "{}")]],
+        ["It's ten forty."],
+        ["ok."],
+    )
+    box = ToolBox([current_time_tool(now=lambda: TEN_FORTY)])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, tools=box))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        first = _one_turn(ws)
+        _one_turn(ws)
+    texts = [m["text"] for kind, m in first if kind == "response_text"]
+    assert texts == ["Let me check.", "It's ten forty."]
+    complete = first[-1][1]
+    assert complete["type"] == "response_complete"
+    assert complete["tools"] == ["checked the time"]
+    assert complete["written"] == "Let me check. It's ten forty."
+
+    assert len(llm.calls) == 3
+    round_two = llm.calls[1]
+    assert round_two[-2] == {
+        "role": "assistant", "content": "Let me check.",
+        "tool_calls": [{"id": "c1", "type": "function",
+                        "function": {"name": "current_time", "arguments": "{}"}}],
+    }
+    assert round_two[-1]["role"] == "tool"
+    assert round_two[-1]["tool_call_id"] == "c1"
+    assert round_two[-1]["content"].startswith("Now: Tuesday, December 22, 2026, 10:40 AM")
+    # History keeps only the user/assistant pair.
+    assert _model_view(llm.calls[2]) == [
+        {"role": "user", "content": "hello world"},
+        {"role": "assistant", "content": "Let me check. It's ten forty."},
+        {"role": "user", "content": "hello world"},
+    ]
+
+
+def test_empty_tool_call_ids_are_paired():
+    llm = ScriptedToolLlm(
+        [[ToolCall("", "current_time", "{}"), ToolCall("", "current_time", "{}")]],
+        ["Ten forty."],
+    )
+    box = ToolBox([current_time_tool(now=lambda: TEN_FORTY)])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, tools=box))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        messages = _one_turn(ws)
+    assert messages[-1][1]["tools"] == ["checked the time"]
+    round_two = llm.calls[1]
+    ids = [c["id"] for c in round_two[-3]["tool_calls"]]
+    assert ids[0] and ids[1] and ids[0] != ids[1]
+    assert [m["tool_call_id"] for m in round_two[-2:]] == ids
+
+
+def test_at_most_three_tool_rounds():
+    llm = ScriptedToolLlm([[ToolCall("c", "current_time", "{}")]])
+    box = ToolBox([current_time_tool(now=lambda: TEN_FORTY)])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, tools=box))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        messages = _one_turn(ws)
+    assert messages[-1][0] == "response_complete"
+    assert len(llm.calls) == 4
+    assert all(t is not None for t in llm.tools[:3])
+    assert llm.tools[3] is None
+
+
+def test_barge_in_during_tool_round_stops():
+    cancel = threading.Event()
+
+    def handler(args, ctx):
+        cancel.set()  # the user talks over her while the tool runs
+        return "slow result"
+
+    box = ToolBox([Tool("slow", "Slow.", {"type": "object", "properties": {}}, handler, note="looked")])
+    llm = ScriptedToolLlm(["Let me look.", [ToolCall("s1", "slow", "{}")]], ["Never said."])
+    ws = RecordingWebSocket()
+
+    async def go():
+        return await _handle_utterance(
+            ws, b"\x00\x00" * 100, FakeStt(), FakeTts(), llm, asyncio.Lock(), [],
+            cancel=cancel, transcript="look it up.", tools=box,
+        )
+
+    pending = asyncio.run(go())
+    assert len(llm.calls) == 1
+    assert pending is not None and pending.interrupted
+    assert pending.written == "Let me look."
+
+
+def test_typed_turn_offers_only_read_only_tools():
+    events = []
+    llm = ScriptedToolLlm(["ok."])
+    box = ToolBox([current_time_tool(), _writer(events)])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, tools=box))
+    with client.websocket_connect("/ws/session") as ws:
+        _utter(ws)
+        _drain_utterance(ws)
+        _type(ws, "what time is it")
+        _drain_utterance(ws)
+    assert _tool_names(llm.tools[0]) == ["current_time", "writer"]
+    assert _tool_names(llm.tools[1]) == ["current_time"]
+
+
+def _run_tool_draft(llm, box, events, confirm=None):
+    ws = RecordingWebSocket()
+
+    async def on_commit(text):
+        events.append("committed")
+
+    async def go():
+        return await _handle_utterance(
+            ws, b"\x00\x00" * 100, FakeStt(), FakeTts(), llm, asyncio.Lock(), [],
+            transcript="change it.", on_commit=on_commit, confirm=confirm, tools=box,
+        )
+
+    return ws, asyncio.run(go())
+
+
+def test_draft_pauses_before_state_changing_tool():
+    events = []
+    llm = ScriptedToolLlm([[ToolCall("w1", "writer", "{}")]], ["Done it for you."])
+    ws, pending = _run_tool_draft(llm, ToolBox([_writer(events)]), events)
+    assert events == ["committed", "ran"]
+    assert pending is not None
+    assert ws.events[-1] == "response_complete"
+
+    # A draft cancelled at its commit never runs the tool.
+    events = []
+    llm = ScriptedToolLlm([[ToolCall("w1", "writer", "{}")]], ["Done it for you."])
+
+    async def refuse():
+        return None
+
+    ws, pending = _run_tool_draft(llm, ToolBox([_writer(events)]), events, confirm=refuse)
+    assert events == []
+    assert pending is None
+    assert ws.events == []
+    assert len(llm.calls) == 1
+
+
+def test_draft_runs_read_only_tools_without_waiting():
+    events = []
+    llm = ScriptedToolLlm([[ToolCall("c1", "current_time", "{}")]], ["It is ten forty now."])
+    box = ToolBox([current_time_tool(now=lambda: TEN_FORTY)])
+    ws, pending = _run_tool_draft(llm, box, events)
+    assert pending is not None
+    assert len(llm.calls) == 2
+    assert ws.events[:3] == ["transcript", "response_text", "audio"]
+
+
+def test_now_and_voice_lines_in_system_prompt():
+    llm = ScriptedToolLlm(["Hi."])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, recall=FakeRecall()))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _one_turn(ws)
+        _one_turn(ws)
+    for call in llm.calls:
+        assert call[0]["role"] == "system"
+        assert call[0]["content"].startswith("Now: ")
+        assert "\nVoice ID this turn: " in call[0]["content"]
+        assert "remembered" in call[1]["content"]  # the memory block comes after it
+        assert sum(m["content"].startswith("Now: ") for m in call if m["role"] == "system") == 1
+    assert "\nVoice ID this turn: voice not checked yet." in llm.calls[0][0]["content"]
+
+
+def test_typed_turn_voice_line():
+    llm = ScriptedToolLlm(["Hi."])
+    client = TestClient(create_app(SttThatMustNotRun(), FakeTts(), llm))
+    with client.websocket_connect("/ws/session") as ws:
+        _type(ws, "hello")
+        _drain_utterance(ws)
+    assert llm.calls[0][0]["content"].endswith("\nVoice ID this turn: typed message, no voice.")
+
+
+def _line_match(reason, score=None, person=None, name=None):
+    return VoiceMatch(reason=reason, speech_seconds=2.0, mic="m", best_person_id=person,
+                      best_name=name, best_score=score)
+
+
+def test_voice_line_texts():
+    from app.server import voice_line
+
+    assert voice_line(None, typed=True, done=False) == "Voice ID this turn: typed message, no voice."
+    assert voice_line(None, typed=False, done=False) == "Voice ID this turn: voice not checked yet."
+    assert voice_line(_line_match("scored", 0.784, 1, "Rick"), typed=False, done=True) \
+        == "Voice ID this turn: Rick, 78% match."
+    assert voice_line(_line_match("scored", 0.62, 2), typed=False, done=True) \
+        == "Voice ID this turn: person 2, 62% match."
+    assert voice_line(_line_match("scored", 0.41, 1, "Rick"), typed=False, done=True) \
+        == "Voice ID this turn: not sure who is speaking (closest Rick, 41%)."
+    assert voice_line(_line_match("too_short"), typed=False, done=True) \
+        == "Voice ID this turn: too short to score."
+    assert voice_line(_line_match("no_prints"), typed=False, done=True) \
+        == "Voice ID this turn: no voices enrolled yet."
+    assert voice_line(_line_match("unavailable"), typed=False, done=True) \
+        == "Voice ID this turn: voice ID is unavailable."
+    assert voice_line(None, typed=False, done=True) == "Voice ID this turn: voice ID is unavailable."
+
+
+def test_no_tools_box_sends_no_tools():
+    llm = ScriptedToolLlm(["Hi."])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        messages = _one_turn(ws)
+    assert llm.tools == [None]
+    assert messages[-1][1]["tools"] == []

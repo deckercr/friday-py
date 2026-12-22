@@ -1,5 +1,5 @@
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 
 SAMPLE_RATE = 16000
 CHANNELS = 1
@@ -43,6 +43,8 @@ class ResponseCompleteMessage:
     # Everything the model wrote for the reply, code included; empty for fixed
     # replies and ignored turns.
     written: str = ""
+    # Notes of the tools that ran this turn, in order, each once ("checked the weather").
+    tools: list[str] = field(default_factory=list)
 
 
 @dataclass
