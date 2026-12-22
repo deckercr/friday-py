@@ -182,6 +182,8 @@ function startSettings({ root, tray }) {
   let bState = null;          // latest GET /api/backups answer
   let bBusy = false;          // a Back up now call is in flight
   let restoring = null;       // { name, before, started } while a restore is awaited
+  let restoreReady = false;   // compare succeeded for restorePick
+  let saving = false;
   let restorePick = null;     // backup name shown in the confirm panel
   let restoreTimer = null;
 
@@ -203,7 +205,7 @@ function startSettings({ root, tray }) {
     const busy = backupsBusy();
     bNow.disabled = busy;
     bNow.textContent = bBusy || (bState && bState.running && !restoring) ? "Backing up…" : "Back up now";
-    rConfirm.disabled = busy || !restorePick;
+    rConfirm.disabled = busy || !restoreReady;
     bList.querySelectorAll("button").forEach((b) => { b.disabled = busy; });
   }
   function paintBackups(s) {
@@ -247,7 +249,11 @@ function startSettings({ root, tray }) {
     let body = {};
     try { body = await r.json(); } catch (e) { /* no body */ }
     if (r.status === 409) return "Another backup or restore is running.";
-    return body.message || body.detail || fallback + " (" + r.status + ")";
+    let d = body.detail;
+    if (d && typeof d !== "string") {
+      d = Array.isArray(d) ? d.map((x) => (x && x.msg) || (typeof x === "string" ? x : JSON.stringify(x))).join("; ") : JSON.stringify(d);
+    }
+    return body.message || d || fallback + " (" + r.status + ")";
   }
   async function loadBackups() {
     try {
@@ -275,8 +281,22 @@ function startSettings({ root, tray }) {
     paintBackupButtons();
   });
   async function saveSchedule() {
+    if (saving) return;
     showErr(bErr, "");
     const keep = Number(bKeep.value);
+    const wasOn = bState && bState.schedule ? !!bState.schedule.enabled : false;
+    const setSaved = () => {
+      if (!bState) return;
+      bAuto.setAttribute("aria-checked", wasOn ? "true" : "false");
+      bTime.value = bState.schedule.time; bKeep.value = bState.keep;
+    };
+    if (!Number.isInteger(keep) || keep < 3 || keep > 60 || !/^([01]\d|2[0-3]):[0-5]\d$/.test(bTime.value)) {
+      showErr(bErr, !Number.isInteger(keep) || keep < 3 || keep > 60 ? "Keep a whole number from 3 to 60." : "Enter the time as HH:MM.");
+      setSaved();
+      return;
+    }
+    saving = true;
+    [bAuto, bTime, bKeep].forEach((c) => { c.disabled = true; });
     try {
       const r = await fetch("/api/backups/schedule", {
         method: "PUT",
@@ -288,8 +308,10 @@ function startSettings({ root, tray }) {
       if (b.ok === false) throw new Error(b.message || "Couldn't save");
     } catch (e) {
       showErr(bErr, e.message || "Couldn't save");
-      if (bState) { bTime.value = bState.schedule.time; bKeep.value = bState.keep; }
+      setSaved();
     }
+    saving = false;
+    [bAuto, bTime, bKeep].forEach((c) => { c.disabled = false; });
     await loadBackups();  // repaints the saved values (or puts the old ones back)
   }
   bAuto.addEventListener("click", () => {
@@ -301,6 +323,7 @@ function startSettings({ root, tray }) {
 
   async function openRestore(d) {
     restorePick = d.name;
+    restoreReady = false;
     showErr(rErr, "");
     rStatus.hidden = true;
     rPanel.hidden = false;
@@ -316,14 +339,16 @@ function startSettings({ root, tray }) {
       const n = c.now || {}, s = c.since || {};
       $("restore-now").textContent = "Her memory now: " + n.messages + " messages, " + n.facts + " facts" + (n.newest_message ? " (newest " + fmtTime(n.newest_message) + ")" : "");
       $("restore-lost").textContent = "Since this backup, " + s.messages + " messages and " + s.facts + " facts were added or changed. They will be lost.";
+      restoreReady = true;
       paintBackupButtons();
     } catch (e) {
       if (restorePick !== d.name) return;
+      restoreReady = false;
       $("restore-now").textContent = "";
       showErr(rErr, e.message || "Couldn't compare");
     }
   }
-  function closeRestore() { restorePick = null; rPanel.hidden = true; paintBackupButtons(); }
+  function closeRestore() { restorePick = null; restoreReady = false; rPanel.hidden = true; paintBackupButtons(); }
   $("restore-cancel").addEventListener("click", closeRestore);
 
   function finishRestore(text, isErr) {
@@ -338,8 +363,12 @@ function startSettings({ root, tray }) {
     if (!restoring) return;
     let s = null;
     try {
-      const r = await fetch("/api/backups");
-      if (r.ok) s = await r.json();
+      const ac = new AbortController();
+      const to = setTimeout(() => ac.abort(), 5000);
+      try {
+        const r = await fetch("/api/backups", { signal: ac.signal });
+        if (r.ok) s = await r.json();
+      } finally { clearTimeout(to); }
     } catch (e) { /* backend is offline during the restore; keep polling */ }
     if (!restoring) return;
     if (s) {
@@ -364,6 +393,7 @@ function startSettings({ root, tray }) {
     restoring = { name, before, started: Date.now(), lastAnswer: Date.now(), safety: "the before-restore backup" };
     rPanel.hidden = true;
     restorePick = null;
+    restoreReady = false;
     rStatus.textContent = "Restoring… Friday is offline for a moment";
     rStatus.hidden = false;
     paintBackupButtons();
