@@ -56,3 +56,16 @@ def test_error_after_audio_is_interrupted():
         for piece in _tts(_ok([b"\x01\x00"], then_raise=httpx.ReadError("gone"))).speak("Hi."):
             got.append(piece)
     assert got == [(32000, b"\x01\x00")]
+
+
+def test_voice_client_sends_speed():
+    import json
+    seen = []
+
+    def handler(request):
+        seen.append(json.loads(request.content))
+        return httpx.Response(200, headers={"X-Sample-Rate": "32000"}, content=b"\x01\x00")
+
+    list(_tts(handler).speak("Hi.", speed=1.2))
+    list(_tts(handler).speak("Hi."))
+    assert seen == [{"text": "Hi.", "speed": 1.2}, {"text": "Hi.", "speed": 0.9}]

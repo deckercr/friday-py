@@ -20,9 +20,11 @@ class FakeEngine:
 
     def __init__(self):
         self.texts = []
+        self.speeds = []
 
-    def stream(self, text):
+    def stream(self, text, speed=None):
         self.texts.append(text)
+        self.speeds.append(speed)
         yield from CHUNKS
 
 
@@ -49,7 +51,7 @@ def test_speak_rejects_empty_text():
 
 def test_lock_released_after_client_disconnect():
     class EndlessEngine(FakeEngine):
-        def stream(self, text):
+        def stream(self, text, speed=None):
             self.texts.append(text)
             while True:
                 yield CHUNKS[0]
@@ -99,7 +101,7 @@ def test_lock_released_when_client_disconnects_before_first_chunk():
     closed = threading.Event()
 
     class SlowFirstEngine(FakeEngine):
-        def stream(self, text):
+        def stream(self, text, speed=None):
             self.texts.append(text)
             try:
                 if text.startswith("One"):
@@ -127,7 +129,7 @@ def test_lock_released_when_client_disconnects_before_first_chunk():
 
 def test_engine_error_mid_stream_ends_response_and_releases_lock():
     class FailingEngine(FakeEngine):
-        def stream(self, text):
+        def stream(self, text, speed=None):
             self.texts.append(text)
             yield CHUNKS[0]
             if text.startswith("One"):
@@ -140,3 +142,19 @@ def test_engine_error_mid_stream_ends_response_and_releases_lock():
     assert first.content == to_pcm16(CHUNKS[0], 8.5)
     second = client.post("/speak", json={"text": "Two."})
     assert second.content == b"".join(to_pcm16(c, 8.5) for c in CHUNKS)
+
+
+def test_speak_passes_speed_to_the_engine():
+    engine = FakeEngine()
+    client = TestClient(create_app(engine))
+    client.post("/speak", json={"text": "Hello.", "speed": 1.2})
+    client.post("/speak", json={"text": "Hello."})
+    assert engine.speeds == [1.2, None]
+
+
+def test_speak_rejects_speed_out_of_range():
+    engine = FakeEngine()
+    client = TestClient(create_app(engine))
+    for bad in (0.4, 1.6):
+        assert client.post("/speak", json={"text": "Hello.", "speed": bad}).status_code == 422
+    assert engine.texts == []

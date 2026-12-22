@@ -114,3 +114,59 @@ def test_page_hides_avatar_box_if_module_fails():
     assert "onerror=" in tag.group(0)
     assert "avatar-box" in tag.group(0)
     assert "setTimeout" in html and "window.fridayAvatar" in html
+
+
+def test_settings_script_is_served():
+    r = make_client().get("/app/settings.js")
+    assert r.status_code == 200
+    assert "/api/settings" in r.text and "/api/services" in r.text
+
+
+def test_page_has_settings_controls():
+    html = make_client().get("/app/").text
+    assert "settings.js" in html
+    assert 'id="voice-speed"' in html
+    assert 'name="voice"' in html
+    assert 'id="mute-switch"' in html
+    assert 'role="switch"' in html
+    assert 'id="restart-voice"' in html
+    assert "Settings come later" not in html
+
+
+def test_page_has_mic_status_and_device_pickers():
+    html = make_client().get("/app/").text
+    assert 'id="mic-row"' in html and 'id="mic-dot"' in html and 'id="mic-text"' in html
+    assert 'id="mic-level"' in html
+    assert '<select id="mic-select"' in html
+    assert '<select id="speakers-select"' in html
+    js = make_client().get("/app/settings.js").text
+    assert "set_mic" in js and "set_speakers" in js and "mic_status" in js and "mic_level" in js
+    assert "innerHTML" not in js  # tray text goes in as text only
+    assert "settings_open" in js
+    chat = make_client().get("/app/chat.js").text
+    assert '"nomic"' in chat and '"no mic"' in chat
+
+
+def test_page_has_backup_controls():
+    html = make_client().get("/app/").text
+    for needle in ('id="backup-now"', 'id="backup-auto"', 'id="backup-time"', 'id="backup-keep"', 'id="restore-confirm"'):
+        assert needle in html
+    js = make_client().get("/app/settings.js").text
+    assert "/api/backups" in js
+    assert "innerHTML" not in js
+
+
+def test_page_has_service_details_readable_pickers_and_mic_volume():
+    html = make_client().get("/app/").text
+    for key in ("model", "embed", "database"):
+        assert f'data-detail="{key}"' in html
+    assert 'data-detail="voice"' not in html
+    assert '<input type="range" id="mic-volume"' in html
+    assert '<input type="range" id="speakers-volume"' in html
+    assert html.index('id="mic-select"') < html.index('id="mic-volume"') < html.index('id="speakers-select"') < html.index('id="speakers-volume"')
+    js = make_client().get("/app/settings.js").text
+    assert "set_speakers_volume" in js
+    assert "set_mic_volume" in js and "details" in js and "tuning" in js and "Normal level" in js
+    assert "innerHTML" not in js
+    css = make_client().get("/app/app.css").text
+    assert "color-scheme: dark" in css and "appearance: none" in css and ".settings select option" in css

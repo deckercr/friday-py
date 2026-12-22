@@ -1,5 +1,6 @@
 import base64
 import collections
+import math
 import os
 import subprocess
 import sys
@@ -11,8 +12,10 @@ import pystray
 from PIL import Image, ImageDraw
 from websockets.exceptions import WebSocketException
 
-from audio import Player, listen_chunks
+from audio import MicStalled, Player, listen_chunks
 from feed import FEED_PORT, LocalFeed, origin_of
+from mic_status import ECHO_CANCEL_SCRIPT, MicStatus
+from mic_tune import ChunkTap, MicTuner
 from turn_outbox import TurnOutbox
 from wake_listener import CHUNK_SAMPLES, SAMPLE_RATE, WakeWordListener
 from wake_word_model import OpenWakeWordModel
@@ -27,6 +30,15 @@ PROBE_ANSWER_TIMEOUT_SECONDS = 3.0
 # the reply's stream has ended.
 CONTROL_POLL_SECONDS = 0.1
 LEVEL_INTERVAL = 1 / 30  # how often her voice level goes to the window
+AUDIO_RESTART_COMMAND = ["systemctl", "--user", "restart", "pipewire", "pipewire-pulse", "wireplumber"]
+AUDIO_RESTART_TIMEOUT_SECONDS = 30
+# How often the mic's status is checked. The devices (pactl, the canceller's
+# state file) are only listed while a window shows Settings; otherwise the
+# check is the sound alone and costs nothing.
+MIC_CHECK_INTERVAL = 1.0
+MIC_LEVEL_INTERVAL = 0.1   # how often the mic's level goes to an open Settings pane
+# Feed command -> (echo-cancel.sh command, the mic_status list its name must be in)
+DEVICE_COMMANDS = {"set_mic": ("set-mic", "mics"), "set_speakers": ("set-speakers", "speakers")}
 
 _ICON_COLORS = {
     "listening": "gray",
@@ -72,8 +84,29 @@ class WindowLauncher:
 
 
 class FridayApp:
-    def __init__(self, server_url: str, wake_models, window_launcher=None, feed=None):
+    def __init__(self, server_url: str, wake_models, window_launcher=None, feed=None, audio_runner=subprocess.run,
+                 on_mic_event=None, mic_status=None, mic_tuner=None):
+        self.on_mic_event = on_mic_event or (lambda kind: None)
+        self._last_mic_event = None
+        self._mic_status = mic_status or MicStatus()
+        self._mic_report = None   # the last check() result published (None until the first check)
+        self._device_lists = None  # {"mics": [...], "speakers": [...]} from the last device check
+        self._mic_state = None    # its status word, read by _set_light
         self._server_url = server_url
+        self._audio_runner = audio_runner
+        # The tune step after a mic switch reads the chunks the mic thread
+        # already has. Tests that fake the audio runner get no tuner (the real
+        # one would call pactl) unless they pass one.
+        self._mic_tap = ChunkTap()
+        if mic_tuner is None and audio_runner is subprocess.run:
+            mic_tuner = MicTuner(self._mic_tap)
+        self._mic_tuner = mic_tuner
+        self._muted = False
+        # An audio job (restart, or switching the canceller's mic or speakers)
+        # asked for while she was busy or another job ran; only the latest is kept.
+        self._restart_lock = threading.Lock()
+        self._restart_wanted = None   # the command to run, or None
+        self._restart_running = False
         # Typed messages from the window wait here (id, text) until she is idle.
         self._typed_lock = threading.Lock()
         self._typed_queue = collections.deque()
@@ -114,6 +147,7 @@ class FridayApp:
             title="Friday",
             menu=pystray.Menu(
                 pystray.MenuItem("Open Friday", self._open_window, default=True),
+                pystray.MenuItem("Mute mic", self._toggle_mute, checked=lambda item: self._muted),
                 pystray.MenuItem("End conversation", self._end_conversation),
                 pystray.MenuItem("Quit Friday", self._quit),
             ),
@@ -151,6 +185,10 @@ class FridayApp:
     def _set_light(self) -> None:
         if self._speaking:
             light = "speaking"
+        elif self._muted and self._listener_state != "sending":
+            light = "muted"
+        elif self._mic_state not in (None, "working") and self._listener_state != "sending":
+            light = "nomic"
         else:
             light = {
                 "listening": "idle",
@@ -188,6 +226,16 @@ class FridayApp:
         kind = command.get("type")
         if kind == "end_conversation":
             self._end_conversation()
+        elif kind == "mute":
+            self._set_muted(command.get("on") is True)
+        elif kind == "restart_audio":
+            self._request_audio_restart()
+        elif kind in DEVICE_COMMANDS:
+            self._request_device_change(kind, command.get("name"))
+        elif kind == "set_mic_volume":
+            self._set_mic_volume(command.get("value"))
+        elif kind == "set_speakers_volume":
+            self._set_speakers_volume(command.get("value"))
         elif kind == "say":
             text = command.get("text")
             text = text.strip() if isinstance(text, str) else ""
@@ -204,6 +252,150 @@ class FridayApp:
                 self._publish({"type": "failed", "id": message_id})
                 return
             self._send_next_typed()
+
+    def _toggle_mute(self, icon=None, item=None) -> None:
+        self._set_muted(not self._muted)
+
+    def _set_muted(self, muted: bool) -> None:
+        if muted == self._muted:
+            return
+        self._muted = muted
+        if muted and self._barge_state() == "pending":
+            # The user was talking over her: let her carry on, then drop that recording.
+            self._settle_barge_in("resume", from_backend=False)
+        self._listener.set_muted(muted)
+        try:
+            self._feed.set_mic(muted)
+        except Exception as exc:  # noqa: BLE001
+            print(f"Chat feed mic state failed ({exc})")
+        self._set_light()
+        try:
+            self._icon.update_menu()
+        except Exception as exc:  # noqa: BLE001 - the menu refreshes on its next open anyway
+            print(f"Tray menu refresh failed ({exc})")
+
+    # -- restarting the laptop's audio (PipeWire). Waits for the same idle
+    # moment typed messages wait for, then holds her in SENDING meanwhile.
+
+    def _audio_status(self, state: str, detail: str = "") -> None:
+        self._publish({"type": "audio", "state": state, "detail": detail})
+
+    def _request_device_change(self, kind: str, name) -> None:
+        """Switch the canceller's mic or speakers, only to a device the latest
+        check listed."""
+        script_command, list_key = DEVICE_COMMANDS[kind]
+        lists = self._device_lists or {}  # never listed (Settings never opened): nothing is known
+        known = {device["name"] for device in lists.get(list_key, [])}
+        if not isinstance(name, str) or name not in known:
+            self._audio_status("error", "That device isn't connected")
+            return
+        self._request_audio_restart(["bash", str(ECHO_CANCEL_SCRIPT), script_command, name])
+
+    def _set_mic_volume(self, value) -> None:
+        """The window's mic slider: set the canceller's mic to this percent right away."""
+        self._set_volume(value, "mic", "microphone", "mics", self._mic_status.current_mic(),
+                         "set-source-volume")
+
+    def _set_speakers_volume(self, value) -> None:
+        """The window's speaker slider: set the real speakers (not the canceller's node)."""
+        self._set_volume(value, "speakers", "speakers", "speakers", self._mic_status.current_speakers(),
+                         "set-sink-volume")
+
+    def _set_volume(self, value, noun: str, nice: str, list_key: str, name: str, pactl_command: str) -> None:
+        """Set a device's volume to `value` percent right away. It can't cut her
+        off, so it doesn't wait for idle."""
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            self._audio_status("error", "That isn't a volume")
+            return
+        with self._restart_lock:
+            busy = self._restart_running
+        if busy:
+            verb = "is" if noun == "mic" else "are"
+            self._audio_status("error", f"The {noun} {verb} being changed; try again in a moment")
+            return
+        percent = max(0, min(100, int(round(value))))
+        if not name:
+            verb = "is" if noun == "mic" else "are"
+            self._audio_status("error", f"No {nice} {verb} selected")
+            return
+        known = {device["name"] for device in (self._device_lists or {}).get(list_key, [])}
+        if name not in known:
+            verb = "isn't" if noun == "mic" else "aren't"
+            self._audio_status("error", f"The {nice} {verb} connected")
+            return
+        threading.Thread(target=self._run_set_volume, args=(pactl_command, name, percent, noun), daemon=True,
+                         name=f"friday-{noun}-volume").start()
+
+    def _run_set_volume(self, pactl_command: str, name: str, percent: int, noun: str) -> None:
+        try:
+            result = self._audio_runner(["pactl", pactl_command, name, f"{percent}%"], timeout=5,
+                                        capture_output=True, text=True, check=False)
+            if result.returncode != 0:
+                self._audio_status("error", (result.stderr or "").strip() or f"Couldn't set the {noun} volume")
+        except Exception as exc:  # noqa: BLE001 - reported to the window
+            self._audio_status("error", str(exc) or type(exc).__name__)
+
+    def _request_audio_restart(self, command=None) -> None:
+        command = list(command or AUDIO_RESTART_COMMAND)
+        with self._restart_lock:
+            if self._restart_running and command == AUDIO_RESTART_COMMAND:
+                self._audio_status("restarting")  # the running job restarts the audio anyway
+                return
+            self._restart_wanted = command
+            running = self._restart_running
+        if running or not self._try_audio_restart():
+            self._audio_status("waiting")
+
+    def _try_audio_restart(self) -> bool:
+        """Start the restart if one is wanted and she is idle. Returns False
+        only when one is wanted but she is busy."""
+        with self._restart_lock:
+            if not self._restart_wanted or self._restart_running:
+                return True
+            if not self._listener.begin_typed_turn():
+                return False
+            command, self._restart_wanted = self._restart_wanted, None
+            self._restart_running = True
+        self._audio_status("restarting")
+        threading.Thread(target=self._run_audio_restart, args=(command,), daemon=True,
+                         name="friday-audio-restart").start()
+        return True
+
+    def _run_audio_restart(self, command) -> None:
+        state, detail = "done", ""
+        try:
+            result = self._audio_runner(
+                command,
+                timeout=AUDIO_RESTART_TIMEOUT_SECONDS,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if result.returncode != 0:
+                state = "error"
+                detail = (result.stderr or "").strip() or f"exit code {result.returncode}"
+            elif command[-2:-1] == ["set-mic"] and self._mic_tuner is not None:
+                detail = self._tune_mic(command[-1])
+        except Exception as exc:  # noqa: BLE001 - reported to the window
+            state, detail = "error", str(exc) or type(exc).__name__
+        finally:
+            with self._restart_lock:
+                self._restart_running = False
+        self._audio_status(state, detail)  # before she's released, so a queued job's status follows it
+        self._listener.mark_sending_finished(answered=False)
+        if self._restart_wanted:
+            if not self._try_audio_restart():
+                self._audio_status("waiting")  # she got busy meanwhile; it goes when she's idle
+
+    def _tune_mic(self, name: str) -> str:
+        """After a mic switch: level the mic to its room. Runs inside the audio
+        job, so she is held idle meanwhile. A failure here never fails the switch."""
+        self._audio_status("tuning")
+        try:
+            return self._mic_tuner.tune(name)
+        except Exception as exc:  # noqa: BLE001
+            print(f"Mic tuning failed ({exc!r})")
+            return ""
 
     def _send_next_typed(self) -> None:
         """Send the oldest typed message if she is idle. Not holding the
@@ -270,6 +462,8 @@ class FridayApp:
     def _quit(self, icon=None, item=None) -> None:
         # Stopping the icon returns from run(); the mic and send threads are
         # daemons, so the process exits with it. The window goes with the tray.
+        if self._mic_tuner is not None:
+            self._mic_tuner.stop.set()  # a running tune stops at its next look
         self._window.close()
         self._icon.stop()
 
@@ -286,6 +480,8 @@ class FridayApp:
                 # Not from inside the listener's state change: the listener is
                 # still mid-method, and moving its state here would corrupt it.
                 threading.Thread(target=self._send_next_typed, daemon=True).start()
+        if state in ("listening", "conversation") and self._restart_wanted:
+            threading.Thread(target=self._try_audio_restart, daemon=True).start()
 
     # -- streamed turns. The listener calls these on the mic thread while
     # holding its lock, so they never block: queue puts and a thread start.
@@ -671,30 +867,97 @@ class FridayApp:
         except Exception:  # noqa: BLE001 - already broken; closing is best effort
             pass
 
+    def _mic_event(self, kind: str) -> None:
+        """Tell on_mic_event about "stalled" / "chunk", once per change."""
+        if kind == self._last_mic_event:
+            return
+        self._last_mic_event = kind
+        try:
+            self._mic_status.on_event(kind)
+            self.on_mic_event(kind)
+        except Exception as exc:  # noqa: BLE001 - status must never break listening
+            print(f"Warning: mic status callback failed ({exc})")
+
+    # -- the mic's status and level for the window, on their own threads
+    # (never the mic, feed or tray threads: check() runs a subprocess).
+
+    def _check_mic_once(self) -> None:
+        devices = bool(self._feed.settings_open)
+        report = self._mic_status.check(devices=devices)
+        if devices:
+            self._device_lists = {"mics": report.get("mics", []), "speakers": report.get("speakers", [])}
+        if report == self._mic_report:
+            return
+        self._mic_report = report
+        try:
+            self._feed.set_mic_status(report)
+        except Exception as exc:  # noqa: BLE001
+            print(f"Chat feed mic status failed ({exc})")
+        if report["status"] != self._mic_state:
+            self._mic_state = report["status"]
+            print(f"[{time.strftime('%H:%M:%S')}] Mic status: {report['status']} ({report['device']})")
+            self._set_light()
+
+    def _mic_check_loop(self) -> None:
+        # Sleeps first: the helper's first block takes a moment, so an
+        # immediate check would flash "Reconnecting" at every start.
+        while True:
+            time.sleep(MIC_CHECK_INTERVAL)
+            try:
+                self._check_mic_once()
+            except Exception as exc:  # noqa: BLE001 - keep checking
+                print(f"Mic status check failed ({exc})")
+
+    def _publish_mic_level(self) -> None:
+        if self._feed.settings_open:  # the level bar is on the Settings pane
+            self._publish({"type": "mic_level", "value": round(self._mic_status.level(), 3)})
+
+    def _mic_level_loop(self) -> None:
+        while True:
+            try:
+                self._publish_mic_level()
+            except Exception as exc:  # noqa: BLE001
+                print(f"Mic level feed failed ({exc})")
+            time.sleep(MIC_LEVEL_INTERVAL)
+
     def _listen_forever(self) -> None:
-        backoff_seconds = 1.0
+        # Helper start failures wait 0.5 s, 1 s, then 2 s between tries; a
+        # stall (MicStalled) reopens straight away if the helper had delivered audio,
+        # else backs off the same way.
+        backoff_seconds = 0.5
         while True:
             got_any_chunk = False
             try:
                 for chunk in listen_chunks(chunk_samples=CHUNK_SAMPLES, sample_rate=SAMPLE_RATE):
                     got_any_chunk = True
+                    self._mic_event("chunk")
+                    try:
+                        self._mic_tap.feed(chunk)
+                        self._mic_status.feed_chunk(chunk)
+                    except Exception as exc:  # noqa: BLE001 - status must never break listening
+                        print(f"Warning: mic status failed ({exc})")
                     try:
                         self._listener.process_chunk(chunk)
                     except Exception as exc:  # noqa: BLE001 - keep the mic thread alive at all costs
                         print(f"Warning: error processing audio chunk ({exc}); still listening")
-            except Exception as exc:
-                # listen_chunks itself failed (e.g. device disconnected,
-                # stream creation error) - the mic thread would otherwise
-                # die silently here, leaving the app permanently deaf while
-                # the tray icon still shows "listening". Retry with bounded
-                # backoff instead; reset the backoff once the stream had
-                # been delivering chunks (a real, if transient, failure)
-                # rather than failing immediately (e.g. no device at all).
+            except MicStalled as exc:
+                print(f"Warning: mic stalled ({exc}); restarting the mic helper")
+                self._mic_event("stalled")
                 if got_any_chunk:
-                    backoff_seconds = 1.0
-                print(f"Warning: audio capture failed ({exc}); retrying in {backoff_seconds:.0f}s")
+                    backoff_seconds = 0.5  # it was working: replace it at once
+                else:
+                    time.sleep(backoff_seconds)  # dead from the start: don't respawn in a loop
+                    backoff_seconds = min(backoff_seconds * 2, 2.0)
+            except Exception as exc:
+                # The helper would not start or died - the mic thread would
+                # otherwise die silently, leaving the app permanently deaf
+                # while the tray icon still shows "listening".
+                if got_any_chunk:
+                    backoff_seconds = 0.5
+                print(f"Warning: audio capture failed ({exc}); retrying in {backoff_seconds:g}s")
+                self._mic_event("stalled")
                 time.sleep(backoff_seconds)
-                backoff_seconds = min(backoff_seconds * 2, 30.0)
+                backoff_seconds = min(backoff_seconds * 2, 2.0)
 
     def run(self) -> None:
         try:
@@ -702,6 +965,8 @@ class FridayApp:
         except Exception as exc:  # noqa: BLE001 - the tray works without the feed
             print(f"Chat feed did not start ({exc})")
         threading.Thread(target=self._listen_forever, daemon=True).start()
+        threading.Thread(target=self._mic_check_loop, daemon=True, name="friday-mic-status").start()
+        threading.Thread(target=self._mic_level_loop, daemon=True, name="friday-mic-level").start()
         self._send_next_typed()
         self._icon.run()
 

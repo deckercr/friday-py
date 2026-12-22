@@ -35,8 +35,26 @@ uv="$HOME/.local/bin/uv"
 migrate() { (cd "$repo/backend" && "$uv" run python -m app.memory.migrate); }
 forget() { (cd "$repo/backend" && "$uv" run python -m app.memory.forget_log "$@"); }
 
+# The window's Settings page reads this; unset (a hand run) means no status is written.
+status_file="${FRIDAY_RESTORE_STATUS:-}"
+write_status() { # state message
+  [[ -n "$status_file" ]] || return 0
+  local state="$1" message="$2" tmp
+  mkdir -p "$(dirname "$status_file")" 2>/dev/null || return 0
+  tmp="$status_file.tmp.$$"
+  STATE="$state" MESSAGE="$message" DUMP="$dump" python3 -c '
+import json, os
+from datetime import datetime
+print(json.dumps({"state": os.environ["STATE"], "dump": os.path.basename(os.environ["DUMP"]),
+                  "message": os.environ["MESSAGE"], "at": datetime.now().astimezone().isoformat()}))
+' > "$tmp" 2>/dev/null && mv -f "$tmp" "$status_file" || rm -f "$tmp"
+  return 0
+}
+write_status running "restoring"
+
 if ! pg_restore -l "$dump" >/dev/null; then
   echo "restore.sh: $dump is not a readable dump; nothing was changed." >&2
+  write_status failed "That backup could not be read. Nothing was changed."
   exit 1
 fi
 
@@ -50,10 +68,19 @@ finished=0
 
 on_exit() {
   if [[ $finished -eq 1 ]]; then
+    write_status ok "Restored. Friday is starting again."
     if [[ -n "$snapshot" ]]; then rm -f "$snapshot"; fi
     return 0
   fi
-  [[ $backend_stopped -eq 1 ]] || return 0
+  if [[ $backend_stopped -ne 1 ]]; then
+    write_status failed "The restore stopped before changing anything."
+    return 0
+  fi
+  if [[ $restored -eq 0 ]]; then
+    write_status failed "The restore failed. The database was not changed, but friday-backend is stopped."
+  else
+    write_status failed "The dump was restored but the forget log was not fully re-applied. friday-backend is stopped."
+  fi
   local fl="cd $repo/backend && FRIDAY_DATABASE_URL=$FRIDAY_DATABASE_URL $uv run python -m app.memory.forget_log"
   {
     echo

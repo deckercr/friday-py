@@ -54,6 +54,7 @@ def test_new_client_gets_history_then_live_events(feed):
         assert history["type"] == "history"
         assert [e["type"] for e in history["events"]] == ["user", "reply"]
         assert recv_json(client)["type"] == "state"
+        assert recv_json(client)["type"] == "mic"
         feed.publish({"type": "reply", "text": "again"})
         assert recv_json(client) == {"type": "reply", "text": "again"}
     with open_client(feed) as second:
@@ -96,6 +97,7 @@ def test_say_reaches_on_command(feed):
     with open_client(feed) as client:
         recv_json(client)
         recv_json(client)
+        recv_json(client)
         client.send(json.dumps({"type": "nonsense"}))
         client.send("not json")
         client.send(json.dumps({"type": "say", "text": "hi"}))
@@ -111,8 +113,10 @@ def test_broadcast_never_blocks_on_dead_client(feed):
     dead = open_client(feed)
     recv_json(dead)
     recv_json(dead)
+    recv_json(dead)
     dead.socket.close()
     live = open_client(feed)
+    recv_json(live)
     recv_json(live)
     recv_json(live)
     start = time.time()
@@ -161,3 +165,83 @@ def test_level_events_are_not_history(feed):
     assert history["type"] == "history"
     assert [e["type"] for e in history["events"]] == ["user"]
     client.close()
+
+
+def test_new_window_gets_the_mic_state(feed):
+    feed.set_state("muted")
+    feed.set_mic(True)
+    time.sleep(0.2)
+    with open_client(feed) as client:
+        assert recv_json(client)["type"] == "history"
+        assert recv_json(client) == {"type": "state", "state": "muted"}
+        assert recv_json(client) == {"type": "mic", "muted": True}
+        feed.set_mic(False)
+        assert recv_json(client) == {"type": "mic", "muted": False}
+
+
+def test_mic_and_audio_events_are_not_history(feed):
+    feed.set_mic(True)
+    feed.publish({"type": "audio", "state": "done", "detail": ""})
+    time.sleep(0.2)
+    with open_client(feed) as client:
+        assert recv_json(client) == {"type": "history", "events": []}
+
+
+def test_mute_and_restart_commands_reach_the_app(feed):
+    with open_client(feed) as client:
+        client.send(json.dumps({"type": "mute", "on": True}))
+        client.send(json.dumps({"type": "restart_audio"}))
+        assert wait_for(lambda: len(feed.commands) == 2)
+    assert feed.commands == [{"type": "mute", "on": True}, {"type": "restart_audio"}]
+
+
+def test_set_speakers_volume_command_reaches_the_app(feed):
+    with open_client(feed) as client:
+        client.send(json.dumps({"type": "set_speakers_volume", "value": 40}))
+        assert wait_for(lambda: len(feed.commands) == 1)
+    assert feed.commands == [{"type": "set_speakers_volume", "value": 40}]
+
+
+def test_set_mic_volume_command_reaches_the_app(feed):
+    with open_client(feed) as client:
+        client.send(json.dumps({"type": "set_mic_volume", "value": 40}))
+        assert wait_for(lambda: len(feed.commands) == 1)
+    assert feed.commands == [{"type": "set_mic_volume", "value": 40}]
+
+
+def test_new_window_gets_mic_status(feed):
+    feed.set_mic_status({"status": "unplugged", "device": "yeti"})
+    time.sleep(0.2)
+    with open_client(feed) as client:
+        assert recv_json(client) == {"type": "history", "events": []}  # not history
+        assert recv_json(client)["type"] == "state"
+        assert recv_json(client)["type"] == "mic"
+        assert recv_json(client) == {"type": "mic_status", "status": "unplugged", "device": "yeti"}
+        feed.set_mic_status({"status": "working", "device": "yeti"})
+        assert recv_json(client) == {"type": "mic_status", "status": "working", "device": "yeti"}
+
+
+def test_set_mic_and_set_speakers_commands_reach_the_app(feed):
+    with open_client(feed) as client:
+        client.send(json.dumps({"type": "set_mic", "name": "a"}))
+        client.send(json.dumps({"type": "set_speakers", "name": "b"}))
+        assert wait_for(lambda: len(feed.commands) == 2)
+    assert feed.commands == [{"type": "set_mic", "name": "a"}, {"type": "set_speakers", "name": "b"}]
+
+
+def test_settings_open_follows_each_window(feed):
+    first, second = open_client(feed), open_client(feed)
+    assert feed.settings_open is False
+    first.send(json.dumps({"type": "settings_open", "on": True}))
+    assert wait_for(lambda: feed.settings_open)
+    second.send(json.dumps({"type": "settings_open", "on": True}))
+    first.send(json.dumps({"type": "settings_open", "on": False}))
+    time.sleep(0.2)
+    assert feed.settings_open is True  # the second window still has it open
+    second.close()  # a window that goes away counts as closed
+    assert wait_for(lambda: not feed.settings_open)
+    first.send(json.dumps({"type": "settings_open", "on": "yes"}))  # only true opens it
+    time.sleep(0.2)
+    assert feed.settings_open is False
+    first.close()
+    assert feed.commands == []  # handled by the feed, not passed on

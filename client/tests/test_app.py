@@ -3,6 +3,8 @@ import time
 
 import numpy as np
 
+from audio import MicStalled
+
 from app import FridayApp, _create_icon_image, _ICON_COLORS
 from turn_outbox import CANCEL, END, TurnOutbox
 
@@ -203,41 +205,62 @@ def test_stream_and_report_recovers_from_missing_protocol_key(monkeypatch):
     assert app._client is None
 
 
-def test_listen_forever_retries_with_backoff_when_capture_fails(monkeypatch):
-    app = FridayApp(server_url="ws://test", wake_models=[])
-    monkeypatch.setattr(app._listener, "process_chunk", lambda chunk: None)
-
-    call_count = 0
-
-    def _failing_listen_chunks(chunk_samples, sample_rate):
-        nonlocal call_count
-        call_count += 1
-        raise OSError("no such device")
-        yield  # pragma: no cover - unreachable; makes this a generator function
-
-    monkeypatch.setattr("app.listen_chunks", _failing_listen_chunks)
-
-    class _StopTest(Exception):
+def _run_listen_forever(app, monkeypatch, listen_chunks, stop_after_sleeps=None, stop_after_calls=None):
+    class _StopTest(BaseException):
         pass
 
     sleeps = []
+    calls = []
+
+    def _listen(chunk_samples, sample_rate):
+        calls.append(1)
+        if stop_after_calls is not None and len(calls) > stop_after_calls:
+            raise _StopTest()
+        return listen_chunks()
 
     def _fake_sleep(seconds):
         sleeps.append(seconds)
-        if len(sleeps) >= 3:
+        if stop_after_sleeps is not None and len(sleeps) >= stop_after_sleeps:
             raise _StopTest()
 
+    monkeypatch.setattr("app.listen_chunks", _listen)
     monkeypatch.setattr("app.time.sleep", _fake_sleep)
-
     try:
         app._listen_forever()
     except _StopTest:
         pass
+    return sleeps, len(calls)
 
-    # Every attempt fails before yielding a single chunk (e.g. no device at
-    # all), so backoff keeps doubling rather than resetting.
-    assert sleeps == [1.0, 2.0, 4.0]
-    assert call_count == 3
+
+def test_helper_that_fails_to_start_is_retried_with_backoff(monkeypatch):
+    app = FridayApp(server_url="ws://test", wake_models=[])
+
+    def _failing():
+        raise OSError("no such device")
+        yield  # pragma: no cover
+
+    sleeps, _ = _run_listen_forever(app, monkeypatch, _failing, stop_after_sleeps=4)
+
+    assert sleeps == [0.5, 1.0, 2.0, 2.0]
+
+
+def test_listen_forever_reopens_at_once_after_a_stall(monkeypatch):
+    app = FridayApp(server_url="ws://test", wake_models=[])
+    events = []
+    app.on_mic_event = events.append
+    monkeypatch.setattr(app._listener, "process_chunk", lambda chunk: None)
+
+    def _one_chunk_then_stall():
+        yield b"\x00\x00"
+        yield b"\x00\x00"
+        raise MicStalled("no audio")
+
+    sleeps, calls = _run_listen_forever(app, monkeypatch, _one_chunk_then_stall, stop_after_calls=2)
+
+    assert sleeps == []
+    assert calls == 3  # two opens ran, the third was the stop
+    # reported once per change, never per chunk
+    assert events == ["chunk", "stalled", "chunk", "stalled"]
 
 
 def test_turn_start_dispatches_to_background_thread(monkeypatch):
@@ -1308,7 +1331,7 @@ def test_tray_menu_has_open_friday_first():
     launcher = _FakeLauncher()
     app = FridayApp(server_url="ws://test", wake_models=[], window_launcher=launcher)
     items = list(app._icon.menu.items)
-    assert [item.text for item in items] == ["Open Friday", "End conversation", "Quit Friday"]
+    assert [item.text for item in items] == ["Open Friday", "Mute mic", "End conversation", "Quit Friday"]
     assert items[0].default
     items[0](app._icon)
     assert launcher.events == ["open"]
@@ -1321,6 +1344,9 @@ class FakeFeed:
     def __init__(self, start_ok=True, publish_raises=False):
         self.events = []
         self.states = []
+        self.mics = []
+        self.mic_statuses = []
+        self.settings_open = False
         self.start_ok = start_ok
         self.publish_raises = publish_raises
         self.has_clients = False
@@ -1337,6 +1363,16 @@ class FakeFeed:
         if self.publish_raises:
             raise RuntimeError("feed is broken")
         self.states.append(state)
+
+    def set_mic(self, muted):
+        if self.publish_raises:
+            raise RuntimeError("feed is broken")
+        self.mics.append(muted)
+
+    def set_mic_status(self, status):
+        if self.publish_raises:
+            raise RuntimeError("feed is broken")
+        self.mic_statuses.append(status)
 
     def types(self):
         return [e["type"] for e in self.events]
@@ -1714,3 +1750,496 @@ def test_levels_not_published_without_a_window(monkeypatch):
     threading.Timer(0.1, player.finished.set).start()
     _send(app)
     assert _level_events(feed) == []
+
+
+# --- mute mic and restart audio -------------------------------------------------
+
+
+def _menu_item(app, text):
+    return next(item for item in app._icon.menu.items if item.text == text)
+
+
+def test_mute_from_the_window_updates_the_menu_and_light(monkeypatch):
+    app, feed = _feed_app(monkeypatch)
+    app._on_feed_command({"type": "mute", "on": True})
+    assert app._muted and app._listener.muted
+    assert feed.mics == [True]
+    assert feed.states[-1] == "muted"
+    assert _menu_item(app, "Mute mic").checked is True
+    app._on_feed_command({"type": "mute", "on": False})
+    assert not app._muted and not app._listener.muted
+    assert feed.mics == [True, False]
+    assert feed.states[-1] == "idle"
+    assert _menu_item(app, "Mute mic").checked is False
+
+
+def test_mute_from_the_menu_tells_the_window(monkeypatch):
+    app, feed = _feed_app(monkeypatch)
+    item = _menu_item(app, "Mute mic")
+    assert item.checked is False
+    item(app._icon)
+    assert app._muted and feed.mics == [True] and feed.states[-1] == "muted"
+    assert item.checked is True
+    item(app._icon)
+    assert not app._muted and feed.mics == [True, False]
+
+
+def test_typed_message_still_goes_while_muted(monkeypatch):
+    client = TextClient(_ANSWER)
+    app, feed = _typed_app(monkeypatch, client, state="listening")
+    app._on_feed_command({"type": "mute", "on": True})
+    app._on_feed_command({"type": "say", "text": "hello there"})
+    _wait_for(lambda: feed.types()[-1:] == ["reply_end"])
+    assert client.texts == ["hello there"]
+    assert app._listener.state == "listening"  # muted: no conversation window opens
+
+
+class AudioRunner:
+    def __init__(self, returncode=0, stderr="", raises=None):
+        self.calls = []
+        self.returncode = returncode
+        self.stderr = stderr
+        self.raises = raises
+
+    def __call__(self, command, **kwargs):
+        self.calls.append((command, kwargs))
+        if self.raises:
+            raise self.raises
+
+        class Result:
+            pass
+
+        result = Result()
+        result.returncode, result.stderr = self.returncode, self.stderr
+        return result
+
+
+def _audio_events(feed):
+    return [(e["state"], e["detail"]) for e in feed.events if e["type"] == "audio"]
+
+
+def _audio_app(monkeypatch, runner, state="listening"):
+    monkeypatch.setattr("app.Player", _player_from(lambda chunk: None))
+    feed = FakeFeed()
+    app = FridayApp(server_url="ws://test", wake_models=[], feed=feed, audio_runner=runner)
+    app._listener._set_state(state)
+    return app, feed
+
+
+def test_restart_audio_runs_the_command_when_idle(monkeypatch):
+    runner = AudioRunner()
+    app, feed = _audio_app(monkeypatch, runner)
+    app._on_feed_command({"type": "restart_audio"})
+    _wait_for(lambda: _audio_events(feed)[-1:] == [("done", "")])
+    assert _audio_events(feed) == [("restarting", ""), ("done", "")]
+    command, kwargs = runner.calls[0]
+    assert command == ["systemctl", "--user", "restart", "pipewire", "pipewire-pulse", "wireplumber"]
+    assert kwargs["timeout"] == 30
+    assert app._listener.state == "listening"
+
+
+def test_restart_audio_waits_until_idle(monkeypatch):
+    runner = AudioRunner()
+    app, feed = _audio_app(monkeypatch, runner, state="sending")
+    app._on_feed_command({"type": "restart_audio"})
+    app._on_feed_command({"type": "restart_audio"})  # only the latest is kept
+    assert _audio_events(feed) == [("waiting", ""), ("waiting", "")]
+    assert runner.calls == []
+    app._listener._set_state("conversation")  # she became idle
+    _wait_for(lambda: _audio_events(feed)[-1:] == [("done", "")])
+    assert len(runner.calls) == 1
+    assert [state for state, _ in _audio_events(feed)][-2:] == ["restarting", "done"]
+
+
+def test_restart_audio_failure_reports_the_error(monkeypatch):
+    app, feed = _audio_app(monkeypatch, AudioRunner(returncode=1, stderr="Failed to restart\n"))
+    app._on_feed_command({"type": "restart_audio"})
+    _wait_for(lambda: _audio_events(feed)[-1:] == [("error", "Failed to restart")])
+    app2, feed2 = _audio_app(monkeypatch, AudioRunner(raises=OSError("no systemctl")))
+    app2._on_feed_command({"type": "restart_audio"})
+    _wait_for(lambda: _audio_events(feed2)[-1:] == [("error", "no systemctl")])
+    assert app2._listener.state == "listening"  # she is released either way
+
+
+# --- mic status, mic picker and speakers picker ---------------------------------
+
+
+class FakeMicStatus:
+    def __init__(self, status="working"):
+        self.result = {
+            "status": status,
+            "device": "Yeti",
+            "current": "yeti",
+            "mics": [{"name": "yeti", "label": "Yeti"}, {"name": "headset", "label": "Headset"}],
+            "speakers": [{"name": "arctis", "label": "Arctis"}, {"name": "hdmi", "label": "HDMI"}],
+            "current_speakers": "arctis",
+        }
+        self.chunks = []
+        self.events = []
+        self.checks = []
+
+    def check(self, devices=True):
+        self.checks.append(devices)
+        return dict(self.result)
+
+    def feed_chunk(self, chunk):
+        self.chunks.append(chunk)
+
+    def on_event(self, kind):
+        self.events.append(kind)
+
+    def level(self):
+        return 0.25
+
+    current = "yeti"
+    current_out = "arctis"
+
+    def current_mic(self):
+        return self.current
+
+    def current_speakers(self):
+        return self.current_out
+
+
+def _mic_app(monkeypatch, status="working", runner=None, state="listening", settings_open=True):
+    monkeypatch.setattr("app.Player", _player_from(lambda chunk: None))
+    feed = FakeFeed()
+    feed.settings_open = settings_open
+    mic = FakeMicStatus(status)
+    app = FridayApp(server_url="ws://test", wake_models=[], feed=feed,
+                    audio_runner=runner or AudioRunner(), mic_status=mic)
+    app._listener._set_state(state)
+    return app, feed, mic
+
+
+def test_status_published_only_on_change(monkeypatch):
+    app, feed, mic = _mic_app(monkeypatch)
+    app._check_mic_once()
+    app._check_mic_once()
+    assert [s["status"] for s in feed.mic_statuses] == ["working"]
+    mic.result["status"] = "unplugged"
+    app._check_mic_once()
+    app._check_mic_once()
+    assert [s["status"] for s in feed.mic_statuses] == ["working", "unplugged"]
+    mic.result["mics"] = mic.result["mics"] + [{"name": "usb", "label": "USB"}]  # a new device
+    app._check_mic_once()
+    assert len(feed.mic_statuses) == 3
+
+
+def test_mic_events_and_chunks_reach_mic_status(monkeypatch):
+    app, feed, mic = _mic_app(monkeypatch)
+    monkeypatch.setattr(app._listener, "process_chunk", lambda chunk: None)
+
+    def _one_chunk_then_stall():
+        yield b"\x01\x00"
+        raise MicStalled("no audio")
+
+    _run_listen_forever(app, monkeypatch, _one_chunk_then_stall, stop_after_calls=1)
+    assert mic.chunks == [b"\x01\x00"]
+    assert mic.events == ["chunk", "stalled"]
+
+
+def test_light_is_nomic_when_the_mic_fails_and_not_when_muted(monkeypatch):
+    app, feed, mic = _mic_app(monkeypatch, status="silent")
+    app._check_mic_once()
+    assert feed.states[-1] == "nomic"
+    app._on_feed_command({"type": "mute", "on": True})
+    assert feed.states[-1] == "muted"
+    app._on_feed_command({"type": "mute", "on": False})
+    assert feed.states[-1] == "nomic"
+    mic.result["status"] = "working"
+    app._check_mic_once()
+    assert feed.states[-1] == "idle"
+
+
+def test_mic_level_published_only_with_settings_open(monkeypatch):
+    app, feed, mic = _mic_app(monkeypatch, settings_open=False)
+    feed.has_clients = True
+    app._publish_mic_level()
+    assert [e for e in feed.events if e["type"] == "mic_level"] == []
+    feed.settings_open = True
+    app._publish_mic_level()
+    assert [e for e in feed.events if e["type"] == "mic_level"] == [{"type": "mic_level", "value": 0.25}]
+
+
+def _set_commands(runner):
+    return [command for command, _ in runner.calls]
+
+
+def test_set_mic_rejects_an_unknown_name(monkeypatch):
+    runner = AudioRunner()
+    app, feed, mic = _mic_app(monkeypatch, runner=runner)
+    app._check_mic_once()
+    for name in ("nope", "arctis", "", None, 5):
+        app._on_feed_command({"type": "set_mic", "name": name})
+    time.sleep(0.05)
+    assert runner.calls == []
+    assert [state for state, _ in _audio_events(feed)] == ["error"] * 5
+
+
+def test_set_mic_before_any_device_check_is_rejected(monkeypatch):
+    runner = AudioRunner()
+    app, feed, mic = _mic_app(monkeypatch, runner=runner, settings_open=False)
+    app._check_mic_once()  # sound only: no device list yet
+    app._on_feed_command({"type": "set_mic", "name": "headset"})
+    time.sleep(0.05)
+    assert runner.calls == []
+    assert _audio_events(feed) == [("error", "That device isn't connected")]
+
+
+def test_set_mic_waits_until_idle_and_runs_the_script(monkeypatch):
+    runner = AudioRunner()
+    app, feed, mic = _mic_app(monkeypatch, runner=runner, state="sending")
+    app._check_mic_once()
+    app._on_feed_command({"type": "set_mic", "name": "yeti"})
+    app._on_feed_command({"type": "set_mic", "name": "headset"})  # only the latest is kept
+    assert _audio_events(feed) == [("waiting", ""), ("waiting", "")]
+    assert runner.calls == []
+    app._listener._set_state("listening")
+    _wait_for(lambda: _audio_events(feed)[-1:] == [("done", "")])
+    assert len(runner.calls) == 1
+    command, kwargs = runner.calls[0]
+    assert command[-2:] == ["set-mic", "headset"]
+    assert command[-3].endswith("deploy/laptop/echo-cancel.sh")
+    assert kwargs["timeout"] == 30
+    _wait_for(lambda: app._listener.state == "listening")
+
+
+def test_set_speakers_rejects_an_unknown_name_and_runs_the_script(monkeypatch):
+    runner = AudioRunner()
+    app, feed, mic = _mic_app(monkeypatch, runner=runner)
+    app._check_mic_once()
+    app._on_feed_command({"type": "set_speakers", "name": "yeti"})  # a mic, not an output
+    time.sleep(0.05)
+    assert runner.calls == []
+    app._on_feed_command({"type": "set_speakers", "name": "hdmi"})
+    _wait_for(lambda: _audio_events(feed)[-1:] == [("done", "")])
+    assert _set_commands(runner)[0][-2:] == ["set-speakers", "hdmi"]
+
+
+def test_a_picker_change_during_another_runs_after_it(monkeypatch):
+    gate = threading.Event()
+
+    class SlowRunner(AudioRunner):
+        def __call__(self, command, **kwargs):
+            if len(self.calls) == 0:
+                gate.wait(5)
+            return super().__call__(command, **kwargs)
+
+    runner = SlowRunner()
+    app, feed, mic = _mic_app(monkeypatch, runner=runner)
+    app._check_mic_once()
+    app._on_feed_command({"type": "set_mic", "name": "headset"})
+    _wait_for(lambda: _audio_events(feed)[-1:] == [("restarting", "")])
+    app._on_feed_command({"type": "set_speakers", "name": "hdmi"})
+    gate.set()
+    _wait_for(lambda: len(runner.calls) == 2)
+    assert [c[-1] for c in _set_commands(runner)] == ["headset", "hdmi"]
+
+
+def test_devices_are_checked_only_while_settings_is_open(monkeypatch):
+    app, feed, mic = _mic_app(monkeypatch, settings_open=False)
+    app._check_mic_once()
+    assert mic.checks == [False]
+    feed.settings_open = True
+    app._check_mic_once()
+    assert mic.checks == [False, True]
+
+
+def test_mic_check_loop_checks_every_second(monkeypatch):
+    app, feed, mic = _mic_app(monkeypatch)
+    checks, sleeps = [], []
+    monkeypatch.setattr(app, "_check_mic_once", lambda: checks.append(1))
+
+    class _Stop(BaseException):
+        pass
+
+    def fake_sleep(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) > 3:
+            raise _Stop()
+
+    monkeypatch.setattr("app.time.sleep", fake_sleep)
+    try:
+        app._mic_check_loop()
+    except _Stop:
+        pass
+    assert sleeps == [1.0] * 4 and len(checks) == 3
+
+
+def test_listen_forever_backs_off_when_a_stalled_helper_never_delivered(monkeypatch):
+    app = FridayApp(server_url="ws://test", wake_models=[])
+
+    def _stall_at_once():
+        raise MicStalled("no audio")
+        yield  # pragma: no cover
+
+    sleeps, _ = _run_listen_forever(app, monkeypatch, _stall_at_once, stop_after_sleeps=4)
+
+    assert sleeps == [0.5, 1.0, 2.0, 2.0]
+
+
+def test_a_queued_audio_job_reports_after_the_first_one_is_done(monkeypatch):
+    gate = threading.Event()
+
+    class SlowRunner(AudioRunner):
+        def __call__(self, command, **kwargs):
+            if not self.calls:
+                gate.wait(5)
+            return super().__call__(command, **kwargs)
+
+    runner = SlowRunner()
+    app, feed = _audio_app(monkeypatch, runner)
+    app._device_lists = {"mics": [{"name": "mic1", "label": "Mic"}], "speakers": []}
+    app._on_feed_command({"type": "restart_audio"})
+    app._on_feed_command({"type": "set_mic", "name": "mic1"})  # queued behind the first
+    gate.set()
+    _wait_for(lambda: len(runner.calls) == 2 and _audio_events(feed)[-1:] == [("done", "")])
+    assert _audio_events(feed) == [
+        ("restarting", ""), ("waiting", ""), ("done", ""), ("restarting", ""), ("done", ""),
+    ]
+
+
+class FakeTuner:
+    def __init__(self, text="Mic set to 10%, room noise 12", raises=None):
+        self.names = []
+        self.text = text
+        self.raises = raises
+        self.stop = threading.Event()
+
+    def tune(self, name):
+        self.names.append(name)
+        if self.raises:
+            raise self.raises
+        return self.text
+
+
+def _tuned_app(monkeypatch, runner, tuner):
+    monkeypatch.setattr("app.Player", _player_from(lambda chunk: None))
+    feed = FakeFeed()
+    feed.settings_open = True
+    app = FridayApp(server_url="ws://test", wake_models=[], feed=feed, audio_runner=runner,
+                    mic_status=FakeMicStatus("working"), mic_tuner=tuner)
+    app._listener._set_state("listening")
+    app._check_mic_once()
+    return app, feed
+
+
+def test_set_mic_tunes_after_the_switch_and_reports(monkeypatch):
+    tuner = FakeTuner()
+    app, feed = _tuned_app(monkeypatch, AudioRunner(), tuner)
+    app._on_feed_command({"type": "set_mic", "name": "headset"})
+    _wait_for(lambda: _audio_events(feed)[-1:] == [("done", "Mic set to 10%, room noise 12")])
+    assert tuner.names == ["headset"]
+    assert [s for s, _ in _audio_events(feed)] == ["restarting", "tuning", "done"]
+    _wait_for(lambda: app._listener.state == "listening")
+
+
+def test_failed_switch_and_speaker_switch_do_not_tune(monkeypatch):
+    tuner = FakeTuner()
+    app, feed = _tuned_app(monkeypatch, AudioRunner(returncode=1, stderr="boom"), tuner)
+    app._on_feed_command({"type": "set_mic", "name": "headset"})
+    _wait_for(lambda: _audio_events(feed)[-1:] == [("error", "boom")])
+    app2, feed2 = _tuned_app(monkeypatch, AudioRunner(), tuner)
+    app2._on_feed_command({"type": "set_speakers", "name": "hdmi"})
+    _wait_for(lambda: _audio_events(feed2)[-1:] == [("done", "")])
+    assert tuner.names == []
+
+
+def test_a_tuning_crash_still_finishes_the_switch(monkeypatch):
+    app, feed = _tuned_app(monkeypatch, AudioRunner(), FakeTuner(raises=RuntimeError("x")))
+    app._on_feed_command({"type": "set_mic", "name": "headset"})
+    _wait_for(lambda: _audio_events(feed)[-1:] == [("done", "")])
+    _wait_for(lambda: app._listener.state == "listening")
+
+
+def test_quit_stops_a_running_tune(monkeypatch):
+    tuner = FakeTuner()
+    app, feed = _tuned_app(monkeypatch, AudioRunner(), tuner)
+    app._quit()
+    assert tuner.stop.is_set()
+
+
+def test_mic_chunks_reach_the_tuner_tap(monkeypatch):
+    app, feed, mic = _mic_app(monkeypatch)
+    monkeypatch.setattr(app._listener, "process_chunk", lambda chunk: None)
+    seen = []
+    monkeypatch.setattr(app._mic_tap, "feed", seen.append)
+
+    def _one_chunk_then_stall():
+        yield b"\x01\x00"
+        raise MicStalled("no audio")
+
+    _run_listen_forever(app, monkeypatch, _one_chunk_then_stall, stop_after_calls=1)
+    assert seen == [b"\x01\x00"]
+
+
+def test_set_mic_volume_clamps_and_uses_the_current_mic(monkeypatch):
+    runner = AudioRunner()
+    app, feed, mic = _mic_app(monkeypatch, runner=runner, state="sending")  # busy: it still goes
+    app._check_mic_once()
+    for value, expected in ((55, 55), (250, 100), (-5, 0), (33.6, 34)):
+        runner.calls.clear()
+        app._on_feed_command({"type": "set_mic_volume", "value": value})
+        _wait_for(lambda: len(runner.calls) == 1)
+        assert runner.calls[0][0] == ["pactl", "set-source-volume", "yeti", f"{expected}%"]
+
+
+def test_set_mic_volume_refused_without_a_current_mic_or_a_number(monkeypatch):
+    runner = AudioRunner()
+    app, feed, mic = _mic_app(monkeypatch, runner=runner)
+    mic.current = ""
+    app._on_feed_command({"type": "set_mic_volume", "value": 50})
+    for bad in ("50", None, True, float("nan")):
+        app._on_feed_command({"type": "set_mic_volume", "value": bad})
+    time.sleep(0.05)
+    assert runner.calls == []
+    assert [s for s, _ in _audio_events(feed)] == ["error"] * 5
+
+
+def test_set_mic_volume_refuses_infinity_a_busy_audio_job_and_an_unplugged_mic(monkeypatch):
+    runner = AudioRunner()
+    app, feed, mic = _mic_app(monkeypatch, runner=runner)
+    app._check_mic_once()
+    app._on_feed_command({"type": "set_mic_volume", "value": float("inf")})
+    assert _audio_events(feed)[-1] == ("error", "That isn't a volume")
+    app._restart_running = True
+    app._on_feed_command({"type": "set_mic_volume", "value": 40})
+    assert _audio_events(feed)[-1] == ("error", "The mic is being changed; try again in a moment")
+    app._restart_running = False
+    mic.current = "gone"
+    app._on_feed_command({"type": "set_mic_volume", "value": 40})
+    assert _audio_events(feed)[-1] == ("error", "The microphone isn't connected")
+    time.sleep(0.05)
+    assert runner.calls == []
+
+
+def test_set_speakers_volume_clamps_and_uses_the_current_speakers(monkeypatch):
+    runner = AudioRunner()
+    app, feed, mic = _mic_app(monkeypatch, runner=runner, state="sending")
+    app._check_mic_once()
+    for value, expected in ((55, 55), (250, 100), (-5, 0), (33.6, 34)):
+        runner.calls.clear()
+        app._on_feed_command({"type": "set_speakers_volume", "value": value})
+        _wait_for(lambda: len(runner.calls) == 1)
+        assert runner.calls[0][0] == ["pactl", "set-sink-volume", "arctis", f"{expected}%"]
+
+
+def test_set_speakers_volume_refuses_bad_values_a_busy_audio_job_and_missing_speakers(monkeypatch):
+    runner = AudioRunner()
+    app, feed, mic = _mic_app(monkeypatch, runner=runner)
+    app._check_mic_once()
+    app._on_feed_command({"type": "set_speakers_volume", "value": float("inf")})
+    assert _audio_events(feed)[-1] == ("error", "That isn't a volume")
+    app._restart_running = True
+    app._on_feed_command({"type": "set_speakers_volume", "value": 40})
+    assert _audio_events(feed)[-1] == ("error", "The speakers are being changed; try again in a moment")
+    app._restart_running = False
+    mic.current_out = "gone"
+    app._on_feed_command({"type": "set_speakers_volume", "value": 40})
+    assert _audio_events(feed)[-1] == ("error", "The speakers aren't connected")
+    mic.current_out = ""
+    app._on_feed_command({"type": "set_speakers_volume", "value": 40})
+    assert _audio_events(feed)[-1] == ("error", "No speakers are selected")
+    time.sleep(0.05)
+    assert runner.calls == []

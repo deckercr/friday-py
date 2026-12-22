@@ -3,4 +3,5 @@ Description=Dump Friday's memory database
 
 [Service]
 Type=oneshot
+EnvironmentFile=-%h/.config/friday/backup.env
 ExecStart=%h/Projects/friday/deploy/mindforge/backup.sh

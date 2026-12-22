@@ -11,7 +11,7 @@ from websockets.asyncio.server import serve
 
 FEED_PORT = 8765
 HISTORY_TYPES = {"user", "reply", "reply_end", "dropped", "conversation_end", "pending", "sent", "failed"}
-COMMAND_TYPES = {"say", "end_conversation"}
+COMMAND_TYPES = {"say", "end_conversation", "mute", "restart_audio", "set_mic", "set_speakers", "set_mic_volume", "set_speakers_volume", "settings_open"}
 _CLIENT_QUEUE_LIMIT = 1000  # a client this far behind is dropped
 
 
@@ -30,7 +30,10 @@ class LocalFeed:
         self._history_limit = history_limit
         self._history: list[dict] = []
         self._state = "idle"
+        self._muted = False
+        self._mic_status: "dict | None" = None  # the latest mic_status event, for a new window
         self._clients: dict = {}  # connection -> asyncio.Queue
+        self._settings_windows: set = set()  # connections whose Settings pane is shown
         self._loop: asyncio.AbstractEventLoop | None = None
         self._stop: asyncio.Event | None = None
         self._thread: threading.Thread | None = None
@@ -80,6 +83,11 @@ class LocalFeed:
     def has_clients(self) -> bool:
         return bool(self._clients)  # a racy read is fine here
 
+    @property
+    def settings_open(self) -> bool:
+        """True while at least one window shows its Settings pane."""
+        return bool(self._settings_windows)  # a racy read is fine here
+
     def publish(self, event: dict) -> None:
         loop = self._loop
         if loop is None or loop.is_closed():
@@ -97,6 +105,32 @@ class LocalFeed:
             loop.call_soon_threadsafe(self._set_state, state)
         except RuntimeError:
             pass
+
+    def set_mic(self, muted: bool) -> None:
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+        try:
+            loop.call_soon_threadsafe(self._set_mic, bool(muted))
+        except RuntimeError:
+            pass
+
+    def set_mic_status(self, status: dict) -> None:
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+        try:
+            loop.call_soon_threadsafe(self._set_mic_status, {**status, "type": "mic_status"})
+        except RuntimeError:
+            pass
+
+    def _set_mic_status(self, event: dict) -> None:
+        self._mic_status = event
+        self._broadcast(event)
+
+    def _set_mic(self, muted: bool) -> None:
+        self._muted = muted
+        self._broadcast({"type": "mic", "muted": muted})
 
     def _set_state(self, state: str) -> None:
         self._state = state
@@ -122,15 +156,19 @@ class LocalFeed:
         queue: asyncio.Queue = asyncio.Queue()
         queue.put_nowait(json.dumps({"type": "history", "events": list(self._history)}))
         queue.put_nowait(json.dumps({"type": "state", "state": self._state}))
+        queue.put_nowait(json.dumps({"type": "mic", "muted": self._muted}))
+        if self._mic_status is not None:
+            queue.put_nowait(json.dumps(self._mic_status))
         self._clients[connection] = queue
         sender = asyncio.ensure_future(self._send_loop(connection, queue))
         try:
             async for message in connection:
-                self._handle_message(message)
+                self._handle_message(message, connection)
         except Exception:  # noqa: BLE001 - a broken client is just dropped
             pass
         finally:
             self._clients.pop(connection, None)
+            self._settings_windows.discard(connection)  # a window that goes away has closed it
             sender.cancel()
 
     async def _send_loop(self, connection, queue: asyncio.Queue) -> None:
@@ -141,12 +179,19 @@ class LocalFeed:
             self._clients.pop(connection, None)
             await connection.close()
 
-    def _handle_message(self, message) -> None:
+    def _handle_message(self, message, connection=None) -> None:
         if isinstance(message, bytes):
             return
         try:
             parsed = json.loads(message)
         except ValueError:
+            return
+        if isinstance(parsed, dict) and parsed.get("type") == "settings_open":
+            # Kept here, per window: only the feed knows which window said it.
+            if parsed.get("on") is True:
+                self._settings_windows.add(connection)
+            else:
+                self._settings_windows.discard(connection)
             return
         if isinstance(parsed, dict) and parsed.get("type") in COMMAND_TYPES:
             try:

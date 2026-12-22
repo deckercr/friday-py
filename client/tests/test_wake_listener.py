@@ -950,3 +950,48 @@ def test_begin_typed_turn_refused_while_playing():
     listener.set_playing(True)
     assert listener.begin_typed_turn() is False
     assert listener.state == "conversation"
+
+
+def test_muted_listener_ignores_the_mic():
+    turns = TurnRecorder()
+    model = FakeWakeModel(trigger_on_call=1)
+    listener = WakeWordListener(wake_models=[model], **turns.callbacks())
+    listener.set_muted(True)
+
+    listener.process_chunk(_chunk(0))
+
+    assert listener.state == "listening"
+    assert model.calls == 0 and turns.starts == []
+    listener.set_muted(False)
+    listener.process_chunk(_chunk(0))
+    assert listener.state == "recording"
+
+
+def test_mute_during_a_turn_drops_it_and_ignores_the_mic():
+    turns = TurnRecorder()
+    listener = WakeWordListener(
+        wake_models=[FakeWakeModel(trigger_on_call=1)], **turns.callbacks(), min_utterance_seconds=0.0
+    )
+    listener.mark_sending_finished()  # a conversation is open
+    listener.process_chunk(_chunk(0))
+    assert listener.state == "recording"
+    listener.process_chunk(_chunk(1000))
+
+    listener.set_muted(True)
+
+    assert listener.state == "listening"
+    assert turns.ends == [(1, False)]  # dropped, nothing sent as a question
+    before = len(turns.chunks)
+    for _ in range(10):
+        listener.process_chunk(_chunk(1000))
+    assert len(turns.chunks) == before and listener.state == "listening"
+    listener.mark_sending_finished()  # a reply finishing while muted opens no conversation
+    assert listener.state == "listening"
+
+
+def test_mute_ends_an_open_conversation():
+    listener = WakeWordListener(wake_models=[FakeWakeModel()], **TurnRecorder().callbacks())
+    listener.mark_sending_finished()
+    assert listener.state == "conversation"
+    listener.set_muted(True)
+    assert listener.state == "listening"

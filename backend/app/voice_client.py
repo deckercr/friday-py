@@ -18,10 +18,10 @@ class VoiceServerTTS:
     def __init__(self, base_url: str = DEFAULT_URL, timeout: float = 10.0):
         self._client = httpx.Client(base_url=base_url, timeout=timeout)
 
-    def speak(self, text: str) -> Iterator[tuple[int, bytes]]:
+    def speak(self, text: str, speed: float = 0.9) -> Iterator[tuple[int, bytes]]:
         started = False
         try:
-            with self._client.stream("POST", "/speak", json={"text": text}) as response:
+            with self._client.stream("POST", "/speak", json={"text": text, "speed": speed}) as response:
                 if response.status_code != 200:
                     raise VoiceUnavailable(f"voice server answered {response.status_code}")
                 rate = int(response.headers["x-sample-rate"])

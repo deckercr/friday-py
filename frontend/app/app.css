@@ -1,4 +1,6 @@
 * { box-sizing: border-box; }
+
+:root { color-scheme: dark; }
 html, body { margin: 0; height: 100%; }
 body { background: #14161c; color: #dfe3ea; font: 13px system-ui, sans-serif; }
 .fw { display: flex; height: 100vh; }
@@ -60,3 +62,51 @@ body { background: #14161c; color: #dfe3ea; font: 13px system-ui, sans-serif; }
 .codecard pre { margin: 0; overflow-x: auto; }
 .codecard pre code.hljs { background: #171a21; font: 12px ui-monospace, monospace; white-space: pre; }
 .viewcode { display: block; margin-top: 6px; background: #2f4a7a; color: #fff; border: 0; border-radius: 6px; padding: 3px 10px; font: 11px system-ui, sans-serif; cursor: pointer; }
+.light.muted .dot { background: #5c7a99; }
+.light.nomic .dot { background: #e06c75; }
+.light.nomic .word { color: #e5a07b; }
+.mdot { width: 9px; height: 9px; border-radius: 50%; background: #6f788a; flex: none; }
+.mdot.working { background: #98c379; }
+.mdot.stalled { background: #e5c07b; }
+.mdot.unplugged, .mdot.silent, .mdot.no_canceller { background: #e06c75; }
+.mlevel { width: 70px; height: 6px; border-radius: 3px; background: #2a3040; overflow: hidden; flex: none; }
+.mlevel .fill { display: block; height: 100%; width: 0%; background: #98c379; transition: width .08s linear; }
+.settings select { background: #171a21; color: #dfe3ea; border: 1px solid #262b36; border-radius: 6px; padding: 3px 6px; font: inherit; min-width: 0; }
+.settings select { -webkit-appearance: none; appearance: none; padding-right: 24px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%239aa3b2' stroke-width='1.5'/%3E%3C/svg%3E");
+  background-repeat: no-repeat; background-position: right 8px center; }
+.settings select option { background: #171a21; color: #dfe3ea; }
+.settings .detail { color: #9aa3b2; font-size: 11px; text-align: right; margin-left: auto; }
+.settings #mic-volume-val, .settings #speakers-volume-val { min-width: 36px; text-align: right; }
+.settings select:disabled { opacity: 0.5; }
+.settings label[for] { width: 60px; }
+.settings { flex: 1; min-height: 0; overflow-y: auto; padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; }
+.settings .group { background: #1e222b; border-radius: 8px; padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; flex: none; }
+.settings h3 { margin: 0; font-size: 11px; font-weight: 600; color: #9aa3b2; }
+.settings .row { display: flex; align-items: center; gap: 12px; }
+.settings .grow { flex: 1; }
+.settings .err { color: #d9737b; font-size: 11px; }
+.settings .hint { color: #6f788a; font-size: 11px; }
+.settings .err[hidden], .settings .hint[hidden] { display: none; }
+.settings button { background: #2f4a7a; color: #fff; border: 0; border-radius: 8px; padding: 5px 14px; font: inherit; cursor: pointer; }
+.settings button:disabled { opacity: 0.5; cursor: default; }
+.settings input[type=range] { flex: 1; }
+.sdot { width: 9px; height: 9px; border-radius: 50%; background: #6f788a; }
+.sdot.up { background: #98c379; }
+.sdot.down { background: #e06c75; }
+.sdot.off { background: #6f788a; }
+.settings button.switch { width: 40px; height: 22px; padding: 0; border-radius: 11px; background: #3a4150; position: relative; }
+.settings button.switch .knob { position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 50%; background: #dfe3ea; transition: left .15s; }
+.settings button.switch[aria-checked=true] { background: #5c7a99; }
+.settings button.switch[aria-checked=true] .knob { left: 21px; }
+.settings input[type=time], .settings input[type=number] { background: #171a21; color: #dfe3ea; border: 1px solid #262b36; border-radius: 6px; padding: 3px 6px; font: inherit; }
+.settings input[type=number] { width: 56px; }
+.settings label.keeplabel { width: auto; }
+.backuplist { max-height: 180px; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; }
+.backuplist .brow { display: flex; align-items: center; gap: 8px; padding: 2px 4px; font-size: 12px; }
+.backuplist .brow .when { flex: 1; }
+.backuplist .brow .size, .backuplist .brow .tag { color: #9aa3b2; font-size: 11px; }
+.backuplist .brow button { padding: 2px 10px; font-size: 11px; }
+.restorepanel { background: #171a21; border-radius: 8px; padding: 10px; display: flex; flex-direction: column; gap: 6px; }
+.restorepanel .warn { color: #e5c07b; font-weight: 600; }
+.restorepanel[hidden], .settings .hint[hidden] { display: none; }

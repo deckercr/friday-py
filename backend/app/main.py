@@ -6,11 +6,14 @@ from fastapi.staticfiles import StaticFiles
 
 from app.activity import TurnActivity
 from app.avatar import AVATAR_PATH, avatar_router
+from app.backups import Backups, backups_router, default_backup_dir
 from app.llm import DEFAULT_MODEL, DEFAULT_URL, StrataChat
 from app.logging_setup import configure_logging
 from app.memory import build_memory
 from app.memory.embedder import DEFAULT_EMBED_URL
 from app.server import create_app
+from app.services import ServiceChecks, services_router
+from app.settings import SETTINGS_PATH, Settings, settings_router
 from app.status import SystemStatus, status_router
 from app.stt import SpeechToText
 from app.tts import TextToSpeech
@@ -27,8 +30,9 @@ def build_app():
     stt = SpeechToText()
     partial_stt = SpeechToText(PARTIAL_STT_MODEL)
     piper = TextToSpeech(model_path=str(BASE_DIR / "models" / "en_GB-southern_english_female-low.onnx"))
+    settings = Settings(SETTINGS_PATH)
     voice_server = VoiceServerTTS(os.environ.get("FRIDAY_VOICE_URL", DEFAULT_VOICE_URL))
-    tts = FallbackVoice(voice_server, piper)
+    tts = FallbackVoice(voice_server, piper, settings)
     llm = StrataChat(
         base_url=os.environ.get("FRIDAY_LLM_URL", DEFAULT_URL),
         model=os.environ.get("FRIDAY_LLM_MODEL", DEFAULT_MODEL),
@@ -53,6 +57,22 @@ def build_app():
         partial_stt=partial_stt,
     )
     app.include_router(status_router(SystemStatus()))
+    app.include_router(settings_router(settings))
+    app.include_router(services_router(ServiceChecks(
+        os.environ.get("FRIDAY_LLM_URL", DEFAULT_URL),
+        os.environ.get("FRIDAY_VOICE_URL", DEFAULT_VOICE_URL),
+        os.environ.get("FRIDAY_EMBED_URL", DEFAULT_EMBED_URL),
+        os.environ.get("FRIDAY_DATABASE_URL"),
+    )))
+    home = Path.home()
+    app.include_router(backups_router(Backups(
+        default_backup_dir(),
+        os.environ.get("FRIDAY_DATABASE_URL"),
+        BASE_DIR.parent,
+        home / ".config" / "systemd" / "user",
+        home / ".config" / "friday" / "backup.env",
+        home / ".local" / "state" / "friday" / "restore-status.json",
+    )))
     app.include_router(avatar_router(AVATAR_PATH))
     app.mount("/app", StaticFiles(directory=str(BASE_DIR.parent / "frontend" / "app"), html=True), name="app")
     app.mount("/", StaticFiles(directory=str(BASE_DIR.parent / "frontend"), html=True), name="frontend")

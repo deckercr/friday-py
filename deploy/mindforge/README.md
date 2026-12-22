@@ -246,6 +246,16 @@ Each line reads `correction: forgot <n> facts, <n> messages; fixed <n>; moved <n
 systemctl --user start friday-backup.service
 ```
 
+The Friday window's Settings tab can also run a backup, turn the nightly backup on or off, set its
+time and how many dumps to keep, and restore a dump (after a safety backup named
+`friday-<time>-before-restore.dump`, which is never pruned: it is kept until you delete it by hand). It writes:
+
+- `~/.config/systemd/user/friday-backup.timer.d/schedule.conf` (the timer's `OnCalendar` drop-in);
+- `~/.config/friday/backup.env` (`KEEP=<n>`, read by `friday-backup.service` through `EnvironmentFile`);
+- `~/.local/state/friday/restore-status.json` (written by `restore.sh` when `FRIDAY_RESTORE_STATUS` is set).
+
+After deploying the change to `friday-backup.service`, run `systemctl --user daemon-reload`.
+
 The laptop pulls a copy of the dumps; see [`deploy/laptop/README.md`](../laptop/README.md).
 
 To restore a dump (the `friday` database must already exist with the `vector` extension, which

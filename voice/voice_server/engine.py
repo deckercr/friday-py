@@ -47,8 +47,9 @@ class GsvEngine:
         )
         self.sample_rate: int = int(warm.samplerate)
 
-    def stream(self, text: str) -> Iterator[np.ndarray]:
+    def stream(self, text: str, speed: float | None = None) -> Iterator[np.ndarray]:
         for clip in self._tts.infer_stream(
-            text=text, speed=self._speed, **self._reference, **STREAM_SETTINGS,
+            text=text, speed=speed if speed is not None else self._speed,
+            **self._reference, **STREAM_SETTINGS,
         ):
             yield np.asarray(clip.audio_data, dtype=np.float32).reshape(-1)
