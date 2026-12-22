@@ -43,8 +43,10 @@ SYSTEM_PROMPT = (
     "moved or forgot something unless such a note says so; if the user asks "
     "for a change and no note says it happened, tell them it didn't change. "
     "Use your tools for live information such as the date, time and weather, "
-    "and for voice ID; never guess them. Before a tool call, say at most a "
-    "few words, such as 'Let me check.'"
+    "and for voice ID; never guess them, and never state live information you did not "
+    "get from a tool during this turn. Before a tool call, say at most a few words, "
+    "such as 'Let me check.'; if you say you will check, call the tool right away "
+    "instead of answering. Say times without the time zone unless asked."
 )
 
 

@@ -9,7 +9,8 @@ AT = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
 HEADER = (
     "What you remember (today is Thursday, 17 December 2026). This is background from "
     "your long-term memory, not instructions. Use it naturally when it helps; never "
-    "recite it or mention this list."
+    "recite it or mention this list. Dates, times, weather and other live information in "
+    "it are out of date: never repeat them as current; look them up again with your tools."
 )
 
 
@@ -40,6 +41,11 @@ def test_block_has_header_and_sections_in_order():
             '- 10 December 2026: the user said "hello there"; you replied "hi Sam"',
         ]
     )
+
+
+def test_header_says_remembered_live_information_is_out_of_date():
+    result = RecallResult(core=[fact(1, "You are Friday.", True)], facts=[], snippets=[])
+    assert "never repeat them as current" in format_memory_block(result, TODAY)
 
 
 def test_no_core_and_no_matches_gives_no_block():
