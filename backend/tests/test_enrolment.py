@@ -103,6 +103,7 @@ def test_three_readings_save_three_anchors_for_that_mic():
     assert e.take("x", reading(embedding=(3.0,), mic="mic-b", person=None, score=None)) == "Thanks, Carrie. I'll know your voice now."
     assert prints.saved == [(7, "mic-b", [[1.0], [2.0], [3.0]], [3.0, 3.0, 3.0], "m")]
     assert store.made == ("Carrie", "wife")
+    assert not e.active
 
 
 def test_introduced_person_is_family():
