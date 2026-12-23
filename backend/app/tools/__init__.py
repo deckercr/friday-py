@@ -5,10 +5,13 @@ import logging
 import re
 import threading
 import time
-from dataclasses import dataclass
-from typing import Callable
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Callable
 
 from app.llm import ToolCall
+
+if TYPE_CHECKING:
+    from app.voiceid import VoiceMatch
 
 logger = logging.getLogger(__name__)
 
@@ -17,10 +20,24 @@ class ToolFailed(Exception):
     """A handler raises this to report a failure; the text is what she is told."""
 
 
+class HandOver(Exception):
+    """A handler raises this to end her reply; `spoken` is said instead."""
+
+    def __init__(self, spoken: str):
+        super().__init__(spoken)
+        self.spoken = spoken
+
+
 @dataclass(frozen=True)
 class ToolContext:
     typed: bool = False
     draft: bool = False
+    # Blocking (<= 1 s) look at this turn's voice match; None = not confirmed.
+    speaker: Callable[[], "VoiceMatch | None"] | None = None
+    session: object | None = None  # the VoiceSession
+    # A state-changing handler calls this right before its write; False means
+    # the call was already given up on and it must write nothing.
+    may_write: Callable[[], bool] = lambda: True
 
 
 @dataclass(frozen=True)
@@ -89,7 +106,8 @@ class ToolBox:
     def run_with_status(self, call: ToolCall, ctx: ToolContext,
                         should_stop: Callable[[], bool] = lambda: False) -> tuple[str, str]:
         """The result string and how it went: ok, error, timeout, refused or
-        cancelled (should_stop turned true while the handler ran)."""
+        cancelled (should_stop turned true while the handler ran) or
+        handover (the handler ended her reply; the result is what to say)."""
         started = time.monotonic()
         result, status = self._run(call, ctx, should_stop)
         ms = int((time.monotonic() - started) * 1000)
@@ -114,10 +132,25 @@ class ToolBox:
             return "That can't be done from a typed message.", "refused"
 
         box: dict = {}
+        lock = threading.Lock()
+        state = {"committed": False, "abandoned": False}
+        run_ctx = ctx
+
+        if tool.changes_state:
+            def may_write() -> bool:
+                with lock:
+                    if state["abandoned"]:
+                        return False
+                    state["committed"] = True
+                    return True
+
+            run_ctx = replace(ctx, may_write=may_write)
 
         def work():
             try:
-                box["result"] = str(tool.handler(args, ctx))
+                box["result"] = str(tool.handler(args, run_ctx))
+            except HandOver as exc:
+                box["handover"] = exc.spoken
             except ToolFailed as exc:
                 box["failed"] = str(exc)
             except Exception:
@@ -128,12 +161,23 @@ class ToolBox:
         thread.start()
         deadline = time.monotonic() + tool.timeout_s
         while thread.is_alive():
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return f"{name} took too long.", "timeout"
-            if should_stop():
-                return "Stopped.", "cancelled"
+            with lock:
+                committed = state["committed"]
+                remaining = deadline - time.monotonic()
+                if not committed:
+                    if remaining <= 0:
+                        state["abandoned"] = True
+                        return f"{name} took too long.", "timeout"
+                    if should_stop():
+                        state["abandoned"] = True
+                        return "Stopped.", "cancelled"
+            if committed:
+                # Writing: its real result matters more than the clock.
+                thread.join()
+                break
             thread.join(min(0.05, remaining))
+        if "handover" in box:
+            return box["handover"], "handover"
         if "failed" in box:
             return box["failed"], "error"
         if "error" in box:
