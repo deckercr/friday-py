@@ -13,6 +13,7 @@ from app.memory.migrate import apply_migrations
 from app.memory.recall import Recall
 from app.memory.store import Store
 from app.memory.voiceprints import VoicePrints
+from app.memory.voicelevels import VoiceLevels
 from app.memory.worker import EmbedWorker
 
 logger = logging.getLogger(__name__)
@@ -33,6 +34,7 @@ class Memory:
     extractor: ExtractionWorker | None = None
     corrector: Corrector | None = None
     voiceprints: VoicePrints | None = None
+    voicelevels: VoiceLevels | None = None
     store: Store | None = None
 
 
@@ -72,6 +74,7 @@ def build_memory(
             extractor=extractor,
             corrector=Corrector(store, EmbeddingClient(embed_url), llm) if llm is not None else None,
             voiceprints=VoicePrints(pool),
+            voicelevels=VoiceLevels(pool),
             store=store,
         )
     except Exception as exc:
