@@ -355,3 +355,43 @@ def test_confirm_without_an_id_confirms_the_waiting_proposal(lv):
     session.turn_no = 2
     text, status = run(tools, "confirm_match_level", {}, match(), session)
     assert status == "ok" and lv.applied
+
+
+def _too_short():
+    return VoiceMatch("too_short", 1.2, "yeti")
+
+
+def test_a_too_short_yes_confirms_with_the_previous_turns_voice(lv):
+    tools, session, _ = make(lv)
+    propose(tools, session, match())
+    session.turn_no = 2
+    session.previous_voice = lambda within: match() if within == 120 else None
+    text, status = run(tools, "confirm_match_level", {}, _too_short(), session)
+    assert status == "ok" and lv.applied
+
+
+def test_a_too_short_yes_with_no_recent_voice_is_refused(lv):
+    tools, session, _ = make(lv)
+    propose(tools, session, match())
+    session.turn_no = 2
+    session.previous_voice = lambda within: None
+    text, status = run(tools, "confirm_match_level", {}, _too_short(), session)
+    assert status == "error" and not lv.applied
+
+
+def test_a_too_short_yes_after_someone_elses_voice_is_refused(lv):
+    tools, session, _ = make(lv)
+    propose(tools, session, match())
+    session.turn_no = 2
+    session.previous_voice = lambda within: match(pid=3)
+    text, status = run(tools, "confirm_match_level", {}, _too_short(), session)
+    assert status == "error" and not lv.applied
+
+
+def test_a_scored_unknown_voice_never_falls_back(lv):
+    tools, session, _ = make(lv)
+    propose(tools, session, match())
+    session.turn_no = 2
+    session.previous_voice = lambda within: match()
+    text, status = run(tools, "confirm_match_level", {}, match(score=0.20), session)
+    assert status == "error" and not lv.applied

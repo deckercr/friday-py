@@ -145,6 +145,17 @@ def level_tools(levels, clock: Callable[[], float] = time.monotonic,
                 f"(id {proposal.id}). Ask them to confirm on their next turn; "
                 "it expires in 2 minutes.")
 
+    def confirming_voice(ctx: ToolContext):
+        """This turn's voice; when it was too short to score (a quick "Yes, do
+        it"), the session's latest scored voice from the last 2 minutes."""
+        match = ctx.speaker() if ctx.speaker else None
+        if match is not None and match.reason == "too_short" and ctx.session is not None:
+            earlier = getattr(ctx.session, "previous_voice", None)
+            match = earlier(EXPIRES_SECONDS) if earlier is not None else None
+        if match is None or not match.known or match.best_person_id is None:
+            raise ToolFailed(NOT_CONFIRMED_TEXT)
+        return match
+
     def confirm(args: dict, ctx: ToolContext) -> str:
         session = ctx.session
         proposal = getattr(session, "pending", None)
@@ -157,7 +168,7 @@ def level_tools(levels, clock: Callable[[], float] = time.monotonic,
         if clock() - proposal.at > EXPIRES_SECONDS:
             session.pending = None
             raise ToolFailed("That proposal has expired.")
-        match = known(ctx)
+        match = confirming_voice(ctx)
         owner = PRIMARY_PERSON_ID if proposal.scope_person_id is None else proposal.scope_person_id
         if match.best_person_id != owner:
             raise ToolFailed(f"Only {name_of(owner)} can confirm that.")

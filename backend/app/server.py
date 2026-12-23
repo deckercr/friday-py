@@ -344,6 +344,20 @@ class VoiceSession:
         self.recent: list[tuple[float, str]] = []
         self.conversation_id = conversation_id
         self._clock = clock
+        # The latest turn whose voice was scored (whoever it matched), and when.
+        self.last_scored: tuple[float, VoiceMatch] | None = None
+
+    def note_voice(self, match: VoiceMatch | None) -> None:
+        if match is not None and match.reason == "scored":
+            self.last_scored = (self._clock(), match)
+
+    def previous_voice(self, within: float) -> VoiceMatch | None:
+        """The latest scored voice of this session, if it came in the last
+        `within` seconds: what a too-short "Yes, do it" can confirm with."""
+        if self.last_scored is None:
+            return None
+        at, match = self.last_scored
+        return match if self._clock() - at <= within else None
 
     def add_result(self, text: str) -> None:
         now = self._clock()
@@ -468,6 +482,7 @@ class _Session:
             self._identifies.add(identify)
             identify.add_done_callback(self._identifies.discard)
             _note_when_known(identify, self._carry)
+            identify.add_done_callback(self._note_voice)
 
         async def run() -> None:
             try:
@@ -504,6 +519,14 @@ class _Session:
 
         self._task = self._track(asyncio.create_task(run()))
         return cancel
+
+    def _note_voice(self, task: asyncio.Task) -> None:
+        """Remember a finished turn's scored voice for a later too-short
+        confirmation. Never raises."""
+        try:
+            self._voice_session.note_voice(_finished_voice(task))
+        except Exception:
+            logger.exception("Failed to note the turn's voice")
 
     async def _identify(self, raw_audio: bytes, mic: str, turn_id: int | None) -> VoiceMatch | None:
         """Who the turn sounded like: tell the window and log it. Never raises."""
@@ -1254,6 +1277,13 @@ def pending_line(proposal, clock: Callable[[], float] = time.monotonic) -> str |
     level = "strong" if proposal.level == "strong" else "in-between"
     return (f"Waiting for confirmation: {whose} {level} level from {proposal.old:.2f} to "
             f"{proposal.value:.2f}. If the speaker agrees now, call confirm_match_level.")
+
+
+def _finished_voice(task: asyncio.Task) -> VoiceMatch | None:
+    if task.cancelled() or task.exception() is not None:
+        return None
+    result = task.result()
+    return result if isinstance(result, VoiceMatch) else None
 
 
 def _note_when_known(identify: asyncio.Task, carry: SpeakerCarry) -> None:

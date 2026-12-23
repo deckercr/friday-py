@@ -5073,3 +5073,16 @@ def test_a_caught_voice_change_claim_gets_the_claim_note():
     with client.websocket_connect("/ws/session?client=tray") as ws:
         _one_turn(ws)
     assert llm.calls[1][0] == {"role": "system", "content": CLAIM_NOTE}
+
+
+def test_voice_session_keeps_the_latest_scored_voice_for_two_minutes():
+    from app.server import VoiceSession
+    now = [0.0]
+    vs = VoiceSession(clock=lambda: now[0])
+    scored = VoiceMatch("scored", 3.0, "yeti", best_person_id=1, best_score=0.77)
+    vs.note_voice(scored)
+    vs.note_voice(VoiceMatch("too_short", 1.0, "yeti"))  # never replaces it
+    now[0] = 100.0
+    assert vs.previous_voice(120) is scored
+    now[0] = 121.0
+    assert vs.previous_voice(120) is None
