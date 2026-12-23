@@ -1,0 +1,207 @@
+from app.identity import (
+    BETWEEN, GUEST, STRONG, UNKNOWN, IdentityCarry, PeopleCache, TurnIdentity,
+    decide_identity, identity_line, writable_layers,
+)
+from app.memory.store import PersonInfo
+from app.memory.visibility import Visibility, visible_layers
+from app.voiceid import VoiceMatch
+
+
+class FakeStore:
+    def __init__(self, people):
+        self.people = people
+        self.calls = 0
+
+    def person_info(self, person_id):
+        self.calls += 1
+        if self.people == "boom":
+            raise RuntimeError("db down")
+        return self.people.get(person_id)
+
+
+class Clock:
+    def __init__(self):
+        self.t = 0.0
+
+    def __call__(self):
+        return self.t
+
+
+PEOPLE = {
+    1: PersonInfo(1, "Rick", "self", True, True),
+    2: PersonInfo(2, "Allie", "partner", True, True),
+    3: PersonInfo(3, "Sam", "guest", False, True),
+    9: PersonInfo(9, None, "unknown", False, True),
+}
+
+
+def setup():
+    clock = Clock()
+    return clock, IdentityCarry(clock=clock), PeopleCache(FakeStore(PEOPLE))
+
+
+def scored(person=1, score=0.74, name="Rick"):
+    return VoiceMatch("scored", 3.0, "mic", best_person_id=person, best_name=name,
+                      best_score=score, strong_level=0.50, between_level=0.35)
+
+
+def short():
+    return VoiceMatch("too_short", 0.5, "mic")
+
+
+def decide(match, carry, people, typed=False, finished=True):
+    return decide_identity(match, typed=typed, finished=finished, carry=carry, people=people)
+
+
+def test_strong_family_match_is_strong():
+    _, carry, people = setup()
+    ident = decide(scored(), carry, people)
+    assert (ident.tier, ident.speaker_id, ident.name, ident.family, ident.source) == (
+        STRONG, 1, "Rick", True, "scored")
+
+
+def test_strong_guest_match_is_guest():
+    _, carry, people = setup()
+    ident = decide(scored(3, 0.8, "Sam"), carry, people)
+    assert ident.tier == GUEST and ident.family is False and ident.speaker_id == 3
+
+
+def test_between_score_is_between_with_name():
+    _, carry, people = setup()
+    ident = decide(scored(score=0.40), carry, people)
+    assert ident.tier == BETWEEN and ident.name == "Rick" and ident.speaker_id == 1
+
+
+def test_low_score_is_unknown_voice():
+    _, carry, people = setup()
+    ident = decide(scored(score=0.20), carry, people)
+    assert ident.tier == UNKNOWN and ident.source == "unknown_voice" and ident.speaker_id is None
+
+
+def test_unknown_person_best_is_unknown_voice():
+    _, carry, people = setup()
+    assert decide(scored(9, 0.9, None), carry, people).source == "unknown_voice"
+    assert decide(scored(None, 0.9, None), carry, people).tier == UNKNOWN
+    assert decide(scored(77, 0.9, "x"), carry, people).tier == UNKNOWN
+
+
+def test_short_turn_takes_last_scored_within_two_minutes_at_between():
+    clock, carry, people = setup()
+    carry.note(decide(scored(), carry, people))
+    clock.t = 100
+    ident = decide(short(), carry, people)
+    assert ident.tier == BETWEEN and ident.speaker_id == 1 and ident.name == "Rick"
+    assert ident.source == "short"
+    clock.t = 130
+    assert decide(short(), carry, people).tier == UNKNOWN
+
+
+def test_carry_identity_not_renoted_as_scored():
+    clock, carry, people = setup()
+    carry.note(decide(scored(), carry, people))
+    clock.t = 100
+    carry.note(decide(short(), carry, people))
+    clock.t = 210
+    assert decide(short(), carry, people).tier == UNKNOWN
+
+
+def test_unavailable_is_in_between_for_last_strong_speaker():
+    clock, carry, people = setup()
+    carry.note(decide(scored(), carry, people))
+    clock.t = 590
+    ident = decide(VoiceMatch("unavailable", 3.0, "mic"), carry, people)
+    assert ident.tier == BETWEEN and ident.speaker_id == 1 and ident.source == "unavailable"
+    clock.t = 601
+    assert decide(VoiceMatch("unavailable", 3.0, "mic"), carry, people).tier == UNKNOWN
+
+
+def test_no_voice_id_at_all_acts_unavailable():
+    _, carry, people = setup()
+    assert decide(None, carry, people).source == "unavailable"
+
+
+def test_unfinished_voice_id_is_in_between_for_carried_speaker():
+    clock, carry, people = setup()
+    assert decide(None, carry, people, finished=False).tier == UNKNOWN
+    carry.note(decide(scored(), carry, people))
+    clock.t = 30
+    ident = decide(None, carry, people, finished=False)
+    assert ident.tier == BETWEEN and ident.speaker_id == 1 and ident.source == "unfinished"
+
+
+def test_no_prints_is_admin_strong():
+    _, carry, people = setup()
+    ident = decide(VoiceMatch("no_prints", 3.0, "mic"), carry, people)
+    assert ident.tier == STRONG and ident.speaker_id == 1 and ident.name == "Rick"
+    assert ident.family is True and ident.source == "no_prints"
+
+
+def test_typed_within_ten_minutes_of_strong_is_strong():
+    clock, carry, people = setup()
+    carry.note(decide(scored(), carry, people))
+    clock.t = 599
+    ident = decide(None, carry, people, typed=True)
+    assert ident.tier == STRONG and ident.speaker_id == 1 and ident.source == "typed"
+
+
+def test_typed_after_ten_minutes_is_in_between():
+    clock, carry, people = setup()
+    carry.note(decide(scored(), carry, people))
+    clock.t = 601
+    ident = decide(None, carry, people, typed=True)
+    assert ident.tier == BETWEEN and ident.speaker_id == 1 and ident.source == "typed"
+
+
+def test_typed_with_nobody_is_unknown():
+    _, carry, people = setup()
+    assert decide(None, carry, people, typed=True).tier == UNKNOWN
+
+
+def test_people_cache_ttl_invalidate_and_errors():
+    clock = Clock()
+    store = FakeStore(PEOPLE)
+    cache = PeopleCache(store, ttl=60.0, clock=clock)
+    cache.get(1)
+    cache.get(1)
+    assert store.calls == 1
+    clock.t = 61
+    cache.get(1)
+    assert store.calls == 2
+    cache.invalidate()
+    cache.get(1)
+    assert store.calls == 3
+    assert PeopleCache(FakeStore("boom")).get(1) is None
+
+
+def test_visible_layers_by_tier():
+    assert visible_layers(2, "strong", family=True) == Visibility((2,), True, True)
+    assert visible_layers(2, "guest", family=False) == Visibility((2,), False, True)
+    assert visible_layers(2, "between") == Visibility((), False, True)
+    assert visible_layers(2, "unknown") == Visibility((), False, True)
+    assert visible_layers(None) == Visibility((), False, True)
+    assert visible_layers(2) == Visibility((2,), True, True)
+    assert visible_layers(2, "strong", family=False) == Visibility((2,), False, True)
+
+
+def test_writable_layers():
+    t = TurnIdentity
+    assert writable_layers(t(1, STRONG, "Rick", True, "scored")) == {"person", "household", "friday"}
+    assert writable_layers(t(2, STRONG, "Allie", True, "scored")) == {"person", "household"}
+    assert writable_layers(t(3, GUEST, "Sam", False, "scored")) == {"person"}
+    assert writable_layers(t(1, BETWEEN, "Rick", True, "short")) == frozenset()
+    assert writable_layers(t(None, UNKNOWN, None, False, "unknown_voice")) == frozenset()
+
+
+def test_identity_lines_exact():
+    t = TurnIdentity
+    assert identity_line(t(1, STRONG, "Rick", True, "scored")) == (
+        "Speaker this turn: Rick (strong match): may use and change Rick's private memories.")
+    assert identity_line(t(3, GUEST, "Sam", False, "scored")) == (
+        "Speaker this turn: Sam (guest): only this guest's own memories.")
+    assert identity_line(t(3, GUEST, None, False, "scored")) == (
+        "Speaker this turn: a guest (guest): only this guest's own memories.")
+    assert identity_line(t(1, BETWEEN, "Rick", True, "short")) == (
+        "Speaker this turn: probably Rick (not confirmed): no private memories this turn, "
+        "and memories can't be changed.")
+    assert identity_line(t(None, UNKNOWN, None, False, "unknown_voice")) == (
+        "Speaker this turn: unknown: no private memories this turn, and memories can't be changed.")

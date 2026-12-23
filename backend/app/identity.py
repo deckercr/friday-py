@@ -1,0 +1,156 @@
+"""Who is speaking this turn and what they may do with memories, from their voice."""
+import logging
+import time
+from dataclasses import dataclass
+
+from app.memory.archive import PRIMARY_PERSON_ID
+from app.voiceid import PROVISIONAL_MATCH_SCORE, VoiceMatch
+
+logger = logging.getLogger(__name__)
+
+STRONG = "strong"
+BETWEEN = "between"
+GUEST = "guest"
+UNKNOWN = "unknown"
+
+SHORT_CARRY_SECONDS = 120
+STRONG_CARRY_SECONDS = 600
+
+DEFAULT_BETWEEN_LEVEL = 0.35
+
+
+@dataclass(frozen=True)
+class TurnIdentity:
+    speaker_id: int | None
+    tier: str
+    name: str | None
+    family: bool
+    # "scored" | "short" | "typed" | "unavailable" | "unfinished" | "no_prints" | "unknown_voice"
+    source: str
+
+
+_NOBODY = TurnIdentity(None, UNKNOWN, None, False, "unknown_voice")
+
+
+class IdentityCarry:
+    """Remembers a session's last scored and last strong speakers, with times."""
+
+    def __init__(self, clock=time.monotonic):
+        self._clock = clock
+        self._scored: tuple[TurnIdentity, float] | None = None
+        self._strong: tuple[TurnIdentity, float] | None = None
+
+    def note(self, identity: TurnIdentity) -> None:
+        if identity.source != "scored":
+            return
+        now = self._clock()
+        if identity.tier in (STRONG, GUEST, BETWEEN):
+            self._scored = (identity, now)
+        if identity.tier == STRONG:
+            self._strong = (identity, now)
+
+    def _recent(self, entry, within):
+        if entry is None:
+            return None
+        identity, at = entry
+        if within is not None and self._clock() - at > within:
+            return None
+        return identity
+
+    def last_strong(self, within: float) -> TurnIdentity | None:
+        return self._recent(self._strong, within)
+
+    def last_scored(self, within: float | None) -> TurnIdentity | None:
+        return self._recent(self._scored, within)
+
+
+class PeopleCache:
+    """Short-lived cache of people rows; never raises to its caller."""
+
+    def __init__(self, store, ttl: float = 60.0, clock=time.monotonic):
+        self._store = store
+        self._ttl = ttl
+        self._clock = clock
+        self._cache: dict[int, tuple[object, float]] = {}
+
+    def get(self, person_id: int):
+        now = self._clock()
+        hit = self._cache.get(person_id)
+        if hit is not None and now - hit[1] < self._ttl:
+            return hit[0]
+        try:
+            info = self._store.person_info(person_id)
+        except Exception:
+            logger.warning("people lookup failed for %s", person_id, exc_info=True)
+            return None
+        self._cache[person_id] = (info, now)
+        return info
+
+    def invalidate(self) -> None:
+        self._cache.clear()
+
+
+def _in_between(carried: TurnIdentity | None, source: str) -> TurnIdentity:
+    if carried is None:
+        return TurnIdentity(None, UNKNOWN, None, False, source)
+    return TurnIdentity(carried.speaker_id, BETWEEN, carried.name, carried.family, source)
+
+
+def decide_identity(match: VoiceMatch | None, *, typed: bool, finished: bool,
+                    carry: IdentityCarry, people: PeopleCache) -> TurnIdentity:
+    if typed:
+        strong = carry.last_strong(STRONG_CARRY_SECONDS)
+        if strong is not None:
+            return TurnIdentity(strong.speaker_id, STRONG, strong.name, strong.family, "typed")
+        return _in_between(carry.last_scored(None), "typed")
+    if not finished:
+        return _in_between(carry.last_strong(STRONG_CARRY_SECONDS), "unfinished")
+    if match is None or match.reason == "unavailable":
+        return _in_between(carry.last_strong(STRONG_CARRY_SECONDS), "unavailable")
+    if match.reason == "no_prints":
+        info = people.get(PRIMARY_PERSON_ID)
+        name = (info.name if info else None) or match.best_name
+        return TurnIdentity(PRIMARY_PERSON_ID, STRONG, name, True, "no_prints")
+    if match.reason == "too_short":
+        return _in_between(carry.last_scored(SHORT_CARRY_SECONDS), "short")
+    # scored
+    info = people.get(match.best_person_id) if match.best_person_id is not None else None
+    if info is None or info.relationship == "unknown" or match.best_score is None:
+        return _NOBODY
+    strong_level = match.strong_level if match.strong_level is not None else PROVISIONAL_MATCH_SCORE
+    between_level = match.between_level if match.between_level is not None else DEFAULT_BETWEEN_LEVEL
+    name = info.name or match.best_name
+    if match.best_score >= strong_level:
+        tier = STRONG if info.family else GUEST
+        return TurnIdentity(info.id, tier, name, info.family, "scored")
+    if match.best_score >= between_level:
+        return TurnIdentity(info.id, BETWEEN, name, info.family, "scored")
+    return _NOBODY
+
+
+def writable_layers(identity: TurnIdentity) -> frozenset[str]:
+    if identity.speaker_id is None:
+        return frozenset()
+    if identity.tier == STRONG:
+        layers = {"person"}
+        if identity.family:
+            layers.add("household")
+        if identity.speaker_id == PRIMARY_PERSON_ID:
+            layers.add("friday")
+        return frozenset(layers)
+    if identity.tier == GUEST:
+        return frozenset({"person"})
+    return frozenset()
+
+
+def identity_line(identity: TurnIdentity) -> str:
+    name = identity.name
+    if identity.tier == STRONG:
+        return (f"Speaker this turn: {name} (strong match): may use and change "
+                f"{name}'s private memories.")
+    if identity.tier == GUEST:
+        return f"Speaker this turn: {name or 'a guest'} (guest): only this guest's own memories."
+    if identity.tier == BETWEEN:
+        return (f"Speaker this turn: probably {name} (not confirmed): no private memories "
+                "this turn, and memories can't be changed.")
+    return "Speaker this turn: unknown: no private memories this turn, and memories can't be changed."
