@@ -21,6 +21,7 @@ class FakeLevels:
         self.applied = []
         self.undone = []
         self.last = {}
+        self.others = set()
 
     def household(self):
         return Levels(*self.h, own=False)
@@ -48,6 +49,9 @@ class FakeLevels:
 
     def last_change(self, scope):
         return self.last.get(scope)
+
+    def has_other_changes(self, scope, group):
+        return scope in self.others
 
     def undo(self, group):
         self.undone.append(group)
@@ -236,6 +240,7 @@ def test_confirm_respects_commit_point(lv):
 
 def test_undo_checks_voice_against_level_before_change(lv):
     lv.own[2] = [0.55, 0.35]
+    lv.others.add(2)
     lv.last[2] = [LevelRow("strong", 0.50, 0.55, 7), LevelRow("between", 0.35, 0.35, 7)]
     lv.floors[2] = None  # raising back down is a lowering of strong 0.55 -> 0.50
     tools, session, _ = make(lv)
@@ -249,6 +254,7 @@ def test_undo_checks_voice_against_level_before_change(lv):
 
 def test_undo_refused_for_a_voice_below_both_levels(lv):
     lv.own[2] = [0.55, 0.35]
+    lv.others.add(2)
     lv.last[2] = [LevelRow("strong", 0.50, 0.55, 7)]
     tools, session, _ = make(lv)
     text, status = run(tools, "undo_match_level", {}, match(score=0.40), session)
@@ -257,6 +263,7 @@ def test_undo_refused_for_a_voice_below_both_levels(lv):
 
 def test_undo_refused_when_old_value_now_breaks_floor(lv):
     lv.own[2] = [0.55, 0.35]
+    lv.others.add(2)
     lv.last[2] = [LevelRow("strong", 0.50, 0.55, 7)]
     lv.floors[2] = 0.48
     tools, session, _ = make(lv)
@@ -274,3 +281,35 @@ def test_proposal_is_a_frozen_value():
     p = Proposal("p1", 2, "strong", 0.45, 0.5, 1, 0.0)
     with pytest.raises(Exception):
         p.value = 1
+
+
+def first_change_then_household_moved(lv, household_strong):
+    lv.own[2] = [0.55, 0.35]
+    lv.h = [household_strong, 0.35]
+    lv.last[2] = [LevelRow("strong", 0.50, 0.55, 7), LevelRow("between", 0.35, 0.35, 7)]
+
+
+def test_undo_of_first_own_change_goes_to_current_household(lv):
+    first_change_then_household_moved(lv, 0.45)
+    lv.floors[2] = 0.30
+    tools, session, _ = make(lv)
+    text, status = run(tools, "undo_match_level", {}, match(score=0.7), session)
+    assert status == "ok" and "back to 0.45" in text and lv.undone == [7]
+
+
+def test_undo_of_first_own_change_refused_when_household_breaks_floor(lv):
+    first_change_then_household_moved(lv, 0.45)
+    lv.floors[2] = 0.42
+    tools, session, _ = make(lv)
+    text, status = run(tools, "undo_match_level", {}, match(score=0.7), session)
+    assert status == "error" and not lv.undone
+
+
+def test_household_undo_bar_uses_admins_own_strong(lv):
+    lv.h = [0.45, 0.35]
+    lv.own[1] = [0.60, 0.35]
+    lv.last[None] = [LevelRow("strong", 0.40, 0.45, 8)]
+    lv.inherit = [2]
+    tools, session, _ = make(lv)
+    text, status = run(tools, "undo_match_level", {"scope": "household"}, match(pid=1, score=0.40), session)
+    assert status == "error" and not lv.undone

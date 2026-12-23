@@ -179,3 +179,12 @@ def test_read_racing_a_write_does_not_cache_stale_value(levels, monkeypatch):
     assert levels.household().strong == 0.50  # the stale read itself
     monkeypatch.setattr(levels, "_load", real_load)
     assert levels.household().strong == 0.60  # but it was not cached
+
+
+def test_has_other_changes(levels):
+    g1 = levels.apply(None, {"strong": 0.55}, changed_by=1)
+    assert not levels.has_other_changes(None, g1)
+    g2 = levels.apply(None, {"strong": 0.60}, changed_by=1)
+    assert levels.has_other_changes(None, g2)
+    levels.undo(g1)
+    assert not levels.has_other_changes(None, g2)

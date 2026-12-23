@@ -136,6 +136,16 @@ class VoiceLevels:
             return None
         return [LevelRow(r[0], float(r[1]), float(r[2]), r[3]) for r in rows]
 
+    def has_other_changes(self, scope_person_id: int | None, group: int) -> bool:
+        """Whether the scope has un-undone rows outside this change group."""
+        with self._pool.connection() as conn:
+            row = conn.execute(
+                "SELECT EXISTS (SELECT 1 FROM voice_levels WHERE NOT undone"
+                " AND scope_person_id IS NOT DISTINCT FROM %s AND change_group <> %s)",
+                (scope_person_id, group),
+            ).fetchone()
+        return bool(row[0])
+
     def undo(self, group: int) -> None:
         try:
             with self._pool.connection() as conn, conn.transaction():

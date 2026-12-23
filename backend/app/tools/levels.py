@@ -89,9 +89,9 @@ def check_change(levels, scope_person_id: int | None, level: str, value: float) 
     return None
 
 
-def _check_restore(levels, scope_person_id: int | None, rows) -> str | None:
+def _check_restore(levels, scope_person_id: int | None, restored: dict[str, float]) -> str | None:
     current = _current(levels, scope_person_id)
-    restored = {r.level: _r(r.old_value) for r in rows}
+    restored = {level: _r(v) for level, v in restored.items()}
     strong = restored.get("strong", _r(current.strong))
     between = restored.get("between", _r(current.between))
     if strong < _r(between + GAP) - _EPS:
@@ -184,19 +184,30 @@ def level_tools(levels, clock: Callable[[], float] = time.monotonic,
         rows = levels.last_change(scope)
         if not rows:
             raise ToolFailed("There's no level change to undo.")
-        strong_now = levels.for_person(owner).strong
-        strong_before = next((r.old_value for r in rows if r.level == "strong"), strong_now)
+        group = rows[0].change_group
+        restored = {r.level: r.old_value for r in rows}
+        if scope is not None and not levels.has_other_changes(scope, group):
+            # Their last own change: they go back to inheriting today's household values.
+            base = levels.household()
+            restored = {level: getattr(base, level) for level in restored}
+        owner_levels = levels.for_person(owner)
+        strong_now = owner_levels.strong
+        if scope is None and owner_levels.own:
+            # The admin's own levels were never touched by a household change.
+            strong_before = strong_now
+        else:
+            strong_before = restored.get("strong", strong_now)
         if match.best_score < min(strong_now, strong_before) - _EPS:
             raise ToolFailed(NOT_CONFIRMED_TEXT)
-        reason = _check_restore(levels, scope, rows)
+        reason = _check_restore(levels, scope, restored)
         if reason:
             raise ToolFailed(reason)
         if not ctx.may_write():
             raise ToolFailed(STOPPED_TEXT)
-        levels.undo(rows[0].change_group)
+        levels.undo(group)
         whose = "the household's" if scope is None else "your"
         return "Undone: " + ", ".join(
-            f"{whose} {_LEVEL_NAMES[r.level]} level is back to {r.old_value:.2f}" for r in rows) + "."
+            f"{whose} {_LEVEL_NAMES[level]} level is back to {value:.2f}" for level, value in restored.items()) + "."
 
     return [
         Tool("propose_match_level",
