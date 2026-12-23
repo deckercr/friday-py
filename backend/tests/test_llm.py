@@ -302,3 +302,15 @@ def test_system_prompt_explains_the_voice_tools():
     assert ("To teach, check or tune voice ID, use the voice tools; you can only propose "
             "a match level change, and the person confirms it on a later turn. When a tool "
             "starts an enrolment, the readings are handled for you.") in SYSTEM_PROMPT
+
+
+def test_generate_sends_tool_choice_only_with_tools():
+    tools = [{"type": "function", "function": {"name": "weather", "parameters": {}}}]
+    seen = []
+    list(_chat(_sse(_delta("ok"), "[DONE]"), seen=seen).generate(
+        [{"role": "user", "content": "hi"}], tools=tools, tool_choice="required"))
+    assert json.loads(seen[0].content)["tool_choice"] == "required"
+    seen = []
+    list(_chat(_sse(_delta("ok"), "[DONE]"), seen=seen).generate(
+        [{"role": "user", "content": "hi"}], tool_choice="required"))
+    assert "tool_choice" not in json.loads(seen[0].content)

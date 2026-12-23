@@ -44,13 +44,13 @@ class FakeLlm:
         self._deltas = deltas
         self.calls = []
 
-    def generate(self, history, should_stop=None, tools=None):
+    def generate(self, history, should_stop=None, tools=None, tool_choice=None):
         self.calls.append(_model_view(history))
         yield from self._deltas
 
 
 class FakeLlmThatFails:
-    def generate(self, history, should_stop=None, tools=None):
+    def generate(self, history, should_stop=None, tools=None, tool_choice=None):
         raise RuntimeError("model failed")
         yield  # pragma: no cover - unreachable; makes this a generator function
 
@@ -65,7 +65,7 @@ class LlmThatFailsFirstCallOnly:
         self.calls = []
         self._call_count = 0
 
-    def generate(self, history, should_stop=None, tools=None):
+    def generate(self, history, should_stop=None, tools=None, tool_choice=None):
         self._call_count += 1
         self.calls.append(_model_view(history))
         if self._call_count == 1:
@@ -108,7 +108,7 @@ class LlmThatBlocksMidStreamOnFirstCall:
         self.mid_stream_reached = threading.Event()
         self.release_mid_stream = threading.Event()
 
-    def generate(self, history, should_stop=None, tools=None):
+    def generate(self, history, should_stop=None, tools=None, tool_choice=None):
         self.call_count += 1
         call_number = self.call_count
         yield "First. "
@@ -490,7 +490,7 @@ class LlmUnavailableOnce:
         self._deltas = deltas
         self.calls = []
 
-    def generate(self, history, should_stop=None, tools=None):
+    def generate(self, history, should_stop=None, tools=None, tool_choice=None):
         self.calls.append(_model_view(history))
         if len(self.calls) == 1:
             raise LlmUnavailable("connection refused")
@@ -1067,7 +1067,7 @@ def test_turn_is_marked_busy_while_the_model_answers():
     class BusyCheckingLlm(FakeLlm):
         saw_busy = False
 
-        def generate(self, history, should_stop=None, tools=None):
+        def generate(self, history, should_stop=None, tools=None, tool_choice=None):
             BusyCheckingLlm.saw_busy = activity.busy()
             yield from super().generate(history)
 
@@ -1492,7 +1492,7 @@ class GatedLlm:
         self.finished = False
         self.calls = []
 
-    def generate(self, history, should_stop=None, tools=None):
+    def generate(self, history, should_stop=None, tools=None, tool_choice=None):
         self.calls.append(_model_view(history))
         try:
             yield self.first
@@ -1865,7 +1865,7 @@ def test_cancel_before_the_first_delta_stops_generation():
     class ThinkingLlm:
         """Takes long to write its first word, stopping when asked, like Strata."""
 
-        def generate(self, history, should_stop=None, tools=None):
+        def generate(self, history, should_stop=None, tools=None, tool_choice=None):
             deadline = time.monotonic() + 5
             while time.monotonic() < deadline:
                 if should_stop():
@@ -2363,7 +2363,7 @@ def test_draft_cancelled_before_commit_sends_nothing():
     cancel = threading.Event()
 
     class CancellingLlm:
-        def generate(self, history, should_stop=None, tools=None):
+        def generate(self, history, should_stop=None, tools=None, tool_choice=None):
             cancel.set()
             yield "Hello there, friend."
 
@@ -2381,7 +2381,7 @@ def test_draft_error_before_commit_commits_then_reports_unless_cancelled():
     cancel = threading.Event()
 
     class CancelThenFail:
-        def generate(self, history, should_stop=None, tools=None):
+        def generate(self, history, should_stop=None, tools=None, tool_choice=None):
             cancel.set()
             raise RuntimeError("boom")
             yield  # pragma: no cover
@@ -2436,7 +2436,7 @@ class HeldLlm:
         self.calls = []
         self.closed_early = 0
 
-    def generate(self, history, should_stop=None, tools=None):
+    def generate(self, history, should_stop=None, tools=None, tool_choice=None):
         self.calls.append(_model_view(history))
         try:
             deadline = time.monotonic() + 5
@@ -4051,10 +4051,12 @@ class ScriptedToolLlm:
         self.rounds = list(rounds)
         self.calls = []
         self.tools = []
+        self.choices = []
 
-    def generate(self, history, should_stop=None, tools=None):
+    def generate(self, history, should_stop=None, tools=None, tool_choice=None):
         self.calls.append([dict(m) for m in history])
         self.tools.append(tools)
+        self.choices.append(tool_choice)
         script = self.rounds.pop(0) if len(self.rounds) > 1 else self.rounds[0]
         yield from script
 
@@ -4764,6 +4766,19 @@ def test_caught_sentence_is_not_spoken_and_she_is_told_to_look_it_up():
     assert llm.calls[2][-1]["role"] == "tool"
     complete = messages[-1][1]
     assert complete["written"] == "Well, hello there my friend. It's 55 degrees and overcast out there."
+
+
+def test_the_round_after_a_catch_must_call_a_tool():
+    llm = ScriptedToolLlm(
+        [GUESS],
+        [[ToolCall("w", "weather", "{}")]],
+        ["It's 55 degrees and overcast out there."],
+    )
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, tools=_weather_box()))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        messages = _one_turn(ws)
+    assert llm.choices == [None, "required", None]
+    assert _texts_of(messages) == ["It's 55 degrees and overcast out there."]
 
 
 def test_caught_in_final_round_speaks_unchecked_text():

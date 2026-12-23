@@ -1395,7 +1395,7 @@ def _generate_and_synthesize(
             with contextlib.suppress(Exception):
                 close()
 
-    def run(messages, offer) -> tuple[bool, list[ToolCall]]:
+    def run(messages, offer, tool_choice: str | None = None) -> tuple[bool, list[ToolCall]]:
         """One model reply, spoken as it streams. Returns whether it was
         nothing but raw tool-call text (so nothing to say), and the tool calls
         it ended with."""
@@ -1406,7 +1406,10 @@ def _generate_and_synthesize(
         text: list[str] = []
         rounds.append(text)
         calls: list[ToolCall] = []
-        stream = llm.generate([*lead, *messages], should_stop=cancel.is_set, tools=offer)
+        stream = (
+            llm.generate([*lead, *messages], should_stop=cancel.is_set, tools=offer, tool_choice=tool_choice)
+            if tool_choice else
+            llm.generate([*lead, *messages], should_stop=cancel.is_set, tools=offer))
         for delta in stream:
             if cancel.is_set():
                 return False, []
@@ -1472,6 +1475,7 @@ def _generate_and_synthesize(
                 ctx.session.add_result(result)
             if status == "ok" and truth is not None:
                 truth.add(result)
+                truth.ran(call.name)
             if status == "ok" and tool is not None and tool.note:
                 result_queue.put(("tool", tool.note, None))
             messages.append({"role": "tool", "tool_call_id": call_id, "content": result})
@@ -1505,11 +1509,15 @@ def _generate_and_synthesize(
     try:
         messages = list(history)
         round_no = 0
+        force_tool = False
         while not cancel.is_set():
             offer = schemas if round_no < MAX_TOOL_ROUNDS else None
+            # The round right after a catch must call a tool, not guess again.
+            choice = "required" if force_tool and offer is not None else None
+            force_tool = False
             spoken_before = len(spoken)
             spoken_before_round = spoken_before
-            only_tool_call, calls = run(messages, offer)
+            only_tool_call, calls = run(messages, offer, choice)
             if cancel.is_set():
                 break
             if caught:
@@ -1518,6 +1526,7 @@ def _generate_and_synthesize(
                     say_unchecked()
                     break
                 round_no += 1
+                force_tool = True
                 continue
             if calls and offer is not None:
                 if not run_tools(round_no, calls, messages):
