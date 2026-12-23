@@ -12,3 +12,6 @@ REBOOTING  R IY0 B UW1 T IH0 NG
 # and a strong "yoo" sounded right in a listening check (2026-12-21).
 MENU  M EH2 N Y UW1
 MENUS  M EH2 N Y UW1 Z
+# "mic" is short for microphone, said "mike".
+MIC  M AY1 K
+MICS  M AY1 K S
