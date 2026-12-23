@@ -4,6 +4,7 @@ from datetime import datetime
 from typing import Callable
 
 from app.enrolment import EnrolCommand, is_plausible_name
+from app.memory.archive import PRIMARY_PERSON_ID
 from app.tools import HandOver, Tool, ToolContext, ToolFailed
 from app.tools.levels import allowed_range, level_tools
 from app.voiceid import PROVISIONAL_MATCH_SCORE, VoiceMatch
@@ -26,6 +27,20 @@ def _when(at) -> str:
     if local.date() == datetime.now().astimezone().date():
         return f", at {clock} today"
     return f", on {local:%B} {local.day} at {clock}"
+
+
+_LEVEL_LABEL = {"strong": "strong", "between": "in-between"}
+
+
+def _change_text(entry) -> str:
+    """'household strong 0.50 to 0.51, at 11:27 PM today (undone at 11:28 PM today)'."""
+    who = "household " if entry.scope_person_id is None else ""
+    moves = ", ".join(f"{who}{_LEVEL_LABEL[level]} {old:.2f} to {new:.2f}"
+                      for level, old, new in entry.moves)
+    text = moves + _when(entry.at)
+    if entry.undone:
+        text += f" (undone {_when(entry.undone_at)[2:]})" if entry.undone_at else " (undone)"
+    return text
 
 
 def _pct(score: float) -> str:
@@ -81,12 +96,20 @@ def voice_tools(prints, levels, people_name: Callable[[int], str | None],
             lo, hi = allowed_range(levels, pid, level)
             ranges.append(f"{label} {lo:.2f} to {hi:.2f}" if lo != hi else f"{label} stays at {lo:.2f}")
         parts.append("Changes allowed right now: " + "; ".join(ranges) + ".")
+        scopes = [pid, None] if pid == PRIMARY_PERSON_ID else [pid]
+        recent, earlier = levels.recent_changes(scopes)
+        if recent:
+            listed = "; ".join(_change_text(e) for e in recent)
+            more = f" (and {earlier} earlier)" if earlier else ""
+            parts.append(f"Changes in the last 24 hours{more}: {listed}.")
+        else:
+            parts.append("No level changes in the last 24 hours.")
         last = levels.last_change(pid)
         if last:
             moved = [r for r in last if abs(r.new_value - r.old_value) > 1e-9] or last
-            parts.append("Last change (can be undone): " + ", ".join(
-                f"{'strong' if r.level == 'strong' else 'in-between'} {r.old_value:.2f} to {r.new_value:.2f}"
-                for r in moved) + f"{_when(last[0].at)}.")
+            parts.append("The last change can be undone: " + ", ".join(
+                f"{_LEVEL_LABEL[r.level]} {r.new_value:.2f} back to {r.old_value:.2f}"
+                for r in moved) + (f" (made {_when(last[0].at)[2:]})" if last[0].at else "") + ".")
         else:
             parts.append("No level changes of yours to undo.")
         return " ".join(parts)

@@ -188,3 +188,20 @@ def test_has_other_changes(levels):
     assert levels.has_other_changes(None, g2)
     levels.undo(g1)
     assert not levels.has_other_changes(None, g2)
+
+
+def test_recent_changes_lists_groups_with_undo_times(levels):
+    first = levels.apply(1, {"strong": 0.51, "between": 0.35}, 1)
+    levels.apply(None, {"strong": 0.50, "between": 0.36}, 1)
+    third = levels.apply(1, {"strong": 0.52, "between": 0.35}, 1)
+    levels.undo(third)
+    entries, earlier = levels.recent_changes([1])
+    assert earlier == 0 and len(entries) == 2
+    assert entries[0].moves == [("strong", 0.5, pytest.approx(0.51))] and not entries[0].undone
+    assert entries[1].undone and entries[1].undone_at is not None
+    both, _ = levels.recent_changes([1, None])
+    assert [e.scope_person_id for e in both] == [1, None, 1]
+    assert both[1].moves == [("between", pytest.approx(0.35), pytest.approx(0.36))]
+    newest, earlier = levels.recent_changes([1, None], limit=2)
+    assert earlier == 1 and newest[0].scope_person_id is None
+    assert first  # the group ids are real

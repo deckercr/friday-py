@@ -31,6 +31,17 @@ class LevelRow:
     at: "datetime | None" = None
 
 
+@dataclass
+class ChangeEntry:
+    """One change group: its scope (None = household), when, when undone (if),
+    and the (level, old, new) rows that moved (the strong row if none moved)."""
+    scope_person_id: int | None
+    at: datetime
+    undone_at: datetime | None
+    undone: bool
+    moves: list[tuple[str, float, float]]
+
+
 class VoiceLevels:
     """The caller owns the pool's lifetime."""
 
@@ -138,6 +149,31 @@ class VoiceLevels:
             return None
         return [LevelRow(r[0], float(r[1]), float(r[2]), r[3], r[4]) for r in rows]
 
+    def recent_changes(self, scopes: list[int | None], hours: float = 24,
+                       limit: int = 10) -> tuple[list[ChangeEntry], int]:
+        """Change groups in these scopes from the last `hours`, oldest first,
+        at most the `limit` newest, plus how many earlier ones were left out."""
+        people = [p for p in scopes if p is not None]
+        household = None in scopes
+        with self._pool.connection() as conn:
+            rows = conn.execute(
+                "SELECT change_group, scope_person_id, level, old_value, new_value, at,"
+                " undone, undone_at FROM voice_levels"
+                " WHERE at > now() - make_interval(secs => %s)"
+                " AND (scope_person_id = ANY(%s) OR (%s AND scope_person_id IS NULL))"
+                " ORDER BY id",
+                (hours * 3600, people, household),
+            ).fetchall()
+        groups: dict[int, ChangeEntry] = {}
+        for group, scope, level, old, new, at, undone, undone_at in rows:
+            entry = groups.setdefault(group, ChangeEntry(scope, at, undone_at, undone, []))
+            entry.moves.append((level, float(old), float(new)))
+        entries = list(groups.values())
+        for entry in entries:
+            moved = [m for m in entry.moves if abs(m[2] - m[1]) > 1e-6]
+            entry.moves = moved or [m for m in entry.moves if m[0] == "strong"] or entry.moves[:1]
+        return entries[-limit:], max(0, len(entries) - limit)
+
     def has_other_changes(self, scope_person_id: int | None, group: int) -> bool:
         """Whether the scope has un-undone rows outside this change group."""
         with self._pool.connection() as conn:
@@ -153,7 +189,8 @@ class VoiceLevels:
             with self._pool.connection() as conn, conn.transaction():
                 conn.execute(f"SET LOCAL statement_timeout = '{WRITE_TIMEOUT}'")
                 conn.execute(
-                    "UPDATE voice_levels SET undone = true WHERE change_group = %s", (group,)
+                    "UPDATE voice_levels SET undone = true, undone_at = now()"
+                    " WHERE change_group = %s", (group,)
                 )
         finally:
             self._clear()

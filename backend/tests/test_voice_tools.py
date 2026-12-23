@@ -72,6 +72,10 @@ class FakeLevels:
     def last_change(self, scope):
         return getattr(self, "last", None)
 
+    def recent_changes(self, scopes, hours=24, limit=10):
+        self.asked_scopes = scopes
+        return getattr(self, "recent", []), getattr(self, "earlier", 0)
+
 
 class FakeEnrolment:
     def __init__(self):
@@ -288,7 +292,7 @@ def test_status_lists_allowed_changes_and_the_last_change():
     assert "No level changes of yours to undo." in text
     lv.last = [LevelRow("strong", 0.50, 0.51, 3)]
     text, _ = run("voice_id_status", {}, m=match(), levels=lv)
-    assert "Last change (can be undone): strong 0.50 to 0.51." in text
+    assert "The last change can be undone: strong 0.51 back to 0.50." in text
 
 
 def test_status_says_when_the_last_change_was_made():
@@ -298,7 +302,27 @@ def test_status_says_when_the_last_change_was_made():
     at = datetime.now().astimezone().replace(hour=23, minute=27)
     lv.last = [LevelRow("strong", 0.50, 0.51, 3, at), LevelRow("between", 0.35, 0.35, 3, at)]
     text, _ = run("voice_id_status", {}, m=match(), levels=lv)
-    assert "Last change (can be undone): strong 0.50 to 0.51, at 11:27 PM today." in text
+    assert "The last change can be undone: strong 0.51 back to 0.50 (made at 11:27 PM today)." in text
     lv.last = [LevelRow("strong", 0.50, 0.51, 3, datetime(2026, 12, 21, 9, 5).astimezone())]
     text, _ = run("voice_id_status", {}, m=match(), levels=lv)
-    assert "strong 0.50 to 0.51, on December 21 at 9:05 AM." in text
+    assert "strong 0.51 back to 0.50 (made on December 21 at 9:05 AM)." in text
+
+
+def test_status_lists_the_last_24_hours_of_changes():
+    from datetime import datetime
+    from app.memory.voicelevels import ChangeEntry
+    lv = FakeLevels(own=True)
+    today = datetime.now().astimezone()
+    at = lambda h, m: today.replace(hour=h, minute=m)  # noqa: E731
+    lv.recent = [ChangeEntry(1, at(23, 27), None, False, [("strong", 0.50, 0.51)]),
+                 ChangeEntry(None, at(23, 40), None, False, [("between", 0.35, 0.36)]),
+                 ChangeEntry(1, at(23, 57), at(23, 58), True, [("strong", 0.50, 0.51)])]
+    lv.earlier = 2
+    text, _ = run("voice_id_status", {}, m=match(), levels=lv)
+    assert ("Changes in the last 24 hours (and 2 earlier): strong 0.50 to 0.51, at 11:27 PM today; "
+            "household in-between 0.35 to 0.36, at 11:40 PM today; "
+            "strong 0.50 to 0.51, at 11:57 PM today (undone at 11:58 PM today).") in text
+    assert lv.asked_scopes == [1, None]  # the admin also sees household changes
+    lv.recent, lv.earlier = [], 0
+    text, _ = run("voice_id_status", {}, m=match(pid=2), levels=lv)
+    assert "No level changes in the last 24 hours." in text and lv.asked_scopes == [2]
