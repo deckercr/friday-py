@@ -2,11 +2,13 @@
 import logging
 import os
 from dataclasses import dataclass
+from typing import Callable
 
 import httpx
 import numpy as np
 
 from app.memory.archive import PRIMARY_PERSON_ID
+from app.memory.voicelevels import DEFAULT_BETWEEN, DEFAULT_STRONG, Levels
 from app.memory.voiceprints import StoredPrint, VoicePrints
 from app.turn_stream import CHUNK_BYTES, CHUNK_SAMPLES, TURN_SILENCE_RMS
 
@@ -77,6 +79,8 @@ class VoiceMatch:
     second_score: float | None = None
     scores: dict[int, float] | None = None
     embedding: list[float] | None = None
+    strong_level: float | None = None
+    between_level: float | None = None
 
     def __post_init__(self):
         if self.scores is None:
@@ -87,7 +91,8 @@ class VoiceMatch:
         return (
             self.reason == "scored"
             and self.best_score is not None
-            and self.best_score >= PROVISIONAL_MATCH_SCORE
+            and self.best_score >= (
+                self.strong_level if self.strong_level is not None else PROVISIONAL_MATCH_SCORE)
         )
 
 
@@ -121,9 +126,19 @@ def score_people(embedding: list[float], prints: list[StoredPrint], mic: str) ->
 
 
 class VoiceId:
-    def __init__(self, client: VoiceIdClient, store: VoicePrints):
+    def __init__(self, client: VoiceIdClient, store: VoicePrints,
+                 levels: Callable[[int], Levels] | None = None):
         self._client = client
         self._store = store
+        self._levels = levels
+
+    def _levels_for(self, person_id: int) -> Levels:
+        if self._levels is not None:
+            try:
+                return self._levels(person_id)
+            except Exception as error:
+                logger.warning("voice id could not read match levels: %s", error)
+        return Levels(DEFAULT_STRONG, DEFAULT_BETWEEN, False)
 
     @property
     def model(self) -> str | None:
@@ -155,6 +170,7 @@ class VoiceId:
         ranked = sorted(scores.items(), key=lambda item: item[1], reverse=True)
         best = ranked[0]
         second = ranked[1] if len(ranked) > 1 else (None, None)
+        levels = self._levels_for(best[0])
         return VoiceMatch(
             "scored", seconds, mic,
             best_person_id=best[0], best_name=names[best[0]], best_score=best[1],
@@ -162,4 +178,5 @@ class VoiceId:
             second_name=names.get(second[0]) if second[0] is not None else None,
             second_score=second[1],
             scores=scores, embedding=embedding,
+            strong_level=levels.strong, between_level=levels.between,
         )

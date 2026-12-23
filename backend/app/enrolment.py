@@ -4,7 +4,7 @@ from __future__ import annotations
 import logging
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable
 
 from app.memory.archive import PRIMARY_PERSON_ID
@@ -46,6 +46,7 @@ class EnrolCommand:
     kind: str  # "self" | "introduce"
     name: str | None
     relationship: str
+    person_id: int | None = None  # kind "self": who is redoing; None = resolve from the voice
 
 
 def parse_command(text: str) -> EnrolCommand | None:
@@ -100,13 +101,30 @@ class Enrolment:
                 return (f"Sorry, only {admin or 'the admin'} can introduce someone, "
                         "and I'm not sure that's you.")
             return None
-        # Only the user may change how Friday knows the user's voice.
-        needed = PROVISIONAL_MATCH_SCORE if self._prints.has_anchors_on(
-            PRIMARY_PERSON_ID, match.mic) else NEW_MIC_ENROL_SCORE
-        if (match.reason != "scored" or match.best_person_id != PRIMARY_PERSON_ID
-                or match.best_score is None or match.best_score < needed):
+        # People may only change how Friday knows their own voice.
+        if match.reason != "scored" or match.best_score is None:
             return NOT_SURE_TEXT
-        return None
+        person = command.person_id if command.person_id is not None else self.self_person(match)
+        if match.best_person_id != person:
+            return NOT_SURE_TEXT
+        if self._prints.has_anchors_on(person, match.mic):
+            needed = match.strong_level if match.strong_level is not None \
+                else PROVISIONAL_MATCH_SCORE
+        else:
+            needed = NEW_MIC_ENROL_SCORE
+        return NOT_SURE_TEXT if match.best_score < needed else None
+
+    def self_person(self, match: VoiceMatch) -> int:
+        """Who "learn my voice" is for: the admin when no voices are enrolled at all,
+        otherwise whoever the voice matched best."""
+        if not self._prints.has_any_anchors():
+            return PRIMARY_PERSON_ID
+        return match.best_person_id if match.best_person_id is not None else PRIMARY_PERSON_ID
+
+    def _resolved(self, command: EnrolCommand, match: VoiceMatch) -> EnrolCommand:
+        if command.kind == "self" and command.person_id is None:
+            return replace(command, person_id=self.self_person(match))
+        return command
 
     def _start_readings(self, command: EnrolCommand) -> str:
         opening = f"Hi {command.name}." if command.kind == "introduce" else "Okay."
@@ -123,8 +141,8 @@ class Enrolment:
                 return NOT_ENROLLED_TEXT
             if admin is not None and admin.lower() == command.name.lower():
                 return THATS_YOU_TEXT
-        elif not self._prints.has_anchors(PRIMARY_PERSON_ID):
-            return self._start_readings(command)
+        elif not self._prints.has_any_anchors():
+            return self._start_readings(replace(command, person_id=PRIMARY_PERSON_ID))
         if match.reason != "scored" or not match.embedding:
             # Too short to score: ask for a longer sentence to check instead.
             self._command = command
@@ -132,7 +150,10 @@ class Enrolment:
             self._embeddings, self._seconds = [], []
             self._last = self._clock()
             return f"To make sure it's you, please say: {CHECK_SENTENCE}"
-        return self._refusal(command, match) or self._start_readings(command)
+        refusal = self._refusal(command, match)
+        if refusal is not None:
+            return refusal
+        return self._start_readings(self._resolved(command, match))
 
     def take(self, transcript: str, match: VoiceMatch | None) -> str:
         command = self._command
@@ -152,7 +173,7 @@ class Enrolment:
             if refusal is not None:
                 self.end()
                 return refusal
-            return self._start_readings(command)
+            return self._start_readings(self._resolved(command, match))
         if (command.kind == "introduce" and match.known
                 and match.best_person_id is not None
                 and (match.best_name or "").lower() != command.name.lower()):
@@ -170,7 +191,8 @@ class Enrolment:
             return f"Thanks. Last one: {SENTENCES[2]}"
         try:
             if command.kind == "self":
-                person_id = PRIMARY_PERSON_ID
+                person_id = command.person_id if command.person_id is not None \
+                    else PRIMARY_PERSON_ID
             else:
                 person_id = self._store.find_or_create_person(command.name, command.relationship)
                 if person_id == PRIMARY_PERSON_ID:

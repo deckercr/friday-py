@@ -46,7 +46,8 @@ from app.speech import FenceFilter, ToolCallFilter, strip_tool_calls, to_speech
 from app.enrolment import STOPPED_TEXT, Enrolment, parse_command
 from app.tools import ToolBox, ToolContext
 from app.tools.clock import now_line
-from app.voiceid import VoiceMatch, spoken_name
+from app.memory.voicelevels import DEFAULT_BETWEEN
+from app.voiceid import PROVISIONAL_MATCH_SCORE, VoiceMatch, spoken_name
 from app.turn_stream import (
     CHUNK_SECONDS,
     PAUSE_CHUNKS,
@@ -1168,7 +1169,12 @@ def voice_line(match: VoiceMatch | None, *, typed: bool, done: bool) -> str:
         name = match.best_name or f"person {match.best_person_id}"
         pct = round(match.best_score * 100)
         if match.known:
-            return prefix + f"{name}, {pct}% match."
+            strong = match.strong_level if match.strong_level is not None \
+                else PROVISIONAL_MATCH_SCORE
+            between = match.between_level if match.between_level is not None \
+                else DEFAULT_BETWEEN
+            return prefix + (f"{name}, {pct}% match; your levels strong {strong:.2f}, "
+                             f"in-between {between:.2f}.")
         return prefix + "unknown voice."
     if match.reason == "too_short":
         return prefix + "too short to score."

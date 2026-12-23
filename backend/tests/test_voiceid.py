@@ -1,7 +1,11 @@
+import logging
+
 import numpy as np
 
 from app.memory.voiceprints import StoredPrint
+from app.memory.voicelevels import Levels
 from app.voiceid import (
+    VoiceMatch,
     PROVISIONAL_MATCH_SCORE,
     VoiceId,
     VoiceIdClient,
@@ -125,3 +129,36 @@ def test_client_embed_posts_raw_pcm():
     assert client.embed(b"abc") == [0.5] * 256
     assert seen["url"] == "http://x:1/embed" and seen["content"] == b"abc"
     assert client.model == "m"
+
+
+def test_known_uses_the_best_persons_own_strong_level():
+    m = VoiceMatch("scored", 2.0, "yeti", best_person_id=2, best_score=0.47, strong_level=0.45)
+    assert m.known
+    assert not VoiceMatch(
+        "scored", 2.0, "yeti", best_person_id=2, best_score=0.47, strong_level=0.50).known
+    assert not VoiceMatch("scored", 2.0, "yeti", best_person_id=2, best_score=0.47).known
+
+
+def test_identify_stamps_levels():
+    asked = []
+
+    def levels(person_id):
+        asked.append(person_id)
+        return Levels(0.45, 0.30, True)
+
+    prints = [print_(1, sim(0.3)), print_(2, sim(0.9), name="Allie")]
+    match = VoiceId(FakeClient(unit(1)), FakePrints(prints), levels).identify(pcm(2000, 25), "yeti")
+    assert asked == [2]
+    assert (match.strong_level, match.between_level) == (0.45, 0.30)
+
+
+def test_identify_levels_failure_uses_defaults(caplog):
+    def levels(person_id):
+        raise RuntimeError("db down")
+
+    prints = [print_(1, sim(0.9))]
+    with caplog.at_level(logging.WARNING):
+        match = VoiceId(FakeClient(unit(1)), FakePrints(prints), levels).identify(
+            pcm(2000, 25), "yeti")
+    assert (match.strong_level, match.between_level) == (0.50, 0.35)
+    assert "match levels" in caplog.text

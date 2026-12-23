@@ -57,7 +57,10 @@ def build_app():
     voiceid_url = os.environ.get("FRIDAY_VOICEID_URL", DEFAULT_VOICEID_URL)
     voiceid = None
     if memory is not None and memory.voiceprints is not None:
-        voiceid = VoiceId(VoiceIdClient(voiceid_url), memory.voiceprints)
+        voiceid = VoiceId(
+            VoiceIdClient(voiceid_url), memory.voiceprints,
+            levels=memory.voicelevels.for_person if memory.voicelevels is not None else None,
+        )
     app = create_app(
         stt, tts, llm,
         archive=memory.archive if memory is not None else None,

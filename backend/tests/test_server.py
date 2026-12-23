@@ -3644,6 +3644,9 @@ class EnrolPrints:
     def has_anchors(self, person_id):
         return True
 
+    def has_any_anchors(self):
+        return True
+
     def has_anchors_on(self, person_id, mic):
         return True
 
@@ -4306,9 +4309,9 @@ def test_voice_line_texts():
     assert voice_line(None, typed=True, done=False) == "Voice ID this turn: typed message, no voice."
     assert voice_line(None, typed=False, done=False) == "Voice ID this turn: voice not checked yet."
     assert voice_line(_line_match("scored", 0.784, 1, "Rick"), typed=False, done=True) \
-        == "Voice ID this turn: Rick, 78% match."
+        == "Voice ID this turn: Rick, 78% match; your levels strong 0.50, in-between 0.35."
     assert voice_line(_line_match("scored", 0.62, 2), typed=False, done=True) \
-        == "Voice ID this turn: person 2, 62% match."
+        == "Voice ID this turn: person 2, 62% match; your levels strong 0.50, in-between 0.35."
     assert voice_line(_line_match("scored", 0.41, 1, "Rick"), typed=False, done=True) \
         == "Voice ID this turn: unknown voice."
     assert voice_line(_line_match("too_short"), typed=False, done=True) \
@@ -4318,6 +4321,19 @@ def test_voice_line_texts():
     assert voice_line(_line_match("unavailable"), typed=False, done=True) \
         == "Voice ID this turn: voice ID is unavailable."
     assert voice_line(None, typed=False, done=True) == "Voice ID this turn: voice ID is unavailable."
+
+
+def test_voice_line_carries_levels():
+    from app.server import voice_line
+
+    m = VoiceMatch("scored", 2.0, "yeti", best_person_id=1, best_name="Rick", best_score=0.78,
+                   strong_level=0.5, between_level=0.35)
+    assert voice_line(m, typed=False, done=True) == \
+        "Voice ID this turn: Rick, 78% match; your levels strong 0.50, in-between 0.35."
+    m = VoiceMatch("scored", 2.0, "yeti", best_person_id=2, best_name="Allie", best_score=0.47,
+                   strong_level=0.45, between_level=0.30)
+    assert voice_line(m, typed=False, done=True) == \
+        "Voice ID this turn: Allie, 47% match; your levels strong 0.45, in-between 0.30."
 
 
 def test_no_tools_box_sends_no_tools():
