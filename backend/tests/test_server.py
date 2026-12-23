@@ -4556,3 +4556,165 @@ def test_short_wake_turn_name_check_transcribes_when_the_speculation_is_stale():
         stt.release.set()
     assert transcript["text"] == "Hey Friday."
     assert calls == 2
+
+
+# ---- Tools step 2: voice tools wired into the session and the reply
+
+from app.server import VoiceSession, _speaker_waiter  # noqa: E402
+from app.tools.voice import voice_tools  # noqa: E402
+
+
+class _VoicePrints(EnrolPrints):
+    pass
+
+
+class _VoiceLevels:
+    def household(self):
+        raise AssertionError("not used")
+
+
+def _voice_box():
+    return ToolBox(voice_tools(_VoicePrints(), _VoiceLevels(), lambda pid: "Rick"))
+
+
+def test_enrolment_tool_hands_over_and_ends_the_reply():
+    llm = ScriptedToolLlm(
+        ["Sure.", [ToolCall("c1", "start_voice_enrolment", '{"person": "me"}')]],
+        ["This must not be asked."],
+    )
+    client = TestClient(create_app(
+        FakeStt(), FakeTts(), llm, voiceid=EnrolVoiceId(), voiceprints=EnrolPrints(),
+        store=EnrolStore(), tools=_voice_box()))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        ws.send_bytes(_pcm(1000, 1.0))
+        ws.send_text(json.dumps({"type": "end_utterance"}))
+        messages = []
+        while True:
+            message = ws.receive()
+            if message.get("bytes") is not None:
+                continue
+            parsed = json.loads(message["text"])
+            messages.append(parsed)
+            if parsed["type"] == "response_complete":
+                break
+    spoken = [m["text"] for m in messages if m["type"] == "response_text"]
+    assert spoken[0] == "Sure."
+    assert spoken[1].startswith("Okay. Please repeat three sentences after me.")
+    assert len(spoken) == 2
+    assert len(llm.calls) == 1
+    assert messages[-1]["written"].startswith("Sure. Okay. Please repeat")
+
+
+def test_later_turn_enrolment_continues_without_the_model():
+    llm = ScriptedToolLlm(
+        ["Sure.", [ToolCall("c1", "start_voice_enrolment", '{"person": "me"}')]],
+        ["This must not be asked."],
+    )
+    prints = EnrolPrints()
+    stt = ScriptedStt("please teach me your ears", "one", "two", "three")
+    client = TestClient(create_app(
+        stt, FakeTts(), llm, voiceid=EnrolVoiceId(), voiceprints=prints,
+        store=EnrolStore(), tools=_voice_box()))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        for _ in range(4):
+            ws.send_bytes(_pcm(1000, 1.0))
+            ws.send_text(json.dumps({"type": "end_utterance"}))
+            texts = _spoken_texts(ws)
+    # Only the first utterance reached the model (it called the tool); the
+    # three readings went to the enrolment.
+    assert len(llm.calls) == 1
+    assert texts == ["Thanks. I'll know your voice now."]
+    assert prints.saved == [(1, "mic-a", 3, "wespeaker")]
+
+
+def test_turn_no_counts_committed_turns_only():
+    session = VoiceSession()
+    ws = RecordingWebSocket()
+
+    async def on_commit(text):
+        pass
+
+    async def draft(cancel):
+        return await _handle_utterance(
+            ws, b"\x00\x00" * 100, FakeStt(), FakeTts(), FakeLlm(["Hi."]), asyncio.Lock(), [],
+            transcript="hello.", on_commit=on_commit, cancel=cancel, voice_session=session)
+
+    cancelled = threading.Event()
+    cancelled.set()
+    asyncio.run(draft(cancelled))
+    assert session.turn_no == 0
+    asyncio.run(draft(threading.Event()))
+    assert session.turn_no == 1
+
+    async def undrafted():
+        return await _handle_utterance(
+            ws, b"\x00\x00" * 100, FakeStt(), FakeTts(), FakeLlm(["Hi."]), asyncio.Lock(), [],
+            transcript="hello.", voice_session=session)
+
+    asyncio.run(undrafted())
+    assert session.turn_no == 2
+
+
+def _waiter_with(task_factory, monkeypatch, wait=0.05):
+    monkeypatch.setattr("app.server.VOICE_ID_WAIT_SECONDS", wait)
+
+    async def go():
+        task = task_factory()
+        waiter = _speaker_waiter(task)
+        return await asyncio.to_thread(waiter)
+
+    return asyncio.run(go())
+
+
+def test_speaker_waiter_ignores_the_carry(monkeypatch):
+    async def never():
+        await asyncio.sleep(30)
+
+    # Unfinished after the wait: None, even though a speaker was carried.
+    assert _waiter_with(lambda: asyncio.create_task(never()), monkeypatch) is None
+    assert _speaker_waiter(None)() is None
+
+
+def test_speaker_waiter_returns_a_finished_too_short_match(monkeypatch):
+    short = VoiceMatch("too_short", 0.4, "mic-a")
+
+    async def quick():
+        return short
+
+    assert _waiter_with(lambda: asyncio.create_task(quick()), monkeypatch) is short
+
+
+def test_speaker_waiter_is_none_for_failed_and_cancelled(monkeypatch):
+    async def boom():
+        raise RuntimeError("no")
+
+    def cancelled():
+        task = asyncio.create_task(asyncio.sleep(30))
+        task.cancel()
+        return task
+
+    assert _waiter_with(lambda: asyncio.create_task(boom()), monkeypatch) is None
+    assert _waiter_with(cancelled, monkeypatch) is None
+
+
+def test_ok_results_kept_for_ten_minutes():
+    session = VoiceSession()
+    session.recent.append((0.0, "Voice ID said 78%."))
+    assert session.recent_texts(599.0) == ["Voice ID said 78%."]
+    assert session.recent_texts(601.0) == []
+
+
+def test_typed_turn_offers_no_voice_change_tools():
+    llm = ScriptedToolLlm(["ok."])
+    box = ToolBox([current_time_tool(), *voice_tools(_VoicePrints(), _VoiceLevels(), lambda p: "Rick")])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, tools=box))
+    with client.websocket_connect("/ws/session") as ws:
+        _utter(ws)
+        _drain_utterance(ws)
+        _type(ws, "how is voice id")
+        _drain_utterance(ws)
+    changes = {t.name for t in voice_tools(_VoicePrints(), _VoiceLevels(), lambda p: "Rick")
+               if t.changes_state}
+    assert len(changes) == 5
+    assert changes.isdisjoint(_tool_names(llm.tools[1]))
+    assert changes <= set(_tool_names(llm.tools[0]))

@@ -296,3 +296,9 @@ def test_system_prompt_forbids_stating_unfetched_live_information():
         "such as 'Let me check.'; if you say you will check, call the tool right away "
         "instead of answering. Say times without the time zone unless asked."
     ) in SYSTEM_PROMPT
+
+
+def test_system_prompt_explains_the_voice_tools():
+    assert ("To teach, check or tune voice ID, use the voice tools; you can only propose "
+            "a match level change, and the person confirms it on a later turn. When a tool "
+            "starts an enrolment, the readings are handled for you.") in SYSTEM_PROMPT

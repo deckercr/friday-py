@@ -18,6 +18,7 @@ from app.status import SystemStatus, status_router
 from app.stt import SpeechToText
 from app.tools import ToolBox
 from app.tools.clock import current_time_tool
+from app.tools.voice import voice_tools
 from app.tools.weather import OpenMeteo, weather_tool
 from app.tts import TextToSpeech
 from app.voice import FallbackVoice
@@ -71,7 +72,12 @@ def build_app():
         voiceid=voiceid,
         voiceprints=memory.voiceprints if memory is not None else None,
         store=memory.store if memory is not None else None,
-        tools=ToolBox([current_time_tool(), weather_tool(settings, open_meteo)]),
+        tools=ToolBox([
+            current_time_tool(), weather_tool(settings, open_meteo),
+            *(voice_tools(memory.voiceprints, memory.voicelevels, memory.voiceprints.person_name)
+              if memory is not None and memory.voiceprints is not None
+              and memory.voicelevels is not None else []),
+        ]),
     )
     app.include_router(status_router(SystemStatus()))
     app.include_router(settings_router(settings, places=open_meteo.search))

@@ -46,6 +46,7 @@ from app.speech import FenceFilter, ToolCallFilter, strip_tool_calls, to_speech
 from app.enrolment import STOPPED_TEXT, Enrolment, parse_command
 from app.tools import ToolBox, ToolContext
 from app.tools.clock import now_line
+from app.tools.levels import Proposal
 from app.memory.voicelevels import DEFAULT_BETWEEN
 from app.voiceid import PROVISIONAL_MATCH_SCORE, VoiceMatch, spoken_name
 from app.turn_stream import (
@@ -323,6 +324,55 @@ def _asks_her_something(text: str) -> bool:
     return re.search(r"\w+", re.sub(r"[^\w\s]", " ", NAME_CALL.sub(" ", text))) is not None
 
 
+RECENT_RESULT_SECONDS = 600.0
+
+
+class VoiceSession:
+    """What the voice tools share across one session's turns: the enrolment
+    they may start, a pending match-level proposal, the count of committed
+    turns, and the ok tool results of the last ten minutes."""
+
+    def __init__(self, enrolment: Enrolment | None = None,
+                 conversation_id: Callable[[], int | None] = lambda: None,
+                 clock: Callable[[], float] = time.monotonic):
+        self.enrolment = enrolment
+        self.pending: Proposal | None = None
+        self.turn_no = 0
+        self.recent: list[tuple[float, str]] = []
+        self.conversation_id = conversation_id
+        self._clock = clock
+
+    def add_result(self, text: str) -> None:
+        self.recent.append((self._clock(), text))
+
+    def recent_texts(self, now: float | None = None) -> list[str]:
+        now = self._clock() if now is None else now
+        self.recent = [(at, t) for at, t in self.recent if now - at <= RECENT_RESULT_SECONDS]
+        return [t for _, t in self.recent]
+
+
+def _speaker_waiter(identify: asyncio.Task | None) -> Callable[[], VoiceMatch | None]:
+    """A callable for tool threads: this turn's own finished voice match,
+    whatever it found, waiting up to VOICE_ID_WAIT_SECONDS for it. None for a
+    turn with no voice id (typed), one that didn't finish in time, or one that
+    failed or was cancelled. Never the carried speaker."""
+    finished = threading.Event()
+    if identify is not None:
+        if identify.done():
+            finished.set()
+        else:
+            identify.add_done_callback(lambda _task: finished.set())
+
+    def speaker() -> VoiceMatch | None:
+        if identify is None or not finished.wait(VOICE_ID_WAIT_SECONDS):
+            return None
+        if identify.cancelled() or identify.exception() is not None:
+            return None
+        return identify.result()
+
+    return speaker
+
+
 class _Session:
     """One WebSocket session's turns. Each turn runs as a task so the session
     keeps receiving (barge-in probes, played reports) while Friday answers.
@@ -382,6 +432,8 @@ class _Session:
         self._early_played: tuple[int, bool] | None = None
         self._voiceid = voiceid
         self._enrolment = enrolment
+        self._voice_session = VoiceSession(
+            enrolment, lambda: recorder.conversation_id if recorder is not None else None)
         self._carry = SpeakerCarry()
         self._mic = "unknown"  # the open streamed turn's microphone
         self._identifies: set[asyncio.Task] = set()
@@ -426,6 +478,7 @@ class _Session:
                         transcript=text, on_commit=on_commit, on_first_audio=on_first_audio,
                         confirm=confirm, identify=identify, enrolment=self._enrolment,
                         carry=self._carry, tools=self._tools,
+                        voice_session=self._voice_session,
                     )
                 if pending is None and identify is not None:
                     identify.cancel()  # a cancelled draft or a dropped turn: no voice id to show
@@ -1382,6 +1435,13 @@ def _generate_and_synthesize(
             if not may_run(tool):
                 return False
             result, status = tools.run_with_status(call, ctx, should_stop=cancel.is_set)
+            if status == "handover":
+                # The tool ends her reply: say its text and run no more rounds.
+                speak([result])
+                rounds.append([result])
+                return False
+            if status == "ok" and ctx.session is not None:
+                ctx.session.add_result(result)
             if status == "ok" and tool is not None and tool.note:
                 result_queue.put(("tool", tool.note, None))
             messages.append({"role": "tool", "tool_call_id": call_id, "content": result})
@@ -1493,6 +1553,7 @@ async def _handle_utterance(
     enrolment: Enrolment | None = None,
     carry: SpeakerCarry | None = None,
     tools: ToolBox | None = None,
+    voice_session: VoiceSession | None = None,
 ) -> PendingTurn | None:
     """Answer one utterance. Returns the finished reply as a PendingTurn for the
     session to finalize once it knows how much played, or None when there is
@@ -1531,9 +1592,14 @@ async def _handle_utterance(
         if cancel.is_set():
             return False
         committed = True
+        if voice_session is not None:
+            voice_session.turn_no += 1
         await on_commit(transcript)
         await websocket.send_text(encode(TranscriptMessage(text=transcript)))
         return True
+
+    if on_commit is None and voice_session is not None:
+        voice_session.turn_no += 1  # an undrafted turn counts as it starts
 
     try:
         if transcript is None:
@@ -1629,7 +1695,9 @@ async def _handle_utterance(
             for text in (now, block, note) if text is not None
         ]
         messages = [*leading, *messages]
-        ctx = ToolContext(typed=typed, draft=on_commit is not None)
+        ctx = ToolContext(
+            typed=typed, draft=on_commit is not None,
+            speaker=_speaker_waiter(identify), session=voice_session)
         commit_gate = _CommitGate()
         tool_notes: list[str] = []
 
