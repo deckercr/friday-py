@@ -1350,6 +1350,9 @@ def _generate_and_synthesize(
     first_audio_logged = False
 
     caught = False
+    # System notes for the rounds after a catch, sent ahead of everything else
+    # (the model's template takes system entries only at the front).
+    lead: list[dict] = []
 
     def speak(raw_sentences, check: bool = True) -> None:
         nonlocal first_audio_logged, caught
@@ -1401,7 +1404,7 @@ def _generate_and_synthesize(
         text: list[str] = []
         rounds.append(text)
         calls: list[ToolCall] = []
-        stream = llm.generate(messages, should_stop=cancel.is_set, tools=offer)
+        stream = llm.generate([*lead, *messages], should_stop=cancel.is_set, tools=offer)
         for delta in stream:
             if cancel.is_set():
                 return False, []
@@ -1484,8 +1487,10 @@ def _generate_and_synthesize(
         chunker = SentenceChunker(min_words=MIN_SPOKEN_WORDS)
         fences = FenceFilter()
         caught = False
-        messages.append({"role": "assistant", "content": said})
-        messages.append({"role": "system", "content": TRUTH_NOTE})
+        if said:
+            messages.append({"role": "assistant", "content": said})
+        if not lead:
+            lead.append({"role": "system", "content": TRUTH_NOTE})
 
     def say_unchecked() -> None:
         speak([UNCHECKED_TEXT], check=False)
@@ -1752,11 +1757,12 @@ async def _handle_utterance(
         ctx = ToolContext(
             typed=typed, draft=on_commit is not None,
             speaker=_speaker_waiter(identify), session=voice_session)
-        truth = TruthCheck([
-            transcript,
-            *(m["content"] for m in leading),
-            *(voice_session.recent_texts() if voice_session is not None else []),
-        ])
+        # Only the user's words, the date and voice line, and recent tool
+        # results back a figure; never the memory block or the correction note.
+        truth = TruthCheck(
+            [transcript, *(voice_session.recent_texts() if voice_session is not None else [])],
+            [now],
+        )
         commit_gate = _CommitGate()
         tool_notes: list[str] = []
 

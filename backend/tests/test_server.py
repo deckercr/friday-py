@@ -4752,8 +4752,11 @@ def test_caught_sentence_is_not_spoken_and_she_is_told_to_look_it_up():
     assert _texts_of(messages) == [
         "Well, hello there my friend.", "It's 55 degrees and overcast out there."]
     assert len(llm.calls) == 3
-    assert llm.calls[1][-1] == {"role": "system", "content": TRUTH_NOTE}
-    assert llm.calls[1][-2] == {"role": "assistant", "content": "Well, hello there my friend."}
+    # The note is a leading system entry; no system message follows a non-system one.
+    assert llm.calls[1][0] == {"role": "system", "content": TRUTH_NOTE}
+    roles = [m["role"] for m in llm.calls[1]]
+    assert "system" not in roles[roles.index(next(r for r in roles if r != "system")):]
+    assert llm.calls[1][-1] == {"role": "assistant", "content": "Well, hello there my friend."}
     assert llm.tools[1] is not None  # tools are still offered
     # round 2 calls the weather tool; round 3 answers from its result
     assert llm.calls[2][-1]["role"] == "tool"
@@ -4846,3 +4849,29 @@ def test_add_result_drops_entries_older_than_ten_minutes():
     now[0] = 601.0
     session.add_result("new")
     assert [t for _, t in session.recent] == ["new"]
+
+
+def test_a_caught_round_that_said_nothing_adds_no_assistant_message():
+    llm = ScriptedToolLlm([GUESS], ["Done now, all good."])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, tools=_weather_box()))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        messages = _one_turn(ws)
+    assert llm.calls[1][0] == {"role": "system", "content": TRUTH_NOTE}
+    assert [m["role"] for m in llm.calls[1]] == ["system", "system", "user"]
+    assert llm.calls[1][1]["content"].startswith("Now: ")
+    assert _texts_of(messages) == ["Done now, all good."]
+
+
+def test_a_figure_only_in_the_memory_block_is_caught():
+    class Recall(FakeRecall):
+        def recall(self, *a):
+            result = super().recall(*a)
+            result.core[0].text = "the weather was 45 degrees outside last week"
+            return result
+
+    llm = ScriptedToolLlm([GUESS], ["Done now, all good."])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, recall=Recall()))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        messages = _one_turn(ws)
+    assert any("45 degrees" in m["content"] for m in llm.calls[0] if m["role"] == "system")
+    assert _texts_of(messages) == [UNCHECKED_TEXT]
