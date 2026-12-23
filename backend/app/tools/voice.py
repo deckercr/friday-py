@@ -66,6 +66,13 @@ def voice_tools(prints, levels, people_name: Callable[[int], str | None],
             return ("I couldn't get a voice result for this turn. "
                     f"Using the household's levels: strong {levels.household().strong:.2f}, "
                     f"in-between {levels.household().between:.2f}.")
+        note = ""
+        if match.reason == "too_short" and ctx.session is not None:
+            earlier = getattr(ctx.session, "previous_voice", None)
+            before = earlier(120) if earlier is not None else None
+            if before is not None and before.known and before.best_person_id is not None:
+                match = before
+                note = "This turn was too short to score; from your last scored turn: "
         if not match.known or match.best_person_id is None:
             household = levels.household()
             if match.reason == "scored" and match.best_score is not None:
@@ -76,7 +83,8 @@ def voice_tools(prints, levels, people_name: Callable[[int], str | None],
                     f"in-between {household.between:.2f}.")
         pid = match.best_person_id
         name = people_name(pid) or match.best_name or "you"
-        parts = [f"This turn: {name}, {_pct(match.best_score)} match."]
+        parts = [f"{note}{name}, {_pct(match.best_score)} match." if note
+                 else f"This turn: {name}, {_pct(match.best_score)} match."]
         average = levels.recent_average(pid)
         if average is not None:
             parts.append(f"Recent average {_pct(average)}.")

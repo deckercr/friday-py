@@ -209,9 +209,9 @@ def test_identity_lines_exact():
 
 def test_identity_line_never_prints_none():
     t = TurnIdentity
-    assert identity_line(t(1, STRONG, None, True, "no_prints")) == (
+    assert identity_line(t(2, STRONG, None, True, "no_prints")) == (
         "Speaker this turn: someone (strong match): may use and change someone's private memories.")
-    assert identity_line(t(1, BETWEEN, None, True, "short")) == (
+    assert identity_line(t(2, BETWEEN, None, True, "short")) == (
         "Speaker this turn: probably someone (not confirmed): no private memories this turn, "
         "and memories can't be changed.")
 
@@ -231,3 +231,14 @@ def test_people_cache_does_not_keep_a_missing_person():
     store.people = {4: PersonInfo(4, "Allie", "partner", True, True)}
     assert cache.get(4).name == "Allie"
     assert store.calls == 2
+
+
+def test_primary_user_without_a_name_is_you_not_someone():
+    t = TurnIdentity
+    assert identity_line(t(1, STRONG, None, True, "scored")) == (
+        "Speaker this turn: you, the primary user (strong match): may use and change "
+        "your private memories.")
+    assert identity_line(t(1, BETWEEN, None, True, "short")) == (
+        "Speaker this turn: probably you, the primary user (not confirmed): no private "
+        "memories this turn, and memories can't be changed.")
+    assert identity_line(t(2, STRONG, None, True, "scored")).startswith("Speaker this turn: someone")

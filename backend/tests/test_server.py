@@ -2238,12 +2238,46 @@ def test_short_wake_turn_that_does_not_name_her_is_dropped(text):
     assert len(stt.seconds) == 1
 
 
-def test_short_follow_up_turn_is_dropped_without_transcribing():
-    stt = RecordingStt("Friday.")
+class NoSpeechStt:
+    """Like Whisper with a no-speech limit: text comes back only when the
+    segment's no-speech probability is under the limit."""
+
+    def __init__(self, text, prob):
+        self.text, self.prob, self.limits = text, prob, []
+
+    def transcribe(self, audio, max_no_speech_prob=None):
+        self.limits.append(max_no_speech_prob)
+        if max_no_speech_prob is not None and self.prob >= max_no_speech_prob:
+            return ""
+        return self.text
+
+
+def test_short_follow_up_that_is_speech_is_kept():
+    stt = NoSpeechStt("Yes.", 0.02)
+    turn_end, transcript, texts = _short_wake_turn(stt, follow_up=True)
+    assert turn_end["dropped"] is False
+    assert transcript == {"type": "transcript", "text": "Yes."}
+    assert stt.limits[0] == 0.15
+
+
+def test_short_follow_up_with_high_no_speech_is_dropped():
+    stt = NoSpeechStt("Yes.", 0.6)
     turn_end, complete, _ = _short_wake_turn(stt, follow_up=True)
     assert turn_end["dropped"] is True
     assert complete["type"] == "response_complete"
-    assert stt.seconds == []
+
+
+@pytest.mark.parametrize("text", ["Thank you.", "thanks", "Thank you"])
+def test_short_follow_up_thank_you_is_dropped(text):
+    stt = NoSpeechStt(text, 0.02)
+    turn_end, complete, _ = _short_wake_turn(stt, follow_up=True)
+    assert turn_end["dropped"] is True
+
+
+def test_short_non_follow_up_yes_is_still_dropped():
+    stt = NoSpeechStt("Yes.", 0.02)
+    turn_end, complete, _ = _short_wake_turn(stt, follow_up=False)
+    assert turn_end["dropped"] is True
 
 
 def test_cancelled_short_wake_turn_is_dropped_without_transcribing():
@@ -4502,13 +4536,13 @@ def test_follow_up_with_no_speech_past_its_opening_gets_no_early_transcript():
         _send_chunks(ws, 0, UNFINISHED_CHUNKS - 8)
         assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": True}
         assert _next_message(ws)["type"] == "response_complete"
-    assert stt.calls == 0
+    assert stt.calls == 1  # only the short-follow-up check at the end, none early
 
 
 def test_short_follow_up_that_asks_something_does_not_draft(caplog):
     caplog.set_level(logging.INFO, logger="app.server")
     llm = FakeLlm(["Unused."])
-    client = _quick_app(TextStt("Friday, are you there?"), llm,
+    client = _quick_app(NoSpeechStt("Friday, are you there?", 0.6), llm,
                         partial_stt=FixedPartialStt("Friday, are you there?"))
     with client.websocket_connect("/ws/session") as ws:
         _wake_start(ws, follow_up=True)
@@ -5780,3 +5814,15 @@ def test_short_okay_in_the_undo_only_window_is_dropped(monkeypatch):
             assert _short_turn(ws) == {"type": "turn_end", "turn_id": 1, "dropped": dropped}
             if not dropped:
                 _drain_reply(ws)
+
+
+def test_voice_details_use_the_previous_voice_for_a_too_short_turn():
+    from app.server import VoiceSession, _voice_details
+    from app.voiceid import VoiceMatch as VM
+    box = ToolBox([Tool("voice_id_status", "Status.", {"type": "object", "properties": {}},
+                        lambda args, ctx: "status")])
+    short = VM("too_short", 0.3, "yeti")
+    session = VoiceSession()
+    assert asyncio.run(_voice_details(box, short, session)) is None
+    session.note_voice(VM("scored", 3.0, "yeti", best_person_id=1, best_score=0.77, strong_level=0.50))
+    assert asyncio.run(_voice_details(box, short, session)) == "status"

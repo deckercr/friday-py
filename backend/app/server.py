@@ -357,6 +357,9 @@ def _running(task: asyncio.Task | None) -> bool:
     return task is not None and not task.done()
 
 
+# What Whisper makes of a cough or a tap.
+COUGH_TEXTS = frozenset({"thank you", "thanks"})
+
 NAME_CALL = re.compile(r"\bfriday\b", re.I)
 
 
@@ -1093,8 +1096,11 @@ class _Session:
         dropped = reason in ("cancel", "replaced") or not stream.has_enough_speech()
         named = None
         awaiting = awaits_yes(self._voice_session)
-        if dropped and reason not in ("cancel", "replaced") \
-                and (not stream.follow_up or awaiting):
+        # In conversation a short "Yes." is real: when nothing awaits a yes,
+        # keep what Whisper rates as speech (the probe's threshold) unless it
+        # is a cough's "Thank you.".
+        check_follow_up = stream.follow_up and not awaiting and stream.voiced_seconds > 0
+        if dropped and reason not in ("cancel", "replaced"):
             # The tray counts a wake-word turn's pre-roll (which holds the wake
             # word) as no speech, so "Friday, are you there?" can fall short.
             # If it really names her, answer it. While something waits for a
@@ -1106,9 +1112,14 @@ class _Session:
                     # This speculation is ending the turn itself: use its text.
                     result = self._accurate_result
                     named = result[2] if result is not None and result[0] is stream else None
-                elif speculation is not None:
+                elif speculation is not None and not check_follow_up:
                     named = await speculation
-                if named is None:
+                if named is None and check_follow_up:
+                    named = await asyncio.to_thread(
+                        self._stt.transcribe, pcm16_bytes_to_float32(stream.audio()),
+                        max_no_speech_prob=PROBE_MAX_NO_SPEECH_PROB,
+                    )
+                elif named is None:
                     named = await asyncio.to_thread(
                         self._stt.transcribe, pcm16_bytes_to_float32(stream.audio())
                     )
@@ -1121,6 +1132,10 @@ class _Session:
             elif named is not None and confirms(named, awaiting):
                 dropped = False
                 logger.info("turn %d kept: short, but it confirms (%r)", stream.turn_id, named)
+            elif named is not None and check_follow_up and _has_words(named) \
+                    and _normalised(named) not in COUGH_TEXTS:
+                dropped = False
+                logger.info("turn %d kept: short follow-up (%r)", stream.turn_id, named)
         logger.info(
             "turn %d ended (%s) after %.1f s, %.2f s speech%s", stream.turn_id, reason,
             stream.recorded_seconds, stream.voiced_seconds, ", dropped" if dropped else "",
@@ -1475,16 +1490,22 @@ def level_intent(transcript: str, session, clock: Callable[[], float] = time.mon
 VOICE_DETAILS_SECONDS = 0.3
 
 
-async def _voice_details(tools: ToolBox | None, match: VoiceMatch | None) -> str | None:
+async def _voice_details(tools: ToolBox | None, match: VoiceMatch | None,
+                         session=None) -> str | None:
     """The voice status tool's text for a known speaker, for her instructions,
     so voice ID questions need no lookup and no guess. None if it can't be had
     within VOICE_DETAILS_SECONDS."""
     tool = tools.get("voice_id_status") if tools is not None else None
-    if tool is None or match is None or not match.known:
+    known = match is not None and match.known
+    if match is not None and match.reason == "too_short" and session is not None:
+        # The status tool reads the session's previous voice for a too-short turn.
+        before = session.previous_voice(120)
+        known = before is not None and before.known
+    if tool is None or match is None or not known:
         return None
     try:
         return await asyncio.wait_for(
-            asyncio.to_thread(tool.handler, {}, ToolContext(speaker=lambda: match)),
+            asyncio.to_thread(tool.handler, {}, ToolContext(speaker=lambda: match, session=session)),
             VOICE_DETAILS_SECONDS)
     except Exception:
         logger.warning("voice details for her instructions unavailable", exc_info=True)
@@ -2084,7 +2105,7 @@ async def _handle_utterance(
             if voice_session is not None else None
         if waiting:
             now += "\n" + waiting
-        details = await _voice_details(tools, match) if not typed else None
+        details = await _voice_details(tools, match, voice_session) if not typed else None
         if details:
             now += "\nYour voice ID details (current; answer from these): " + details
         leading = [

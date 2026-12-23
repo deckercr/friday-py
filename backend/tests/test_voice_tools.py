@@ -326,3 +326,28 @@ def test_status_lists_the_last_24_hours_of_changes():
     lv.recent, lv.earlier = [], 0
     text, _ = run("voice_id_status", {}, m=match(pid=2), levels=lv)
     assert "No level changes in the last 24 hours." in text and lv.asked_scopes == [2]
+
+
+class PrevSession(FakeSession):
+    def __init__(self, previous=None):
+        super().__init__(FakeEnrolment())
+        self.previous = previous
+
+    def previous_voice(self, within):
+        return self.previous
+
+
+def test_status_on_a_too_short_turn_uses_the_previous_known_voice():
+    short = match(known=False, reason="too_short")
+    lv = FakeLevels(own=True)
+    text, _ = run("voice_id_status", {}, m=short, levels=lv, session=PrevSession(match()))
+    assert text.startswith("This turn was too short to score; from your last scored turn: ")
+    assert "78%" in text and "your own" in text and "Changes in the last 24 hours" in text \
+        or "No level changes in the last 24 hours" in text
+    assert "wasn't scored" not in text
+
+
+def test_status_on_a_too_short_turn_without_a_previous_voice_is_as_before():
+    short = match(known=False, reason="too_short")
+    text, _ = run("voice_id_status", {}, m=short, session=PrevSession(None))
+    assert "This turn's voice wasn't scored (too short)." in text and "the household's" in text

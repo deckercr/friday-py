@@ -151,6 +151,13 @@ def writable_layers(identity: TurnIdentity) -> frozenset[str]:
 
 
 def identity_line(identity: TurnIdentity) -> str:
+    if not identity.name and identity.speaker_id == PRIMARY_PERSON_ID \
+            and identity.tier in (STRONG, BETWEEN):
+        if identity.tier == STRONG:
+            return ("Speaker this turn: you, the primary user (strong match): may use and "
+                    "change your private memories.")
+        return ("Speaker this turn: probably you, the primary user (not confirmed): no private "
+                "memories this turn, and memories can't be changed.")
     name = identity.name or "someone"
     if identity.tier == STRONG:
         return (f"Speaker this turn: {name} (strong match): may use and change "
