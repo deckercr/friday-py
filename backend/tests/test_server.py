@@ -5050,3 +5050,14 @@ def test_a_caught_voice_change_claim_is_not_forced():
         messages = _one_turn(ws)
     assert llm.choices[:2] == [None, None]
     assert _texts_of(messages) == ["Sorry, I haven't changed anything yet."]
+
+
+def test_pending_line_names_the_waiting_proposal_until_it_expires():
+    from app.server import pending_line
+    from app.tools.levels import Proposal
+    p = Proposal("p1", None, "strong", 0.52, 0.50, 3, 100.0)
+    line = pending_line(p, clock=lambda: 130.0)
+    assert line == ("Waiting for confirmation: the household's strong level from 0.50 to 0.52. "
+                    "If the speaker agrees now, call confirm_match_level.")
+    assert pending_line(p, clock=lambda: 221.0) is None
+    assert pending_line(None) is None

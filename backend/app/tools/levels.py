@@ -148,7 +148,7 @@ def level_tools(levels, clock: Callable[[], float] = time.monotonic,
     def confirm(args: dict, ctx: ToolContext) -> str:
         session = ctx.session
         proposal = getattr(session, "pending", None)
-        if proposal is None or proposal.id != args["id"]:
+        if proposal is None or (args.get("id") and proposal.id != args["id"]):
             raise ToolFailed("There's no such proposal waiting.")
         if session.turn_no <= proposal.turn_no:
             raise ToolFailed("Please confirm on your next turn.")
@@ -222,8 +222,9 @@ def level_tools(levels, clock: Callable[[], float] = time.monotonic,
               "required": ["level", "value"]},
              propose, note="checked voice levels"),
         Tool("confirm_match_level",
-             "Confirm the pending match level proposal, on a later turn than it was proposed.",
-             {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]},
+             "Confirm the pending match level proposal (shown as 'Waiting for confirmation'), "
+             "on a later turn than it was proposed.",
+             {"type": "object", "properties": {"id": {"type": "string"}}},
              confirm, changes_state=True, note="updated voice levels"),
         Tool("undo_match_level",
              "Undo the speaker's most recent match level change.",

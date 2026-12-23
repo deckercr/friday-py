@@ -47,7 +47,7 @@ from app.enrolment import STOPPED_TEXT, Enrolment, parse_command
 from app.tools import ToolBox, ToolContext
 from app.truth import TRUTH_NOTE, UNCHECKED_TEXT, TruthCheck
 from app.tools.clock import now_line
-from app.tools.levels import Proposal
+from app.tools.levels import EXPIRES_SECONDS, Proposal
 from app.memory.voicelevels import DEFAULT_BETWEEN
 from app.voiceid import PROVISIONAL_MATCH_SCORE, VoiceMatch, spoken_name
 from app.turn_stream import (
@@ -985,7 +985,11 @@ class _Session:
             # If it really names her, answer it. A current speculation's text
             # is used when there is one; otherwise the turn is transcribed.
             try:
-                if speculation is not None:
+                if speculation is asyncio.current_task():
+                    # This speculation is ending the turn itself: use its text.
+                    result = self._accurate_result
+                    named = result[2] if result is not None and result[0] is stream else None
+                elif speculation is not None:
                     named = await speculation
                 if named is None:
                     named = await asyncio.to_thread(
@@ -1241,6 +1245,17 @@ def voice_line(match: VoiceMatch | None, *, typed: bool, done: bool) -> str:
     return prefix + "voice ID is unavailable."
 
 
+def pending_line(proposal, clock: Callable[[], float] = time.monotonic) -> str | None:
+    """A line for her instructions while a level proposal waits: tool results
+    stay within one turn, so without it she cannot confirm on the next turn."""
+    if proposal is None or clock() - proposal.at > EXPIRES_SECONDS:
+        return None
+    whose = "the household's" if proposal.scope_person_id is None else "the speaker's"
+    level = "strong" if proposal.level == "strong" else "in-between"
+    return (f"Waiting for confirmation: {whose} {level} level from {proposal.old:.2f} to "
+            f"{proposal.value:.2f}. If the speaker agrees now, call confirm_match_level.")
+
+
 def _note_when_known(identify: asyncio.Task, carry: SpeakerCarry) -> None:
     """Move the carry to this turn's speaker if its voice id names one, however
     late it finishes. Never raises."""
@@ -1474,6 +1489,8 @@ def _generate_and_synthesize(
                 speak([*sentences, *([rest] if rest else [])], check=False)
                 rounds.append([result])
                 return False
+            if truth is not None:
+                truth.tried(call.name)
             if status == "ok" and ctx.session is not None:
                 ctx.session.add_result(result)
             if status == "ok" and truth is not None:
@@ -1772,6 +1789,10 @@ async def _handle_utterance(
         checked, match = _finished_match(identify)
         now = f"{now_line(datetime.now().astimezone())}\n" \
             f"{voice_line(match, typed=typed, done=checked)}"
+        waiting = pending_line(getattr(voice_session, "pending", None)) \
+            if voice_session is not None else None
+        if waiting:
+            now += "\n" + waiting
         leading = [
             {"role": "system", "content": text}
             for text in (now, block, note) if text is not None

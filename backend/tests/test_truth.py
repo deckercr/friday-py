@@ -144,3 +144,11 @@ def test_coding_and_audio_talk_is_never_a_voice_claim():
               "Your voice has been updated in the profile page.", "The enrollment is now done in the form."):
         assert t.check(s) is None, s
     assert t.check("I added three voice samples from our conversation.") == "claim"
+
+
+def test_i_tried_needs_some_tool_call_this_turn():
+    s = "I tried to raise your strong match level, but it's limited."
+    t = TruthCheck(["hi"])
+    assert t.check(s) == "claim"
+    t.tried("propose_match_level")
+    assert t.check(s) is None

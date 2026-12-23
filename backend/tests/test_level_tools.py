@@ -340,3 +340,12 @@ def test_confirm_with_a_mismatched_id_refused(lv):
     session.turn_no = 2
     text, status = confirm(tools, session, match(), pid="p9")
     assert status == "error" and "no such proposal" in text and not lv.applied
+
+
+def test_confirm_without_an_id_confirms_the_waiting_proposal(lv):
+    # Tool results stay within one turn, so on the next turn she may not know the id.
+    tools, session, _ = make(lv)
+    propose(tools, session, match())
+    session.turn_no = 2
+    text, status = run(tools, "confirm_match_level", {}, match(), session)
+    assert status == "ok" and lv.applied

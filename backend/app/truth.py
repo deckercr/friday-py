@@ -91,7 +91,10 @@ _CONTEXT_RE = re.compile(
 _SAMPLE_RE = re.compile(r"\b(?:voice|learned)\s+samples?\b", re.IGNORECASE)
 _PAST = r"(?:I'?ve|I have|I just|I|has been|have been|was|were|is now|are now|now)"
 _CLAIMS = (
-    ("propose_match_level", re.compile(rf"\b(?:I'?ve|I have|I just|I|has been|have been|was)\s+proposed\b", re.IGNORECASE), _CONTEXT_RE),
+    ("propose_match_level", re.compile(
+        rf"\b(?:I'?ve|I have|I just|I|has been|have been|was)\s+proposed\b", re.IGNORECASE), _CONTEXT_RE),
+    # "I tried to raise it, but..." is honest after any attempt, even a refused one.
+    ("tried:", re.compile(r"\bI\s+(?:tried|attempted)\s+to\b", re.IGNORECASE), _CONTEXT_RE),
     ("confirm_match_level", re.compile(
         rf"\b(?:is|are)\s+now\b|\b{_PAST}\s+(?:set|changed|lowered|raised|applied|updated)\b",
         re.IGNORECASE), _CONTEXT_RE),
@@ -119,6 +122,7 @@ class TruthCheck:
         self._ints: set[int] = set()
         self._decimals: set[str] = set()
         self._ran: set[str] = set()
+        self._tried: set[str] = set()
         for text in sources:
             self.add(text)
         for text in voice_sources:
@@ -127,6 +131,10 @@ class TruthCheck:
     def ran(self, tool_name: str) -> None:
         """A tool finished with status ok this turn."""
         self._ran.add(tool_name)
+
+    def tried(self, tool_name: str) -> None:
+        """A tool was called this turn, whatever came of it."""
+        self._tried.add(tool_name)
 
     def add(self, text: str) -> None:
         text = words_to_digits(text)
@@ -154,7 +162,8 @@ class TruthCheck:
         if sentence.rstrip().endswith("?"):
             return None
         for tool, pattern, context in _CLAIMS:
-            if tool not in self._ran and pattern.search(sentence) and context.search(sentence):
+            done = bool(self._tried) if tool == "tried:" else tool in self._ran
+            if not done and pattern.search(sentence) and context.search(sentence):
                 return "claim"
         return None
 
