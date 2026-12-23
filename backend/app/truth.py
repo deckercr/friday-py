@@ -83,7 +83,10 @@ def words_to_digits(text: str) -> str:
 
 # A claim that a voice change happened (past or perfect tense), and the tool
 # that must have succeeded this turn for the claim to be true.
-_CONTEXT_RE = re.compile(r"\b(?:voices?|levels?|match(?:es)?|samples?|enrol+ments?|readings?)\b", re.IGNORECASE)
+# Voice words only: a bare "level" or "the change" is just as often about code or detail.
+_CONTEXT_RE = re.compile(
+    r"\b(?:voices?|match(?:es)?|samples?|enrol+ments?|(?:strong|in-between|between)\s+(?:match\s+)?levels?)\b",
+    re.IGNORECASE)
 _SAMPLE_RE = re.compile(r"\bsamples?\b", re.IGNORECASE)
 _PAST = r"(?:I'?ve|I have|I just|I|has been|have been|was|were|is now|are now|now)"
 _CLAIMS = (
@@ -93,7 +96,7 @@ _CLAIMS = (
         re.IGNORECASE), _CONTEXT_RE),
     ("undo_match_level", re.compile(
         r"\b(?:undone|undid|reverted)\b|\b(?:is|are|was|now|it'?s|been|put\s+\w+)\s+back\s+to\b",
-        re.IGNORECASE), re.compile(_CONTEXT_RE.pattern + r"|\bthe\s+change\b", re.IGNORECASE)),
+        re.IGNORECASE), _CONTEXT_RE),
     ("learn_voice_from_conversation", re.compile(
         rf"\b(?:I'?ve|I have|I|has been|have been|was)\s+(?:added|learned)\b", re.IGNORECASE), _SAMPLE_RE),
     ("forget_learned_voice", re.compile(

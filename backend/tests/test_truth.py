@@ -120,10 +120,18 @@ def test_voice_action_claims_need_the_tool():
     t.ran("confirm_match_level")
     assert t.check(s) is None
     u = TruthCheck([])
-    assert u.check("I've undone the change.") == "voice"
+    assert u.check("I've undone the match level change.") == "voice"
     u.ran("undo_match_level")
-    assert u.check("I've undone the change.") is None
+    assert u.check("I've undone the match level change.") is None
     assert TruthCheck(["0.47"]).check("I've proposed lowering your strong level to 0.47.") == "voice"
     assert TruthCheck([]).check("Just confirm on your next turn and I'll apply it.") is None
     assert TruthCheck([]).check("I can propose a small change to your level.") is None
     assert TruthCheck([]).check("Do you want me to set your level?") is None
+
+
+def test_claims_about_code_or_detail_are_not_voice_claims():
+    t = TruthCheck(["hi"])
+    assert t.check("I've undone the change you asked for in the code.") is None
+    assert t.check("I've updated the level of detail in the summary.") is None
+    assert t.check("I've set the log level to debug.") is None
+    assert t.check("Your strong match level is now 0.47.") == "voice"
