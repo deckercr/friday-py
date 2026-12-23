@@ -32,7 +32,73 @@ _ANGLE_RE = re.compile(
     re.IGNORECASE)
 _PERCENT_RE = re.compile(rf"({_NUMBER})\s*(?:%|percent\b)", re.IGNORECASE)
 _DECIMAL_RE = re.compile(r"(?<![\d.])(0\.\d+)(?!\.?\d)")
-_VOICE_WORD_RE = re.compile(r"\b(?:match(?:es|ed)?|voices?|scores?|levels?)\b", re.IGNORECASE)
+_VOICE_WORD_RE = re.compile(r"\b(?:match(?:es|ed)?|voices?|scores?|levels?|this\s+turn)\b", re.IGNORECASE)
+
+
+_UNITS = {
+    w: n for n, w in enumerate(
+        "zero one two three four five six seven eight nine ten eleven twelve "
+        "thirteen fourteen fifteen sixteen seventeen eighteen nineteen".split())
+}
+_TENS = {w: 20 + 10 * n for n, w in enumerate(
+    "twenty thirty forty fifty sixty seventy eighty ninety".split())}
+_UNIT_ALT = "|".join(sorted(_UNITS, key=len, reverse=True))
+_TENS_ALT = "|".join(_TENS)
+_DIGIT_ALT = "zero|one|two|three|four|five|six|seven|eight|nine"
+_INT_WORDS = (
+    rf"(?:(?:one|a)\s+hundred|(?:{_TENS_ALT})(?:[-\s](?:one|two|three|four|five|six|seven|eight|nine))?"
+    rf"|(?:{_UNIT_ALT}))"
+)
+_NUMBER_WORDS_RE = re.compile(
+    rf"\b(?:(?P<int>{_INT_WORDS})(?P<dec>\s+point(?:\s+(?:{_DIGIT_ALT})\b)+)?"
+    rf"|(?P<only>point(?:\s+(?:{_DIGIT_ALT})\b)+))(?![\w-]*\w)",
+    re.IGNORECASE)
+_DIGIT_WORD = {w: str(n) for n, w in enumerate(_DIGIT_ALT.split("|"))}
+
+
+def _int_value(words: str) -> int:
+    parts = re.split(r"[-\s]+", words.lower())
+    if parts[-1] == "hundred":
+        return 100
+    return sum(_TENS.get(p, _UNITS.get(p, 0)) for p in parts)
+
+
+def _decimal_digits(words: str) -> str:
+    return "".join(_DIGIT_WORD[w] for w in words.lower().split()[1:])
+
+
+def words_to_digits(text: str) -> str:
+    """Spelled-out numbers (zero to ninety-nine, a hundred, "point" decimals)
+    as digits, so the figure checks see "forty-seven percent" as 47 percent.
+    Other words are left alone."""
+    def convert(m: re.Match) -> str:
+        if m.group("only"):
+            return "0." + _decimal_digits(m.group("only"))
+        value = str(_int_value(m.group("int")))
+        if m.group("dec"):
+            return value + "." + _decimal_digits(m.group("dec").strip())
+        return value
+    return _NUMBER_WORDS_RE.sub(convert, text)
+
+
+# A claim that a voice change happened (past or perfect tense), and the tool
+# that must have succeeded this turn for the claim to be true.
+_CONTEXT_RE = re.compile(r"\b(?:voices?|levels?|match(?:es)?|samples?|enrol+ments?|readings?)\b", re.IGNORECASE)
+_SAMPLE_RE = re.compile(r"\bsamples?\b", re.IGNORECASE)
+_PAST = r"(?:I'?ve|I have|I just|I|has been|have been|was|were|is now|are now|now)"
+_CLAIMS = (
+    ("propose_match_level", re.compile(rf"\b(?:I'?ve|I have|I just|I|has been|have been|was)\s+proposed\b", re.IGNORECASE), _CONTEXT_RE),
+    ("confirm_match_level", re.compile(
+        rf"\b(?:is|are)\s+now\b|\b{_PAST}\s+(?:set|changed|lowered|raised|applied|updated)\b",
+        re.IGNORECASE), _CONTEXT_RE),
+    ("undo_match_level", re.compile(
+        r"\b(?:undone|undid|reverted)\b|\b(?:is|are|was|now|it'?s|been|put\s+\w+)\s+back\s+to\b",
+        re.IGNORECASE), re.compile(_CONTEXT_RE.pattern + r"|\bthe\s+change\b", re.IGNORECASE)),
+    ("learn_voice_from_conversation", re.compile(
+        rf"\b(?:I'?ve|I have|I|has been|have been|was)\s+(?:added|learned)\b", re.IGNORECASE), _SAMPLE_RE),
+    ("forget_learned_voice", re.compile(
+        rf"\b(?:I'?ve|I have|I|has been|have been|was)\s+(?:forgot(?:ten)?|removed|deleted)\b", re.IGNORECASE), _SAMPLE_RE),
+)
 
 
 def _round(x: float) -> int:
@@ -48,17 +114,24 @@ class TruthCheck:
         self._weather: set[int] = set()
         self._ints: set[int] = set()
         self._decimals: set[str] = set()
+        self._ran: set[str] = set()
         for text in sources:
             self.add(text)
         for text in voice_sources:
             self._add_voice(text)
 
+    def ran(self, tool_name: str) -> None:
+        """A tool finished with status ok this turn."""
+        self._ran.add(tool_name)
+
     def add(self, text: str) -> None:
+        text = words_to_digits(text)
         for found in _NUMBER_RE.findall(text):
             self._weather.add(_round(float(found)))
         self._add_voice(text)
 
     def _add_voice(self, text: str) -> None:
+        text = words_to_digits(text)
         for found in _NUMBER_RE.findall(text):
             x = float(found)
             self._ints.add(_round(x))
@@ -68,7 +141,20 @@ class TruthCheck:
 
     def check(self, sentence: str) -> str | None:
         """"weather" or "voice" when the sentence holds a live figure that no
-        source backs, else None."""
+        source backs, or a claim that a voice change happened that no tool
+        did this turn, else None."""
+        sentence = words_to_digits(sentence)
+        kind = self._figure_kind(sentence)
+        if kind is not None:
+            return kind
+        if sentence.rstrip().endswith("?"):
+            return None
+        for tool, pattern, context in _CLAIMS:
+            if tool not in self._ran and pattern.search(sentence) and context.search(sentence):
+                return "voice"
+        return None
+
+    def _figure_kind(self, sentence: str) -> str | None:
         figures = []
         for m in _WEATHER_RE.finditer(sentence):
             if m.group(3) and _LABEL_BEFORE_RE.search(sentence[:m.start(3)]):

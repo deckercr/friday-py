@@ -90,3 +90,40 @@ def test_high_score_is_not_weather():
               "The byte is 0x2F.", "Rotate the arm 30 degrees.", "Make a 90 degree turn.",
               "Turn the knob 30 degrees.", "Then turn it 45 degrees."]:
         assert t.check(s) is None, s
+
+
+def test_number_words_become_digits():
+    from app.truth import words_to_digits
+    assert words_to_digits("forty-seven percent, forty seven, a hundred, one hundred") == \
+        "47 percent, 47, 100, 100"
+    assert words_to_digits("zero point four seven and point three five") == "0.47 and 0.35"
+    assert words_to_digits("Someone said a few") == "Someone said a few"
+
+
+def test_spelled_out_voice_figures_are_checked():
+    s = "I've proposed lowering your strong match level to forty-seven percent."
+    t = TruthCheck([])
+    t.ran("propose_match_level")
+    assert t.check(s) == "voice"
+    t.add("0.47")
+    assert t.check(s) is None
+    assert TruthCheck([]).check("You're at sixty-three percent this turn") == "voice"
+    assert TruthCheck(["", "63% match"]).check("You're at sixty-three percent this turn") is None
+    assert TruthCheck([]).check("It's fifty-three degrees") == "weather"
+    assert TruthCheck([]).check("Someone said one of the levels") is None
+
+
+def test_voice_action_claims_need_the_tool():
+    s = "Done. Your personal strong match level is now set to forty-seven percent."
+    t = TruthCheck(["0.47"])
+    assert t.check(s) == "voice"
+    t.ran("confirm_match_level")
+    assert t.check(s) is None
+    u = TruthCheck([])
+    assert u.check("I've undone the change.") == "voice"
+    u.ran("undo_match_level")
+    assert u.check("I've undone the change.") is None
+    assert TruthCheck(["0.47"]).check("I've proposed lowering your strong level to 0.47.") == "voice"
+    assert TruthCheck([]).check("Just confirm on your next turn and I'll apply it.") is None
+    assert TruthCheck([]).check("I can propose a small change to your level.") is None
+    assert TruthCheck([]).check("Do you want me to set your level?") is None
