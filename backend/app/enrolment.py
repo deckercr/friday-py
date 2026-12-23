@@ -41,6 +41,13 @@ _NOT_NAMES = frozenset(
 _STOP = re.compile(r"^\s*(friday[,.!]?\s+)?(stop|cancel|never\s*mind)\s*[.!]?\s*$", re.I)
 
 
+def is_plausible_name(name: str) -> bool:
+    """A first name worth introducing: letters, apostrophes and hyphens only,
+    and not a filler word or Friday herself."""
+    return (re.fullmatch(r"[A-Za-z][A-Za-z'-]*", name) is not None
+            and name.lower() not in _NOT_NAMES and name.lower() != "friday")
+
+
 @dataclass(frozen=True)
 class EnrolCommand:
     kind: str  # "self" | "introduce"
@@ -110,8 +117,10 @@ class Enrolment:
         if self._prints.has_anchors_on(person, match.mic):
             needed = match.strong_level if match.strong_level is not None \
                 else PROVISIONAL_MATCH_SCORE
-        else:
+        elif person == PRIMARY_PERSON_ID:
             needed = NEW_MIC_ENROL_SCORE
+        else:
+            return NOT_SURE_TEXT
         return NOT_SURE_TEXT if match.best_score < needed else None
 
     def self_person(self, match: VoiceMatch) -> int:

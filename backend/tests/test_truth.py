@@ -66,3 +66,27 @@ def test_now_and_voice_line_never_back_a_weather_figure():
 def test_tool_results_and_user_words_back_voice_figures_too():
     t = TruthCheck(["Voice ID said 74% match"])
     assert t.check("That was a 74 percent match.") is None
+
+
+def test_natural_forecast_phrasing_caught():
+    t = TruthCheck([])
+    for s in ["Today's high is 45 with a low of 30.", "Winds at 15 miles per hour.",
+              "Humidity is 80 percent humidity.", "It is 80% humidity.", "It's 5 C outside.",
+              "Highs around 70 tomorrow.", "It will turn cold, 45 degrees tonight."]:
+        assert t.check(s) == "weather", s
+
+
+def test_natural_forecast_phrasing_backed_by_a_tool_passes():
+    t = TruthCheck([])
+    t.add("high 45, low 30, wind 15 mph, humidity 80, temperature 5")
+    for s in ["Today's high is 45 with a low of 30.", "Winds at 15 miles per hour.",
+              "Humidity is 80 percent humidity.", "It's 5 C outside."]:
+        assert t.check(s) is None, s
+
+
+def test_high_score_is_not_weather():
+    t = TruthCheck([])
+    for s in ["The high score is 300.", "Her low score was 12.", "Seat 12F is by the window.",
+              "The byte is 0x2F.", "Rotate the arm 30 degrees.", "Make a 90 degree turn.",
+              "Turn the knob 30 degrees.", "Then turn it 45 degrees."]:
+        assert t.check(s) is None, s

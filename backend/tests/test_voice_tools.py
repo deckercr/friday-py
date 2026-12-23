@@ -127,6 +127,21 @@ def test_enrol_me_hands_over_the_first_prompt():
     assert enrolment.begun[0][0] == EnrolCommand("self", None, "")
 
 
+def test_enrol_introduce_refuses_things_that_are_not_names():
+    for person in ("everyone", "Friday", "J4den", "a b"):
+        assert run("start_voice_enrolment", {"person": person}, m=match(),
+                   session=FakeSession(FakeEnrolment())) == ("That doesn't sound like a name.", "error")
+
+
+def test_learn_reports_the_total_across_mics():
+    class Prints(FakePrints):
+        def sample_counts(self, pid):
+            return {"yeti": (3, 4), "laptop": (3, 3)}
+
+    text, _ = run("learn_voice_from_conversation", {}, m=match(), prints=Prints())
+    assert text.endswith("you now have 7 learned samples.")
+
+
 def test_enrol_introduce_builds_the_command():
     enrolment = FakeEnrolment()
     run("start_voice_enrolment", {"person": "allie", "relationship": "Daughter"}, m=match(),
@@ -168,7 +183,7 @@ def test_learn_adds_and_reports():
     prints = FakePrints()
     text, status = run("learn_voice_from_conversation", {}, m=match(), prints=prints)
     assert status == "ok"
-    assert text == ("Added 3 of your turns as voice samples; you now have 7 learned samples on this mic.")
+    assert text == ("Added 3 of your turns as voice samples; you now have 7 learned samples.")
     assert prints.calls[0] == ("candidates", 1, 5, 0.50)
 
 

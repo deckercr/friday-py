@@ -3,13 +3,12 @@ import time
 from datetime import datetime
 from typing import Callable
 
-from app.enrolment import EnrolCommand
+from app.enrolment import EnrolCommand, is_plausible_name
 from app.tools import HandOver, Tool, ToolContext, ToolFailed
 from app.tools.levels import level_tools
 from app.voiceid import PROVISIONAL_MATCH_SCORE, VoiceMatch
 
 NOT_CONFIRMED_TEXT = "I couldn't confirm your voice this time; please say it again."
-ENROL_STARTED = "Enrolment started; the readings are handled by voice ID."
 UNAVAILABLE_TEXT = "Voice ID isn't available right now."
 NOTHING_TO_LEARN_TEXT = "There's nothing from this conversation to learn yet."
 NO_CANDIDATES_TEXT = "I didn't find any clear, long enough turns of yours in this conversation yet."
@@ -79,6 +78,8 @@ def voice_tools(prints, levels, people_name: Callable[[int], str | None],
         if person.lower() == "me":
             command = EnrolCommand("self", None, "")
         else:
+            if not is_plausible_name(person):
+                raise ToolFailed("That doesn't sound like a name.")
             relationship = args.get("relationship", "").strip().lower() or "family"
             command = EnrolCommand("introduce", person.title(), relationship)
         match = ctx.speaker() if ctx.speaker else None
@@ -103,9 +104,9 @@ def voice_tools(prints, levels, people_name: Callable[[int], str | None],
         if not ctx.may_write():
             raise ToolFailed(STOPPED_TEXT)
         added = prints.learn(pid, rows)
-        total = prints.sample_counts(pid).get(match.mic, (0, 0))[1]
+        total = sum(learned for _, learned in prints.sample_counts(pid).values())
         return (f"Added {added} of your turns as voice samples; "
-                f"you now have {total} learned samples on this mic.")
+                f"you now have {total} learned samples.")
 
     def forget(args: dict, ctx: ToolContext) -> str:
         match = _known_match(ctx)

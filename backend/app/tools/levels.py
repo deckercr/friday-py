@@ -135,8 +135,10 @@ def level_tools(levels, clock: Callable[[], float] = time.monotonic,
             raise ToolFailed(reason)
         old = _r(getattr(_current(levels, scope), level))
         counter[0] += 1
-        proposal = Proposal(f"p{counter[0]}", scope, level, value, old,
-                            ctx.session.turn_no, clock())
+        # A draft that hasn't committed yet will own the next turn number.
+        pending_turn = ctx.draft and not getattr(ctx.session, "committed_this_turn", True)
+        stamp = ctx.session.turn_no + (1 if pending_turn else 0)
+        proposal = Proposal(f"p{counter[0]}", scope, level, value, old, stamp, clock())
         ctx.session.pending = proposal
         whose = "the household's" if scope is None else "your"
         return (f"Proposed: {whose} {_LEVEL_NAMES[level]} level from {old:.2f} to {value:.2f} "
@@ -167,11 +169,12 @@ def level_tools(levels, clock: Callable[[], float] = time.monotonic,
                 values.setdefault(other, _r(getattr(current, other)))
         if not ctx.may_write():
             raise ToolFailed(STOPPED_TEXT)
+        was = _r(getattr(_current(levels, proposal.scope_person_id), proposal.level))
         levels.apply(proposal.scope_person_id, values, changed_by=match.best_person_id)
         session.pending = None
         whose = "the household's" if proposal.scope_person_id is None else "your"
         return (f"Done: {whose} {_LEVEL_NAMES[proposal.level]} level is now {proposal.value:.2f} "
-                f"(was {proposal.old:.2f}).")
+                f"(was {was:.2f}).")
 
     def undo(args: dict, ctx: ToolContext) -> str:
         match = ctx.speaker() if ctx.speaker else None

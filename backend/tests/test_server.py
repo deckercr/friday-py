@@ -4562,6 +4562,8 @@ def test_short_wake_turn_name_check_transcribes_when_the_speculation_is_stale():
 
 from app.server import VoiceSession, _speaker_waiter  # noqa: E402
 from app.tools.voice import voice_tools  # noqa: E402
+from app.tools.levels import level_tools  # noqa: E402
+from app.memory.voicelevels import Levels  # noqa: E402
 
 
 class _VoicePrints(EnrolPrints):
@@ -4875,3 +4877,121 @@ def test_a_figure_only_in_the_memory_block_is_caught():
         messages = _one_turn(ws)
     assert any("45 degrees" in m["content"] for m in llm.calls[0] if m["role"] == "system")
     assert _texts_of(messages) == [UNCHECKED_TEXT]
+
+
+class _TinyLevels:
+    def __init__(self):
+        self.applied = []
+
+    def household(self):
+        return Levels(0.50, 0.35, own=False)
+
+    def for_person(self, pid):
+        return Levels(0.50, 0.35, own=False)
+
+    def inheriting(self):
+        return [2]
+
+    def floor(self, pid):
+        return 0.30
+
+    def household_floor(self):
+        return 0.30
+
+    def recent_average(self, pid):
+        return 0.70
+
+    def apply(self, scope, values, changed_by):
+        self.applied.append((scope, values, changed_by))
+
+
+def _known_task():
+    async def known():
+        return VoiceMatch("scored", 3.0, "yeti", best_person_id=2, best_name="Rick",
+                          best_score=0.78, strong_level=0.50, between_level=0.35)
+
+    return asyncio.ensure_future(known())
+
+
+def _level_turn(session, levels, llm, draft, transcript):
+    ws = RecordingWebSocket()
+    box = ToolBox(level_tools(levels))
+
+    async def on_commit(text):
+        pass
+
+    async def go():
+        identify = _known_task()
+        await _handle_utterance(
+            ws, b"\x00\x00" * 100, FakeStt(), FakeTts(), llm, asyncio.Lock(), [],
+            transcript=transcript, on_commit=on_commit if draft else None,
+            identify=identify, tools=box, voice_session=session)
+
+    asyncio.run(go())
+
+
+_PROPOSE = [ToolCall("a", "propose_match_level", '{"level": "strong", "value": 0.45}')]
+_CONFIRM = [ToolCall("b", "confirm_match_level", '{"id": "p1"}')]
+
+
+def test_a_draft_cannot_confirm_its_own_proposal_in_the_same_reply():
+    session, levels = VoiceSession(), _TinyLevels()
+    llm = ScriptedToolLlm([_PROPOSE], [_CONFIRM], ["Okay."])
+    _level_turn(session, levels, llm, True, "lower my level.")
+    assert levels.applied == []
+    assert session.pending is not None and session.pending.turn_no == session.turn_no == 1
+    # On the next committed turn the confirm goes through.
+    _level_turn(session, levels, ScriptedToolLlm([_CONFIRM], ["Done."]), True, "yes, confirm.")
+    assert levels.applied != []
+
+
+def test_a_cancelled_drafts_proposal_cannot_be_confirmed_by_the_redraft():
+    session, levels = VoiceSession(), _TinyLevels()
+    cancelled = threading.Event()
+    cancelled.set()
+    ws = RecordingWebSocket()
+
+    async def on_commit(text):
+        pass
+
+    async def first():
+        await _handle_utterance(
+            ws, b"\x00\x00" * 100, FakeStt(), FakeTts(), ScriptedToolLlm([_PROPOSE], ["Hi."]),
+            asyncio.Lock(), [], transcript="lower it.", on_commit=on_commit, cancel=cancelled,
+            identify=_known_task(), tools=ToolBox(level_tools(levels)), voice_session=session)
+
+    asyncio.run(first())
+    assert session.turn_no == 0
+    _level_turn(session, levels, ScriptedToolLlm([_CONFIRM], ["Okay."]), True, "lower it.")
+    assert levels.applied == []
+
+
+def test_an_undrafted_turn_stamps_its_own_number():
+    session, levels = VoiceSession(), _TinyLevels()
+    _level_turn(session, levels, ScriptedToolLlm([_PROPOSE], ["Okay."]), False, "lower it.")
+    assert session.pending.turn_no == session.turn_no == 1
+
+
+def test_ok_tool_results_back_later_figures_but_hand_overs_do_not():
+    session = VoiceSession()
+    ws = RecordingWebSocket()
+
+    def ok_handler(args, ctx):
+        return "Zion: 55F, overcast"
+
+    box = ToolBox([Tool("weather", "Weather.", {"type": "object", "properties": {}}, ok_handler)])
+    llm = ScriptedToolLlm([[ToolCall("w", "weather", "{}")]], ["It is 55 degrees out. All good."])
+
+    async def go(llm_, box_):
+        await _handle_utterance(ws, b"\x00\x00" * 100, FakeStt(), FakeTts(), llm_, asyncio.Lock(), [],
+                                transcript="weather?", tools=box_, voice_session=session)
+
+    asyncio.run(go(llm, box))
+    assert session.recent_texts() == ["Zion: 55F, overcast"]
+    assert len(llm.calls) == 2  # the 55 degrees sentence was not caught
+
+    box2 = ToolBox([Tool("hand", "Hand.", {"type": "object", "properties": {}}, ok_handler)])
+    box2.run_with_status = lambda call, ctx, should_stop=None: ("Hand over 99F text.", "handover")
+    session2_before = list(session.recent)
+    asyncio.run(go(ScriptedToolLlm([[ToolCall("h", "hand", "{}")]]), box2))
+    assert session.recent == session2_before

@@ -330,9 +330,16 @@ def test_family_member_redoes_own_readings():
 
 
 def test_family_member_new_mic_uses_new_mic_rule():
-    _, reply = _redo(FakePrints(), reading(person=2, score=0.31, mic="laptop"))
+    _, reply = _redo(FakePrints(), reading(person=1, score=0.31, mic="laptop"))
     assert reply.startswith("Okay.")
-    _, reply = _redo(FakePrints(), reading(person=2, score=0.29, mic="laptop"))
+    _, reply = _redo(FakePrints(), reading(person=1, score=0.29, mic="laptop"))
+    assert reply == NOT_SURE
+
+
+def test_family_member_cannot_enrol_on_a_new_mic():
+    _, reply = _redo(FakePrints(), reading(person=2, score=0.31, mic="laptop"))
+    assert reply == NOT_SURE
+    _, reply = _redo(FakePrints(), reading(person=2, score=0.95, mic="laptop"))
     assert reply == NOT_SURE
 
 

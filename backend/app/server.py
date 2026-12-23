@@ -339,6 +339,8 @@ class VoiceSession:
         self.enrolment = enrolment
         self.pending: Proposal | None = None
         self.turn_no = 0
+        # False while a draft for the turn being built has not committed yet.
+        self.committed_this_turn = True
         self.recent: list[tuple[float, str]] = []
         self.conversation_id = conversation_id
         self._clock = clock
@@ -1653,12 +1655,16 @@ async def _handle_utterance(
         committed = True
         if voice_session is not None:
             voice_session.turn_no += 1
+            voice_session.committed_this_turn = True
         await on_commit(transcript)
         await websocket.send_text(encode(TranscriptMessage(text=transcript)))
         return True
 
     if on_commit is None and voice_session is not None:
         voice_session.turn_no += 1  # an undrafted turn counts as it starts
+        voice_session.committed_this_turn = True
+    elif voice_session is not None:
+        voice_session.committed_this_turn = False
 
     try:
         if transcript is None:

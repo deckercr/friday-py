@@ -13,15 +13,22 @@ UNCHECKED_TEXT = "I couldn't check that just now."
 
 _NUMBER = r"\d+(?:\.\d+)?"
 _NUMBER_RE = re.compile(_NUMBER)
-# Always weather: a degree sign, mph, km/h, "% chance", and a bare uppercase F/C.
+# Always weather: a degree sign, mph, km/h, miles per hour, "% chance", "% humidity",
+# a high/low figure, and a bare uppercase F/C (not glued to a word or a dot, and
+# not a seat/row label).
 _WEATHER_RE = re.compile(
-    rf"({_NUMBER})\s*(?i:°\s*[FC]?|mph\b|km/h|(?:%|percent)\s+chance\b)"
-    rf"|({_NUMBER})[FC]\b"
+    rf"({_NUMBER})\s*(?i:°\s*[FC]?|mph\b|km/h|miles?\s+per\s+hour\b"
+    rf"|(?:%|percent)\s+(?:chance|humidity)\b)"
+    rf"|(?i:\b(?:high|low)s?\s+(?:of\s+|around\s+|near\s+|is\s+|will\s+be\s+)?)({_NUMBER})"
+    rf"|(?<![\w.])({_NUMBER})\s?[FC]\b(?!['-])"
 )
+_LABEL_BEFORE_RE = re.compile(r"\b(?:seat|row|gate|room|apt|unit|terminal|car|bay)\s+$", re.IGNORECASE)
 # "degrees" is also an angle: weather unless the sentence has an angle word.
 _DEGREES_RE = re.compile(rf"({_NUMBER})\s*degrees?\b", re.IGNORECASE)
 _ANGLE_RE = re.compile(
-    r"\b(?:rotat|angle|turn|tilt|spin|radian|axis|axes|clockwise|counterclockwise)\w*",
+    r"\b(?:rotat|angle|tilt|spin|radian|axis|axes|clockwise|counterclockwise)\w*"
+    r"|\bturn(?:s|ed|ing)?\s+(?:it\s+|the\s+\w+\s+)?(?:\d|by\b|left\b|right\b|around\b)"
+    r"|\bdegrees?\s+turn\b",
     re.IGNORECASE)
 _PERCENT_RE = re.compile(rf"({_NUMBER})\s*(?:%|percent\b)", re.IGNORECASE)
 _DECIMAL_RE = re.compile(r"(?<![\d.])(0\.\d+)(?!\.?\d)")
@@ -62,7 +69,11 @@ class TruthCheck:
     def check(self, sentence: str) -> str | None:
         """"weather" or "voice" when the sentence holds a live figure that no
         source backs, else None."""
-        figures = [a or b for a, b in _WEATHER_RE.findall(sentence)]
+        figures = []
+        for m in _WEATHER_RE.finditer(sentence):
+            if m.group(3) and _LABEL_BEFORE_RE.search(sentence[:m.start(3)]):
+                continue
+            figures.append(m.group(1) or m.group(2) or m.group(3))
         if not _ANGLE_RE.search(sentence):
             figures += _DEGREES_RE.findall(sentence)
         if any(_round(float(f)) not in self._weather for f in figures):

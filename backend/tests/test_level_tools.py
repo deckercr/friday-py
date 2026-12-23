@@ -313,3 +313,30 @@ def test_household_undo_bar_uses_admins_own_strong(lv):
     tools, session, _ = make(lv)
     text, status = run(tools, "undo_match_level", {"scope": "household"}, match(pid=1, score=0.40), session)
     assert status == "error" and not lv.undone
+
+
+def test_confirm_refused_when_household_default_moved_for_an_inheritor(lv):
+    lv.inherit = [2]
+    tools, session, _ = make(lv)
+    propose(tools, session, match(pid=1), scope="household")
+    session.turn_no = 2
+    lv.h = [0.55, 0.35]  # the default moved: 0.45 is now a 0.10 step
+    text, status = confirm(tools, session, match(pid=1))
+    assert status == "error" and "0.05" in text and not lv.applied
+
+
+def test_undo_refused_on_the_gap(lv):
+    lv.own[2] = [0.50, 0.35]
+    lv.others.add(2)
+    lv.last[2] = [LevelRow("between", 0.47, 0.35, 7)]  # putting it back breaks strong >= between + 0.05
+    tools, session, _ = make(lv)
+    text, status = run(tools, "undo_match_level", {}, match(score=0.7), session)
+    assert status == "error" and "above in-between" in text and not lv.undone
+
+
+def test_confirm_with_a_mismatched_id_refused(lv):
+    tools, session, _ = make(lv)
+    propose(tools, session, match())
+    session.turn_no = 2
+    text, status = confirm(tools, session, match(), pid="p9")
+    assert status == "error" and "no such proposal" in text and not lv.applied
