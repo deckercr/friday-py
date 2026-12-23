@@ -6412,3 +6412,36 @@ def test_a_level_check_loads_the_levels_skill_and_the_next_chat_turn_loads_nothi
     assert "Skill: changing a voice match level." in first
     assert "Skill:" not in second
     assert llm.thinks == [True, False]
+
+
+@pytest.mark.parametrize("words", [
+    "Verify my name is Rick.", "Check that my name is Rick.", "Can you make sure my name is Rick?",
+    "Is my name Rick?", "Does it say my name is Rick?", "Confirm my name is Rick.",
+    "Friday, what's my name? Is it Rick?", "Can you double-check my name is Rick?",
+])
+def test_name_checks_force_no_name_change(words):
+    from types import SimpleNamespace
+    from app.server import forced_tool, name_intent
+    assert name_intent(words) is None
+    idle = SimpleNamespace(pending=None, pending_removal=None, level_changed_at=None)
+    assert forced_tool(words, idle) is None
+
+
+@pytest.mark.parametrize("words", [
+    "My name is Rick.", "Call me Rick.", "Change my name to Rick.", "Friday, call me Rick.",
+])
+def test_name_requests_still_force_set_my_name(words):
+    from app.server import name_intent
+    assert name_intent(words) == "set_my_name"
+
+
+def test_a_name_check_loads_the_identity_skill_and_forces_no_write():
+    events = []
+    llm = ScriptedToolLlm(["You're Rick."])
+    client = TestClient(create_app(ScriptedStt("Can you verify my name is Rick?"), FakeTts(), llm,
+                                   tools=_name_box(events)))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _one_turn(ws)
+    assert llm.choices[0] is None and events == []
+    system = " ".join(m["content"] for m in llm.calls[0] if m["role"] == "system")
+    assert "Skill: saying who is talking." in system

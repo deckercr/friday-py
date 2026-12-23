@@ -108,6 +108,14 @@ IDENTITY = Skill(
     user_only=True,
 )
 _IS_CHECK = re.compile(rf"{_CHECK}|\bdoes\s+it\b|\bis\s+it\b", _I)
+_ASKS = re.compile(r"\W*(?:(?:hey\s+)?friday\W+)?(?:is|does|did|what|what's|who|who's|which)\b", _I)
+
+
+def is_check(transcript: str) -> bool:
+    """The words check or ask something (check/verify/confirm/make sure/does it/is it,
+    or opening with is/does/what/who) rather than ask for a change."""
+    text = transcript or ""
+    return bool(_IS_CHECK.search(text) or _ASKS.match(text))
 
 SKILLS = (NAME, IDENTITY, LEVELS, REMOVAL, ENROLMENT)
 
@@ -121,7 +129,7 @@ def skills_for(transcript: str, last_reply: str | None, *, proposal_waits: bool 
              if (wants_level_step(transcript, proposal_waits, undoable) if s is LEVELS
                  else s.matches(transcript, last_reply))]
     # "Verify my name is Rick" checks the name; it asks for no change.
-    if IDENTITY in found and _IS_CHECK.search(transcript or ""):
+    if IDENTITY in found and is_check(transcript):
         found = [s for s in found if s is not NAME]
     return found
 

@@ -49,7 +49,7 @@ from app.memory.recall import RecallResult
 from app.memory.store import PersonInfo
 from app.memory.visibility import Visibility, visible_layers
 from app.sentence_chunker import SentenceChunker
-from app.skills import skill_lines, skills_for
+from app.skills import is_check, skill_lines, skills_for
 from app.speech import FenceFilter, ToolCallFilter, strip_tool_calls, to_speech
 from app.enrolment import STOPPED_TEXT, Enrolment, parse_command
 from app.tools import ToolBox, ToolContext
@@ -1565,8 +1565,10 @@ _REPORTED = re.compile(
 
 
 def name_intent(transcript: str) -> str | None:
-    """set_my_name when the user's words plainly name themselves, else None."""
-    if _NEGATE.search(transcript):
+    """set_my_name when the user's words plainly name themselves, else None.
+    A check or question about the name ("verify my name is Rick") writes
+    nothing: the identity skill answers it with who_is_talking."""
+    if _NEGATE.search(transcript) or is_check(transcript):
         return None
     for m in _NAME_ASK.finditer(transcript):
         name = m.group(1)
