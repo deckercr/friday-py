@@ -89,6 +89,23 @@ def check_change(levels, scope_person_id: int | None, level: str, value: float) 
     return None
 
 
+def allowed_range(levels, scope_person_id: int | None, level: str) -> tuple[float, float]:
+    """The lowest and highest value check_change allows for one level right now,
+    found in 0.01 steps out from the current value (at most MAX_STEP each way)."""
+    old = _r(getattr(_current(levels, scope_person_id), level))
+    lo = hi = old
+    steps = round(MAX_STEP / 0.01)
+    for n in range(1, steps + 1):
+        if check_change(levels, scope_person_id, level, old - n * 0.01) is not None:
+            break
+        lo = _r(old - n * 0.01)
+    for n in range(1, steps + 1):
+        if check_change(levels, scope_person_id, level, old + n * 0.01) is not None:
+            break
+        hi = _r(old + n * 0.01)
+    return lo, hi
+
+
 def _check_restore(levels, scope_person_id: int | None, restored: dict[str, float]) -> str | None:
     current = _current(levels, scope_person_id)
     restored = {level: _r(v) for level, v in restored.items()}

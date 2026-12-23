@@ -63,6 +63,15 @@ class FakeLevels:
     def recent_average(self, pid):
         return self.average
 
+    def household_floor(self):
+        return self._floor
+
+    def inheriting(self):
+        return []
+
+    def last_change(self, scope):
+        return getattr(self, "last", None)
+
 
 class FakeEnrolment:
     def __init__(self):
@@ -268,3 +277,15 @@ def test_learn_twice_adds_no_duplicates(db_url):
         assert prints.sample_counts(1)["yeti"] == (1, 3)
     finally:
         pool.close()
+
+
+def test_status_lists_allowed_changes_and_the_last_change():
+    from app.memory.voicelevels import LevelRow
+    lv = FakeLevels(own=True)
+    text, status = run("voice_id_status", {}, m=match(), levels=lv)
+    assert status == "ok", text
+    assert "Changes allowed right now: strong 0.45 to 0.55; in-between 0.35 to 0.40." in text
+    assert "No level changes of yours to undo." in text
+    lv.last = [LevelRow("strong", 0.50, 0.51, 3)]
+    text, _ = run("voice_id_status", {}, m=match(), levels=lv)
+    assert "Last change (can be undone): strong 0.50 to 0.51." in text

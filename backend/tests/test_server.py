@@ -5132,3 +5132,15 @@ def test_caught_claims_in_the_last_round_say_the_change_was_not_made():
     with client.websocket_connect("/ws/session?client=tray") as ws:
         messages = _one_turn(ws)
     assert _texts_of(messages)[-1] == NOT_MADE_TEXT
+
+
+def test_voice_details_come_from_the_status_tool_for_a_known_voice():
+    from app.server import _voice_details
+    from app.voiceid import VoiceMatch as VM
+    box = ToolBox([Tool("voice_id_status", "Status.", {"type": "object", "properties": {}},
+                        lambda args, ctx: f"This turn: {ctx.speaker().best_score:.2f}.")])
+    known = VM("scored", 3.0, "yeti", best_person_id=1, best_score=0.77, strong_level=0.50)
+    assert asyncio.run(_voice_details(box, known)) == "This turn: 0.77."
+    unknown = VM("scored", 3.0, "yeti", best_person_id=1, best_score=0.20, strong_level=0.50)
+    assert asyncio.run(_voice_details(box, unknown)) is None
+    assert asyncio.run(_voice_details(None, known)) is None

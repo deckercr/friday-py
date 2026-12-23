@@ -1293,6 +1293,25 @@ def level_intent(transcript: str, session, clock: Callable[[], float] = time.mon
     return None
 
 
+VOICE_DETAILS_SECONDS = 0.3
+
+
+async def _voice_details(tools: ToolBox | None, match: VoiceMatch | None) -> str | None:
+    """The voice status tool's text for a known speaker, for her instructions,
+    so voice ID questions need no lookup and no guess. None if it can't be had
+    within VOICE_DETAILS_SECONDS."""
+    tool = tools.get("voice_id_status") if tools is not None else None
+    if tool is None or match is None or not match.known:
+        return None
+    try:
+        return await asyncio.wait_for(
+            asyncio.to_thread(tool.handler, {}, ToolContext(speaker=lambda: match)),
+            VOICE_DETAILS_SECONDS)
+    except Exception:
+        logger.warning("voice details for her instructions unavailable", exc_info=True)
+        return None
+
+
 def pending_line(proposal, clock: Callable[[], float] = time.monotonic) -> str | None:
     """A line for her instructions while a level proposal waits: tool results
     stay within one turn, so without it she cannot confirm on the next turn."""
@@ -1858,6 +1877,9 @@ async def _handle_utterance(
             if voice_session is not None else None
         if waiting:
             now += "\n" + waiting
+        details = await _voice_details(tools, match) if not typed else None
+        if details:
+            now += "\nYour voice ID details (current; answer from these): " + details
         leading = [
             {"role": "system", "content": text}
             for text in (now, block, note) if text is not None

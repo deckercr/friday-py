@@ -5,7 +5,7 @@ from typing import Callable
 
 from app.enrolment import EnrolCommand, is_plausible_name
 from app.tools import HandOver, Tool, ToolContext, ToolFailed
-from app.tools.levels import level_tools
+from app.tools.levels import allowed_range, level_tools
 from app.voiceid import PROVISIONAL_MATCH_SCORE, VoiceMatch
 
 NOT_CONFIRMED_TEXT = "I couldn't confirm your voice this time; please say it again."
@@ -65,6 +65,18 @@ def voice_tools(prints, levels, people_name: Callable[[int], str | None],
             parts.append("No other voice measured yet.")
         else:
             parts.append(f"The highest another voice reached against you is {floor:.2f}.")
+        ranges = []
+        for level, label in (("strong", "strong"), ("between", "in-between")):
+            lo, hi = allowed_range(levels, pid, level)
+            ranges.append(f"{label} {lo:.2f} to {hi:.2f}" if lo != hi else f"{label} stays at {lo:.2f}")
+        parts.append("Changes allowed right now: " + "; ".join(ranges) + ".")
+        last = levels.last_change(pid)
+        if last:
+            parts.append("Last change (can be undone): " + ", ".join(
+                f"{'strong' if r.level == 'strong' else 'in-between'} {r.old_value:.2f} to {r.new_value:.2f}"
+                for r in last) + ".")
+        else:
+            parts.append("No level changes of yours to undo.")
         return " ".join(parts)
 
     def start_enrolment(args: dict, ctx: ToolContext) -> str:
