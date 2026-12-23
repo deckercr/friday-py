@@ -17,6 +17,17 @@ STOPPED_TEXT = "Stopped."
 _EMPTY = {"type": "object", "properties": {}}
 
 
+def _when(at) -> str:
+    """ " at 11:27 PM today" or " on December 21 at 9:05 AM"; "" without a time."""
+    if at is None:
+        return ""
+    local = at.astimezone()
+    clock = local.strftime("%I:%M %p").lstrip("0")
+    if local.date() == datetime.now().astimezone().date():
+        return f", at {clock} today"
+    return f", on {local:%B} {local.day} at {clock}"
+
+
 def _pct(score: float) -> str:
     return f"{round(score * 100)}%"
 
@@ -72,9 +83,10 @@ def voice_tools(prints, levels, people_name: Callable[[int], str | None],
         parts.append("Changes allowed right now: " + "; ".join(ranges) + ".")
         last = levels.last_change(pid)
         if last:
+            moved = [r for r in last if abs(r.new_value - r.old_value) > 1e-9] or last
             parts.append("Last change (can be undone): " + ", ".join(
                 f"{'strong' if r.level == 'strong' else 'in-between'} {r.old_value:.2f} to {r.new_value:.2f}"
-                for r in last) + ".")
+                for r in moved) + f"{_when(last[0].at)}.")
         else:
             parts.append("No level changes of yours to undo.")
         return " ".join(parts)

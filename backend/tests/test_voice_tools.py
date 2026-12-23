@@ -289,3 +289,16 @@ def test_status_lists_allowed_changes_and_the_last_change():
     lv.last = [LevelRow("strong", 0.50, 0.51, 3)]
     text, _ = run("voice_id_status", {}, m=match(), levels=lv)
     assert "Last change (can be undone): strong 0.50 to 0.51." in text
+
+
+def test_status_says_when_the_last_change_was_made():
+    from datetime import datetime
+    from app.memory.voicelevels import LevelRow
+    lv = FakeLevels(own=True)
+    at = datetime.now().astimezone().replace(hour=23, minute=27)
+    lv.last = [LevelRow("strong", 0.50, 0.51, 3, at), LevelRow("between", 0.35, 0.35, 3, at)]
+    text, _ = run("voice_id_status", {}, m=match(), levels=lv)
+    assert "Last change (can be undone): strong 0.50 to 0.51, at 11:27 PM today." in text
+    lv.last = [LevelRow("strong", 0.50, 0.51, 3, datetime(2026, 12, 21, 9, 5).astimezone())]
+    text, _ = run("voice_id_status", {}, m=match(), levels=lv)
+    assert "strong 0.50 to 0.51, on December 21 at 9:05 AM." in text

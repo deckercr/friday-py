@@ -97,9 +97,16 @@ def test_gap(lv):
     assert check_change(lv, 2, "between", 0.45) is None
 
 
-def test_lowering_without_floor_refused(lv):
+def test_lowering_without_floor_refused_below_the_start(lv):
     lv.floors[2] = None
-    assert "only go up" in check_change(lv, 2, "strong", 0.45)
+    assert "starting 0.50" in check_change(lv, 2, "strong", 0.45)
+
+
+def test_without_floor_a_raised_level_may_come_back_to_its_start(lv):
+    lv.own[2] = [0.51, 0.35]
+    lv.floors[2] = None
+    assert check_change(lv, 2, "strong", 0.50) is None
+    assert "starting 0.50" in check_change(lv, 2, "strong", 0.49)
 
 
 def test_lowering_respects_floor(lv):
@@ -242,14 +249,10 @@ def test_undo_checks_voice_against_level_before_change(lv):
     lv.own[2] = [0.55, 0.35]
     lv.others.add(2)
     lv.last[2] = [LevelRow("strong", 0.50, 0.55, 7), LevelRow("between", 0.35, 0.35, 7)]
-    lv.floors[2] = None  # raising back down is a lowering of strong 0.55 -> 0.50
+    lv.floors[2] = None  # no floor yet: a raise can still be walked back to the start
     tools, session, _ = make(lv)
-    # restoring 0.50 lowers strong: needs a floor
-    text, _ = run(tools, "undo_match_level", {}, match(score=0.52), session)
-    assert "only go up" in text
-    lv.floors[2] = 0.30
     text, status = run(tools, "undo_match_level", {}, match(score=0.52, level=0.55), session)
-    assert status == "ok" and lv.undone == [7]
+    assert status == "ok" and lv.undone == [7], text
 
 
 def test_undo_refused_for_a_voice_below_both_levels(lv):

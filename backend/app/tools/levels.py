@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import Callable
 
 from app.memory.archive import PRIMARY_PERSON_ID
+from app.memory.voicelevels import DEFAULT_BETWEEN, DEFAULT_STRONG
 from app.tools import Tool, ToolContext, ToolFailed
 
 MAX_STEP = 0.05
@@ -39,8 +40,12 @@ def _current(levels, scope_person_id: int | None):
     return levels.household() if scope_person_id is None else levels.for_person(scope_person_id)
 
 
-def _lowering_problem(levels, scope_person_id: int | None, value: float) -> str | None:
-    """Reason a lowering to `value` is refused, or None."""
+def _lowering_problem(levels, scope_person_id: int | None, value: float,
+                      level: str = "strong") -> str | None:
+    """Reason a lowering to `value` is refused, or None. Until another voice
+    has been measured a level may still come back down to its starting
+    default, never below it."""
+    start = DEFAULT_STRONG if level == "strong" else DEFAULT_BETWEEN
     if scope_person_id is None:
         inheritors = levels.inheriting()
         floors = [levels.floor(p) for p in inheritors] if inheritors else [levels.household_floor()]
@@ -48,7 +53,10 @@ def _lowering_problem(levels, scope_person_id: int | None, value: float) -> str 
         floors = [levels.floor(scope_person_id)]
     for floor in floors:
         if floor is None:
-            return "Levels can only go up until another voice has been measured."
+            if _r(value) >= _r(start) - _EPS:
+                continue
+            return (f"Until another voice has been measured, the {_LEVEL_NAMES[level]} level "
+                    f"can't go below its starting {start:.2f}.")
         if _r(value) < _r(floor + FLOOR_MARGIN) - _EPS:
             return (f"That would sit too close to another voice, which reached {floor:.2f}; "
                     f"it can't go below {_r(floor + FLOOR_MARGIN):.2f}.")
@@ -83,7 +91,7 @@ def check_change(levels, scope_person_id: int | None, level: str, value: float) 
     if _r(strong) < _r(between + GAP) - _EPS:
         return f"The strong level must stay at least {GAP:.2f} above the in-between level."
     if value < _r(old) - _EPS:
-        return _lowering_problem(levels, scope_person_id, value)
+        return _lowering_problem(levels, scope_person_id, value, level)
     if value > _r(old) + _EPS and level == "strong":
         return _raising_problem(levels, scope_person_id, value)
     return None
@@ -115,7 +123,7 @@ def _check_restore(levels, scope_person_id: int | None, restored: dict[str, floa
         return f"Putting that back would leave strong less than {GAP:.2f} above in-between."
     for level, value in restored.items():
         if value < _r(getattr(current, level)) - _EPS:
-            problem = _lowering_problem(levels, scope_person_id, value)
+            problem = _lowering_problem(levels, scope_person_id, value, level)
             if problem:
                 return problem
     return None
