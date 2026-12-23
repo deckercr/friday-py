@@ -26,6 +26,7 @@ class LevelRow:
     level: str
     old_value: float
     new_value: float
+    change_group: int
 
 
 class VoiceLevels:
@@ -124,7 +125,7 @@ class VoiceLevels:
     def last_change(self, scope_person_id: int | None) -> list[LevelRow] | None:
         with self._pool.connection() as conn:
             rows = conn.execute(
-                "SELECT level, old_value, new_value FROM voice_levels"
+                "SELECT level, old_value, new_value, change_group FROM voice_levels"
                 " WHERE NOT undone AND change_group = (SELECT change_group FROM voice_levels"
                 "  WHERE scope_person_id IS NOT DISTINCT FROM %s AND NOT undone"
                 "  ORDER BY id DESC LIMIT 1)"
@@ -133,7 +134,7 @@ class VoiceLevels:
             ).fetchall()
         if not rows:
             return None
-        return [LevelRow(r[0], float(r[1]), float(r[2])) for r in rows]
+        return [LevelRow(r[0], float(r[1]), float(r[2]), r[3]) for r in rows]
 
     def undo(self, group: int) -> None:
         try:

@@ -97,7 +97,8 @@ def run(name, args, m=None, prints=None, levels=None, session=None, may_write=la
 def test_tools_in_order():
     names = [t.name for t in voice_tools(FakePrints(), FakeLevels(), lambda p: None)]
     assert names == ["voice_id_status", "start_voice_enrolment",
-                     "learn_voice_from_conversation", "forget_learned_voice"]
+                     "learn_voice_from_conversation", "forget_learned_voice",
+                     "propose_match_level", "confirm_match_level", "undo_match_level"]
 
 
 def test_status_strong_match_reports_own_stats():

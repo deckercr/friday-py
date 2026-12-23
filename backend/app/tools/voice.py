@@ -5,6 +5,7 @@ from typing import Callable
 
 from app.enrolment import EnrolCommand
 from app.tools import HandOver, Tool, ToolContext, ToolFailed
+from app.tools.levels import level_tools
 from app.voiceid import PROVISIONAL_MATCH_SCORE, VoiceMatch
 
 NOT_CONFIRMED_TEXT = "I couldn't confirm your voice this time; please say it again."
@@ -139,5 +140,5 @@ def voice_tools(prints, levels, people_name: Callable[[int], str | None],
               "required": ["scope"]},
              forget, changes_state=True, note="updated voice ID"),
     ]
-    # Task 5 appends level_tools(levels) here.
+    tools.extend(level_tools(levels, people_name=people_name))
     return tools

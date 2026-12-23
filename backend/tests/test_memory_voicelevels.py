@@ -64,6 +64,7 @@ def test_last_change_walks_back_one_group_at_a_time(levels):
     last = levels.last_change(None)
     assert {(r.level, round(r.old_value, 2), round(r.new_value, 2)) for r in last} == {
         ("strong", 0.55, 0.60), ("between", 0.35, 0.40)}
+    assert {r.change_group for r in last} == {g2}
     levels.undo(g2)
     assert [(r.level, round(r.new_value, 2)) for r in levels.last_change(None)] == [("strong", 0.55)]
 
