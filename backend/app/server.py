@@ -30,9 +30,10 @@ from app.protocol import (
     decode,
     encode,
 )
+from app.guests import GuestTracker
 from app.llm import LlmInterrupted, LlmUnavailable, ToolCall
 from app.identity import (
-    GUEST, STRONG, IdentityCarry, PeopleCache, TurnIdentity, decide_identity, identity_line,
+    GUEST, STRONG, UNKNOWN, IdentityCarry, PeopleCache, TurnIdentity, decide_identity, identity_line,
     writable_layers,
 )
 from app.memory.archive import PRIMARY_PERSON_ID, Archive, SessionInfo, client_type
@@ -440,7 +441,7 @@ class _Session:
     def __init__(self, websocket, stt, tts, llm, llm_lock, history, recorder, gate, corrector,
                  activity, reports_played: bool = False, partial_stt=None, voiceid=None,
                  enrolment: Enrolment | None = None, tools: ToolBox | None = None,
-                 store=None):
+                 store=None, voiceprints=None):
         self.socket = _LockedSocket(websocket)
         self._tools = tools
         self._reports_played = reports_played
@@ -492,6 +493,9 @@ class _Session:
         self._identity_carry = IdentityCarry()
         self._people = PeopleCache(store if store is not None else _NoStore())
         self._mic = "unknown"  # the open streamed turn's microphone
+        self._store = store
+        self._voiceprints = voiceprints
+        self._guests = GuestTracker()
         self._identifies: set[asyncio.Task] = set()
 
     def _turn_running(self) -> bool:
@@ -596,7 +600,7 @@ class _Session:
         for task in list(self._identifies):
             task.cancel()
 
-    def _score(self, identify: asyncio.Task | None) -> None:
+    def _score(self, identify: asyncio.Task | None, turn: PendingTurn | None = None) -> None:
         """File a turn's voice score on the archive thread, after the writes
         already queued (so the turn's conversation exists). A voice id still
         running files it when it finishes."""
@@ -611,7 +615,7 @@ class _Session:
             try:
                 recorder._submit(
                     "Failed to record the voice score",
-                    lambda: voiceid.record(match, recorder.conversation_id),
+                    lambda: self._score_and_track(match, turn),
                 )
             except Exception:
                 logger.exception("Failed to queue the voice score")
@@ -620,6 +624,35 @@ class _Session:
             file(identify)
         else:
             identify.add_done_callback(file)
+
+    def _score_and_track(self, match, turn: PendingTurn | None) -> None:
+        """On the archive thread: file the score, then let an unknown voice's turn
+        count toward a guest. A failure here never breaks anything."""
+        recorder = self._recorder
+        self._voiceid.record(match, recorder.conversation_id)
+        if (
+            turn is None or self._store is None or self._voiceprints is None
+            or turn.identity.tier != UNKNOWN or turn.identity.source != "unknown_voice"
+            or match.embedding is None
+        ):
+            return
+        try:
+            conversation_id = recorder.conversation_id
+            if conversation_id is None:
+                return
+            cluster = self._guests.add(
+                conversation_id, turn.at, match.mic, match.embedding, match.speech_seconds)
+            if cluster is None:
+                return
+            guest_id = self._store.create_guest(conversation_id, [t[0] for t in cluster])
+            self._voiceprints.replace_anchors(
+                guest_id, match.mic, [t[1] for t in cluster], [t[2] for t in cluster],
+                getattr(self._voiceid, "model", None) or "",
+            )
+            self._people.invalidate()
+            logger.info("guest created: person %d from %d turns", guest_id, len(cluster))
+        except Exception:
+            logger.exception("Failed to make a guest from unknown voices")
 
     def _track(self, task: asyncio.Task) -> asyncio.Task:
         self._tasks.add(task)
@@ -1120,7 +1153,7 @@ class _Session:
             if self._recorder is not None:
                 self._recorder.record(turn.identity, turn.transcript, turn.written,
                                       forgotten=True, at=turn.at, no_extract=turn.no_extract)
-            self._score(turn.identify)
+            self._score(turn.identify, turn)
             return
         who = {"speaker_id": turn.identity.speaker_id, "private": turn.private}
         self._history.append(_Said({"role": "user", "content": turn.transcript}, **who))
@@ -1135,7 +1168,7 @@ class _Session:
                 turn.identity, turn.transcript, archived, interrupted=not complete, at=turn.at,
                 no_extract=turn.no_extract,
             )
-        self._score(turn.identify)
+        self._score(turn.identify, turn)
 
 
 def create_app(stt, tts, llm, archive: Archive | None = None, recall=None,
@@ -1161,7 +1194,7 @@ def create_app(stt, tts, llm, archive: Archive | None = None, recall=None,
             partial_stt=partial_stt, voiceid=voiceid,
             enrolment=Enrolment(voiceprints, store, model=lambda: getattr(voiceid, "model", None) or "")
             if voiceprints is not None and store is not None else None,
-            tools=tools, store=store,
+            tools=tools, store=store, voiceprints=voiceprints,
         )
         try:
             while True:

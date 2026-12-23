@@ -5476,3 +5476,43 @@ def test_strong_correction_passes_identity_to_the_corrector():
                  corrector=corrector)
     assert corrector.kwargs["writable"] == frozenset({"person", "household"})
     assert corrector.kwargs["vis"] == visible_layers(2, "strong", True)
+
+
+class _GuestStore:
+    def __init__(self):
+        self.created = []
+
+    def person_info(self, person_id):
+        return None
+
+    def create_guest(self, conversation_id, turn_times):
+        self.created.append((conversation_id, list(turn_times)))
+        return 77
+
+
+class _GuestPrints:
+    def __init__(self):
+        self.calls = []
+
+    def replace_anchors(self, person_id, mic, embeddings, speech_seconds, model):
+        self.calls.append((person_id, mic, len(embeddings), sum(speech_seconds), model))
+
+
+def test_two_unknown_voice_turns_make_a_guest():
+    archive = ConversationArchive()
+    unknown = VoiceMatch(
+        "scored", 3.0, "mic-a", best_person_id=1, best_score=0.05, scores={1: 0.05},
+        embedding=[1.0, 0.0], strong_level=0.5, between_level=0.35,
+    )
+    voiceid = FakeVoiceId(unknown)
+    voiceid.model = "m1"
+    store, prints = _GuestStore(), _GuestPrints()
+    app = create_app(FakeStt(), FakeTts(), FakeLlm(["Hi there."]), archive,
+                     voiceid=voiceid, voiceprints=prints, store=store)
+    with TestClient(app).websocket_connect("/ws/session?client=tray") as ws:
+        _turn_and_voice_id(ws)
+        _turn_and_voice_id(ws)
+        assert _wait_until(lambda: len(prints.calls) == 1)
+    assert prints.calls == [(77, "mic-a", 2, 6.0, "m1")]
+    assert len(store.created) == 1 and store.created[0][0] == 42
+    assert len(store.created[0][1]) == 2

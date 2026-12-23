@@ -561,6 +561,107 @@ class Store:
         with self._pool.connection() as conn:
             conn.execute("UPDATE people SET family = %s WHERE id = %s", (family, person_id))
 
+    def set_admin_can_see(self, person_id: int, on: bool) -> None:
+        with self._pool.connection() as conn:
+            conn.execute("UPDATE people SET admin_can_see = %s WHERE id = %s", (on, person_id))
+
+    def name_person(self, person_id: int, name: str) -> None:
+        """Give a person a name; ValueError if someone else has it (case-insensitive)."""
+        with self._pool.connection() as conn, conn.transaction():
+            taken = conn.execute(
+                "SELECT 1 FROM people WHERE lower(name) = lower(%s) AND id <> %s",
+                (name, person_id),
+            ).fetchone()
+            if taken:
+                raise ValueError(f"the name {name!r} is taken")
+            conn.execute("UPDATE people SET name = %s WHERE id = %s", (name, person_id))
+
+    def create_guest(self, conversation_id: int, turn_times: list[datetime]) -> int:
+        """Make a guest and move the conversation's unknown-person messages made at
+        those times to them, as confirmed guest turns. One transaction."""
+        with self._pool.connection() as conn, conn.transaction():
+            guest_id = conn.execute(
+                "INSERT INTO people (name, relationship, family) "
+                "VALUES (NULL, 'guest', false) RETURNING id"
+            ).fetchone()[0]
+            conn.execute(
+                "UPDATE messages SET speaker_id = %s, tier = 'guest', confirmed = true "
+                "WHERE conversation_id = %s AND created_at = ANY(%s) AND speaker_id = "
+                "(SELECT id FROM people WHERE relationship = 'unknown')",
+                (guest_id, conversation_id, turn_times),
+            )
+        return guest_id
+
+    def _guard_removable(self, person_id: int) -> None:
+        if person_id == 1 or person_id == self.unknown_person_id():
+            raise ValueError(f"person {person_id} cannot be merged or removed")
+
+    def merge_person(self, from_id: int, into_id: int) -> None:
+        """Fold one person into another: their messages, facts, prints and scores
+        move over; their levels and row go."""
+        self._guard_removable(from_id)
+        if from_id == into_id:
+            raise ValueError("cannot merge a person into themselves")
+        with self._pool.connection() as conn, conn.transaction():
+            conn.execute("UPDATE messages SET speaker_id = %s WHERE speaker_id = %s", (into_id, from_id))
+            conn.execute("UPDATE conversations SET speaker_id = %s WHERE speaker_id = %s", (into_id, from_id))
+            conn.execute("UPDATE memories SET owner_person_id = %s WHERE owner_person_id = %s", (into_id, from_id))
+            conn.execute("UPDATE memories SET subject_person_id = %s WHERE subject_person_id = %s", (into_id, from_id))
+            conn.execute("UPDATE voice_prints SET person_id = %s WHERE person_id = %s", (into_id, from_id))
+            conn.execute("UPDATE voice_scores SET best_person_id = %s WHERE best_person_id = %s", (into_id, from_id))
+            conn.execute("DELETE FROM voice_levels WHERE scope_person_id = %s", (from_id,))
+            conn.execute("DELETE FROM people WHERE id = %s", (from_id,))
+
+    def remove_person(self, person_id: int, at: datetime) -> int:
+        """Delete a person's messages and owned facts (with their history), logging
+        the ids; the rest of their traces go too. Returns the messages deleted."""
+        self._guard_removable(person_id)
+        unknown = self.unknown_person_id()
+        with self._pool.connection() as conn, conn.transaction():
+            message_ids = [
+                r[0] for r in conn.execute(
+                    "DELETE FROM messages WHERE speaker_id = %s RETURNING id", (person_id,))
+            ]
+            fact_ids = [
+                r[0] for r in conn.execute(
+                    "WITH RECURSIVE chain(id) AS ("
+                    "  SELECT id FROM memories WHERE owner_person_id = %s "
+                    "  UNION "
+                    "  SELECT m.id FROM memories m JOIN chain c ON m.replaced_by = c.id"
+                    ") SELECT id FROM chain ORDER BY id",
+                    (person_id,),
+                )
+            ]
+            if fact_ids:
+                conn.execute("DELETE FROM memories WHERE id = ANY(%s)", (fact_ids,))
+            conn.execute(
+                "UPDATE memories SET subject_person_id = NULL WHERE subject_person_id = %s",
+                (person_id,))
+            with conn.cursor() as cur:
+                cur.executemany(
+                    "INSERT INTO forget_log (table_name, row_id, forgotten_at) VALUES (%s, %s, %s)",
+                    [("memories", i, at) for i in fact_ids]
+                    + [("messages", i, at) for i in sorted(message_ids)],
+                )
+            conn.execute("DELETE FROM voice_prints WHERE person_id = %s", (person_id,))
+            conn.execute("DELETE FROM voice_scores WHERE best_person_id = %s", (person_id,))
+            conn.execute("DELETE FROM voice_levels WHERE scope_person_id = %s", (person_id,))
+            empty = [
+                r[0] for r in conn.execute(
+                    "SELECT c.id FROM conversations c WHERE c.speaker_id = %s "
+                    "AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id)",
+                    (person_id,))
+            ]
+            conn.execute(
+                "UPDATE memories SET source_conversation_id = NULL "
+                "WHERE source_conversation_id = ANY(%s)", (empty,))
+            conn.execute("DELETE FROM conversations WHERE id = ANY(%s)", (empty,))
+            conn.execute(
+                "UPDATE conversations SET speaker_id = %s WHERE speaker_id = %s",
+                (unknown, person_id))
+            conn.execute("DELETE FROM people WHERE id = %s", (person_id,))
+        return len(message_ids)
+
     def unknown_person_id(self) -> int:
         """The shared person for voices that match nobody (cached once read)."""
         if self._unknown_id is None:
