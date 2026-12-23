@@ -263,6 +263,7 @@ class Player:
 
     def close(self) -> None:
         """Release the device. Call wait_done first to let queued audio finish."""
+        self._log_dry_spells()
         with self._lock:
             self._closed = True
             self._dry = None

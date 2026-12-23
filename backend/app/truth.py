@@ -83,11 +83,12 @@ def words_to_digits(text: str) -> str:
 
 # A claim that a voice change happened (past or perfect tense), and the tool
 # that must have succeeded this turn for the claim to be true.
-# Voice words only: a bare "level" or "the change" is just as often about code or detail.
+# Voice-ID phrases only: "voice", "match", "sample" or "level" alone are just as
+# often about code, audio or detail ("the sample rate", "the match is now complete").
 _CONTEXT_RE = re.compile(
-    r"\b(?:voices?|match(?:es)?|samples?|enrol+ments?|(?:strong|in-between|between)\s+(?:match\s+)?levels?)\b",
+    r"\b(?:(?:strong|in-between|between)\s+(?:match\s+)?levels?|match\s+levels?|voice\s+id)\b",
     re.IGNORECASE)
-_SAMPLE_RE = re.compile(r"\bsamples?\b", re.IGNORECASE)
+_SAMPLE_RE = re.compile(r"\b(?:voice|learned)\s+samples?\b", re.IGNORECASE)
 _PAST = r"(?:I'?ve|I have|I just|I|has been|have been|was|were|is now|are now|now)"
 _CLAIMS = (
     ("propose_match_level", re.compile(rf"\b(?:I'?ve|I have|I just|I|has been|have been|was)\s+proposed\b", re.IGNORECASE), _CONTEXT_RE),
@@ -144,7 +145,7 @@ class TruthCheck:
 
     def check(self, sentence: str) -> str | None:
         """"weather" or "voice" when the sentence holds a live figure that no
-        source backs, or a claim that a voice change happened that no tool
+        source backs, "claim" when it says a voice change happened that no tool
         did this turn, else None."""
         sentence = words_to_digits(sentence)
         kind = self._figure_kind(sentence)
@@ -154,7 +155,7 @@ class TruthCheck:
             return None
         for tool, pattern, context in _CLAIMS:
             if tool not in self._ran and pattern.search(sentence) and context.search(sentence):
-                return "voice"
+                return "claim"
         return None
 
     def _figure_kind(self, sentence: str) -> str | None:

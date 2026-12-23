@@ -116,14 +116,14 @@ def test_spelled_out_voice_figures_are_checked():
 def test_voice_action_claims_need_the_tool():
     s = "Done. Your personal strong match level is now set to forty-seven percent."
     t = TruthCheck(["0.47"])
-    assert t.check(s) == "voice"
+    assert t.check(s) == "claim"
     t.ran("confirm_match_level")
     assert t.check(s) is None
     u = TruthCheck([])
-    assert u.check("I've undone the match level change.") == "voice"
+    assert u.check("I've undone the match level change.") == "claim"
     u.ran("undo_match_level")
     assert u.check("I've undone the match level change.") is None
-    assert TruthCheck(["0.47"]).check("I've proposed lowering your strong level to 0.47.") == "voice"
+    assert TruthCheck(["0.47"]).check("I've proposed lowering your strong level to 0.47.") == "claim"
     assert TruthCheck([]).check("Just confirm on your next turn and I'll apply it.") is None
     assert TruthCheck([]).check("I can propose a small change to your level.") is None
     assert TruthCheck([]).check("Do you want me to set your level?") is None
@@ -135,3 +135,12 @@ def test_claims_about_code_or_detail_are_not_voice_claims():
     assert t.check("I've updated the level of detail in the summary.") is None
     assert t.check("I've set the log level to debug.") is None
     assert t.check("Your strong match level is now 0.47.") == "voice"
+
+
+def test_coding_and_audio_talk_is_never_a_voice_claim():
+    t = TruthCheck(["hi"])
+    for s in ("The voice is now set up in the config.", "The match is now complete in the regex.",
+              "I've changed the sample rate to 16000.", "The sample is now loaded.",
+              "Your voice has been updated in the profile page.", "The enrollment is now done in the form."):
+        assert t.check(s) is None, s
+    assert t.check("I added three voice samples from our conversation.") == "claim"

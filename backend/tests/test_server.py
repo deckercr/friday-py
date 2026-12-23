@@ -5010,3 +5010,43 @@ def test_ok_tool_results_back_later_figures_but_hand_overs_do_not():
     session2_before = list(session.recent)
     asyncio.run(go(ScriptedToolLlm([[ToolCall("h", "hand", "{}")]]), box2))
     assert session.recent == session2_before
+
+
+def _weather_and_change_box():
+    def handler(args, ctx):
+        return "Zion: 55F, overcast"
+
+    def change(args, ctx):
+        return "changed"
+
+    return ToolBox([
+        Tool("weather", "Weather.", {"type": "object", "properties": {}}, handler),
+        Tool("confirm_match_level", "Confirm.", {"type": "object", "properties": {}}, change,
+             changes_state=True),
+    ])
+
+
+def test_a_forced_lookup_offers_only_read_only_tools():
+    llm = ScriptedToolLlm(
+        [GUESS],
+        [[ToolCall("w", "weather", "{}")]],
+        ["It's 55 degrees and overcast out there."],
+    )
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, tools=_weather_and_change_box()))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _one_turn(ws)
+    assert llm.choices[1] == "required"
+    assert [t["function"]["name"] for t in llm.tools[1]] == ["weather"]
+    assert {t["function"]["name"] for t in llm.tools[0]} == {"weather", "confirm_match_level"}
+
+
+def test_a_caught_voice_change_claim_is_not_forced():
+    llm = ScriptedToolLlm(
+        ["I've undone the match level change."],
+        ["Sorry, I haven't changed anything yet."],
+    )
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, tools=_weather_and_change_box()))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        messages = _one_turn(ws)
+    assert llm.choices[:2] == [None, None]
+    assert _texts_of(messages) == ["Sorry, I haven't changed anything yet."]

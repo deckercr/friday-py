@@ -1363,8 +1363,11 @@ def _generate_and_synthesize(
                 return
             kind = truth.check(raw) if truth is not None and check else None
             if kind is not None:
-                logger.info("truth check caught a %s figure with no source", kind)
-                caught = True
+                if kind == "claim":
+                    logger.info("truth check caught a voice-change claim no tool made")
+                else:
+                    logger.info("truth check caught a %s figure with no source", kind)
+                caught = kind
                 return
             sentence = to_speech(raw)
             if not sentence:
@@ -1510,10 +1513,15 @@ def _generate_and_synthesize(
         messages = list(history)
         round_no = 0
         force_tool = False
+        read_only = (tools.schemas(True) or None) if tools is not None else None
         while not cancel.is_set():
             offer = schemas if round_no < MAX_TOOL_ROUNDS else None
-            # The round right after a catch must call a tool, not guess again.
-            choice = "required" if force_tool and offer is not None else None
+            # The round right after a caught figure must look it up, not guess
+            # again: a forced call, from the read-only tools only, so forcing can
+            # never make a change. A caught voice-change claim is not forced.
+            choice = None
+            if force_tool and offer is not None and read_only:
+                offer, choice = read_only, "required"
             force_tool = False
             spoken_before = len(spoken)
             spoken_before_round = spoken_before
@@ -1521,12 +1529,12 @@ def _generate_and_synthesize(
             if cancel.is_set():
                 break
             if caught:
+                force_tool = caught != "claim"
                 stop_caught_round(messages)
                 if offer is None:
                     say_unchecked()
                     break
                 round_no += 1
-                force_tool = True
                 continue
             if calls and offer is not None:
                 if not run_tools(round_no, calls, messages):
