@@ -52,6 +52,13 @@ _LEVEL_ASK = re.compile(rf"{_LEVEL_CHANGE}[^.?!]*(?:{_LEVEL_WORDS})"
 _LEVEL_YES = re.compile(r"\b(?:yes|yeah|yep|yup|sure|ok(?:ay)?|confirm(?:ed)?|do it|go ahead"
                         r"|please do|apply)\b", _I)
 _LEVEL_UNDO = re.compile(r"\b(?:undo|put it back|change it back|set it back|revert)\b", _I)
+# A question about a level ("What is my strong level set to?", "How did my
+# strong level go?", "Is it set to 51?") asks nothing to change, even with a
+# change verb in it. "Can you set my level to 51%?" is no question: only the
+# words after the polite opening count.
+_LEVEL_QUESTION = re.compile(
+    r"\W*(?:(?:hey\s+)?friday\W+)?(?:(?:can|could|would|will)\s+you\s+(?:please\s+)?)?"
+    r"(?:what|what's|how|how's|is|are|was|which|check|verify|tell\s+me)\b", _I)
 LEVELS = Skill(
     "levels",
     _LEVEL_ASK,
@@ -69,7 +76,7 @@ def wants_level_step(transcript: str, proposal_waits: bool = False,
     proposal, or undo a level change (one that is still undoable, or a level
     they name)."""
     text = transcript or ""
-    if _LEVEL_ASK.search(text):
+    if _LEVEL_ASK.search(text) and not _LEVEL_QUESTION.match(text):
         return True
     if proposal_waits and _LEVEL_YES.search(text):
         return True

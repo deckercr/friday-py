@@ -49,8 +49,8 @@ ANSWER_WORDS = frozenset({
 def is_answer(text: str) -> bool:
     """True when the transcript is only an answer word or short answer phrase
     (case and punctuation ignored)."""
-    words = " ".join(re.sub(r"[^\w\s]", " ", text.lower()).split())
-    return words in ANSWER_WORDS or words.replace(" ", "") in ("ok",)
+    words = " ".join(re.sub(r"[^\w\s]", "", text.lower()).split())
+    return words in ANSWER_WORDS
 
 
 def sounds_finished(text: str) -> bool:

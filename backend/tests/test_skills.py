@@ -39,6 +39,25 @@ def test_level_questions_load_no_skill(words):
     assert _names(words) == []
 
 
+@pytest.mark.parametrize("words", [
+    "What is my strong level set to?", "What's it set at?", "How did my strong level go?",
+    "Can you check what my level is set to?", "Is my strong level set to 51?",
+    "Friday, what is my match level set to?", "Hey Friday, how did my strong level go?",
+    "Could you tell me what my strong level is set to?",
+])
+def test_level_questions_with_change_verbs_load_no_skill(words):
+    assert _names(words) == []
+
+
+@pytest.mark.parametrize("words", [
+    "Can you set my strong level to 51%?", "Can you bring my strong level up to 51%?",
+    "Friday, set my strong level to 51 percent.", "Could you raise my match level?",
+    "Hey Friday, can you lower my strong level to 48?",
+])
+def test_polite_level_change_requests_still_load_the_levels_skill(words):
+    assert _names(words) == ["levels"]
+
+
 @pytest.mark.parametrize("words", ["Confirm", "Confirm.", "Yes.", "Okay, do it.", "Go ahead."])
 def test_a_yes_while_a_level_proposal_waits_loads_the_levels_skill(words):
     assert [s.name for s in skills_for(words, None, proposal_waits=True)] == ["levels"]
