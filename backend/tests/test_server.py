@@ -5285,9 +5285,46 @@ def test_other_speaker_does_not_see_private_exchanges():
 def test_same_speaker_sees_all_own_exchanges():
     history = [*_said_pair("my secret?", "It's blue.", 1, True),
                *_said_pair("what time is it?", "Ten.", 1, False)]
-    _, llm = _direct_turn(_match(person_id=1, score=0.4), history=history)  # in-between Rick
+    _, llm = _direct_turn(_match(person_id=1, score=0.8), history=history)  # strong Rick
     assert [m["content"] for m in llm.calls[0] if m["role"] != "system"] == [
         "my secret?", "It's blue.", "what time is it?", "Ten.", "hello."]
+
+
+def test_in_between_turn_does_not_see_its_own_private_exchanges():
+    history = [*_said_pair("my secret?", "It's blue.", 1, True),
+               *_said_pair("what time is it?", "Ten.", 1, False)]
+    pending, llm = _direct_turn(_match(person_id=1, score=0.4), history=history)  # in-between Rick
+    assert pending.identity.tier == BETWEEN
+    assert [m["content"] for m in llm.calls[0] if m["role"] != "system"] == [
+        "what time is it?", "Ten.", "hello."]
+    assert pending.private is False
+
+
+def test_turn_that_saw_a_private_exchange_is_marked_private():
+    history = [*_said_pair("my secret?", "It's blue.", 1, True)]
+    pending, _ = _direct_turn(_match(person_id=1, score=0.8), history=history)
+    assert pending.private is True
+    pending, _ = _direct_turn(_match(person_id=1, score=0.8),
+                              history=_said_pair("time?", "Ten.", 1, False))
+    assert pending.private is False
+
+
+def test_private_mark_carries_forward_to_the_next_speaker():
+    class FirstPrivate(PrivateRecall):
+        """Private only on the first recall."""
+
+        def recall(self, vis, utterance, exclude_conversation_id):
+            result = super().recall(vis, utterance, exclude_conversation_id)
+            if len(self.calls) > 1:
+                result.facts = []
+            return result
+
+    llm = FakeLlm(["Hi there."])
+    stt = ScriptedStt("what is my secret", "say that again", "what did he say")
+    _carry_turns(stt, SequenceVoiceId(RICK, RICK, CARRIE), recall=FirstPrivate(), llm=llm)
+    # The second Rick turn recalled nothing private but saw the first exchange,
+    # so it is private too: Carrie sees neither.
+    assert [m["content"] for m in llm.calls[2] if m["role"] != "system"] == ["what did he say"]
 
 
 def test_private_exchange_is_hidden_from_the_next_speaker():
@@ -5401,3 +5438,10 @@ def test_memory_block_private_flag():
     for result, private in cases:
         block = asyncio.run(RecallGate(Fixed(result)).memory_block(visible_layers(1), "hi", None))
         assert block.text is not None and block.private is private
+
+
+def test_archive_tier_names_match_identity():
+    from app import identity
+    from app.memory import archive
+
+    assert (archive.STRONG, archive.GUEST) == (identity.STRONG, identity.GUEST)

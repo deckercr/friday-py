@@ -1927,9 +1927,13 @@ async def _handle_utterance(
                 recorder.conversation_id if recorder is not None else None,
             )
 
-        # Another speaker's exchanges that used private memories stay out.
-        messages = [*history_for(history, identity.speaker_id),
-                    {"role": "user", "content": transcript}]
+        # Exchanges that used private memories reach only the same speaker at a
+        # sure tier; an in-between or unknown turn sees none of them.
+        seen = history_for(
+            history, identity.speaker_id if identity.tier in (STRONG, GUEST) else None)
+        # A reply may repeat private things the model saw: the turn is private too.
+        seen_private = any(getattr(m, "private", False) for m in seen)
+        messages = [*seen, {"role": "user", "content": transcript}]
         # The model sees the date and voice ID line, the memories and the
         # correction note for this turn only; history never keeps them.
         note = describe(outcome) if outcome is not None else None
@@ -2031,7 +2035,8 @@ async def _handle_utterance(
             transcript=transcript, sentences=sentences, written=written_response,
             leave_no_trace=leave_no_trace, interrupted=cancel.is_set(),
             at=datetime.now(timezone.utc), identity=identity,
-            private=block.private or bool(voice_session and voice_session.private_used),
+            private=block.private or seen_private
+            or bool(voice_session and voice_session.private_used),
             no_extract=bool(voice_session and voice_session.no_extract), identify=identify,
         )
     except Exception as exc:
