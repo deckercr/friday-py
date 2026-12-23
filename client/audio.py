@@ -135,6 +135,12 @@ def listen_chunks(
             print(f"Mic helper ended: {ended} (exit code {code})")
 
 
+# A gap in her audio at least this long (while playing) is worth a log line;
+# longer than DRY_SPELL_MAX_SECONDS is the silence between two replies.
+DRY_SPELL_MIN_SECONDS = 0.15
+DRY_SPELL_MAX_SECONDS = 5.0
+
+
 class _Segment:
     """One sentence's queued audio."""
 
@@ -158,7 +164,11 @@ class Player:
     sample rate (the voice server's 32kHz vs Piper's 16kHz fallback), and only
     after the audio queued at the old rate has drained."""
 
-    def __init__(self, channels: int = CHANNELS, *, open_stream=_open_output_stream, stall_timeout: float = 3.0):
+    def __init__(self, channels: int = CHANNELS, *, open_stream=_open_output_stream, stall_timeout: float = 3.0, clock=time.monotonic):
+        self._clock = clock
+        self._playing = False  # the last callback played audio
+        self._dry = None  # (start, sentence index, where) while the output runs dry
+        self._dry_records: list = []
         self._channels = channels
         self._open_stream = open_stream
         self._stall_timeout = stall_timeout
@@ -176,7 +186,14 @@ class Player:
 
     # -- producer side (any thread except the audio callback) --
 
+    def _log_dry_spells(self) -> None:
+        with self._lock:
+            records, self._dry_records = self._dry_records, []
+        for ms, index, where in records:
+            print(f"audio ran dry {ms} ms {where} (sentence {index})", flush=True)
+
     def start_sentence(self, index: int, sample_rate: int) -> None:
+        self._log_dry_spells()
         with self._lock:
             self._segments.append(_Segment(index, sample_rate))
             need_open = self._stream is None and not self._reopening
@@ -184,6 +201,7 @@ class Player:
             self._reopen(sample_rate)
 
     def write(self, pcm: bytes) -> None:
+        self._log_dry_spells()
         with self._lock:
             if not self._segments:
                 self._segments.append(_Segment(0, self._rate or SAMPLE_RATE))
@@ -206,6 +224,8 @@ class Player:
         playing since the last drop."""
         with self._lock:
             self._segments.clear()
+            self._dry = None
+            self._playing = False
             started, self._started = self._started, 0
             return started
 
@@ -245,6 +265,8 @@ class Player:
         """Release the device. Call wait_done first to let queued audio finish."""
         with self._lock:
             self._closed = True
+            self._dry = None
+            self._playing = False
             self._level = 0.0
             stream, self._stream, self._rate = self._stream, None, None
         if stream is not None:
@@ -294,6 +316,28 @@ class Player:
 
     # -- audio thread --
 
+    def _track_dry(self, got: int, want: int) -> None:
+        """Called under the lock, never logs: notes when the output runs out of
+        audio mid-reply and, once it resumes, queues (ms, sentence, where)."""
+        now = self._clock()
+        if self._paused or not self._segments:
+            self._dry = None
+            self._playing = False
+            return
+        if got and self._dry is not None:
+            start, index, where = self._dry
+            self._dry = None
+            seconds = now - start
+            if DRY_SPELL_MIN_SECONDS <= seconds <= DRY_SPELL_MAX_SECONDS:
+                self._dry_records.append((round(seconds * 1000), index, where))
+        if got < want:
+            if self._dry is None and (got or self._playing):
+                seg = self._segments[0]
+                self._dry = (now, seg.index, "mid-sentence" if seg.started else "between sentences")
+        else:
+            self._dry = None
+        self._playing = got > 0
+
     def _callback(self, outdata, frames, time_info, status) -> None:
         width = 2 * self._channels
         want = frames * width
@@ -320,6 +364,7 @@ class Player:
                     if not seg.started:
                         seg.started = True
                         self._started += 1
+            self._track_dry(len(out), want)
         out += bytes(want - len(out))
         self._last_progress = time.monotonic()
         block = np.frombuffer(bytes(out), dtype="int16")

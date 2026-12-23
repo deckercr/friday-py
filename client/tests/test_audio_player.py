@@ -211,3 +211,47 @@ def test_level_is_zero_while_paused():
     player.pause()
     stream.pull(100)
     assert player.level == 0.0
+
+
+def _clocked_player():
+    now = [0.0]
+    streams = []
+
+    def open_stream(rate, channels, callback):
+        stream = FakeStream(rate, callback)
+        streams.append(stream)
+        return stream
+
+    return Player(open_stream=open_stream, clock=lambda: now[0]), streams, now
+
+
+def test_dry_spell_mid_sentence_is_logged_once_audio_resumes(capsys):
+    player, streams, now = _clocked_player()
+    player.start_sentence(1, RATE)
+    player.write(ramp(RATE // 10).tobytes())
+    stream = streams[0]
+    stream.pull(RATE // 10)  # plays everything queued
+    for _ in range(4):  # runs dry
+        now[0] += 0.05
+        stream.pull(RATE // 20)
+    now[0] += 0.05
+    player.write(ramp(RATE // 2).tobytes())  # logs nothing yet: not resumed
+    assert "ran dry" not in capsys.readouterr().out
+    stream.pull(RATE // 20)  # resumes
+    player.write(ramp(10).tobytes())
+    assert capsys.readouterr().out.strip() == "audio ran dry 200 ms mid-sentence (sentence 1)"
+
+
+def test_short_dry_spell_is_not_logged(capsys):
+    player, streams, now = _clocked_player()
+    player.start_sentence(0, RATE)
+    player.write(ramp(RATE // 10).tobytes())
+    stream = streams[0]
+    stream.pull(RATE // 10)
+    now[0] += 0.05
+    stream.pull(RATE // 20)
+    now[0] += 0.05
+    player.write(ramp(RATE // 2).tobytes())
+    stream.pull(RATE // 20)
+    player.write(ramp(10).tobytes())
+    assert "ran dry" not in capsys.readouterr().out
