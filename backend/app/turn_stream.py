@@ -6,6 +6,8 @@ follow-up onset), later chunks with RMS >= TURN_SILENCE_RMS count as speech,
 quieter ones as silence.
 """
 
+import re
+
 import numpy as np
 
 SAMPLE_RATE = 16000
@@ -35,9 +37,28 @@ _NOT_FINISHED_WORDS = frozenset({
 })
 
 
+# A lone answer is a whole reply, punctuated or not ("Confirm" came back
+# unpunctuated live, and waited the unfinished fallback). "Thank you." is left
+# out: a cough transcribes that way.
+ANSWER_WORDS = frozenset({
+    "yes", "yeah", "yep", "no", "nope", "confirm", "confirmed", "do it", "go ahead",
+    "okay", "ok", "sure", "undo that", "undo", "put it back", "go on", "why",
+})
+
+
+def is_answer(text: str) -> bool:
+    """True when the transcript is only an answer word or short answer phrase
+    (case and punctuation ignored)."""
+    words = " ".join(re.sub(r"[^\w\s]", " ", text.lower()).split())
+    return words in ANSWER_WORDS or words.replace(" ", "") in ("ok",)
+
+
 def sounds_finished(text: str) -> bool:
-    """True when a transcript reads as a complete utterance: it ends in . ? or !
-    (not an ellipsis) and its last word is not a filler or dangling connective."""
+    """True when a transcript reads as a complete utterance: a lone answer
+    word, or it ends in . ? or ! (not an ellipsis) and its last word is not a
+    filler or dangling connective."""
+    if is_answer(text):
+        return True
     text = text.strip()
     if not text or text.endswith(("...", "\u2026")) or text[-1] not in ".?!":
         return False

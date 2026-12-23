@@ -23,15 +23,42 @@ def test_yes_after_her_name_offer_loads_the_name_skill():
 
 
 @pytest.mark.parametrize("words", [
-    "What's my strong level?", "Bring my in-between level up to 40 percent.",
-    "What's the threshold?", "What percent is my match?", "Set the match level to 51%.",
+    "Bring my in-between level up to 40 percent.", "Set the match level to 51%.",
+    "Raise my strong level.", "Can you lower the threshold a bit?",
+    "Take my strong level down to 48.", "Change my match level.",
 ])
-def test_level_talk_loads_the_levels_skill(words):
+def test_level_change_requests_load_the_levels_skill(words):
     assert _names(words) == ["levels"]
 
 
-def test_yes_after_a_level_proposal_loads_the_levels_skill():
-    assert _names("Yes.", "I can raise your strong level to 52 percent. Say confirm.") == ["levels"]
+@pytest.mark.parametrize("words", [
+    "What's my strong level?", "What's the threshold?", "What percent is my match?",
+    "Check my strong level.", "Can you verify my level?", "Verify my match level for me.",
+])
+def test_level_questions_load_no_skill(words):
+    assert _names(words) == []
+
+
+@pytest.mark.parametrize("words", ["Confirm", "Confirm.", "Yes.", "Okay, do it.", "Go ahead."])
+def test_a_yes_while_a_level_proposal_waits_loads_the_levels_skill(words):
+    assert [s.name for s in skills_for(words, None, proposal_waits=True)] == ["levels"]
+
+
+def test_a_yes_with_no_proposal_waiting_loads_no_skill():
+    assert _names("Yes.", "I can raise your strong level to 52 percent. Say confirm.") == []
+    assert _names("Confirm.") == []
+
+
+def test_undo_loads_the_levels_skill_only_while_a_change_is_undoable():
+    assert [s.name for s in skills_for("Undo that.", None, undoable=True)] == ["levels"]
+    assert [s.name for s in skills_for("Put it back.", None, undoable=True)] == ["levels"]
+    assert _names("Undo that.") == []
+
+
+@pytest.mark.parametrize("words", ["Okay, thanks.", "Thank you.", "Great.", "Sounds good."])
+def test_ordinary_words_after_her_level_answer_load_no_skill(words):
+    reply = "Your strong level is 52 percent and your in-between level is 35 percent."
+    assert _names(words, reply) == []
 
 
 def test_her_match_percentage_alone_loads_no_skill():

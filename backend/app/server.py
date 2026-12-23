@@ -65,6 +65,7 @@ from app.turn_stream import (
     TURN_SILENCE_SECONDS,
     UNFINISHED_SILENCE_SECONDS,
     TurnStream,
+    is_answer,
     sounds_finished,
 )
 
@@ -98,7 +99,7 @@ CUT_OFF_MARK = "(cut off)"
 MAX_TOOL_ROUNDS = 3
 # A thinking request with no sentence ready after this long says a filler
 # first, so the pause doesn't sound like she missed it.
-FILLER_AFTER_SECONDS = 1.2
+FILLER_AFTER_SECONDS = 2.0
 FILLERS = ("One moment.", "Give me a second.", "Let me work on that.")
 
 
@@ -830,9 +831,18 @@ class _Session:
         still current when it finishes, it confirms or cancels a draft waiting
         on it, and a quick end may draft from it at once."""
         try:
-            text = await asyncio.to_thread(
-                self._stt.transcribe, pcm16_bytes_to_float32(stream.audio())
-            )
+            if stream.follow_up and not stream.has_enough_speech():
+                # A short follow-up may end quickly on a lone answer word, so its
+                # text must be speech by Whisper's own rating, as a probe's is
+                # (a cough writes "Thank you." and the like).
+                text = await asyncio.to_thread(
+                    self._stt.transcribe, pcm16_bytes_to_float32(stream.audio()),
+                    max_no_speech_prob=PROBE_MAX_NO_SPEECH_PROB,
+                )
+            else:
+                text = await asyncio.to_thread(
+                    self._stt.transcribe, pcm16_bytes_to_float32(stream.audio())
+                )
         except asyncio.CancelledError:
             if self._speculation is asyncio.current_task():
                 if self._speculation_voiced == stream.voiced_seconds:
@@ -936,6 +946,10 @@ class _Session:
         if not current or text is None:
             current, text = self._current_result(self._fast_result, stream)
         finished = current and text is not None and sounds_finished(text)
+        if current and text == "" and stream.follow_up and not stream.has_enough_speech():
+            # The probe-checked text of a short follow-up held no speech: it
+            # will be dropped, so it waits no longer than a finished one.
+            finished = True
         stream.silence_limit = TURN_SILENCE_SECONDS if finished else UNFINISHED_SILENCE_SECONDS
 
     def _current_speculation(self, stream: TurnStream) -> asyncio.Task | None:
@@ -961,17 +975,22 @@ class _Session:
         if stream.silence_seconds < QUICK_SILENCE_SECONDS:
             return
         short = not stream.has_enough_speech()
-        if short and stream.follow_up:
-            return
         accurate_done, accurate = self._current_result(self._accurate_result, stream)
         fast_done, fast = self._current_result(self._fast_result, stream)
+        if short and stream.follow_up:
+            # A short follow-up drafts only on a lone answer word ("Yes.",
+            # "Confirm") in the probe-checked accurate text; anything else
+            # waits for the fallback as before.
+            if not accurate_done or accurate is None or not is_answer(accurate):
+                return
+            fast_done, fast = False, None
         if accurate_done:
             text, source = accurate, "accurate"
         else:
             text, source = (fast if fast_done else None), "fast"
         if text is None or not sounds_finished(text):
             return
-        if short and not _asks_her_something(text):
+        if short and not stream.follow_up and not _asks_her_something(text):
             return
         # Enrolment turns are fixed replies that save voiceprints: never drafted.
         if self._enrolment is not None and any(
@@ -1123,6 +1142,10 @@ class _Session:
                     named = result[2] if result is not None and result[0] is stream else None
                 elif speculation is not None and not check_follow_up:
                     named = await speculation
+                if named == "" and stream.follow_up and not check_follow_up:
+                    # A short follow-up's speculation is probe-checked; while a
+                    # yes waits, its words are judged unfiltered as before.
+                    named = None
                 if named is None and check_follow_up:
                     named = await asyncio.to_thread(
                         self._stt.transcribe, pcm16_bytes_to_float32(stream.audio()),
@@ -1459,6 +1482,15 @@ def awaits_yes(session, clock: Callable[[], float] = time.monotonic) -> str | No
     return None
 
 
+def level_state(session, clock: Callable[[], float] = time.monotonic) -> tuple[bool, bool]:
+    """(a level proposal waits for a yes, a level change can still be undone)."""
+    if session is None:
+        return False, False
+    waits = bool(pending_line(getattr(session, "pending", None), clock))
+    changed = getattr(session, "level_changed_at", None)
+    return waits, changed is not None and clock() - changed <= LEVEL_UNDO_WINDOW_SECONDS
+
+
 def confirms(text: str, awaiting: str | None = "yes") -> bool:
     """The words answer what waits: a yes or an undo while a yes waits, only
     an undo while only an undo is possible; never a refusal."""
@@ -1687,7 +1719,9 @@ def _generate_and_synthesize(
     and goes on; caught in a round without tools, she says UNCHECKED_TEXT.
 
     With think (a skill was loaded) every request that isn't forced to a named
-    tool reasons first; after a truth-check catch the rest of the turn thinks.
+    tool reasons first, until the forced tool (first_tool) returns ok: the
+    action is done and she only words it; after a truth-check catch the rest
+    of the turn thinks.
     A thinking request with no sentence after FILLER_AFTER_SECONDS puts one
     ("filler", text, rate) and its ("filler_audio") once per turn, only once the
     turn has committed (gate.committed) and never after a cancel."""
@@ -1847,9 +1881,14 @@ def _generate_and_synthesize(
             gate.event.wait()
         return gate.approved and not cancel.is_set()
 
-    def run_tools(round_no: int, calls: list[ToolCall], messages: list) -> bool:
+    forced_done = False  # this turn's forced tool ran ok
+
+    def run_tools(round_no: int, calls: list[ToolCall], messages: list,
+                  forced: str | None = None) -> bool:
         """Run one round's calls, adding the assistant message and the results
-        to messages. False when the reply must stop."""
+        to messages. False when the reply must stop. The forced tool (named by
+        forced) returning ok sets forced_done."""
+        nonlocal forced_done
         ids = [call.id or f"call_{round_no}_{n}" for n, call in enumerate(calls)]
         messages.append({
             "role": "assistant", "content": "".join(rounds[-1]),
@@ -1876,6 +1915,8 @@ def _generate_and_synthesize(
                 return False
             if truth is not None:
                 truth.tried(call.name)
+            if status == "ok" and forced is not None and call.name == forced:
+                forced_done = True
             if status == "ok" and ctx.session is not None:
                 ctx.session.add_result(result)
             if status == "ok" and truth is not None:
@@ -1952,8 +1993,13 @@ def _generate_and_synthesize(
                 round_no += 1
                 continue
             if calls and offer is not None:
-                if not run_tools(round_no, calls, messages):
+                forced = choice["function"]["name"] if isinstance(choice, dict) else None
+                if not run_tools(round_no, calls, messages, forced):
                     break
+                if forced is not None and forced_done:
+                    # The forced action is done: she only words the result, so
+                    # no thinking (a later truth-check catch turns it back on).
+                    think = False
                 round_no += 1
                 continue
             if only_tool_call or (calls and len(spoken) == spoken_before):
@@ -2243,7 +2289,9 @@ async def _handle_utterance(
         last_reply = next((m["content"] for m in reversed(history)
                            if m.get("role") == "assistant"), "")
         # A multi-step tool task gets its how-to, and the turn thinks first.
-        skills = skills_for(transcript, last_reply)
+        proposal_waits, undoable = level_state(voice_session)
+        skills = skills_for(transcript, last_reply, proposal_waits=proposal_waits,
+                            undoable=undoable)
         if skills:
             now += "\n" + skill_lines(skills)
             logger.info("skills loaded: %s", ", ".join(sk.name for sk in skills))

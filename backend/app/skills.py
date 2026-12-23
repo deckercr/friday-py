@@ -3,7 +3,9 @@
 user's words, or her last reply, is added to that turn's instructions as a
 "Skill: ..." line, and the turn thinks before it acts. Replayed against her
 real model, a how-to plus thinking made her call the tool every time; either
-alone did not."""
+alone did not. The levels skill goes only by the user's words asking for a
+change, a confirm or an undo: questions about a level, and her own level
+talk, load nothing (live, it made thanks and checks think and say a filler)."""
 import re
 from dataclasses import dataclass
 
@@ -14,10 +16,13 @@ class Skill:
     heard: re.Pattern  # matched against the user's words
     how_to: str
     offered: re.Pattern | None = None  # matched against her last reply (default: heard)
+    user_only: bool = False  # never loaded by her last reply
 
     def matches(self, transcript: str, last_reply: str | None) -> bool:
         if self.heard.search(transcript or ""):
             return True
+        if self.user_only:
+            return False
         offered = self.offered if self.offered is not None else self.heard
         return bool(last_reply) and bool(offered.search(last_reply))
 
@@ -37,17 +42,40 @@ NAME = Skill(
 )
 
 _LEVEL_WORDS = (r"\b(?:match|strong|in-between|between)\s+levels?\b|\bthresholds?\b"
-                r"|\bmatch\s+percentage\b")
+                r"|\bmatch\s+percentage\b|\b(?:percent|%)[^.?!]*\bmatch\b"
+                r"|\bmatch\b[^.?!]*(?:\bpercent\b|%)|\bmy\s+levels?\b")
+_LEVEL_CHANGE = (r"\b(?:set|raise|lower|bring|take|turn|push|adjust|update|go|increase|decrease|"
+                 r"change|drop|bump|move)\b")
+# A change verb and a level in the same sentence, either order.
+_LEVEL_ASK = re.compile(rf"{_LEVEL_CHANGE}[^.?!]*(?:{_LEVEL_WORDS})"
+                        rf"|(?:{_LEVEL_WORDS})[^.?!]*{_LEVEL_CHANGE}", _I)
+_LEVEL_YES = re.compile(r"\b(?:yes|yeah|yep|yup|sure|ok(?:ay)?|confirm(?:ed)?|do it|go ahead"
+                        r"|please do|apply)\b", _I)
+_LEVEL_UNDO = re.compile(r"\b(?:undo|put it back|change it back|set it back|revert)\b", _I)
 LEVELS = Skill(
     "levels",
-    re.compile(_LEVEL_WORDS + r"|\b(?:percent|%)[^.?!]*\bmatch\b|\bmatch\b[^.?!]*(?:\bpercent\b|%)", _I),
+    _LEVEL_ASK,
     "changing a voice match level. To change a level call propose_match_level (value as a "
     "fraction, 0.51 for 51%), then tell them to confirm; on their yes call confirm_match_level; "
     "'undo that' calls undo_match_level. Never say a level changed unless a tool returned ok "
     "this turn. Use the numbers in 'Changes allowed right now'.",
-    # Her "74 percent match" in a who's-talking answer is no level talk.
-    offered=re.compile(_LEVEL_WORDS, _I),
+    user_only=True,
 )
+
+
+def wants_level_step(transcript: str, proposal_waits: bool = False,
+                     undoable: bool = False) -> bool:
+    """The user's words ask to change a level, say yes to a waiting level
+    proposal, or undo a level change (one that is still undoable, or a level
+    they name)."""
+    text = transcript or ""
+    if _LEVEL_ASK.search(text):
+        return True
+    if proposal_waits and _LEVEL_YES.search(text):
+        return True
+    return bool(_LEVEL_UNDO.search(text)) and (
+        undoable or proposal_waits or bool(re.search(_LEVEL_WORDS, text, _I)))
+
 
 REMOVAL = Skill(
     "removal",
@@ -69,9 +97,14 @@ ENROLMENT = Skill(
 SKILLS = (NAME, LEVELS, REMOVAL, ENROLMENT)
 
 
-def skills_for(transcript: str, last_reply: str | None) -> list[Skill]:
-    """The skills whose triggers match the user's words or her last reply."""
-    return [s for s in SKILLS if s.matches(transcript, last_reply)]
+def skills_for(transcript: str, last_reply: str | None, *, proposal_waits: bool = False,
+               undoable: bool = False) -> list[Skill]:
+    """The skills whose triggers match the user's words or her last reply; the
+    levels skill by wants_level_step (proposal_waits: a level proposal waits
+    for a yes; undoable: a level change can still be undone)."""
+    return [s for s in SKILLS
+            if (wants_level_step(transcript, proposal_waits, undoable) if s is LEVELS
+                else s.matches(transcript, last_reply))]
 
 
 def skill_lines(skills: list[Skill]) -> str:

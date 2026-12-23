@@ -5852,7 +5852,7 @@ def _name_box(events=None):
 
 def test_a_skill_turn_carries_the_how_to_and_thinks():
     llm = ScriptedToolLlm(["Your strong level is fifty percent, as the details say."])
-    client = TestClient(create_app(ScriptedStt("What's my strong level?"), FakeTts(), llm,
+    client = TestClient(create_app(ScriptedStt("Raise my strong level, please."), FakeTts(), llm,
                                    tools=_weather_box()))
     with client.websocket_connect("/ws/session?client=tray") as ws:
         _one_turn(ws)
@@ -5892,7 +5892,8 @@ def test_a_round_forced_to_a_named_tool_does_not_think():
     _generate_and_synthesize(llm, FakeTts(), [{"role": "user", "content": "Call me Rick."}], q,
                              threading.Event(), _name_box(), ToolContext(), None, None,
                              "set_my_name", True)
-    assert llm.thinks == [False, True]
+    # The forced call returned ok: the wording round does not think either.
+    assert llm.thinks == [False, False]
 
 
 class _SlowThinker(ScriptedToolLlm):
@@ -5995,7 +5996,7 @@ def test_the_filler_is_heard_but_never_kept_in_history_or_archive(quick_filler):
     from app.server import FILLERS
     archive = FlagArchive()
     llm = _SlowThinker(THREE)
-    client = TestClient(create_app(ScriptedStt("What's my strong level?", "utterance 2"),
+    client = TestClient(create_app(ScriptedStt("Raise my strong level, please.", "utterance 2"),
                                    FakeTts(), llm, archive, tools=_weather_box()))
     with client.websocket_connect(TRAY_PLAYED) as ws:
         messages = _one_turn(ws)
@@ -6007,8 +6008,8 @@ def test_the_filler_is_heard_but_never_kept_in_history_or_archive(quick_filler):
         ws.send_text(json.dumps({"type": "played", "sentences": 2, "complete": False}))
         assert _wait_until(lambda: _records(archive))
         _one_turn(ws)
-    assert _records(archive)[0] == ("record", "What's my strong level?", "One two three four.",
-                                    False, True)
+    assert _records(archive)[0] == ("record", "Raise my strong level, please.",
+                                    "One two three four.", False, True)
     said = [m["content"] for m in llm.calls[1] if m["role"] == "assistant"]
     assert said == ["One two three four. (cut off)"]
 
@@ -6105,3 +6106,139 @@ def test_a_filler_after_a_real_sentence_shifts_only_later_played_counts(quick_fi
     said = [m["content"] for m in llm.calls[-1] if m["role"] == "assistant"]
     assert said[0] == "Sure, I can do that now. (cut off)"
 
+
+
+# --- Live fixes round 3: fewer fillers, quick short answers -------------------
+
+
+def test_a_level_question_turn_loads_no_skill_and_does_not_think():
+    llm = ScriptedToolLlm(["Your strong level is the one shown in your voice details."])
+    client = TestClient(create_app(ScriptedStt("What's my strong level?"), FakeTts(), llm,
+                                   tools=_weather_box()))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _one_turn(ws)
+    assert "Skill:" not in " ".join(m["content"] for m in llm.calls[0] if m["role"] == "system")
+    assert llm.thinks == [False]
+
+
+def test_thanks_after_her_level_answer_loads_no_skill():
+    llm = ScriptedToolLlm(["Your strong level is the one shown in your voice details."],
+                          ["You're welcome."])
+    stt = TextStt("What's my strong level?", "Okay, thanks.")
+    client = TestClient(create_app(stt, FakeTts(), llm, tools=_weather_box()))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _one_turn(ws)
+        _one_turn(ws)
+    assert all("Skill:" not in " ".join(m["content"] for m in call if m["role"] == "system")
+               for call in llm.calls)
+    assert llm.thinks == [False, False]
+
+
+def test_confirm_while_a_proposal_waits_loads_the_levels_skill(monkeypatch):
+    llm = ScriptedToolLlm([[ToolCall("c", "confirm_match_level", "{}")]], ["Done."])
+    client = TestClient(_confirm_app(monkeypatch, ScriptedStt("Confirm."), llm, waiting=True))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _one_turn(ws)
+    system = " ".join(m["content"] for m in llm.calls[0] if m["role"] == "system")
+    assert "Skill: changing a voice match level." in system
+
+
+def test_filler_waits_two_seconds():
+    from app.server import FILLER_AFTER_SECONDS
+    assert FILLER_AFTER_SECONDS == 2.0
+
+
+def test_a_forced_tool_that_fails_leaves_thinking_on():
+    from app.server import _generate_and_synthesize
+    from app.tools import ToolContext, ToolFailed
+
+    def fail(args, ctx):
+        raise ToolFailed("no")
+
+    box = ToolBox([Tool("set_my_name", "Set the name.",
+                        {"type": "object", "properties": {"name": {"type": "string"}},
+                         "required": ["name"]}, fail, changes_state=True)])
+    llm = ScriptedToolLlm([[ToolCall("c", "set_my_name", '{"name": "Rick"}')]],
+                          ["Sorry, that didn't work this time."])
+    q: queue.Queue = queue.Queue()
+    _generate_and_synthesize(llm, FakeTts(), [{"role": "user", "content": "Call me Rick."}], q,
+                             threading.Event(), box, ToolContext(), None, None,
+                             "set_my_name", True)
+    assert llm.thinks == [False, True]
+
+
+def test_a_catch_after_an_ok_forced_tool_still_thinks_on_the_retry():
+    from app.server import _generate_and_synthesize
+    from app.tools import ToolContext
+    from app.truth import TruthCheck
+    llm = ScriptedToolLlm([[ToolCall("n", "set_my_name", '{"name": "Rick"}')]],
+                          [GUESS],
+                          [[ToolCall("w", "weather", "{}")]],
+                          ["It's 55 degrees and overcast out there."])
+    q: queue.Queue = queue.Queue()
+    _generate_and_synthesize(llm, FakeTts(), [{"role": "user", "content": "Call me Rick."}], q,
+                             threading.Event(), _name_box(), ToolContext(), None,
+                             TruthCheck(["Call me Rick."]), "set_my_name", True)
+    assert llm.thinks == [False, False, True, True]
+
+
+def _short_follow_up(ws, chunks=FALLBACK_CHUNKS - 1):
+    """A 0.32 s follow-up, then silence never long enough for the 1.5 s fallback."""
+    _stream_start(ws, 1, follow_up=True)
+    ws.send_bytes(_pcm(1000, 4 * CHUNK_SECONDS))
+    _send_chunks(ws, 0, chunks)
+
+
+def test_a_short_follow_up_yes_ends_after_the_quick_pause(caplog):
+    caplog.set_level(logging.INFO, logger="app.server")
+    stt = NoSpeechStt("Yes.", 0.02)
+    client = _quick_app(stt, FakeLlm(["Great, let's go."]), partial_stt=FixedPartialStt("Yes."))
+    with client.websocket_connect("/ws/session") as ws:
+        _short_follow_up(ws)
+        assert _wait_until(lambda: any("ended (quick)" in m for m in _messages(caplog)),
+                           timeout=1.0)
+        assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": False}
+        transcript, texts = _drain_reply(ws)
+    assert transcript == {"type": "transcript", "text": "Yes."}
+    assert texts == ["Great, let's go."]
+    assert 0.15 in stt.limits  # the quick check heard it as speech
+    assert any(m.startswith("turn 1 drafted after 0.") for m in _messages(caplog))
+
+
+def test_a_short_unpunctuated_confirm_with_a_proposal_waiting_ends_quickly(monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger="app.server")
+    llm = ScriptedToolLlm([[ToolCall("c", "confirm_match_level", "{}")]], ["Done, it's set."])
+    client = TestClient(_confirm_app(monkeypatch, NoSpeechStt("Confirm", 0.02), llm,
+                                     waiting=True))
+    with client.websocket_connect("/ws/session") as ws:
+        _short_follow_up(ws)
+        assert _wait_until(lambda: any("ended (quick)" in m for m in _messages(caplog)),
+                           timeout=1.0)
+        assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": False}
+        _drain_reply(ws)
+    assert llm.choices[0] == {"type": "function", "function": {"name": "confirm_match_level"}}
+
+
+@pytest.mark.parametrize("text,prob", [("Thank you.", 0.02), ("Yes.", 0.6)])
+def test_a_cough_or_noise_follow_up_takes_no_quick_path_and_drops(caplog, text, prob):
+    caplog.set_level(logging.INFO, logger="app.server")
+    llm = FakeLlm(["Unused."])
+    client = _quick_app(NoSpeechStt(text, prob), llm, partial_stt=FixedPartialStt(text))
+    with client.websocket_connect("/ws/session") as ws:
+        _short_follow_up(ws, chunks=UNFINISHED_CHUNKS)
+        assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": True}
+        assert _next_message(ws)["type"] == "response_complete"
+    assert llm.calls == []
+    assert not any("drafted" in m for m in _messages(caplog))
+
+
+def test_a_short_wake_turn_answer_word_keeps_todays_rules(caplog):
+    caplog.set_level(logging.INFO, logger="app.server")
+    llm = FakeLlm(["Unused."])
+    client = _quick_app(NoSpeechStt("Yes.", 0.02), llm, partial_stt=FixedPartialStt("Yes."))
+    with client.websocket_connect("/ws/session") as ws:
+        _stream_start(ws, 1)
+        ws.send_bytes(_pcm(1000, 4 * CHUNK_SECONDS))
+        _send_chunks(ws, 0, UNFINISHED_CHUNKS)
+        assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": True}
+    assert not any("drafted" in m for m in _messages(caplog))
