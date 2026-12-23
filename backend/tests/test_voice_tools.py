@@ -98,10 +98,10 @@ class FakeSession:
 
 
 def run(name, args, m=None, prints=None, levels=None, session=None, may_write=lambda: True,
-        clock=None, has_speaker=True):
+        clock=None, has_speaker=True, people_name=lambda pid: "Rick"):
     prints = prints or FakePrints()
     kwargs = {"clock": clock} if clock else {}
-    box = ToolBox(voice_tools(prints, levels or FakeLevels(), lambda pid: "Rick", **kwargs))
+    box = ToolBox(voice_tools(prints, levels or FakeLevels(), people_name, **kwargs))
     ctx = ToolContext(speaker=(lambda: m) if has_speaker else None, session=session or FakeSession(FakeEnrolment()),
                       may_write=may_write)
     return box.run_with_status(ToolCall("1", name, json.dumps(args)), ctx)
@@ -117,11 +117,42 @@ def test_tools_in_order():
 def test_status_strong_match_reports_own_stats():
     text, status = run("voice_id_status", {}, m=match(), levels=FakeLevels(own=True))
     assert status == "ok"
-    for part in ("78%", "average 74%", "3 readings, 2 learned", "strong 0.50", "your own", "0.31"):
+    for part in ("78%", "average 74%", "3 readings, 2 learned", "strong 0.50", "Rick's own", "0.31"):
         assert part in text
     assert "embedding" not in text.lower()
     household, _ = run("voice_id_status", {}, m=match(), levels=FakeLevels(own=False, floor=None))
     assert "the household's" in household and "No other voice measured yet" in household
+
+
+def test_status_names_the_speaker_by_the_stored_name():
+    text, _ = run("voice_id_status", {}, m=match(), levels=FakeLevels(own=True))
+    assert text.startswith("This turn: Rick, 78% match.")
+    assert "against Rick is 0.31" in text and "Rick's own" in text and " you" not in text
+
+
+def test_status_prefers_the_stored_name_over_the_name_read_with_the_prints():
+    # The name was changed after the prints were read: the stored one wins.
+    text, _ = run("voice_id_status", {}, m=match(), people_name=lambda pid: "Ricky")
+    assert text.startswith("This turn: Ricky, 78% match.") and "Rick," not in text
+
+
+def test_status_for_an_unnamed_speaker_keeps_you():
+    unnamed = VoiceMatch("scored", 3.0, "yeti", best_person_id=1, best_name=None, best_score=0.78,
+                         strong_level=0.50, between_level=0.35)
+    text, _ = run("voice_id_status", {}, m=unnamed, levels=FakeLevels(own=True),
+                  people_name=lambda pid: None)
+    assert text.startswith("This turn: you, 78% match.")
+    assert "against you is 0.31" in text and "your own" in text
+    assert "No level changes of yours to undo." in text
+
+
+def test_status_names_only_the_matched_speaker():
+    m = VoiceMatch("scored", 3.0, "yeti", best_person_id=2, best_name="Allie", best_score=0.70,
+                   strong_level=0.50, between_level=0.35, second_person_id=1, second_name="Rick",
+                   second_score=0.4)
+    names = {1: "Rick", 2: "Allie"}
+    text, _ = run("voice_id_status", {}, m=m, people_name=names.get)
+    assert "Allie" in text and "Rick" not in text
 
 
 def test_status_weak_match_reports_only_turn_and_household_levels():
@@ -289,7 +320,7 @@ def test_status_lists_allowed_changes_and_the_last_change():
     text, status = run("voice_id_status", {}, m=match(), levels=lv)
     assert status == "ok", text
     assert "Changes allowed right now: strong 0.45 to 0.55; in-between 0.35 to 0.40." in text
-    assert "No level changes of yours to undo." in text
+    assert "Rick has no level changes to undo." in text
     lv.last = [LevelRow("strong", 0.50, 0.51, 3)]
     text, _ = run("voice_id_status", {}, m=match(), levels=lv)
     assert "The last change can be undone: strong 0.51 back to 0.50." in text
@@ -341,8 +372,8 @@ def test_status_on_a_too_short_turn_uses_the_previous_known_voice():
     short = match(known=False, reason="too_short")
     lv = FakeLevels(own=True)
     text, _ = run("voice_id_status", {}, m=short, levels=lv, session=PrevSession(match()))
-    assert text.startswith("This turn was too short to score; from your last scored turn: ")
-    assert "78%" in text and "your own" in text and "Changes in the last 24 hours" in text \
+    assert text.startswith("This turn was too short to score; from your last scored turn: Rick, 78%")
+    assert "78%" in text and "Rick's own" in text and "Changes in the last 24 hours" in text \
         or "No level changes in the last 24 hours" in text
     assert "wasn't scored" not in text
 

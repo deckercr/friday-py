@@ -100,7 +100,21 @@ MAX_TOOL_ROUNDS = 3
 # A spoken turn with no sentence of hers sent this long after the user's
 # speech ended says a filler, so the pause doesn't sound like she missed it.
 FILLER_AFTER_SPEECH_SECONDS = 3.5
-FILLERS = ("One moment.", "Give me a second.", "Let me work on that.")
+# Neutral lines only: "Let me work on that." sounded wrong after a thank-you.
+FILLERS = ("One moment.", "Give me a second.", "Just a second.")
+# A turn made only of thanks or closing words ("Okay, thank you.") gets no
+# filler: there is nothing to work on.
+_CLOSING_PHRASE = (r"(?:(?:ok(?:ay)?|alright|all right|great|perfect|cool)\s+)?"
+                   r"(?:thank\s+you(?:\s+(?:so|very)\s+much)?|thanks(?:\s+a\s+lot)?"
+                   r"|that'?s\s+(?:all|it)|(?:we'?re|i'?m)\s+good)")
+_CLOSING = re.compile(rf"(?:(?:{_CLOSING_PHRASE})(?:\s+friday)?\s*)+", re.IGNORECASE)
+
+
+def is_closing(transcript: str) -> bool:
+    """The words are only thanks or closing words (case and punctuation aside)."""
+    words = " ".join(re.sub(r"[^\w'\s]", " ", transcript or "").split()).lower()
+    words = re.sub(r"^(?:hey\s+)?friday\s+", "", words)
+    return bool(words) and _CLOSING.fullmatch(words + " ") is not None
 
 
 @dataclass
@@ -2326,7 +2340,7 @@ async def _handle_utterance(
                 target=_generate_and_synthesize,
                 args=(llm, tts, messages, result_queue, cancel, tools, ctx, commit_gate, truth,
                       forced_tool(transcript, voice_session, last_reply=last_reply), bool(skills),
-                      speech_ended_at),
+                      None if is_closing(transcript) else speech_ended_at),
                 daemon=True,
             )
             worker.start()

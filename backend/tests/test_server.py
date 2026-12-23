@@ -5164,6 +5164,53 @@ def test_voice_details_come_from_the_status_tool_for_a_known_voice():
     assert asyncio.run(_voice_details(None, known)) is None
 
 
+class _NamedPrints:
+    def sample_counts(self, pid):
+        return {}
+
+
+class _NamedLevels:
+    def household(self):
+        return Levels(0.50, 0.35, own=False)
+
+    def for_person(self, pid):
+        return Levels(0.50, 0.35, own=True)
+
+    def floor(self, pid):
+        return None
+
+    def recent_average(self, pid):
+        return None
+
+    def recent_changes(self, scopes, hours=24, limit=10):
+        return [], 0
+
+    def last_change(self, scope):
+        return None
+
+
+def test_voice_details_name_the_speaker_by_the_stored_name():
+    from app.server import _voice_details
+    from app.voiceid import VoiceMatch as VM
+    names = {1: "Rick"}
+    box = ToolBox(voice_tools(_NamedPrints(), _NamedLevels(), names.get))
+    rick = VM("scored", 3.0, "yeti", best_person_id=1, best_name=None, best_score=0.75,
+              strong_level=0.50)
+    details = asyncio.run(_voice_details(box, rick))
+    assert details.startswith("This turn: Rick, 75% match.")
+    assert "primary user" not in details
+    names.clear()
+    assert asyncio.run(_voice_details(box, rick)).startswith("This turn: you, 75% match.")
+
+    class Prev:
+        def previous_voice(self, within):
+            return rick
+    short = VM("too_short", 0.3, "yeti")
+    names[1] = "Rick"
+    assert asyncio.run(_voice_details(box, short, Prev())).startswith(
+        "This turn was too short to score; from your last scored turn: Rick, 75% match.")
+
+
 def test_level_intent_proposes_when_asked_to_set_a_level_to_a_number():
     from types import SimpleNamespace
     from app.server import level_intent
@@ -6145,14 +6192,16 @@ def test_no_filler_follows_a_real_sentence(quick_filler, spoken_turns):
 # --- Live fixes round 3: fewer fillers, quick short answers -------------------
 
 
-def test_a_level_question_turn_loads_no_skill_and_does_not_think():
+def test_a_level_question_turn_loads_the_levels_skill_and_thinks():
     llm = ScriptedToolLlm(["Your strong level is the one shown in your voice details."])
     client = TestClient(create_app(ScriptedStt("What's my strong level?"), FakeTts(), llm,
                                    tools=_weather_box()))
     with client.websocket_connect("/ws/session?client=tray") as ws:
         _one_turn(ws)
-    assert "Skill:" not in " ".join(m["content"] for m in llm.calls[0] if m["role"] == "system")
-    assert llm.thinks == [False]
+    system = " ".join(m["content"] for m in llm.calls[0] if m["role"] == "system")
+    assert "Skill: changing a voice match level." in system
+    assert "never propose a change unless they asked for one" in system
+    assert llm.thinks == [True]
 
 
 def test_thanks_after_her_level_answer_loads_no_skill():
@@ -6163,9 +6212,8 @@ def test_thanks_after_her_level_answer_loads_no_skill():
     with client.websocket_connect("/ws/session?client=tray") as ws:
         _one_turn(ws)
         _one_turn(ws)
-    assert all("Skill:" not in " ".join(m["content"] for m in call if m["role"] == "system")
-               for call in llm.calls)
-    assert llm.thinks == [False, False]
+    assert "Skill:" not in " ".join(m["content"] for m in llm.calls[1] if m["role"] == "system")
+    assert llm.thinks == [True, False]
 
 
 def test_confirm_while_a_proposal_waits_loads_the_levels_skill(monkeypatch):
@@ -6276,3 +6324,91 @@ def test_a_short_wake_turn_answer_word_keeps_todays_rules(caplog):
         _send_chunks(ws, 0, UNFINISHED_CHUNKS)
         assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": True}
     assert not any("drafted" in m for m in _messages(caplog))
+
+
+# --- Live fixes round 5: who's talking, one name, level checks, fitting fillers ---
+
+
+class _SlowLlm(ScriptedToolLlm):
+    """Every request waits `delay` before its first delta, thinking or not."""
+
+    def __init__(self, *rounds, delay=0.3):
+        super().__init__(*rounds)
+        self.delay = delay
+
+    def generate(self, history, should_stop=None, tools=None, tool_choice=None, think=False):
+        script = list(super().generate(history, should_stop, tools, tool_choice, think))
+        time.sleep(self.delay)
+        yield from script
+
+
+def test_fillers_are_neutral_lines_only():
+    from app.server import FILLERS
+    assert FILLERS == ("One moment.", "Give me a second.", "Just a second.")
+
+
+@pytest.mark.parametrize("words", [
+    "Okay, thank you.", "Thanks.", "Thank you, Friday.", "OK thanks", "Alright, thanks!",
+    "That's all.", "That's it.", "We're good.", "I'm good.", "Great, thanks.",
+    "Perfect, thanks.", "Cool thanks.", "Friday, thank you.",
+])
+def test_thanks_and_closings_are_recognised(words):
+    from app.server import is_closing
+    assert is_closing(words)
+
+
+@pytest.mark.parametrize("words", [
+    "Okay.", "What time is it?", "Thanks, what's the weather?", "Okay, check the weather.", "",
+    "Okay thank you, can you check my level?",
+])
+def test_other_turns_are_not_closings(words):
+    from app.server import is_closing
+    assert not is_closing(words)
+
+
+def test_a_slow_reply_to_thanks_gets_no_filler(quick_filler, spoken_turns):
+    llm = _SlowLlm(["You're welcome."])
+    client = TestClient(create_app(ScriptedStt("Okay, thank you."), FakeTts(), llm,
+                                   tools=_weather_box()))
+    with client.websocket_connect(TRAY_PLAYED) as ws:
+        texts = _texts_of(_one_turn(ws))
+    assert texts == ["You're welcome."]
+
+
+def test_a_slow_question_gets_a_neutral_filler(quick_filler, spoken_turns):
+    from app.server import FILLERS
+    llm = _SlowLlm(["It's a quarter past two in the afternoon."])
+    client = TestClient(create_app(ScriptedStt("What time is it?"), FakeTts(), llm,
+                                   tools=_weather_box()))
+    with client.websocket_connect(TRAY_PLAYED) as ws:
+        texts = _texts_of(_one_turn(ws))
+    assert texts[0] in FILLERS and texts[0] != "Let me work on that."
+    assert texts[1:] == ["It's a quarter past two in the afternoon."]
+
+
+def test_a_who_is_talking_question_loads_the_identity_skill_and_thinks():
+    llm = ScriptedToolLlm(["You're Rick."])
+    client = TestClient(create_app(
+        ScriptedStt("Can you verify that it actually says that I'm Rick and not the primary user?"),
+        FakeTts(), llm, tools=_weather_box()))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _one_turn(ws)
+    system = " ".join(m["content"] for m in llm.calls[0] if m["role"] == "system")
+    assert "Skill: saying who is talking." in system and "who_is_talking" in system
+    assert "Skill: changing the speaker's name." not in system
+    assert llm.thinks == [True]
+
+
+def test_a_level_check_loads_the_levels_skill_and_the_next_chat_turn_loads_nothing():
+    llm = ScriptedToolLlm(["Your strong level is 50 percent."], ["It's sunny out."])
+    stt = TextStt("can you check and make sure that the strong level is actually 50%",
+                  "Nice. What should I cook tonight?")
+    client = TestClient(create_app(stt, FakeTts(), llm, tools=_weather_box()))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _one_turn(ws)
+        _one_turn(ws)
+    first = " ".join(m["content"] for m in llm.calls[0] if m["role"] == "system")
+    second = " ".join(m["content"] for m in llm.calls[1] if m["role"] == "system")
+    assert "Skill: changing a voice match level." in first
+    assert "Skill:" not in second
+    assert llm.thinks == [True, False]

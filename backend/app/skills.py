@@ -3,9 +3,10 @@
 user's words, or her last reply, is added to that turn's instructions as a
 "Skill: ..." line, and the turn thinks before it acts. Replayed against her
 real model, a how-to plus thinking made her call the tool every time; either
-alone did not. The levels skill goes only by the user's words asking for a
-change, a confirm or an undo: questions about a level, and her own level
-talk, load nothing (live, it made thanks and checks think and say a filler)."""
+alone did not. The levels skill goes only by the user's words: any mention of
+a level, a yes while a proposal waits, or an undo; her own level talk loads
+nothing (live, it made thanks think and say a filler). Questions load it too:
+without it she proposed a change when asked to check a level."""
 import re
 from dataclasses import dataclass
 
@@ -44,44 +45,34 @@ NAME = Skill(
 _LEVEL_WORDS = (r"\b(?:match|strong|in-between|between)\s+levels?\b|\bthresholds?\b"
                 r"|\bmatch\s+percentage\b|\b(?:percent|%)[^.?!]*\bmatch\b"
                 r"|\bmatch\b[^.?!]*(?:\bpercent\b|%)|\bmy\s+levels?\b")
-_LEVEL_CHANGE = (r"\b(?:set|raise|lower|bring|take|turn|push|adjust|update|go|increase|decrease|"
-                 r"change|drop|bump|move)\b")
-# A change verb and a level in the same sentence, either order.
-_LEVEL_ASK = re.compile(rf"{_LEVEL_CHANGE}[^.?!]*(?:{_LEVEL_WORDS})"
-                        rf"|(?:{_LEVEL_WORDS})[^.?!]*{_LEVEL_CHANGE}", _I)
+_LEVEL_HEARD = re.compile(_LEVEL_WORDS, _I)
 _LEVEL_YES = re.compile(r"\b(?:yes|yeah|yep|yup|sure|ok(?:ay)?|confirm(?:ed)?|do it|go ahead"
                         r"|please do|apply)\b", _I)
 _LEVEL_UNDO = re.compile(r"\b(?:undo|put it back|change it back|set it back|revert)\b", _I)
-# A question about a level ("What is my strong level set to?", "How did my
-# strong level go?", "Is it set to 51?") asks nothing to change, even with a
-# change verb in it. "Can you set my level to 51%?" is no question: only the
-# words after the polite opening count.
-_LEVEL_QUESTION = re.compile(
-    r"\W*(?:(?:hey\s+)?friday\W+)?(?:(?:can|could|would|will)\s+you\s+(?:please\s+)?)?"
-    r"(?:what|what's|how|how's|is|are|was|which|check|verify|tell\s+me)\b", _I)
 LEVELS = Skill(
     "levels",
-    _LEVEL_ASK,
+    _LEVEL_HEARD,
     "changing a voice match level. To change a level call propose_match_level (value as a "
     "fraction, 0.51 for 51%), then tell them to confirm; on their yes call confirm_match_level; "
     "'undo that' calls undo_match_level. Never say a level changed unless a tool returned ok "
-    "this turn. Use the numbers in 'Changes allowed right now'.",
+    "this turn. Use the numbers in 'Changes allowed right now'. To check or report a level, "
+    "use the numbers in your instructions (or call voice_id_status); never propose a change "
+    "unless they asked for one.",
     user_only=True,
 )
 
 
 def wants_level_step(transcript: str, proposal_waits: bool = False,
                      undoable: bool = False) -> bool:
-    """The user's words ask to change a level, say yes to a waiting level
-    proposal, or undo a level change (one that is still undoable, or a level
-    they name)."""
+    """The user's words mention a level (asking for a change or about one),
+    say yes to a waiting level proposal, or undo a level change (one that is
+    still undoable, or a level they name)."""
     text = transcript or ""
-    if _LEVEL_ASK.search(text) and not _LEVEL_QUESTION.match(text):
+    if _LEVEL_HEARD.search(text):
         return True
     if proposal_waits and _LEVEL_YES.search(text):
         return True
-    return bool(_LEVEL_UNDO.search(text)) and (
-        undoable or proposal_waits or bool(re.search(_LEVEL_WORDS, text, _I)))
+    return bool(_LEVEL_UNDO.search(text)) and (undoable or proposal_waits)
 
 
 REMOVAL = Skill(
@@ -101,7 +92,24 @@ ENROLMENT = Skill(
     "what it returns. Never say a voice was learned unless a tool returned ok.",
 )
 
-SKILLS = (NAME, LEVELS, REMOVAL, ENROLMENT)
+_CHECK = r"\b(?:check|verify|confirm|make\s+sure|double[\s-]check|see\s+if)\b"
+IDENTITY = Skill(
+    "identity",
+    re.compile(r"\bwho\b[^.?!]*\b(?:talking|speaking)\b|\bwho\s+am\s+i\b"
+               r"|\bwho\b[^.?!]*\bthink\s+i\s+am\b|\bwhat(?:'s|\s+is)\s+my\s+name\b"
+               r"|\bwhat\s+name\b|\bprimary\s+user\b"
+               r"|\bdoes\s+it\s+(?:still\s+|actually\s+)?(?:say|show|list)\b"
+               rf"|{_CHECK}[^.?!]*(?:\bmy\s+name\b|\b(?:i'?m|i\s+am)\s+(?!not\b|going\b|gonna\b)\w+"
+               r"|\bwho\b)", _I),
+    "saying who is talking. To say who is talking or what name is stored, call who_is_talking "
+    "this turn and use the name it returns exactly. Never answer a name from earlier "
+    "conversations or memories — names can change. If it and the voice status disagree, "
+    "trust who_is_talking.",
+    user_only=True,
+)
+_IS_CHECK = re.compile(rf"{_CHECK}|\bdoes\s+it\b|\bis\s+it\b", _I)
+
+SKILLS = (NAME, IDENTITY, LEVELS, REMOVAL, ENROLMENT)
 
 
 def skills_for(transcript: str, last_reply: str | None, *, proposal_waits: bool = False,
@@ -109,9 +117,13 @@ def skills_for(transcript: str, last_reply: str | None, *, proposal_waits: bool 
     """The skills whose triggers match the user's words or her last reply; the
     levels skill by wants_level_step (proposal_waits: a level proposal waits
     for a yes; undoable: a level change can still be undone)."""
-    return [s for s in SKILLS
-            if (wants_level_step(transcript, proposal_waits, undoable) if s is LEVELS
-                else s.matches(transcript, last_reply))]
+    found = [s for s in SKILLS
+             if (wants_level_step(transcript, proposal_waits, undoable) if s is LEVELS
+                 else s.matches(transcript, last_reply))]
+    # "Verify my name is Rick" checks the name; it asks for no change.
+    if IDENTITY in found and _IS_CHECK.search(transcript or ""):
+        found = [s for s in found if s is not NAME]
+    return found
 
 
 def skill_lines(skills: list[Skill]) -> str:

@@ -34,19 +34,30 @@ def test_level_change_requests_load_the_levels_skill(words):
 @pytest.mark.parametrize("words", [
     "What's my strong level?", "What's the threshold?", "What percent is my match?",
     "Check my strong level.", "Can you verify my level?", "Verify my match level for me.",
+    "can you check and make sure that the strong level is actually 50%",
 ])
-def test_level_questions_load_no_skill(words):
-    assert _names(words) == []
+def test_level_questions_load_the_levels_skill(words):
+    assert _names(words) == ["levels"]
 
 
 @pytest.mark.parametrize("words", [
-    "What is my strong level set to?", "What's it set at?", "How did my strong level go?",
+    "What is my strong level set to?", "How did my strong level go?",
     "Can you check what my level is set to?", "Is my strong level set to 51?",
     "Friday, what is my match level set to?", "Hey Friday, how did my strong level go?",
     "Could you tell me what my strong level is set to?",
 ])
-def test_level_questions_with_change_verbs_load_no_skill(words):
-    assert _names(words) == []
+def test_level_questions_with_change_verbs_load_the_levels_skill(words):
+    assert _names(words) == ["levels"]
+
+
+def test_a_question_with_no_level_in_it_loads_no_skill():
+    assert _names("What's it set at?") == []
+
+
+def test_the_levels_how_to_says_not_to_propose_for_a_check():
+    lines = skill_lines(skills_for("Check my strong level.", None))
+    assert "never propose a change unless they asked for one" in lines
+    assert "voice_id_status" in lines
 
 
 @pytest.mark.parametrize("words", [
@@ -104,11 +115,38 @@ def test_enrolment_requests_load_the_enrolment_skill(words):
     ("What's the weather like?", "It's sunny."),
     ("Write me a Python function that adds two numbers.", None),
     ("What time is it?", "It's 11:30."),
-    ("Who's talking right now?", None),
     ("Thanks Friday.", "You're welcome, Rick."),
+    ("Who is the president of France?", None),
+    ("Make sure the lights are off.", None),
+    ("Check the weather for tomorrow.", None),
+    ("I'm going to bed.", "Your name is Rick, and you're talking now."),
 ])
 def test_ordinary_chat_loads_no_skill(words, reply):
     assert _names(words, reply) == []
+
+
+@pytest.mark.parametrize("words", [
+    "Who's talking right now?", "Who is speaking?", "Who am I?", "Who do you think I am?",
+    "What's my name?", "What is my name?", "What name do you have for me?",
+    "Can you check my name?", "verify that it actually says that I'm Rick and not the primary user?",
+    "Does it say Rick?", "Does it still show the primary user?", "Make sure that I'm Rick.",
+])
+def test_who_is_talking_questions_load_the_identity_skill(words):
+    assert _names(words) == ["identity"]
+
+
+def test_checking_a_name_loads_no_name_change():
+    assert _names("Can you verify my name is Rick?") == ["identity"]
+    assert _names("My name is Rick.") == ["name"]
+
+
+def test_her_reply_never_loads_the_identity_skill():
+    assert _names("Okay.", "It says the primary user. Who is talking now?") == []
+
+
+def test_identity_how_to_says_to_call_who_is_talking():
+    lines = skill_lines(skills_for("Who am I?", None))
+    assert "who_is_talking" in lines and "names can change" in lines
 
 
 def test_skill_lines_are_prefixed():
