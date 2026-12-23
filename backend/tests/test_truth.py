@@ -152,3 +152,27 @@ def test_i_tried_needs_some_tool_call_this_turn():
     assert t.check(s) == "claim"
     t.tried("propose_match_level")
     assert t.check(s) is None
+
+
+def test_a_name_change_claim_needs_set_my_name():
+    t = TruthCheck([])
+    for s in ("Done. Your name is set to Rick.", "I've changed your name to Rick.",
+              "Your name is now Rick.", "Your name's now Rick.", "Your name has been updated.",
+              "I set your name to Rick.", "Got it, your name is saved as Rick."):
+        assert t.check(s) == "claim", s
+
+
+def test_a_name_change_claim_passes_after_set_my_name_ran():
+    t = TruthCheck([])
+    t.tried("set_my_name")
+    assert t.check("Done. Your name is set to Rick.") == "claim"  # tried is not ok
+    t.ran("set_my_name")
+    assert t.check("Done. Your name is set to Rick.") is None
+
+
+def test_name_promises_questions_and_code_are_not_name_claims():
+    t = TruthCheck([])
+    for s in ("I'll call you Rick from now on.", "Your name is Rick.", "Should I set your name to Rick?",
+              "I'll set your name now.", "The file name has been changed in the code window.",
+              "The variable name is now updated.", "I can change your name if you like."):
+        assert t.check(s) is None, s

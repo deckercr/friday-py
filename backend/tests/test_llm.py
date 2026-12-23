@@ -314,3 +314,52 @@ def test_generate_sends_tool_choice_only_with_tools():
     list(_chat(_sse(_delta("ok"), "[DONE]"), seen=seen).generate(
         [{"role": "user", "content": "hi"}], tool_choice="required"))
     assert "tool_choice" not in json.loads(seen[0].content)
+
+
+def test_generate_with_think_sends_thinking_sampling_and_more_tokens():
+    seen = []
+    list(_chat(_sse(_delta("ok"), "[DONE]"), seen=seen).generate(
+        [{"role": "user", "content": "hi"}], think=True))
+    sent = json.loads(seen[0].content)
+    assert sent["chat_template_kwargs"] == {"enable_thinking": True}
+    assert sent["temperature"] == 0.6
+    assert sent["top_p"] == 0.95
+    assert sent["top_k"] == 20
+    assert sent["presence_penalty"] == 0.0
+    assert sent["max_tokens"] == 1500
+
+
+def test_thinking_stream_yields_only_the_answer():
+    # The shape Strata 0.2.32 streams with enable_thinking (seen live).
+    body = _sse({"choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}}]},
+                _delta(reasoning="The"), _delta(reasoning=" user asks."),
+                _delta("17 times 3"), _delta(" is 51."), "[DONE]")
+    out = list(_chat(body).generate([{"role": "user", "content": "hi"}], think=True))
+    assert "".join(out) == "17 times 3 is 51."
+
+
+def test_thinking_then_a_tool_call_yields_only_the_call():
+    body = _sse(_delta(reasoning="Call the tool."),
+                {"choices": [{"index": 0, "delta": {"tool_calls": [
+                    {"index": 0, "id": "c1", "function": {"name": "set_my_name",
+                                                          "arguments": '{"name":"Rick"}'}}]}}]},
+                "[DONE]")
+    out = list(_chat(body).generate([{"role": "user", "content": "hi"}], think=True))
+    assert out == [[ToolCall("c1", "set_my_name", '{"name":"Rick"}')]]
+
+
+def test_think_tags_in_content_are_stripped_even_when_split():
+    body = _sse(_delta("<thi"), _delta("nk>plan the"), _delta(" answer</th"), _delta("ink>Hello"),
+                _delta(" there."), "[DONE]")
+    assert "".join(_chat(body).generate([{"role": "user", "content": "hi"}])) == "Hello there."
+
+
+def test_a_stray_closing_think_tag_is_dropped():
+    body = _sse(_delta("Sure.</think> Done"), _delta(" now <b>ok</b>"), "[DONE]")
+    assert "".join(_chat(body).generate([{"role": "user", "content": "hi"}])) \
+        == "Sure. Done now <b>ok</b>"
+
+
+def test_text_ending_like_a_tag_start_is_kept_at_the_end():
+    body = _sse(_delta("a < b and x <"), "[DONE]")
+    assert "".join(_chat(body).generate([{"role": "user", "content": "hi"}])) == "a < b and x <"

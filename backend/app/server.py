@@ -49,6 +49,7 @@ from app.memory.recall import RecallResult
 from app.memory.store import PersonInfo
 from app.memory.visibility import Visibility, visible_layers
 from app.sentence_chunker import SentenceChunker
+from app.skills import skill_lines, skills_for
 from app.speech import FenceFilter, ToolCallFilter, strip_tool_calls, to_speech
 from app.enrolment import STOPPED_TEXT, Enrolment, parse_command
 from app.tools import ToolBox, ToolContext
@@ -95,6 +96,10 @@ MAX_PROBE_BYTES = SAMPLE_RATE * 2 * 5
 CUT_OFF_MARK = "(cut off)"
 # Rounds of tool calls one reply may make; the request after the last offers no tools.
 MAX_TOOL_ROUNDS = 3
+# A thinking request with no sentence ready after this long says a filler
+# first, so the pause doesn't sound like she missed it.
+FILLER_AFTER_SECONDS = 1.2
+FILLERS = ("One moment.", "Give me a second.", "Let me work on that.")
 
 
 @dataclass
@@ -293,6 +298,9 @@ class PendingTurn:
     no_extract: bool = False
     # The turn's voice id task, to file its score once the conversation exists.
     identify: asyncio.Task | None = None
+    # A filler went out before the reply: the client counts it as a played
+    # sentence, but it is not part of her answer.
+    filler: bool = False
 
 
 class _LockedSocket:
@@ -1180,6 +1188,8 @@ class _Session:
             return
         if sentences is None:
             sentences, complete = len(turn.sentences), not turn.interrupted
+        elif turn.filler:
+            sentences = max(0, sentences - 1)
         if complete:
             # She keeps her own code in the history so she can change it when asked.
             said = turn.written or " ".join(turn.sentences)
@@ -1487,6 +1497,36 @@ def level_intent(transcript: str, session, clock: Callable[[], float] = time.mon
     return None
 
 
+# "Call me Rick", "my name is Rick", "set my name to Rick": the name must look
+# like one (Whisper capitalises names), so "call me back" or "call me when..."
+# never force a change.
+_NAME_ASK = re.compile(
+    r"\b(?i:call\s+me|my\s+name\s+is|my\s+name's|(?:set|change|update)\s+my\s+name\s+to)"
+    r"\s+([A-Z][\w'-]*)")
+_NOT_NAMES = {"I", "Back", "Later", "When", "If", "Tomorrow", "Tonight", "Today", "Now", "Soon",
+              "Again", "Up", "Out", "At", "On", "In", "After", "Before", "Please", "Friday",
+              "Not", "Never", "Anytime", "Whenever", "Sometime"}
+
+
+def name_intent(transcript: str) -> str | None:
+    """set_my_name when the user's words plainly name themselves, else None."""
+    if _NEGATE.search(transcript):
+        return None
+    for m in _NAME_ASK.finditer(transcript):
+        if m.group(1) not in _NOT_NAMES:
+            return "set_my_name"
+    return None
+
+
+def forced_tool(transcript: str, session, last_reply: str = "",
+                clock: Callable[[], float] = time.monotonic) -> str | None:
+    """The tool the user's words plainly ask for (a level step or their name)."""
+    level = level_intent(transcript, session, clock, last_reply=last_reply)
+    if level is not None:
+        return level
+    return name_intent(transcript)
+
+
 VOICE_DETAILS_SECONDS = 0.3
 
 
@@ -1583,6 +1623,22 @@ class _CommitGate:
     def __init__(self):
         self.event = threading.Event()
         self.approved = False
+        # Set once the turn's transcript went out (at once for a turn that is
+        # no draft): only then may a filler be spoken.
+        self.committed = threading.Event()
+
+
+_filler_lock = threading.Lock()
+_filler_next = 0
+
+
+def next_filler() -> int:
+    """The index of the next filler, rotating across turns."""
+    global _filler_next
+    with _filler_lock:
+        index = _filler_next % len(FILLERS)
+        _filler_next += 1
+        return index
 
 
 def _join_rounds(texts: list[str]) -> str:
@@ -1599,7 +1655,7 @@ def _generate_and_synthesize(
     llm, tts, history, result_queue: queue.Queue, cancel: threading.Event | None = None,
     tools: ToolBox | None = None, ctx: ToolContext | None = None,
     gate: _CommitGate | None = None, truth: TruthCheck | None = None,
-    first_tool: str | None = None,
+    first_tool: str | None = None, think: bool = False,
 ) -> None:
     """Stream the model's reply and voice it sentence by sentence onto
     result_queue. Once cancel is set it stops between deltas (and between
@@ -1615,7 +1671,13 @@ def _generate_and_synthesize(
 
     With truth, a sentence holding a live figure (weather, voice match) that no
     source backs is never spoken: the round stops, she is told to look it up
-    and goes on; caught in a round without tools, she says UNCHECKED_TEXT."""
+    and goes on; caught in a round without tools, she says UNCHECKED_TEXT.
+
+    With think (a skill was loaded) every request that isn't forced to a named
+    tool reasons first; after a truth-check catch the rest of the turn thinks.
+    A thinking request with no sentence after FILLER_AFTER_SECONDS puts one
+    ("filler", text, rate) and its ("filler_audio") once per turn, only once the
+    turn has committed (gate.committed) and never after a cancel."""
     cancel = cancel if cancel is not None else threading.Event()
     ctx = ctx if ctx is not None else ToolContext()
     schemas = (tools.schemas(ctx.typed) or None) if tools is not None else None
@@ -1629,6 +1691,10 @@ def _generate_and_synthesize(
     first_audio_logged = False
 
     caught = False
+    # One sentence's voice at a time: a filler and the first real sentence
+    # never interleave on result_queue.
+    voice_lock = threading.Lock()
+    filler_used = False
     # System notes for the rounds after a catch, sent ahead of everything else
     # (the model's template takes system entries only at the front).
     lead: list[dict] = []
@@ -1641,7 +1707,7 @@ def _generate_and_synthesize(
             kind = truth.check(raw) if truth is not None and check else None
             if kind is not None:
                 if kind == "claim":
-                    logger.info("truth check caught a voice-change claim no tool made")
+                    logger.info("truth check caught a change claim no tool made")
                 else:
                     logger.info("truth check caught a %s figure with no source", kind)
                 caught = kind
@@ -1649,22 +1715,54 @@ def _generate_and_synthesize(
             sentence = to_speech(raw)
             if not sentence:
                 continue
-            # Announce the sentence with its first piece's sample rate, then
-            # pass each piece on as soon as the voice makes it.
-            announced = False
-            for rate, pcm in tts.speak(sentence):
-                if not announced:
-                    result_queue.put(("sentence", sentence, rate))
-                    announced = True
-                result_queue.put(("audio", pcm, None))
-                if not first_audio_logged:
-                    first_audio_logged = True
-                    logger.info("first audio after %d ms", (time.monotonic() - started) * 1000)
-                if cancel.is_set():
-                    break
+            with voice_lock:
+                voice(sentence, "sentence", "audio")
+                spoken.append(sentence)
+
+    def voice(sentence: str, kind: str, audio_kind: str) -> None:
+        """Announce the sentence with its first piece's sample rate, then pass
+        each piece on as soon as the voice makes it."""
+        nonlocal first_audio_logged
+        announced = False
+        for rate, pcm in tts.speak(sentence):
             if not announced:
-                result_queue.put(("sentence", sentence, SAMPLE_RATE))
-            spoken.append(sentence)
+                result_queue.put((kind, sentence, rate))
+                announced = True
+            result_queue.put((audio_kind, pcm, None))
+            if not first_audio_logged:
+                first_audio_logged = True
+                logger.info("first audio after %d ms", (time.monotonic() - started) * 1000)
+            if cancel.is_set():
+                break
+        if not announced:
+            result_queue.put((kind, sentence, SAMPLE_RATE))
+
+    def committed() -> bool:
+        if not ctx.draft:
+            return True
+        return gate is not None and gate.committed.is_set()
+
+    def filler_timer(spoken_at_start: int) -> threading.Timer | None:
+        """Arm the turn's one filler for a thinking request."""
+        if filler_used:
+            return None
+
+        def fire() -> None:
+            nonlocal filler_used
+            with voice_lock:
+                if filler_used or cancel.is_set() or len(spoken) != spoken_at_start \
+                        or not committed():
+                    return
+                filler_used = True
+                text = FILLERS[next_filler()]
+                logger.info("no sentence after %.1f s of thinking; saying %r",
+                            FILLER_AFTER_SECONDS, text)
+                voice(text, "filler", "filler_audio")
+
+        timer = threading.Timer(FILLER_AFTER_SECONDS, fire)
+        timer.daemon = True
+        timer.start()
+        return timer
 
     stream = None
 
@@ -1675,10 +1773,20 @@ def _generate_and_synthesize(
             with contextlib.suppress(Exception):
                 close()
 
-    def run(messages, offer, tool_choice: str | None = None) -> tuple[bool, list[ToolCall]]:
+    def run(messages, offer, tool_choice: str | None = None,
+            thinking: bool = False) -> tuple[bool, list[ToolCall]]:
         """One model reply, spoken as it streams. Returns whether it was
         nothing but raw tool-call text (so nothing to say), and the tool calls
         it ended with."""
+        timer = filler_timer(len(spoken)) if thinking else None
+        try:
+            return run_request(messages, offer, tool_choice, thinking)
+        finally:
+            if timer is not None:
+                timer.cancel()
+                timer.join()  # a filler already under way finishes first
+
+    def run_request(messages, offer, tool_choice, thinking) -> tuple[bool, list[ToolCall]]:
         nonlocal stream, chunker, fences
         close_stream()
         tool_calls = ToolCallFilter()
@@ -1686,10 +1794,12 @@ def _generate_and_synthesize(
         text: list[str] = []
         rounds.append(text)
         calls: list[ToolCall] = []
-        stream = (
-            llm.generate([*lead, *messages], should_stop=cancel.is_set, tools=offer, tool_choice=tool_choice)
-            if tool_choice else
-            llm.generate([*lead, *messages], should_stop=cancel.is_set, tools=offer))
+        extra = {}
+        if tool_choice:
+            extra["tool_choice"] = tool_choice
+        if thinking:
+            extra["think"] = True
+        stream = llm.generate([*lead, *messages], should_stop=cancel.is_set, tools=offer, **extra)
         for delta in stream:
             if cancel.is_set():
                 return False, []
@@ -1811,11 +1921,16 @@ def _generate_and_synthesize(
             force_tool = False
             spoken_before = len(spoken)
             spoken_before_round = spoken_before
-            only_tool_call, calls = run(messages, offer, choice)
+            # A request forced to a named tool needs no reasoning (seen live:
+            # ~250 reasoning tokens, a few seconds, for the same call).
+            thinking = think and not isinstance(choice, dict)
+            only_tool_call, calls = run(messages, offer, choice, thinking)
             if cancel.is_set():
                 break
             if caught:
                 kind = caught
+                # The retry thinks: it must look it up or own up, not guess again.
+                think = True
                 force_tool = kind != "claim"
                 stop_caught_round(messages)
                 if offer is None:
@@ -1970,6 +2085,9 @@ async def _handle_utterance(
         websocket = _LockedSocket(websocket)
     cancel = cancel if cancel is not None else threading.Event()
     committed = on_commit is None
+    commit_gate = _CommitGate()
+    if committed:
+        commit_gate.committed.set()
 
     async def commit() -> bool:
         """True once the transcript has gone out; False for a draft cancelled
@@ -1987,6 +2105,7 @@ async def _handle_utterance(
         if cancel.is_set():
             return False
         committed = True
+        commit_gate.committed.set()
         if voice_session is not None:
             voice_session.turn_no += 1
             voice_session.committed_this_turn = True
@@ -2108,6 +2227,13 @@ async def _handle_utterance(
         details = await _voice_details(tools, match, voice_session) if not typed else None
         if details:
             now += "\nYour voice ID details (current; answer from these): " + details
+        last_reply = next((m["content"] for m in reversed(history)
+                           if m.get("role") == "assistant"), "")
+        # A multi-step tool task gets its how-to, and the turn thinks first.
+        skills = skills_for(transcript, last_reply)
+        if skills:
+            now += "\n" + skill_lines(skills)
+            logger.info("skills loaded: %s", ", ".join(sk.name for sk in skills))
         leading = [
             {"role": "system", "content": text}
             for text in (now, block.text, note) if text is not None
@@ -2125,7 +2251,6 @@ async def _handle_utterance(
             [transcript, *(voice_session.recent_texts() if voice_session is not None else [])],
             [now],
         )
-        commit_gate = _CommitGate()
         tool_notes: list[str] = []
 
         async with llm_lock:
@@ -2133,15 +2258,14 @@ async def _handle_utterance(
             worker = threading.Thread(
                 target=_generate_and_synthesize,
                 args=(llm, tts, messages, result_queue, cancel, tools, ctx, commit_gate, truth,
-                      level_intent(transcript, voice_session,
-                                   last_reply=next((m["content"] for m in reversed(history)
-                                                    if m.get("role") == "assistant"), ""))),
+                      forced_tool(transcript, voice_session, last_reply=last_reply), bool(skills)),
                 daemon=True,
             )
             worker.start()
 
             sentences: list[str] = []
             sent = 0  # response_text messages that went out
+            filler_sent = False
             written_response = ""
             try:
                 while True:
@@ -2159,6 +2283,16 @@ async def _handle_utterance(
                             sent += 1
                     elif kind == "audio":
                         if committed:
+                            await websocket.send_bytes(payload, unless=cancel)
+                    elif kind == "filler":
+                        # Never commits a draft, never part of her answer.
+                        if committed and not filler_sent and await websocket.send_text(
+                            encode(ResponseTextMessage(text=payload, sample_rate=rate)),
+                            unless=cancel,
+                        ):
+                            filler_sent = True
+                    elif kind == "filler_audio":
+                        if filler_sent:
                             await websocket.send_bytes(payload, unless=cancel)
                     elif kind == "tool":
                         if payload not in tool_notes:
@@ -2202,7 +2336,7 @@ async def _handle_utterance(
             or bool(voice_session and voice_session.private_used),
             household=block.household or seen_household,
             no_extract=seen_no_extract or bool(voice_session and voice_session.no_extract),
-            identify=identify,
+            identify=identify, filler=filler_sent,
         )
     except Exception as exc:
         logger.exception("Failed to handle utterance")

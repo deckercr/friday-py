@@ -11,6 +11,9 @@ DEFAULT_URL = "http://127.0.0.1:8080"
 DEFAULT_MODEL = "qwen4-35b-a3b-balanced"
 LLM_TIMEOUT_SECONDS = 60
 LLM_MAX_TOKENS = 400
+# A thinking request writes its reasoning first (up to ~400 tokens seen), so it
+# gets room for that on top of the answer.
+THINK_MAX_TOKENS = 1500
 # Qwen4's recommended non-thinking sampling (the benchmarked settings).
 SAMPLING = {
     "temperature": 0.7,
@@ -18,6 +21,17 @@ SAMPLING = {
     "top_k": 20,
     "presence_penalty": 1.5,
     "chat_template_kwargs": {"enable_thinking": False},
+}
+
+# Qwen4's recommended thinking sampling, for a request that should reason
+# before it acts (a multi-step tool task). Strata streams the reasoning as
+# delta.reasoning_content, apart from the answer's delta.content.
+THINK_SAMPLING = {
+    "temperature": 0.6,
+    "top_p": 0.95,
+    "top_k": 20,
+    "presence_penalty": 0.0,
+    "chat_template_kwargs": {"enable_thinking": True},
 }
 
 # Background extraction: slightly cooler, and no presence penalty, which would
@@ -89,9 +103,11 @@ class StrataChat:
         should_stop: Callable[[], bool] = lambda: False,
         tools: list[dict] | None = None,
         tool_choice: str | dict | None = None,
+        think: bool = False,
     ) -> Iterator[str | list[ToolCall]]:
         """Stream the reply: text deltas, then, when the model called tools,
-        exactly one final list of ToolCall. Once should_stop() is true (checked before the
+        exactly one final list of ToolCall. With think the model reasons first
+        (THINK_SAMPLING, THINK_MAX_TOKENS); its reasoning is never yielded. Once should_stop() is true (checked before the
         request and on every line the server sends) it closes the connection,
         which frees Strata, and raises LlmInterrupted."""
         # Qwen's chat template allows a single system message, and only first:
@@ -104,8 +120,8 @@ class StrataChat:
             "model": self._model,
             "messages": [{"role": "system", "content": "\n\n".join(system)}, *rest],
             "stream": True,
-            "max_tokens": LLM_MAX_TOKENS,
-            **SAMPLING,
+            "max_tokens": THINK_MAX_TOKENS if think else LLM_MAX_TOKENS,
+            **(THINK_SAMPLING if think else SAMPLING),
         }
         if tools:
             body["tools"] = tools
@@ -141,6 +157,7 @@ class StrataChat:
         yielded = False
         done = False
         pending: dict[int, dict] = {}
+        thoughts = ThinkFilter()
         try:
             with httpx.Client(timeout=self._timeout_s, transport=self._transport) as client:
                 with client.stream("POST", f"{self._base_url}/v1/chat/completions", json=body) as response:
@@ -163,9 +180,14 @@ class StrataChat:
                             raise LlmUnavailable(
                                 f"model server sent an unexpected chunk: {type(exc).__name__}"
                             ) from exc
+                        content = thoughts.feed(content) if content else None
                         if content:
                             yielded = True
                             yield content
+            rest = thoughts.flush()
+            if rest:
+                yielded = True
+                yield rest
         except httpx.HTTPError as exc:
             raise LlmUnavailable(f"model server unreachable: {exc}") from exc
         except json.JSONDecodeError as exc:
@@ -181,6 +203,54 @@ class StrataChat:
                 ToolCall(call["id"], call["name"], call["arguments"])
                 for _, call in sorted(pending.items())
             ]
+
+
+class ThinkFilter:
+    """Drops <think>...</think> spans from streamed answer text, tags split
+    across deltas included (Strata sends reasoning apart, as
+    reasoning_content; this is the backstop should it ever land in content).
+    A stray closing tag is dropped too."""
+
+    _OPEN, _CLOSE = "<think>", "</think>"
+
+    def __init__(self):
+        self._held = ""
+        self._thinking = False
+
+    def feed(self, text: str) -> str:
+        text = self._held + text
+        self._held = ""
+        out: list[str] = []
+        while text:
+            tag = self._CLOSE if self._thinking else self._OPEN
+            at = text.find(tag)
+            stray = -1 if self._thinking else text.find(self._CLOSE)
+            if stray != -1 and (at == -1 or stray < at):
+                out.append(text[:stray])
+                text = text[stray + len(self._CLOSE):]
+                continue
+            if at != -1:
+                if not self._thinking:
+                    out.append(text[:at])
+                self._thinking = not self._thinking
+                text = text[at + len(tag):]
+                continue
+            # Hold back a tail that could be the start of a tag.
+            keep = 0
+            for tag_text in (self._OPEN, self._CLOSE):
+                for n in range(min(len(tag_text) - 1, len(text)), 0, -1):
+                    if text.endswith(tag_text[:n]):
+                        keep = max(keep, n)
+                        break
+            if not self._thinking:
+                out.append(text[:len(text) - keep])
+            self._held = text[len(text) - keep:]
+            text = ""
+        return "".join(out)
+
+    def flush(self) -> str:
+        held, self._held = self._held, ""
+        return "" if self._thinking else held
 
 
 def _content_of(chunk: dict) -> str | None:

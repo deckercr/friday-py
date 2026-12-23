@@ -10,7 +10,7 @@ TRUTH_NOTE = (
     "Call the right tool now and answer from its result."
 )
 CLAIM_NOTE = (
-    "You said a voice ID change happened, but no tool made it. "
+    "You said a change happened (to voice ID or a name), but no tool made it. "
     "Call the tool that makes the change now, or say plainly that it hasn't happened."
 )
 NOT_MADE_TEXT = "I haven't made that change."
@@ -94,6 +94,7 @@ _CONTEXT_RE = re.compile(
     r"\b(?:(?:strong|in-between|between)\s+(?:match\s+)?levels?|match\s+levels?|voice\s+id)\b",
     re.IGNORECASE)
 _SAMPLE_RE = re.compile(r"\b(?:voice|learned)\s+samples?\b", re.IGNORECASE)
+_NAME_RE = re.compile(r"\bname\b", re.IGNORECASE)
 _PAST = r"(?:I'?ve|I have|I just|I|has been|have been|was|were|is now|are now|now)"
 _CLAIMS = (
     ("propose_match_level", re.compile(
@@ -111,6 +112,13 @@ _CLAIMS = (
         re.IGNORECASE), _CONTEXT_RE),
     ("learn_voice_from_conversation", re.compile(
         rf"\b(?:I'?ve|I have|I|has been|have been|was)\s+(?:added|learned)\b", re.IGNORECASE), _SAMPLE_RE),
+    # "Your name is set", "I've changed your name": only set_my_name makes that
+    # true. "I'll call you Rick from now on" is a promise, not a claim.
+    ("set_my_name", re.compile(
+        r"\b(?:I'?ve|I have|I just|I)\s+(?:set|changed|updated|saved|stored)\s+your\s+name\b"
+        r"|\byour\s+name\s*(?:is|has\s+been|have\s+been|was|'?s\s+been|is\s+now|'?s\s+now)\s+(?:now\s+)?"
+        r"(?:set|changed|updated|saved|stored)\b"
+        r"|\byour\s+name(?:\s+is|'s)\s+now\b", re.IGNORECASE), _NAME_RE),
     ("forget_learned_voice", re.compile(
         rf"\b(?:I'?ve|I have|I|has been|have been|was)\s+(?:forgot(?:ten)?|removed|deleted)\b", re.IGNORECASE), _SAMPLE_RE),
 )

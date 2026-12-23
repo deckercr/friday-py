@@ -47,13 +47,13 @@ class FakeLlm:
         self._deltas = deltas
         self.calls = []
 
-    def generate(self, history, should_stop=None, tools=None, tool_choice=None):
+    def generate(self, history, should_stop=None, tools=None, tool_choice=None, think=False):
         self.calls.append(_model_view(history))
         yield from self._deltas
 
 
 class FakeLlmThatFails:
-    def generate(self, history, should_stop=None, tools=None, tool_choice=None):
+    def generate(self, history, should_stop=None, tools=None, tool_choice=None, think=False):
         raise RuntimeError("model failed")
         yield  # pragma: no cover - unreachable; makes this a generator function
 
@@ -68,7 +68,7 @@ class LlmThatFailsFirstCallOnly:
         self.calls = []
         self._call_count = 0
 
-    def generate(self, history, should_stop=None, tools=None, tool_choice=None):
+    def generate(self, history, should_stop=None, tools=None, tool_choice=None, think=False):
         self._call_count += 1
         self.calls.append(_model_view(history))
         if self._call_count == 1:
@@ -111,7 +111,7 @@ class LlmThatBlocksMidStreamOnFirstCall:
         self.mid_stream_reached = threading.Event()
         self.release_mid_stream = threading.Event()
 
-    def generate(self, history, should_stop=None, tools=None, tool_choice=None):
+    def generate(self, history, should_stop=None, tools=None, tool_choice=None, think=False):
         self.call_count += 1
         call_number = self.call_count
         yield "First. "
@@ -493,7 +493,7 @@ class LlmUnavailableOnce:
         self._deltas = deltas
         self.calls = []
 
-    def generate(self, history, should_stop=None, tools=None, tool_choice=None):
+    def generate(self, history, should_stop=None, tools=None, tool_choice=None, think=False):
         self.calls.append(_model_view(history))
         if len(self.calls) == 1:
             raise LlmUnavailable("connection refused")
@@ -1070,7 +1070,7 @@ def test_turn_is_marked_busy_while_the_model_answers():
     class BusyCheckingLlm(FakeLlm):
         saw_busy = False
 
-        def generate(self, history, should_stop=None, tools=None, tool_choice=None):
+        def generate(self, history, should_stop=None, tools=None, tool_choice=None, think=False):
             BusyCheckingLlm.saw_busy = activity.busy()
             yield from super().generate(history)
 
@@ -1499,7 +1499,7 @@ class GatedLlm:
         self.finished = False
         self.calls = []
 
-    def generate(self, history, should_stop=None, tools=None, tool_choice=None):
+    def generate(self, history, should_stop=None, tools=None, tool_choice=None, think=False):
         self.calls.append(_model_view(history))
         try:
             yield self.first
@@ -1872,7 +1872,7 @@ def test_cancel_before_the_first_delta_stops_generation():
     class ThinkingLlm:
         """Takes long to write its first word, stopping when asked, like Strata."""
 
-        def generate(self, history, should_stop=None, tools=None, tool_choice=None):
+        def generate(self, history, should_stop=None, tools=None, tool_choice=None, think=False):
             deadline = time.monotonic() + 5
             while time.monotonic() < deadline:
                 if should_stop():
@@ -2404,7 +2404,7 @@ def test_draft_cancelled_before_commit_sends_nothing():
     cancel = threading.Event()
 
     class CancellingLlm:
-        def generate(self, history, should_stop=None, tools=None, tool_choice=None):
+        def generate(self, history, should_stop=None, tools=None, tool_choice=None, think=False):
             cancel.set()
             yield "Hello there, friend."
 
@@ -2422,7 +2422,7 @@ def test_draft_error_before_commit_commits_then_reports_unless_cancelled():
     cancel = threading.Event()
 
     class CancelThenFail:
-        def generate(self, history, should_stop=None, tools=None, tool_choice=None):
+        def generate(self, history, should_stop=None, tools=None, tool_choice=None, think=False):
             cancel.set()
             raise RuntimeError("boom")
             yield  # pragma: no cover
@@ -2477,7 +2477,7 @@ class HeldLlm:
         self.calls = []
         self.closed_early = 0
 
-    def generate(self, history, should_stop=None, tools=None, tool_choice=None):
+    def generate(self, history, should_stop=None, tools=None, tool_choice=None, think=False):
         self.calls.append(_model_view(history))
         try:
             deadline = time.monotonic() + 5
@@ -4068,11 +4068,13 @@ class ScriptedToolLlm:
         self.calls = []
         self.tools = []
         self.choices = []
+        self.thinks = []
 
-    def generate(self, history, should_stop=None, tools=None, tool_choice=None):
+    def generate(self, history, should_stop=None, tools=None, tool_choice=None, think=False):
         self.calls.append([dict(m) for m in history])
         self.tools.append(tools)
         self.choices.append(tool_choice)
+        self.thinks.append(think)
         script = self.rounds.pop(0) if len(self.rounds) > 1 else self.rounds[0]
         yield from script
 
@@ -5292,7 +5294,7 @@ def test_a_tool_that_used_private_memories_marks_the_turn():
     session.private_used = session.no_extract = True  # left over from an earlier turn
 
     class MarkingLlm(FakeLlm):
-        def generate(self, history, should_stop=None, tools=None, tool_choice=None):
+        def generate(self, history, should_stop=None, tools=None, tool_choice=None, think=False):
             assert session.private_used is False and session.no_extract is False
             session.private_used = session.no_extract = True  # what Task 7's tool will do
             yield from super().generate(history)
@@ -5826,3 +5828,247 @@ def test_voice_details_use_the_previous_voice_for_a_too_short_turn():
     assert asyncio.run(_voice_details(box, short, session)) is None
     session.note_voice(VM("scored", 3.0, "yeti", best_person_id=1, best_score=0.77, strong_level=0.50))
     assert asyncio.run(_voice_details(box, short, session)) == "status"
+
+
+# --- Live fixes round 2: skills, thinking, filler, name backstops -------------
+
+from app.truth import CLAIM_NOTE, NOT_MADE_TEXT  # noqa: E402
+
+
+def _name_box(events=None):
+    def set_name(args, ctx):
+        if events is not None:
+            events.append(args)
+        return f"Your name is now {args['name']}."
+
+    return ToolBox([
+        Tool("set_my_name", "Set the speaker's own name.",
+             {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]},
+             set_name, changes_state=True),
+        Tool("weather", "Weather.", {"type": "object", "properties": {}},
+             lambda args, ctx: "Zion: 55F, overcast"),
+    ])
+
+
+def test_a_skill_turn_carries_the_how_to_and_thinks():
+    llm = ScriptedToolLlm(["Your strong level is fifty percent, as the details say."])
+    client = TestClient(create_app(ScriptedStt("What's my strong level?"), FakeTts(), llm,
+                                   tools=_weather_box()))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _one_turn(ws)
+    system = " ".join(m["content"] for m in llm.calls[0] if m["role"] == "system")
+    assert "Skill: changing a voice match level." in system
+    assert llm.thinks[0] is True
+
+
+def test_an_ordinary_turn_neither_loads_a_skill_nor_thinks():
+    llm = ScriptedToolLlm(["Hello there, nice to hear you."])
+    client = TestClient(create_app(ScriptedStt("Hello, how are you?"), FakeTts(), llm,
+                                   tools=_weather_box()))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _one_turn(ws)
+    assert "Skill:" not in " ".join(m["content"] for m in llm.calls[0] if m["role"] == "system")
+    assert llm.thinks == [False]
+
+
+def test_the_retry_after_a_truth_check_catch_thinks():
+    llm = ScriptedToolLlm(
+        [GUESS],
+        [[ToolCall("w", "weather", "{}")]],
+        ["It's 55 degrees and overcast out there."],
+    )
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, tools=_weather_box()))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _one_turn(ws)
+    assert llm.thinks == [False, True, True]
+
+
+def test_a_round_forced_to_a_named_tool_does_not_think():
+    from app.server import _generate_and_synthesize
+    from app.tools import ToolContext
+    llm = ScriptedToolLlm([[ToolCall("c", "set_my_name", '{"name": "Rick"}')]],
+                          ["Done, your name is set to Rick."])
+    q: queue.Queue = queue.Queue()
+    _generate_and_synthesize(llm, FakeTts(), [{"role": "user", "content": "Call me Rick."}], q,
+                             threading.Event(), _name_box(), ToolContext(), None, None,
+                             "set_my_name", True)
+    assert llm.thinks == [False, True]
+
+
+class _SlowThinker(ScriptedToolLlm):
+    """A thinking request waits `delay` before its first delta."""
+
+    def __init__(self, *rounds, delay=0.3):
+        super().__init__(*rounds)
+        self.delay = delay
+
+    def generate(self, history, should_stop=None, tools=None, tool_choice=None, think=False):
+        script = list(super().generate(history, should_stop, tools, tool_choice, think))
+        if think:
+            time.sleep(self.delay)
+        yield from script
+
+
+def _drain(q):
+    items = []
+    while True:
+        item = q.get(timeout=5)
+        items.append(item)
+        if item[0] in ("done", "error"):
+            return items
+
+
+def _run_worker(llm, *, think=True, ctx=None, gate=None, cancel=None, tools=None):
+    from app.server import _generate_and_synthesize
+    from app.tools import ToolContext
+    q: queue.Queue = queue.Queue()
+    _generate_and_synthesize(llm, FakeTts(), [{"role": "user", "content": "hi"}], q,
+                             cancel or threading.Event(), tools, ctx or ToolContext(), gate, None,
+                             None, think)
+    return _drain(q)
+
+
+@pytest.fixture
+def quick_filler(monkeypatch):
+    import app.server as server
+    monkeypatch.setattr(server, "FILLER_AFTER_SECONDS", 0.05)
+
+
+def test_a_slow_thinking_reply_gets_one_filler_first(quick_filler):
+    from app.server import FILLERS
+    items = _run_worker(_SlowThinker(["Here is the answer for you."]))
+    kinds = [k for k, _, _ in items]
+    assert kinds.count("filler") == 1
+    assert kinds.index("filler") < kinds.index("sentence")
+    assert all(k != "audio" for k in kinds[:kinds.index("sentence")])
+    filler = next(p for k, p, _ in items if k == "filler")
+    assert filler in FILLERS
+    spoken, written = items[-1][1]
+    assert spoken == ["Here is the answer for you."]
+    assert filler not in written
+
+
+def test_a_fast_thinking_reply_gets_no_filler(quick_filler):
+    items = _run_worker(_SlowThinker(["Here is the answer for you."], delay=0))
+    assert "filler" not in [k for k, _, _ in items]
+
+
+def test_a_reply_without_thinking_gets_no_filler(quick_filler):
+    items = _run_worker(_SlowThinker(["Here is the answer for you."]), think=False)
+    assert "filler" not in [k for k, _, _ in items]
+
+
+def test_a_draft_says_no_filler_before_it_commits(quick_filler):
+    from app.server import _CommitGate
+    from app.tools import ToolContext
+    gate = _CommitGate()
+    items = _run_worker(_SlowThinker(["Here is the answer for you."]),
+                        ctx=ToolContext(draft=True), gate=gate)
+    assert "filler" not in [k for k, _, _ in items]
+    gate.committed.set()
+    items = _run_worker(_SlowThinker(["Here is the answer for you."]),
+                        ctx=ToolContext(draft=True), gate=gate)
+    assert [k for k, _, _ in items].count("filler") == 1
+
+
+def test_no_filler_after_a_cancel(quick_filler):
+    cancel = threading.Event()
+    cancel.set()
+    items = _run_worker(_SlowThinker(["Here is the answer for you."]), cancel=cancel)
+    assert "filler" not in [k for k, _, _ in items]
+
+
+def test_the_filler_comes_at_most_once_per_turn(quick_filler):
+    llm = _SlowThinker([[ToolCall("w", "weather", "{}")]], ["It's 55F and overcast out there."])
+    items = _run_worker(llm, tools=_name_box())
+    assert [k for k, _, _ in items].count("filler") == 1
+    assert llm.thinks == [True, True]
+
+
+def test_the_filler_rotates():
+    from app.server import FILLERS, next_filler
+    picks = {FILLERS[next_filler()] for _ in range(len(FILLERS))}
+    assert picks == set(FILLERS)
+
+
+def test_the_filler_is_heard_but_never_kept_in_history_or_archive(quick_filler):
+    from app.server import FILLERS
+    archive = FlagArchive()
+    llm = _SlowThinker(THREE)
+    client = TestClient(create_app(ScriptedStt("What's my strong level?", "utterance 2"),
+                                   FakeTts(), llm, archive, tools=_weather_box()))
+    with client.websocket_connect(TRAY_PLAYED) as ws:
+        messages = _one_turn(ws)
+        texts = _texts_of(messages)
+        assert texts[0] in FILLERS
+        assert texts[1:] == ["One two three four.", "Five six seven eight.",
+                             "Nine ten eleven twelve."]
+        # The client counts the filler as played: 2 = the filler and one sentence.
+        ws.send_text(json.dumps({"type": "played", "sentences": 2, "complete": False}))
+        assert _wait_until(lambda: _records(archive))
+        _one_turn(ws)
+    assert _records(archive)[0] == ("record", "What's my strong level?", "One two three four.",
+                                    False, True)
+    said = [m["content"] for m in llm.calls[1] if m["role"] == "assistant"]
+    assert said == ["One two three four. (cut off)"]
+
+
+def test_name_intent_reads_plain_name_requests():
+    from app.server import name_intent
+    for words in ("Friday, call me Rick.", "My name is Rick.", "My name's Rick.",
+                  "Set my name to Rick.", "Change my name to Rick please.", "call me Rick"):
+        assert name_intent(words) == "set_my_name", words
+    for words in ("Call me back later.", "Can you call me when it's done?", "What's my name?",
+                  "Don't call me Rick.", "My name is not Rick.", "Call me I guess.",
+                  "Set the name of the function to parse.", "my name is rick"):
+        assert name_intent(words) is None, words
+
+
+def test_forced_tool_prefers_a_level_step_then_a_name():
+    from types import SimpleNamespace
+    from app.server import forced_tool
+    idle = SimpleNamespace(pending=None, pending_removal=None, level_changed_at=None)
+    assert forced_tool("Call me Rick.", idle) == "set_my_name"
+    assert forced_tool("Raise my strong level to 52%.", idle) == "propose_match_level"
+    assert forced_tool("What's the weather?", idle) is None
+
+
+def test_a_name_request_forces_set_my_name():
+    events = []
+    llm = ScriptedToolLlm([[ToolCall("n", "set_my_name", '{"name": "Rick"}')]],
+                          ["Got it, your name is set to Rick."])
+    client = TestClient(create_app(ScriptedStt("Friday, call me Rick."), FakeTts(), llm,
+                                   tools=_name_box(events)))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        messages = _one_turn(ws)
+    assert llm.choices[0] == {"type": "function", "function": {"name": "set_my_name"}}
+    assert events == [{"name": "Rick"}]
+    assert _texts_of(messages) == ["Got it, your name is set to Rick."]
+    system = " ".join(m["content"] for m in llm.calls[0] if m["role"] == "system")
+    assert "Skill: changing the speaker's name." in system
+
+
+def test_a_name_claim_without_set_my_name_is_caught_and_the_retry_thinks():
+    claim = "Done. Your name is set to Rick."
+    llm = ScriptedToolLlm([claim], [claim], [claim], [claim])
+    client = TestClient(create_app(ScriptedStt("Yes. Yes."), FakeTts(), llm, tools=_name_box()))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        messages = _one_turn(ws)
+    assert claim not in _texts_of(messages)
+    assert _texts_of(messages)[-1] == NOT_MADE_TEXT
+    assert llm.calls[1][0] == {"role": "system", "content": CLAIM_NOTE}
+    assert llm.thinks[1:] == [True] * (len(llm.thinks) - 1)
+
+
+def test_a_name_claim_after_an_ok_set_my_name_is_spoken():
+    from app.server import _generate_and_synthesize
+    from app.tools import ToolContext
+    from app.truth import TruthCheck
+    llm = ScriptedToolLlm([[ToolCall("n", "set_my_name", '{"name": "Rick"}')]],
+                          ["Done. Your name is set to Rick."])
+    q: queue.Queue = queue.Queue()
+    _generate_and_synthesize(llm, FakeTts(), [{"role": "user", "content": "Yes."}], q,
+                             threading.Event(), _name_box(), ToolContext(), None,
+                             TruthCheck(["Yes."]))
+    spoken, _ = _drain(q)[-1][1]
+    assert spoken == ["Done. Your name is set to Rick."]
