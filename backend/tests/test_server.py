@@ -4599,8 +4599,10 @@ def test_enrolment_tool_hands_over_and_ends_the_reply():
                 break
     spoken = [m["text"] for m in messages if m["type"] == "response_text"]
     assert spoken[0] == "Sure."
-    assert spoken[1].startswith("Okay. Please repeat three sentences after me.")
-    assert len(spoken) == 2
+    # The hand-over text is split into sentences like a normal reply.
+    assert spoken[1] == "Okay. Please repeat three sentences after me."
+    assert spoken[2].startswith("First:")
+    assert len(spoken) == 3
     assert len(llm.calls) == 1
     assert messages[-1]["written"].startswith("Sure. Okay. Please repeat")
 
@@ -4718,3 +4720,129 @@ def test_typed_turn_offers_no_voice_change_tools():
     assert len(changes) == 5
     assert changes.isdisjoint(_tool_names(llm.tools[1]))
     assert changes <= set(_tool_names(llm.tools[0]))
+
+
+# --- truth check and the two small fixes beside it ---------------------------
+
+from app.truth import TRUTH_NOTE, UNCHECKED_TEXT  # noqa: E402
+
+GUESS = "It's 45 degrees and cloudy outside right now."
+
+
+def _weather_box():
+    def handler(args, ctx):
+        return "Zion: 55F, overcast"
+
+    return ToolBox([Tool("weather", "Weather.", {"type": "object", "properties": {}}, handler)])
+
+
+def _texts_of(messages):
+    return [m["text"] for kind, m in messages if kind == "response_text"]
+
+
+def test_caught_sentence_is_not_spoken_and_she_is_told_to_look_it_up():
+    llm = ScriptedToolLlm(
+        ["Well, hello there my friend.", " ", GUESS, " And more words after it."],
+        [[ToolCall("w", "weather", "{}")]],
+        ["It's 55 degrees and overcast out there."],
+    )
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, tools=_weather_box()))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        messages = _one_turn(ws)
+    assert _texts_of(messages) == [
+        "Well, hello there my friend.", "It's 55 degrees and overcast out there."]
+    assert len(llm.calls) == 3
+    assert llm.calls[1][-1] == {"role": "system", "content": TRUTH_NOTE}
+    assert llm.calls[1][-2] == {"role": "assistant", "content": "Well, hello there my friend."}
+    assert llm.tools[1] is not None  # tools are still offered
+    # round 2 calls the weather tool; round 3 answers from its result
+    assert llm.calls[2][-1]["role"] == "tool"
+    complete = messages[-1][1]
+    assert complete["written"] == "Well, hello there my friend. It's 55 degrees and overcast out there."
+
+
+def test_caught_in_final_round_speaks_unchecked_text():
+    llm = ScriptedToolLlm(["Well, hello there my friend.", " ", GUESS])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm))  # no tools: a no-tools round
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        messages = _one_turn(ws)
+    assert _texts_of(messages) == ["Well, hello there my friend.", UNCHECKED_TEXT]
+    assert len(llm.calls) == 1
+
+
+def test_caught_in_the_only_a_tool_call_retry_speaks_unchecked_text():
+    llm = ScriptedToolLlm(
+        [[ToolCall("a", "weather", "{}")]],
+        ["<tool_call><function=x></function></tool_call>"],
+        [GUESS],
+    )
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, tools=_weather_box()))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        messages = _one_turn(ws)
+    assert _texts_of(messages) == [UNCHECKED_TEXT]
+
+
+def test_caught_sentence_never_in_written_reply():
+    llm = ScriptedToolLlm(["Well, hello there my friend.", " ", GUESS], ["Done now."])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, tools=_weather_box()))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        first = _one_turn(ws)
+        _one_turn(ws)
+    assert "45" not in first[-1][1]["written"]
+    # nor in the next turn's history
+    assert all("45" not in str(m.get("content")) for m in _model_view(llm.calls[-1])
+               if m.get("role") == "assistant")
+
+
+def test_truth_check_log_line_has_no_figures(caplog):
+    llm = ScriptedToolLlm(["Well, hello there my friend.", " ", GUESS])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm))
+    with caplog.at_level(logging.INFO, logger="app.server"):
+        with client.websocket_connect("/ws/session?client=tray") as ws:
+            _one_turn(ws)
+    lines = [r.getMessage() for r in caplog.records if "truth check" in r.getMessage()]
+    assert lines == ["truth check caught a weather figure with no source"]
+
+
+def test_ordinary_turn_without_figures_is_unchanged_by_the_check():
+    llm = ScriptedToolLlm(["I changed 3 files in version 2.0 today."])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        messages = _one_turn(ws)
+    assert _texts_of(messages) == ["I changed 3 files in version 2.0 today."]
+
+
+def test_figure_in_the_users_own_words_passes():
+    class Said(FakeStt):
+        def transcribe(self, *a, **k):
+            return "it is 70 degrees in here"
+
+    llm = ScriptedToolLlm(["Right, 70 degrees inside is cozy."])
+    client = TestClient(create_app(Said(), FakeTts(), llm))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        messages = _one_turn(ws)
+    assert _texts_of(messages) == ["Right, 70 degrees inside is cozy."]
+
+
+def test_handover_text_is_spoken_as_separate_sentences():
+    def handler(args, ctx):
+        return "Okay, I'm ready for you. Please repeat three sentences after me."
+
+    box = ToolBox([Tool("enrol", "Enrol.", {"type": "object", "properties": {}}, handler)])
+    box.run_with_status = lambda call, ctx, should_stop=None: (
+        "Okay, I'm ready for you. Please repeat three sentences after me.", "handover")
+    llm = ScriptedToolLlm([[ToolCall("e", "enrol", "{}")]])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, tools=box))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        messages = _one_turn(ws)
+    assert _texts_of(messages) == [
+        "Okay, I'm ready for you.", "Please repeat three sentences after me."]
+
+
+def test_add_result_drops_entries_older_than_ten_minutes():
+    now = [0.0]
+    session = VoiceSession(clock=lambda: now[0])
+    session.add_result("old")
+    now[0] = 601.0
+    session.add_result("new")
+    assert [t for _, t in session.recent] == ["new"]

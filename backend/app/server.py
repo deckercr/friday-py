@@ -45,6 +45,7 @@ from app.sentence_chunker import SentenceChunker
 from app.speech import FenceFilter, ToolCallFilter, strip_tool_calls, to_speech
 from app.enrolment import STOPPED_TEXT, Enrolment, parse_command
 from app.tools import ToolBox, ToolContext
+from app.truth import TRUTH_NOTE, UNCHECKED_TEXT, TruthCheck
 from app.tools.clock import now_line
 from app.tools.levels import Proposal
 from app.memory.voicelevels import DEFAULT_BETWEEN
@@ -343,7 +344,9 @@ class VoiceSession:
         self._clock = clock
 
     def add_result(self, text: str) -> None:
-        self.recent.append((self._clock(), text))
+        now = self._clock()
+        self.recent = [(at, t) for at, t in self.recent if now - at <= RECENT_RESULT_SECONDS]
+        self.recent.append((now, text))
 
     def recent_texts(self, now: float | None = None) -> list[str]:
         now = self._clock() if now is None else now
@@ -1317,7 +1320,7 @@ def _join_rounds(texts: list[str]) -> str:
 def _generate_and_synthesize(
     llm, tts, history, result_queue: queue.Queue, cancel: threading.Event | None = None,
     tools: ToolBox | None = None, ctx: ToolContext | None = None,
-    gate: _CommitGate | None = None,
+    gate: _CommitGate | None = None, truth: TruthCheck | None = None,
 ) -> None:
     """Stream the model's reply and voice it sentence by sentence onto
     result_queue. Once cancel is set it stops between deltas (and between
@@ -1329,7 +1332,11 @@ def _generate_and_synthesize(
     added, at most MAX_TOOL_ROUNDS times; those messages stay in this thread.
     Only a tool that ran without error, refusal or timeout is noted.
     In a draft, a state-changing tool first puts ("await_commit") and waits on
-    gate; it runs only once the turn has committed."""
+    gate; it runs only once the turn has committed.
+
+    With truth, a sentence holding a live figure (weather, voice match) that no
+    source backs is never spoken: the round stops, she is told to look it up
+    and goes on; caught in a round without tools, she says UNCHECKED_TEXT."""
     cancel = cancel if cancel is not None else threading.Event()
     ctx = ctx if ctx is not None else ToolContext()
     schemas = (tools.schemas(ctx.typed) or None) if tools is not None else None
@@ -1342,10 +1349,17 @@ def _generate_and_synthesize(
     started = time.monotonic()
     first_audio_logged = False
 
-    def speak(raw_sentences) -> None:
-        nonlocal first_audio_logged
+    caught = False
+
+    def speak(raw_sentences, check: bool = True) -> None:
+        nonlocal first_audio_logged, caught
         for raw in raw_sentences:
             if cancel.is_set():
+                return
+            kind = truth.check(raw) if truth is not None and check else None
+            if kind is not None:
+                logger.info("truth check caught a %s figure with no source", kind)
+                caught = True
                 return
             sentence = to_speech(raw)
             if not sentence:
@@ -1380,7 +1394,7 @@ def _generate_and_synthesize(
         """One model reply, spoken as it streams. Returns whether it was
         nothing but raw tool-call text (so nothing to say), and the tool calls
         it ended with."""
-        nonlocal stream
+        nonlocal stream, chunker, fences
         close_stream()
         tool_calls = ToolCallFilter()
         spoken_before = len(spoken)
@@ -1398,10 +1412,16 @@ def _generate_and_synthesize(
             speak(chunker.feed(fences.feed(tool_calls.feed(delta))))
             if cancel.is_set():
                 return False, []
+            if caught:
+                return False, []
         speak(chunker.feed(fences.feed(tool_calls.flush())))
-        speak(chunker.feed(fences.flush()))
-        remainder = chunker.flush()
-        speak([remainder] if remainder else [])
+        if not caught:
+            speak(chunker.feed(fences.flush()))
+        if not caught:
+            remainder = chunker.flush()
+            speak([remainder] if remainder else [])
+        if caught:
+            return False, []
         return tool_calls.dropped and len(spoken) == spoken_before, calls
 
     def may_run(tool) -> bool:
@@ -1437,17 +1457,39 @@ def _generate_and_synthesize(
             result, status = tools.run_with_status(call, ctx, should_stop=cancel.is_set)
             if status == "handover":
                 # The tool ends her reply: say its text and run no more rounds.
-                speak([result])
+                chunks = SentenceChunker(min_words=MIN_SPOKEN_WORDS)
+                sentences = chunks.feed(result)
+                rest = chunks.flush()
+                speak([*sentences, *([rest] if rest else [])], check=False)
                 rounds.append([result])
                 return False
             if status == "ok" and ctx.session is not None:
                 ctx.session.add_result(result)
+            if status == "ok" and truth is not None:
+                truth.add(result)
             if status == "ok" and tool is not None and tool.note:
                 result_queue.put(("tool", tool.note, None))
             messages.append({"role": "tool", "tool_call_id": call_id, "content": result})
             if cancel.is_set():
                 return False
         return True
+
+    def stop_caught_round(messages: list) -> None:
+        """A round was stopped by the truth check: what was spoken stays as the
+        round's text (code blocks too are dropped), with fresh splitters."""
+        nonlocal chunker, fences, caught
+        close_stream()
+        said = " ".join(spoken[spoken_before_round:])
+        rounds[-1] = [said] if said else []
+        chunker = SentenceChunker(min_words=MIN_SPOKEN_WORDS)
+        fences = FenceFilter()
+        caught = False
+        messages.append({"role": "assistant", "content": said})
+        messages.append({"role": "system", "content": TRUTH_NOTE})
+
+    def say_unchecked() -> None:
+        speak([UNCHECKED_TEXT], check=False)
+        rounds.append([UNCHECKED_TEXT])
 
     def done() -> None:
         written = _join_rounds([strip_tool_calls("".join(text)) for text in rounds])
@@ -1459,9 +1501,17 @@ def _generate_and_synthesize(
         while not cancel.is_set():
             offer = schemas if round_no < MAX_TOOL_ROUNDS else None
             spoken_before = len(spoken)
+            spoken_before_round = spoken_before
             only_tool_call, calls = run(messages, offer)
             if cancel.is_set():
                 break
+            if caught:
+                stop_caught_round(messages)
+                if offer is None:
+                    say_unchecked()
+                    break
+                round_no += 1
+                continue
             if calls and offer is not None:
                 if not run_tools(round_no, calls, messages):
                     break
@@ -1470,7 +1520,11 @@ def _generate_and_synthesize(
             if only_tool_call or (calls and len(spoken) == spoken_before):
                 logger.info("reply was only a tool call; asking again without tools")
                 rounds.pop()
+                spoken_before_round = len(spoken)
                 run([{"role": "system", "content": NO_TOOLS_NOTE}, *messages], None)
+                if caught:
+                    stop_caught_round(messages)
+                    say_unchecked()
             break
         if cancel.is_set():
             logger.info("reply stopped by a barge-in after %d sentences", len(spoken))
@@ -1698,6 +1752,11 @@ async def _handle_utterance(
         ctx = ToolContext(
             typed=typed, draft=on_commit is not None,
             speaker=_speaker_waiter(identify), session=voice_session)
+        truth = TruthCheck([
+            transcript,
+            *(m["content"] for m in leading),
+            *(voice_session.recent_texts() if voice_session is not None else []),
+        ])
         commit_gate = _CommitGate()
         tool_notes: list[str] = []
 
@@ -1705,7 +1764,7 @@ async def _handle_utterance(
             result_queue: queue.Queue = queue.Queue()
             worker = threading.Thread(
                 target=_generate_and_synthesize,
-                args=(llm, tts, messages, result_queue, cancel, tools, ctx, commit_gate),
+                args=(llm, tts, messages, result_queue, cancel, tools, ctx, commit_gate, truth),
                 daemon=True,
             )
             worker.start()
