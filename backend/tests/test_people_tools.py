@@ -122,6 +122,13 @@ def test_recall_person_memories_marks_the_turn_private_and_no_extract(env):
     assert status == "error"
 
 
+def test_recall_person_memories_refuses_a_typed_admin_turn(env):
+    text, status = env.run("recall_person_memories", {"person": "Allie"},
+                           ident(1, STRONG, source="typed"))
+    assert status == "error" and text == "Asking about someone else's memories only works by voice."
+    assert not env.session.private_used
+
+
 def test_between_speaker_is_refused_by_admin_tools(env):
     for name, args in [("recall_person_memories", {"person": "Allie"}),
                        ("merge_guest", {"guest": "Sam", "into": "Allie"}),
@@ -164,6 +171,42 @@ def test_merge_guest_and_unknown_names(env):
     assert status == "ok" and env.store.calls == [("merge", 4, 2)]
     text, status = env.run("merge_guest", {"guest": "Nobody", "into": "Allie"}, ident(1, STRONG))
     assert status == "error" and "Nobody" in text
+
+
+def test_merge_only_folds_guests_and_never_a_private_guest_into_the_admin(env):
+    text, status = env.run("merge_guest", {"guest": "Allie", "into": "Rick"}, ident(1, STRONG))
+    assert status == "error" and "guest" in text
+    PEOPLE[4] = PersonInfo(4, "Sam", "guest", False, False)
+    try:
+        text, status = env.run("merge_guest", {"guest": "Sam", "into": "Rick"}, ident(1, STRONG))
+        assert status == "error" and text == "Their memories are private."
+        _, status = env.run("merge_guest", {"guest": "Sam", "into": "Allie"}, ident(1, STRONG))
+        assert status == "ok"
+    finally:
+        PEOPLE[4] = PersonInfo(4, "Sam", "guest", False, True)
+    assert env.store.calls == [("merge", 4, 2)]
+
+
+def test_removal_without_a_session_fails_plainly():
+    box = ToolBox(people_tools(FakeStore(), None, FakePeople()))
+    ctx = ToolContext(identity=lambda: ident(1, STRONG))
+    for name, args in [("remove_person", {"person": "Sam"}), ("confirm_remove_person", {})]:
+        text, status = box.run_with_status(ToolCall("c", name, json.dumps(args)), ctx)
+        assert status == "error" and "couldn't confirm" in text
+
+
+def test_a_draft_cannot_record_a_pending_removal(env):
+    tool = ToolBox(people_tools(env.store, None, env.people)).get("remove_person")
+    assert tool.changes_state
+
+
+def test_loose_yes_does_not_force_the_removal():
+    s = SimpleNamespace(pending=None, pending_removal=(4, 1, 100.0), level_changed_at=None)
+    at = lambda: 150.0
+    assert level_intent("Sure, but what happens to his messages?", s, at) is None
+    assert level_intent("Yes", s, at) == "confirm_remove_person"
+    assert level_intent("Yeah, go ahead and remove him, I think that's right for now.", s, at) \
+        == "confirm_remove_person"
 
 
 def test_remove_needs_a_yes_on_a_later_turn_within_two_minutes(env):

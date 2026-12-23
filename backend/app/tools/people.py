@@ -90,6 +90,9 @@ def people_tools(store, prints, people, clock: Callable[[], float] = time.monoto
         return (f"Done: the admin {'can' if on else 'can no longer'} see {who_} private memories.")
 
     def recall_person(args: dict, ctx: ToolContext) -> str:
+        identity = ctx.identity() if ctx.identity else None
+        if ctx.typed or (identity is not None and identity.source == "typed"):
+            raise ToolFailed("Asking about someone else's memories only works by voice.")
         speaker = strong_speaker(ctx, people=people)
         if speaker != PRIMARY_PERSON_ID:
             raise ToolFailed("Only the admin can ask that.")
@@ -140,6 +143,11 @@ def people_tools(store, prints, people, clock: Callable[[], float] = time.monoto
             raise ToolFailed("Only the admin can merge people.")
         source = find(args["guest"], ctx)
         target = find(args["into"], ctx)
+        source_info = people.get(source)
+        if source_info is None or source_info.relationship != "guest":
+            raise ToolFailed("Only a guest can be merged into someone.")
+        if target == PRIMARY_PERSON_ID and not source_info.admin_can_see:
+            raise ToolFailed(PRIVATE_TEXT)
         if not ctx.may_write():
             raise ToolFailed(STOPPED_TEXT)
         name = label(source)
@@ -161,6 +169,8 @@ def people_tools(store, prints, people, clock: Callable[[], float] = time.monoto
         if target == PRIMARY_PERSON_ID:
             raise ToolFailed("The admin can't be removed.")
         session = ctx.session
+        if session is None:
+            raise ToolFailed(NOT_CONFIRMED_TEXT)
         # A draft that hasn't committed yet will own the next turn number.
         pending_turn = ctx.draft and not getattr(session, "committed_this_turn", True)
         stamp = session.turn_no + (1 if pending_turn else 0)
@@ -170,6 +180,8 @@ def people_tools(store, prints, people, clock: Callable[[], float] = time.monoto
 
     def confirm_remove(args: dict, ctx: ToolContext) -> str:
         session = ctx.session
+        if session is None:
+            raise ToolFailed(NOT_CONFIRMED_TEXT)
         pending = getattr(session, "pending_removal", None)
         if pending is None:
             raise ToolFailed("Nothing is waiting to confirm: no removal has been proposed yet. "
@@ -220,7 +232,7 @@ def people_tools(store, prints, people, clock: Callable[[], float] = time.monoto
              "Admin only: propose removing a person and everything of theirs. Then ask the admin "
              "to confirm; call confirm_remove_person on their next turn after a yes.",
              {"type": "object", "properties": {"person": name_param}, "required": ["person"]},
-             remove),
+             remove, changes_state=True),
         Tool("confirm_remove_person", "Carry out the removal the admin just agreed to.",
              {"type": "object", "properties": {}}, confirm_remove, changes_state=True),
     ]

@@ -1362,6 +1362,15 @@ _LEVEL_WORDS = re.compile(r"\b(?:strong|in-between|between|match)\b[\w\s-]{0,12}
                           r"\bmatch (?:level|percentage)\b", re.IGNORECASE)
 
 
+_REMOVE_WORD = re.compile(r"\bremove\b", re.IGNORECASE)
+_HEDGE = re.compile(r"\b(?:but|wait|what|why|how|who|which)\b|\?", re.IGNORECASE)
+
+
+def _plain_yes(text: str) -> bool:
+    """A short yes with no question or hedge in it: safe to force an irreversible step."""
+    return bool(_AFFIRM.search(text)) and not _HEDGE.search(text) and len(text.split()) <= 6
+
+
 def level_intent(transcript: str, session, clock: Callable[[], float] = time.monotonic,
                  last_reply: str = "") -> str | None:
     """The voice level tool the user's words plainly ask for: propose_match_level
@@ -1378,7 +1387,7 @@ def level_intent(transcript: str, session, clock: Callable[[], float] = time.mon
         return "confirm_match_level"
     removal = getattr(session, "pending_removal", None)
     if removal is not None and clock() - removal[2] <= EXPIRES_SECONDS \
-            and _AFFIRM.search(transcript):
+            and (_REMOVE_WORD.search(transcript) or _plain_yes(transcript)):
         return "confirm_remove_person"
     # "Confirm" right after she talked about a level change, with nothing
     # waiting: the confirm tool says so honestly instead of her inventing why.
