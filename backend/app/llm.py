@@ -47,6 +47,9 @@ SYSTEM_PROMPT = (
     "get from a tool during this turn. Before a tool call, say at most a few words, "
     "such as 'Let me check.'; if you say you will check, call the tool right away "
     "instead of answering. Say times without the time zone unless asked. "
+    "To teach, check or tune voice ID, use the voice tools; you can only propose a "
+    "match level change, and the person confirms it on a later turn. When a tool "
+    "starts an enrolment, the readings are handled for you. "
     "If someone only says your name, answer briefly, like 'Yes? What's up?', "
     "and wait for them to go on."
 )
@@ -85,6 +88,7 @@ class StrataChat:
         history: list[dict],
         should_stop: Callable[[], bool] = lambda: False,
         tools: list[dict] | None = None,
+        tool_choice: str | dict | None = None,
     ) -> Iterator[str | list[ToolCall]]:
         """Stream the reply: text deltas, then, when the model called tools,
         exactly one final list of ToolCall. Once should_stop() is true (checked before the
@@ -105,6 +109,8 @@ class StrataChat:
         }
         if tools:
             body["tools"] = tools
+            if tool_choice:
+                body["tool_choice"] = tool_choice
         yield from self._stream(body, require_text=True, should_stop=should_stop)
 
     def complete(

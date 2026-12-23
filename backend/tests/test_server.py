@@ -2,6 +2,7 @@ import asyncio
 import base64
 import logging
 import json
+import queue
 import threading
 import time
 
@@ -44,13 +45,13 @@ class FakeLlm:
         self._deltas = deltas
         self.calls = []
 
-    def generate(self, history, should_stop=None, tools=None):
+    def generate(self, history, should_stop=None, tools=None, tool_choice=None):
         self.calls.append(_model_view(history))
         yield from self._deltas
 
 
 class FakeLlmThatFails:
-    def generate(self, history, should_stop=None, tools=None):
+    def generate(self, history, should_stop=None, tools=None, tool_choice=None):
         raise RuntimeError("model failed")
         yield  # pragma: no cover - unreachable; makes this a generator function
 
@@ -65,7 +66,7 @@ class LlmThatFailsFirstCallOnly:
         self.calls = []
         self._call_count = 0
 
-    def generate(self, history, should_stop=None, tools=None):
+    def generate(self, history, should_stop=None, tools=None, tool_choice=None):
         self._call_count += 1
         self.calls.append(_model_view(history))
         if self._call_count == 1:
@@ -108,7 +109,7 @@ class LlmThatBlocksMidStreamOnFirstCall:
         self.mid_stream_reached = threading.Event()
         self.release_mid_stream = threading.Event()
 
-    def generate(self, history, should_stop=None, tools=None):
+    def generate(self, history, should_stop=None, tools=None, tool_choice=None):
         self.call_count += 1
         call_number = self.call_count
         yield "First. "
@@ -490,7 +491,7 @@ class LlmUnavailableOnce:
         self._deltas = deltas
         self.calls = []
 
-    def generate(self, history, should_stop=None, tools=None):
+    def generate(self, history, should_stop=None, tools=None, tool_choice=None):
         self.calls.append(_model_view(history))
         if len(self.calls) == 1:
             raise LlmUnavailable("connection refused")
@@ -1067,7 +1068,7 @@ def test_turn_is_marked_busy_while_the_model_answers():
     class BusyCheckingLlm(FakeLlm):
         saw_busy = False
 
-        def generate(self, history, should_stop=None, tools=None):
+        def generate(self, history, should_stop=None, tools=None, tool_choice=None):
             BusyCheckingLlm.saw_busy = activity.busy()
             yield from super().generate(history)
 
@@ -1492,7 +1493,7 @@ class GatedLlm:
         self.finished = False
         self.calls = []
 
-    def generate(self, history, should_stop=None, tools=None):
+    def generate(self, history, should_stop=None, tools=None, tool_choice=None):
         self.calls.append(_model_view(history))
         try:
             yield self.first
@@ -1865,7 +1866,7 @@ def test_cancel_before_the_first_delta_stops_generation():
     class ThinkingLlm:
         """Takes long to write its first word, stopping when asked, like Strata."""
 
-        def generate(self, history, should_stop=None, tools=None):
+        def generate(self, history, should_stop=None, tools=None, tool_choice=None):
             deadline = time.monotonic() + 5
             while time.monotonic() < deadline:
                 if should_stop():
@@ -2363,7 +2364,7 @@ def test_draft_cancelled_before_commit_sends_nothing():
     cancel = threading.Event()
 
     class CancellingLlm:
-        def generate(self, history, should_stop=None, tools=None):
+        def generate(self, history, should_stop=None, tools=None, tool_choice=None):
             cancel.set()
             yield "Hello there, friend."
 
@@ -2381,7 +2382,7 @@ def test_draft_error_before_commit_commits_then_reports_unless_cancelled():
     cancel = threading.Event()
 
     class CancelThenFail:
-        def generate(self, history, should_stop=None, tools=None):
+        def generate(self, history, should_stop=None, tools=None, tool_choice=None):
             cancel.set()
             raise RuntimeError("boom")
             yield  # pragma: no cover
@@ -2436,7 +2437,7 @@ class HeldLlm:
         self.calls = []
         self.closed_early = 0
 
-    def generate(self, history, should_stop=None, tools=None):
+    def generate(self, history, should_stop=None, tools=None, tool_choice=None):
         self.calls.append(_model_view(history))
         try:
             deadline = time.monotonic() + 5
@@ -3644,6 +3645,9 @@ class EnrolPrints:
     def has_anchors(self, person_id):
         return True
 
+    def has_any_anchors(self):
+        return True
+
     def has_anchors_on(self, person_id, mic):
         return True
 
@@ -4048,10 +4052,12 @@ class ScriptedToolLlm:
         self.rounds = list(rounds)
         self.calls = []
         self.tools = []
+        self.choices = []
 
-    def generate(self, history, should_stop=None, tools=None):
+    def generate(self, history, should_stop=None, tools=None, tool_choice=None):
         self.calls.append([dict(m) for m in history])
         self.tools.append(tools)
+        self.choices.append(tool_choice)
         script = self.rounds.pop(0) if len(self.rounds) > 1 else self.rounds[0]
         yield from script
 
@@ -4306,9 +4312,9 @@ def test_voice_line_texts():
     assert voice_line(None, typed=True, done=False) == "Voice ID this turn: typed message, no voice."
     assert voice_line(None, typed=False, done=False) == "Voice ID this turn: voice not checked yet."
     assert voice_line(_line_match("scored", 0.784, 1, "Rick"), typed=False, done=True) \
-        == "Voice ID this turn: Rick, 78% match."
+        == "Voice ID this turn: Rick, 78% match; your levels strong 0.50, in-between 0.35."
     assert voice_line(_line_match("scored", 0.62, 2), typed=False, done=True) \
-        == "Voice ID this turn: person 2, 62% match."
+        == "Voice ID this turn: person 2, 62% match; your levels strong 0.50, in-between 0.35."
     assert voice_line(_line_match("scored", 0.41, 1, "Rick"), typed=False, done=True) \
         == "Voice ID this turn: unknown voice."
     assert voice_line(_line_match("too_short"), typed=False, done=True) \
@@ -4318,6 +4324,19 @@ def test_voice_line_texts():
     assert voice_line(_line_match("unavailable"), typed=False, done=True) \
         == "Voice ID this turn: voice ID is unavailable."
     assert voice_line(None, typed=False, done=True) == "Voice ID this turn: voice ID is unavailable."
+
+
+def test_voice_line_carries_levels():
+    from app.server import voice_line
+
+    m = VoiceMatch("scored", 2.0, "yeti", best_person_id=1, best_name="Rick", best_score=0.78,
+                   strong_level=0.5, between_level=0.35)
+    assert voice_line(m, typed=False, done=True) == \
+        "Voice ID this turn: Rick, 78% match; your levels strong 0.50, in-between 0.35."
+    m = VoiceMatch("scored", 2.0, "yeti", best_person_id=2, best_name="Allie", best_score=0.47,
+                   strong_level=0.45, between_level=0.30)
+    assert voice_line(m, typed=False, done=True) == \
+        "Voice ID this turn: Allie, 47% match; your levels strong 0.45, in-between 0.30."
 
 
 def test_no_tools_box_sends_no_tools():
@@ -4540,3 +4559,635 @@ def test_short_wake_turn_name_check_transcribes_when_the_speculation_is_stale():
         stt.release.set()
     assert transcript["text"] == "Hey Friday."
     assert calls == 2
+
+
+# ---- Tools step 2: voice tools wired into the session and the reply
+
+from app.server import VoiceSession, _speaker_waiter  # noqa: E402
+from app.tools.voice import voice_tools  # noqa: E402
+from app.tools.levels import level_tools  # noqa: E402
+from app.memory.voicelevels import Levels  # noqa: E402
+
+
+class _VoicePrints(EnrolPrints):
+    pass
+
+
+class _VoiceLevels:
+    def household(self):
+        raise AssertionError("not used")
+
+
+def _voice_box():
+    return ToolBox(voice_tools(_VoicePrints(), _VoiceLevels(), lambda pid: "Rick"))
+
+
+def test_enrolment_tool_hands_over_and_ends_the_reply():
+    llm = ScriptedToolLlm(
+        ["Sure.", [ToolCall("c1", "start_voice_enrolment", '{"person": "me"}')]],
+        ["This must not be asked."],
+    )
+    client = TestClient(create_app(
+        FakeStt(), FakeTts(), llm, voiceid=EnrolVoiceId(), voiceprints=EnrolPrints(),
+        store=EnrolStore(), tools=_voice_box()))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        ws.send_bytes(_pcm(1000, 1.0))
+        ws.send_text(json.dumps({"type": "end_utterance"}))
+        messages = []
+        while True:
+            message = ws.receive()
+            if message.get("bytes") is not None:
+                continue
+            parsed = json.loads(message["text"])
+            messages.append(parsed)
+            if parsed["type"] == "response_complete":
+                break
+    spoken = [m["text"] for m in messages if m["type"] == "response_text"]
+    assert spoken[0] == "Sure."
+    # The hand-over text is split into sentences like a normal reply.
+    assert spoken[1] == "Okay. Please repeat three sentences after me."
+    assert spoken[2].startswith("First:")
+    assert len(spoken) == 3
+    assert len(llm.calls) == 1
+    assert messages[-1]["written"].startswith("Sure. Okay. Please repeat")
+
+
+def test_later_turn_enrolment_continues_without_the_model():
+    llm = ScriptedToolLlm(
+        ["Sure.", [ToolCall("c1", "start_voice_enrolment", '{"person": "me"}')]],
+        ["This must not be asked."],
+    )
+    prints = EnrolPrints()
+    stt = ScriptedStt("please teach me your ears", "one", "two", "three")
+    client = TestClient(create_app(
+        stt, FakeTts(), llm, voiceid=EnrolVoiceId(), voiceprints=prints,
+        store=EnrolStore(), tools=_voice_box()))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        for _ in range(4):
+            ws.send_bytes(_pcm(1000, 1.0))
+            ws.send_text(json.dumps({"type": "end_utterance"}))
+            texts = _spoken_texts(ws)
+    # Only the first utterance reached the model (it called the tool); the
+    # three readings went to the enrolment.
+    assert len(llm.calls) == 1
+    assert texts == ["Thanks. I'll know your voice now."]
+    assert prints.saved == [(1, "mic-a", 3, "wespeaker")]
+
+
+def test_turn_no_counts_committed_turns_only():
+    session = VoiceSession()
+    ws = RecordingWebSocket()
+
+    async def on_commit(text):
+        pass
+
+    async def draft(cancel):
+        return await _handle_utterance(
+            ws, b"\x00\x00" * 100, FakeStt(), FakeTts(), FakeLlm(["Hi."]), asyncio.Lock(), [],
+            transcript="hello.", on_commit=on_commit, cancel=cancel, voice_session=session)
+
+    cancelled = threading.Event()
+    cancelled.set()
+    asyncio.run(draft(cancelled))
+    assert session.turn_no == 0
+    asyncio.run(draft(threading.Event()))
+    assert session.turn_no == 1
+
+    async def undrafted():
+        return await _handle_utterance(
+            ws, b"\x00\x00" * 100, FakeStt(), FakeTts(), FakeLlm(["Hi."]), asyncio.Lock(), [],
+            transcript="hello.", voice_session=session)
+
+    asyncio.run(undrafted())
+    assert session.turn_no == 2
+
+
+def _waiter_with(task_factory, monkeypatch, wait=0.05):
+    monkeypatch.setattr("app.server.VOICE_ID_WAIT_SECONDS", wait)
+
+    async def go():
+        task = task_factory()
+        waiter = _speaker_waiter(task)
+        return await asyncio.to_thread(waiter)
+
+    return asyncio.run(go())
+
+
+def test_speaker_waiter_ignores_the_carry(monkeypatch):
+    async def never():
+        await asyncio.sleep(30)
+
+    # Unfinished after the wait: None, even though a speaker was carried.
+    assert _waiter_with(lambda: asyncio.create_task(never()), monkeypatch) is None
+    assert _speaker_waiter(None)() is None
+
+
+def test_speaker_waiter_returns_a_finished_too_short_match(monkeypatch):
+    short = VoiceMatch("too_short", 0.4, "mic-a")
+
+    async def quick():
+        return short
+
+    assert _waiter_with(lambda: asyncio.create_task(quick()), monkeypatch) is short
+
+
+def test_speaker_waiter_is_none_for_failed_and_cancelled(monkeypatch):
+    async def boom():
+        raise RuntimeError("no")
+
+    def cancelled():
+        task = asyncio.create_task(asyncio.sleep(30))
+        task.cancel()
+        return task
+
+    assert _waiter_with(lambda: asyncio.create_task(boom()), monkeypatch) is None
+    assert _waiter_with(cancelled, monkeypatch) is None
+
+
+def test_ok_results_kept_for_ten_minutes():
+    session = VoiceSession()
+    session.recent.append((0.0, "Voice ID said 78%."))
+    assert session.recent_texts(599.0) == ["Voice ID said 78%."]
+    assert session.recent_texts(601.0) == []
+
+
+def test_typed_turn_offers_no_voice_change_tools():
+    llm = ScriptedToolLlm(["ok."])
+    box = ToolBox([current_time_tool(), *voice_tools(_VoicePrints(), _VoiceLevels(), lambda p: "Rick")])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, tools=box))
+    with client.websocket_connect("/ws/session") as ws:
+        _utter(ws)
+        _drain_utterance(ws)
+        _type(ws, "how is voice id")
+        _drain_utterance(ws)
+    changes = {t.name for t in voice_tools(_VoicePrints(), _VoiceLevels(), lambda p: "Rick")
+               if t.changes_state}
+    assert len(changes) == 5
+    assert changes.isdisjoint(_tool_names(llm.tools[1]))
+    assert changes <= set(_tool_names(llm.tools[0]))
+
+
+# --- truth check and the two small fixes beside it ---------------------------
+
+from app.truth import TRUTH_NOTE, UNCHECKED_TEXT  # noqa: E402
+
+GUESS = "It's 45 degrees and cloudy outside right now."
+
+
+def _weather_box():
+    def handler(args, ctx):
+        return "Zion: 55F, overcast"
+
+    return ToolBox([Tool("weather", "Weather.", {"type": "object", "properties": {}}, handler)])
+
+
+def _texts_of(messages):
+    return [m["text"] for kind, m in messages if kind == "response_text"]
+
+
+def test_caught_sentence_is_not_spoken_and_she_is_told_to_look_it_up():
+    llm = ScriptedToolLlm(
+        ["Well, hello there my friend.", " ", GUESS, " And more words after it."],
+        [[ToolCall("w", "weather", "{}")]],
+        ["It's 55 degrees and overcast out there."],
+    )
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, tools=_weather_box()))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        messages = _one_turn(ws)
+    assert _texts_of(messages) == [
+        "Well, hello there my friend.", "It's 55 degrees and overcast out there."]
+    assert len(llm.calls) == 3
+    # The note is a leading system entry; no system message follows a non-system one.
+    assert llm.calls[1][0] == {"role": "system", "content": TRUTH_NOTE}
+    roles = [m["role"] for m in llm.calls[1]]
+    assert "system" not in roles[roles.index(next(r for r in roles if r != "system")):]
+    assert llm.calls[1][-1] == {"role": "assistant", "content": "Well, hello there my friend."}
+    assert llm.tools[1] is not None  # tools are still offered
+    # round 2 calls the weather tool; round 3 answers from its result
+    assert llm.calls[2][-1]["role"] == "tool"
+    complete = messages[-1][1]
+    assert complete["written"] == "Well, hello there my friend. It's 55 degrees and overcast out there."
+
+
+def test_the_round_after_a_catch_must_call_a_tool():
+    llm = ScriptedToolLlm(
+        [GUESS],
+        [[ToolCall("w", "weather", "{}")]],
+        ["It's 55 degrees and overcast out there."],
+    )
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, tools=_weather_box()))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        messages = _one_turn(ws)
+    assert llm.choices == [None, "required", None]
+    assert _texts_of(messages) == ["It's 55 degrees and overcast out there."]
+
+
+def test_caught_in_final_round_speaks_unchecked_text():
+    llm = ScriptedToolLlm(["Well, hello there my friend.", " ", GUESS])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm))  # no tools: a no-tools round
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        messages = _one_turn(ws)
+    assert _texts_of(messages) == ["Well, hello there my friend.", UNCHECKED_TEXT]
+    assert len(llm.calls) == 1
+
+
+def test_caught_in_the_only_a_tool_call_retry_speaks_unchecked_text():
+    llm = ScriptedToolLlm(
+        [[ToolCall("a", "weather", "{}")]],
+        ["<tool_call><function=x></function></tool_call>"],
+        [GUESS],
+    )
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, tools=_weather_box()))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        messages = _one_turn(ws)
+    assert _texts_of(messages) == [UNCHECKED_TEXT]
+
+
+def test_caught_sentence_never_in_written_reply():
+    llm = ScriptedToolLlm(["Well, hello there my friend.", " ", GUESS], ["Done now."])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, tools=_weather_box()))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        first = _one_turn(ws)
+        _one_turn(ws)
+    assert "45" not in first[-1][1]["written"]
+    # nor in the next turn's history
+    assert all("45" not in str(m.get("content")) for m in _model_view(llm.calls[-1])
+               if m.get("role") == "assistant")
+
+
+def test_truth_check_log_line_has_no_figures(caplog):
+    llm = ScriptedToolLlm(["Well, hello there my friend.", " ", GUESS])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm))
+    with caplog.at_level(logging.INFO, logger="app.server"):
+        with client.websocket_connect("/ws/session?client=tray") as ws:
+            _one_turn(ws)
+    lines = [r.getMessage() for r in caplog.records if "truth check" in r.getMessage()]
+    assert lines == ["truth check caught a weather figure with no source"]
+
+
+def test_ordinary_turn_without_figures_is_unchanged_by_the_check():
+    llm = ScriptedToolLlm(["I changed 3 files in version 2.0 today."])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        messages = _one_turn(ws)
+    assert _texts_of(messages) == ["I changed 3 files in version 2.0 today."]
+
+
+def test_figure_in_the_users_own_words_passes():
+    class Said(FakeStt):
+        def transcribe(self, *a, **k):
+            return "it is 70 degrees in here"
+
+    llm = ScriptedToolLlm(["Right, 70 degrees inside is cozy."])
+    client = TestClient(create_app(Said(), FakeTts(), llm))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        messages = _one_turn(ws)
+    assert _texts_of(messages) == ["Right, 70 degrees inside is cozy."]
+
+
+def test_handover_text_is_spoken_as_separate_sentences():
+    def handler(args, ctx):
+        return "Okay, I'm ready for you. Please repeat three sentences after me."
+
+    box = ToolBox([Tool("enrol", "Enrol.", {"type": "object", "properties": {}}, handler)])
+    box.run_with_status = lambda call, ctx, should_stop=None: (
+        "Okay, I'm ready for you. Please repeat three sentences after me.", "handover")
+    llm = ScriptedToolLlm([[ToolCall("e", "enrol", "{}")]])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, tools=box))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        messages = _one_turn(ws)
+    assert _texts_of(messages) == [
+        "Okay, I'm ready for you.", "Please repeat three sentences after me."]
+
+
+def test_add_result_drops_entries_older_than_ten_minutes():
+    now = [0.0]
+    session = VoiceSession(clock=lambda: now[0])
+    session.add_result("old")
+    now[0] = 601.0
+    session.add_result("new")
+    assert [t for _, t in session.recent] == ["new"]
+
+
+def test_a_caught_round_that_said_nothing_adds_no_assistant_message():
+    llm = ScriptedToolLlm([GUESS], ["Done now, all good."])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, tools=_weather_box()))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        messages = _one_turn(ws)
+    assert llm.calls[1][0] == {"role": "system", "content": TRUTH_NOTE}
+    assert [m["role"] for m in llm.calls[1]] == ["system", "system", "user"]
+    assert llm.calls[1][1]["content"].startswith("Now: ")
+    assert _texts_of(messages) == ["Done now, all good."]
+
+
+def test_a_figure_only_in_the_memory_block_is_caught():
+    class Recall(FakeRecall):
+        def recall(self, *a):
+            result = super().recall(*a)
+            result.core[0].text = "the weather was 45 degrees outside last week"
+            return result
+
+    llm = ScriptedToolLlm([GUESS], ["Done now, all good."])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, recall=Recall()))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        messages = _one_turn(ws)
+    assert any("45 degrees" in m["content"] for m in llm.calls[0] if m["role"] == "system")
+    assert _texts_of(messages) == [UNCHECKED_TEXT]
+
+
+class _TinyLevels:
+    def __init__(self):
+        self.applied = []
+
+    def household(self):
+        return Levels(0.50, 0.35, own=False)
+
+    def for_person(self, pid):
+        return Levels(0.50, 0.35, own=False)
+
+    def inheriting(self):
+        return [2]
+
+    def floor(self, pid):
+        return 0.30
+
+    def household_floor(self):
+        return 0.30
+
+    def recent_average(self, pid):
+        return 0.70
+
+    def apply(self, scope, values, changed_by):
+        self.applied.append((scope, values, changed_by))
+
+
+def _known_task():
+    async def known():
+        return VoiceMatch("scored", 3.0, "yeti", best_person_id=2, best_name="Rick",
+                          best_score=0.78, strong_level=0.50, between_level=0.35)
+
+    return asyncio.ensure_future(known())
+
+
+def _level_turn(session, levels, llm, draft, transcript):
+    ws = RecordingWebSocket()
+    box = ToolBox(level_tools(levels))
+
+    async def on_commit(text):
+        pass
+
+    async def go():
+        identify = _known_task()
+        await _handle_utterance(
+            ws, b"\x00\x00" * 100, FakeStt(), FakeTts(), llm, asyncio.Lock(), [],
+            transcript=transcript, on_commit=on_commit if draft else None,
+            identify=identify, tools=box, voice_session=session)
+
+    asyncio.run(go())
+
+
+_PROPOSE = [ToolCall("a", "propose_match_level", '{"level": "strong", "value": 0.45}')]
+_CONFIRM = [ToolCall("b", "confirm_match_level", '{"id": "p1"}')]
+
+
+def test_a_draft_cannot_confirm_its_own_proposal_in_the_same_reply():
+    session, levels = VoiceSession(), _TinyLevels()
+    llm = ScriptedToolLlm([_PROPOSE], [_CONFIRM], ["Okay."])
+    _level_turn(session, levels, llm, True, "lower my level.")
+    assert levels.applied == []
+    assert session.pending is not None and session.pending.turn_no == session.turn_no == 1
+    # On the next committed turn the confirm goes through.
+    _level_turn(session, levels, ScriptedToolLlm([_CONFIRM], ["Done."]), True, "yes, confirm.")
+    assert levels.applied != []
+
+
+def test_a_cancelled_drafts_proposal_cannot_be_confirmed_by_the_redraft():
+    session, levels = VoiceSession(), _TinyLevels()
+    cancelled = threading.Event()
+    cancelled.set()
+    ws = RecordingWebSocket()
+
+    async def on_commit(text):
+        pass
+
+    async def first():
+        await _handle_utterance(
+            ws, b"\x00\x00" * 100, FakeStt(), FakeTts(), ScriptedToolLlm([_PROPOSE], ["Hi."]),
+            asyncio.Lock(), [], transcript="lower it.", on_commit=on_commit, cancel=cancelled,
+            identify=_known_task(), tools=ToolBox(level_tools(levels)), voice_session=session)
+
+    asyncio.run(first())
+    assert session.turn_no == 0
+    _level_turn(session, levels, ScriptedToolLlm([_CONFIRM], ["Okay."]), True, "lower it.")
+    assert levels.applied == []
+
+
+def test_an_undrafted_turn_stamps_its_own_number():
+    session, levels = VoiceSession(), _TinyLevels()
+    _level_turn(session, levels, ScriptedToolLlm([_PROPOSE], ["Okay."]), False, "lower it.")
+    assert session.pending.turn_no == session.turn_no == 1
+
+
+def test_ok_tool_results_back_later_figures_but_hand_overs_do_not():
+    session = VoiceSession()
+    ws = RecordingWebSocket()
+
+    def ok_handler(args, ctx):
+        return "Zion: 55F, overcast"
+
+    box = ToolBox([Tool("weather", "Weather.", {"type": "object", "properties": {}}, ok_handler)])
+    llm = ScriptedToolLlm([[ToolCall("w", "weather", "{}")]], ["It is 55 degrees out. All good."])
+
+    async def go(llm_, box_):
+        await _handle_utterance(ws, b"\x00\x00" * 100, FakeStt(), FakeTts(), llm_, asyncio.Lock(), [],
+                                transcript="weather?", tools=box_, voice_session=session)
+
+    asyncio.run(go(llm, box))
+    assert session.recent_texts() == ["Zion: 55F, overcast"]
+    assert len(llm.calls) == 2  # the 55 degrees sentence was not caught
+
+    box2 = ToolBox([Tool("hand", "Hand.", {"type": "object", "properties": {}}, ok_handler)])
+    box2.run_with_status = lambda call, ctx, should_stop=None: ("Hand over 99F text.", "handover")
+    session2_before = list(session.recent)
+    asyncio.run(go(ScriptedToolLlm([[ToolCall("h", "hand", "{}")]]), box2))
+    assert session.recent == session2_before
+
+
+def _weather_and_change_box():
+    def handler(args, ctx):
+        return "Zion: 55F, overcast"
+
+    def change(args, ctx):
+        return "changed"
+
+    return ToolBox([
+        Tool("weather", "Weather.", {"type": "object", "properties": {}}, handler),
+        Tool("confirm_match_level", "Confirm.", {"type": "object", "properties": {}}, change,
+             changes_state=True),
+    ])
+
+
+def test_a_forced_lookup_offers_only_read_only_tools():
+    llm = ScriptedToolLlm(
+        [GUESS],
+        [[ToolCall("w", "weather", "{}")]],
+        ["It's 55 degrees and overcast out there."],
+    )
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, tools=_weather_and_change_box()))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _one_turn(ws)
+    assert llm.choices[1] == "required"
+    assert [t["function"]["name"] for t in llm.tools[1]] == ["weather"]
+    assert {t["function"]["name"] for t in llm.tools[0]} == {"weather", "confirm_match_level"}
+
+
+def test_a_caught_voice_change_claim_is_not_forced():
+    llm = ScriptedToolLlm(
+        ["I've undone the match level change."],
+        ["Sorry, I haven't changed anything yet."],
+    )
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, tools=_weather_and_change_box()))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        messages = _one_turn(ws)
+    assert llm.choices[:2] == [None, None]
+    assert _texts_of(messages) == ["Sorry, I haven't changed anything yet."]
+
+
+def test_pending_line_names_the_waiting_proposal_until_it_expires():
+    from app.server import pending_line
+    from app.tools.levels import Proposal
+    p = Proposal("p1", None, "strong", 0.52, 0.50, 3, 100.0)
+    line = pending_line(p, clock=lambda: 130.0)
+    assert line == ("Waiting for confirmation: the household's strong level from 0.50 to 0.52. "
+                    "If the speaker agrees now, call confirm_match_level.")
+    assert pending_line(p, clock=lambda: 221.0) is None
+    assert pending_line(None) is None
+
+
+def test_a_caught_voice_change_claim_gets_the_claim_note():
+    from app.truth import CLAIM_NOTE
+    llm = ScriptedToolLlm(
+        ["I've undone the match level change."],
+        ["Sorry, I haven't changed anything yet."],
+    )
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, tools=_weather_and_change_box()))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _one_turn(ws)
+    assert llm.calls[1][0] == {"role": "system", "content": CLAIM_NOTE}
+
+
+def test_voice_session_keeps_the_latest_scored_voice_for_two_minutes():
+    from app.server import VoiceSession
+    now = [0.0]
+    vs = VoiceSession(clock=lambda: now[0])
+    scored = VoiceMatch("scored", 3.0, "yeti", best_person_id=1, best_score=0.77)
+    vs.note_voice(scored)
+    vs.note_voice(VoiceMatch("too_short", 1.0, "yeti"))  # never replaces it
+    now[0] = 100.0
+    assert vs.previous_voice(120) is scored
+    now[0] = 121.0
+    assert vs.previous_voice(120) is None
+
+
+def test_level_intent_reads_a_plain_yes_or_undo():
+    from types import SimpleNamespace
+    from app.server import level_intent
+    from app.tools.levels import Proposal
+    waiting = SimpleNamespace(pending=Proposal("p1", 1, "strong", 0.51, 0.50, 3, 100.0),
+                              level_changed_at=None)
+    at = lambda: 130.0  # noqa: E731
+    assert level_intent("Yeah, go in and set that.", waiting, at) == "confirm_match_level"
+    assert level_intent("Yes, do it.", waiting, at) == "confirm_match_level"
+    assert level_intent("No, don't do that.", waiting, at) is None
+    assert level_intent("What's the weather?", waiting, at) is None
+    assert level_intent("Yes, do it.", waiting, lambda: 300.0) is None  # expired
+    changed = SimpleNamespace(pending=None, level_changed_at=100.0)
+    assert level_intent("Undo that.", changed, at) == "undo_match_level"
+    assert level_intent("Undo that.", changed, lambda: 800.0) is None
+    assert level_intent("Undo that.", SimpleNamespace(pending=None, level_changed_at=None), at) is None
+    assert level_intent("Yes, do it.", None, at) is None
+
+
+def test_a_named_first_tool_is_forced_on_the_first_round_only():
+    from app.server import _generate_and_synthesize
+    from app.tools import ToolContext
+    llm = ScriptedToolLlm(
+        [[ToolCall("c", "confirm_match_level", "{}")]],
+        ["Done, it's changed."],
+    )
+    box = _weather_and_change_box()
+    q: queue.Queue = queue.Queue()
+    _generate_and_synthesize(llm, FakeTts(), [{"role": "user", "content": "Yes, do it."}], q,
+                             threading.Event(), box, ToolContext(), None, None,
+                             "confirm_match_level")
+    assert llm.choices[0] == {"type": "function", "function": {"name": "confirm_match_level"}}
+    assert llm.choices[1] is None
+
+
+def test_caught_claims_in_the_last_round_say_the_change_was_not_made():
+    from app.truth import NOT_MADE_TEXT
+    claim = "I've undone the match level change."
+    llm = ScriptedToolLlm([claim], [claim], [claim], [claim])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, tools=_weather_and_change_box()))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        messages = _one_turn(ws)
+    assert _texts_of(messages)[-1] == NOT_MADE_TEXT
+
+
+def test_voice_details_come_from_the_status_tool_for_a_known_voice():
+    from app.server import _voice_details
+    from app.voiceid import VoiceMatch as VM
+    box = ToolBox([Tool("voice_id_status", "Status.", {"type": "object", "properties": {}},
+                        lambda args, ctx: f"This turn: {ctx.speaker().best_score:.2f}.")])
+    known = VM("scored", 3.0, "yeti", best_person_id=1, best_score=0.77, strong_level=0.50)
+    assert asyncio.run(_voice_details(box, known)) == "This turn: 0.77."
+    unknown = VM("scored", 3.0, "yeti", best_person_id=1, best_score=0.20, strong_level=0.50)
+    assert asyncio.run(_voice_details(box, unknown)) is None
+    assert asyncio.run(_voice_details(None, known)) is None
+
+
+def test_level_intent_proposes_when_asked_to_set_a_level_to_a_number():
+    from types import SimpleNamespace
+    from app.server import level_intent
+    from app.tools.levels import Proposal
+    idle = SimpleNamespace(pending=None, level_changed_at=None)
+    at = lambda: 130.0  # noqa: E731
+    assert level_intent("Can you raise my strong level to 52%?", idle, at) == "propose_match_level"
+    assert level_intent("Actually, can you set it to 51%?", idle, at,
+                        last_reply="I'll suggest raising your strong match level to 0.55.") \
+        == "propose_match_level"
+    assert level_intent("Actually, can you set it to 51%?", idle, at,
+                        last_reply="Sure, the timer is set.") is None
+    assert level_intent("Set the volume to 40%.", idle, at) is None
+    # a new number while a proposal waits is a new proposal, not a yes
+    waiting = SimpleNamespace(pending=Proposal("p1", 1, "strong", 0.55, 0.50, 3, 100.0),
+                              level_changed_at=None)
+    assert level_intent("Set the strong level to 51% instead.", waiting, at) == "propose_match_level"
+
+
+def test_a_bare_proposed_sentence_is_a_claim():
+    from app.truth import TruthCheck
+    t = TruthCheck(["0.51"], ["strong 0.50"])
+    assert t.check("Proposed raising your strong match level from 50% to 51%.") == "claim"
+    t.ran("propose_match_level")
+    assert t.check("Proposed raising your strong match level from 50% to 51%.") is None
+
+
+def test_level_intent_reads_bring_and_a_bare_confirm():
+    from types import SimpleNamespace
+    from app.server import level_intent
+    idle = SimpleNamespace(pending=None, level_changed_at=None)
+    at = lambda: 130.0  # noqa: E731
+    assert level_intent("Hey Friday, can you bring it back up to 52%?", idle, at,
+                        last_reply="Your strong level is at 50 percent.") == "propose_match_level"
+    assert level_intent("Confirm, confirm.", idle, at,
+                        last_reply="I can propose raising your strong level to 52%.") == "confirm_match_level"
+    assert level_intent("Confirm, confirm.", idle, at, last_reply="Sure, the timer is set.") is None
+
+
+def test_an_unchecked_voice_refusal_is_a_claim():
+    from app.truth import TruthCheck
+    t = TruthCheck([], [])
+    assert t.check("I couldn't verify your voice clearly this time.") == "claim"
+    t.tried("confirm_match_level")
+    assert t.check("I couldn't verify your voice clearly this time.") is None

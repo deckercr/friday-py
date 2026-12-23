@@ -68,3 +68,9 @@ def test_shipped_list_says_menu_with_a_strong_yoo():
     entries = load_pronunciations(PRONUNCIATIONS, ARPABET)
     assert entries["menu"] == ["M", "EH2", "N", "Y", "UW1"]
     assert entries["menus"] == ["M", "EH2", "N", "Y", "UW1", "Z"]
+
+
+def test_shipped_list_says_mic_like_mike():
+    entries = load_pronunciations(PRONUNCIATIONS, ARPABET)
+    assert entries["mic"] == ["M", "AY1", "K"]
+    assert entries["mics"] == ["M", "AY1", "K", "S"]

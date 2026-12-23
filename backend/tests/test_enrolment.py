@@ -13,6 +13,9 @@ class FakePrints:
     def has_anchors(self, person_id):
         return self.anchors
 
+    def has_any_anchors(self):
+        return self.anchors
+
     def has_anchors_on(self, person_id, mic):
         return mic in self.mics
 
@@ -38,9 +41,11 @@ class Clock:
         return self.now
 
 
-def reading(seconds=3.0, embedding=(1.0,), mic="mic-a", person=1, score=0.9):
+def reading(seconds=3.0, embedding=(1.0,), mic="mic-a", person=1, score=0.9, strong=None,
+            between=None):
     return VoiceMatch("scored", seconds, mic, best_person_id=person, best_score=score,
-                      embedding=list(embedding) if embedding else None)
+                      embedding=list(embedding) if embedding else None, strong_level=strong,
+                      between_level=between)
 
 
 def make(prints=None, clock=None):
@@ -154,7 +159,7 @@ def test_self_enrol_bootstrap_open_with_no_anchors():
 
 def test_impostor_cannot_replace_the_users_voice():
     e, _, _ = make()
-    for m in (reading(person=3, score=0.9), reading(person=1, score=0.45)):
+    for m in (reading(person=3, score=0.2), reading(person=1, score=0.45)):
         assert e.begin(parse_command("learn my voice"), m) == (
             "I'm not sure that's you, so I won't change how I know your voice.")
         assert not e.active
@@ -208,7 +213,7 @@ def test_self_with_anchors_and_short_command_asks_for_a_check_sentence():
     assert prints.saved[0][2] == [[1.0], [2.0], [3.0]]
 
 
-@pytest.mark.parametrize("person,score", [(3, 0.9), (1, 0.4)])
+@pytest.mark.parametrize("person,score", [(3, 0.2), (1, 0.4)])
 def test_self_check_turn_from_someone_else_is_refused(person, score):
     e, _, _ = make()
     e.begin(parse_command("learn my voice"), SHORT)
@@ -307,3 +312,60 @@ def test_introduction_reading_from_the_introduced_person_is_accepted():
     jaden = VoiceMatch("scored", 3.0, "mic-a", best_person_id=7, best_name="Jaden",
                        best_score=0.9, embedding=[1.0])
     assert e.take("x", jaden) == f"Thanks. Next: {SENTENCES[1]}"
+
+
+def _redo(prints, match):
+    e, _, _ = make(prints)
+    reply = e.begin(parse_command("learn my voice"), match)
+    return e, reply
+
+
+def test_family_member_redoes_own_readings():
+    prints = FakePrints()
+    prints.mics = {"mic-a"}
+    e, reply = _redo(prints, reading(person=2, score=0.46, strong=0.45))
+    assert reply.startswith("Okay. Please repeat three sentences")
+    e.take("x", reading(embedding=(1.0,), person=2))
+    e.take("x", reading(embedding=(2.0,), person=2))
+    assert e.take("x", reading(embedding=(3.0,), person=2)) == "Thanks. I'll know your voice now."
+    assert prints.saved[0][0] == 2
+
+
+def test_admin_new_mic_uses_new_mic_rule():
+    _, reply = _redo(FakePrints(), reading(person=1, score=0.31, mic="laptop"))
+    assert reply.startswith("Okay.")
+    _, reply = _redo(FakePrints(), reading(person=1, score=0.29, mic="laptop"))
+    assert reply == NOT_SURE
+
+
+def test_family_member_on_a_new_mic_needs_their_own_in_between_level():
+    _, reply = _redo(FakePrints(), reading(person=2, score=0.31, mic="laptop"))
+    assert reply == NOT_SURE
+    _, reply = _redo(FakePrints(), reading(person=2, score=0.36, mic="laptop"))
+    assert reply.startswith("Okay.")
+    _, reply = _redo(FakePrints(), reading(person=2, score=0.38, mic="laptop", between=0.40))
+    assert reply == NOT_SURE
+    _, reply = _redo(FakePrints(), reading(person=2, score=0.41, mic="laptop", between=0.40))
+    assert reply.startswith("Okay.")
+
+
+def test_unknown_voice_cannot_redo_when_people_enrolled():
+    _, reply = _redo(FakePrints(), reading(person=2, score=0.20))
+    assert reply == NOT_SURE
+
+
+def test_own_strong_level_gates_a_redo():
+    _, reply = _redo(FakePrints(), reading(person=2, score=0.47, strong=0.50))
+    assert reply == NOT_SURE
+
+
+def test_first_self_enrolment_unchanged():
+    prints = FakePrints(anchors=False)
+    e, reply = _redo(prints, reading(person=None, score=None))
+    assert reply.startswith("Okay.")
+    for n in (1.0, 2.0, 3.0):
+        e.take("x", reading(embedding=(n,), person=None, score=None))
+    assert prints.saved[0][0] == 1
+
+
+NOT_SURE = "I'm not sure that's you, so I won't change how I know your voice."

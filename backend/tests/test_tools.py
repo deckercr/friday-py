@@ -1,10 +1,11 @@
 import logging
+import threading
 import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from app.llm import ToolCall
-from app.tools import Tool, ToolBox, ToolContext, ToolFailed
+from app.tools import HandOver, Tool, ToolBox, ToolContext, ToolFailed
 from app.tools.clock import current_time_tool, now_line
 
 CTX = ToolContext()
@@ -172,3 +173,71 @@ def test_logged_tool_name_is_sanitized(caplog):
     name = line.split(" ")[1]
     assert name.startswith("bad?name??x?zzz") and len(name) == 64
     assert "\n" not in line
+
+
+_EMPTY = {"type": "object", "properties": {}}
+
+
+def test_commit_point_refuses_after_timeout():
+    wrote = []
+
+    def handler(args, ctx):
+        time.sleep(0.3)
+        wrote.append(ctx.may_write())
+        return "done"
+
+    box = ToolBox([Tool("w", "", _EMPTY, handler, timeout_s=0.1, changes_state=True)])
+    assert box.run_with_status(_call("w", "{}"), ToolContext()) == ("w took too long.", "timeout")
+    time.sleep(0.4)
+    assert wrote == [False]
+
+
+def test_commit_point_once_approved_ignores_timeout_and_stop():
+    stop = threading.Event()
+
+    def handler(args, ctx):
+        assert ctx.may_write()
+        stop.set()
+        time.sleep(0.3)
+        return "saved"
+
+    box = ToolBox([Tool("w", "", _EMPTY, handler, timeout_s=0.1, changes_state=True)])
+    assert box.run_with_status(_call("w", "{}"), ToolContext(), should_stop=stop.is_set) == ("saved", "ok")
+
+
+def test_commit_point_refuses_after_stop():
+    wrote = []
+    stop = threading.Event()
+    stop.set()
+
+    def handler(args, ctx):
+        time.sleep(0.3)
+        wrote.append(ctx.may_write())
+        return "done"
+
+    box = ToolBox([Tool("w", "", _EMPTY, handler, timeout_s=5, changes_state=True)])
+    assert box.run_with_status(_call("w", "{}"), ToolContext(), should_stop=stop.is_set) == ("Stopped.", "cancelled")
+    time.sleep(0.4)
+    assert wrote == [False]
+
+
+def test_read_only_tool_may_write_is_harmless():
+    seen = []
+
+    def handler(args, ctx):
+        seen.append(ctx.may_write())
+        time.sleep(0.3)
+        return "late"
+
+    box = ToolBox([Tool("r", "", _EMPTY, handler, timeout_s=0.1)])
+    assert box.run_with_status(_call("r", "{}"), ToolContext()) == ("r took too long.", "timeout")
+    assert seen == [True]
+
+
+def test_handover_status():
+    def handler(args, ctx):
+        raise HandOver("Okay. Please repeat three sentences after me.")
+
+    box = ToolBox([Tool("h", "", _EMPTY, handler, changes_state=True)])
+    assert box.run_with_status(_call("h", "{}"), ToolContext()) == (
+        "Okay. Please repeat three sentences after me.", "handover")

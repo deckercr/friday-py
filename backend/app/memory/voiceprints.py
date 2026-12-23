@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from typing import TYPE_CHECKING
 
 from psycopg.types.json import Jsonb
@@ -11,6 +12,8 @@ if TYPE_CHECKING:
     from app.voiceid import VoiceMatch
 
 SCORE_RETENTION_DAYS = 14
+MAX_LEARNED_PER_MIC = 20
+WRITE_TIMEOUT = "5s"
 
 
 def _as_list(value) -> list[float]:
@@ -99,3 +102,71 @@ class VoicePrints:
         with self._pool.connection() as conn:
             row = conn.execute("SELECT name FROM people WHERE id = %s", (person_id,)).fetchone()
         return row[0] if row else None
+
+    def has_any_anchors(self) -> bool:
+        with self._pool.connection() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM voice_prints WHERE kind = 'anchor' LIMIT 1"
+            ).fetchone()
+        return row is not None
+
+    def learn_candidates(
+        self,
+        person_id: int,
+        conversation_id: int,
+        min_score_for: float,
+        min_seconds: float = 2.0,
+        limit: int = 5,
+    ) -> list[int]:
+        with self._pool.connection() as conn:
+            rows = conn.execute(
+                "SELECT s.id FROM voice_scores s WHERE s.conversation_id = %s"
+                " AND s.best_person_id = %s AND s.best_score >= %s AND s.speech_seconds >= %s"
+                " AND s.embedding IS NOT NULL"
+                " AND NOT EXISTS (SELECT 1 FROM voice_prints v WHERE v.source_score_id = s.id)"
+                " ORDER BY s.best_score DESC, s.id DESC LIMIT %s",
+                (conversation_id, person_id, min_score_for, min_seconds, limit),
+            ).fetchall()
+        return [r[0] for r in rows]
+
+    def learn(self, person_id: int, rows: list[int]) -> int:
+        if not rows:
+            return 0
+        with self._pool.connection() as conn, conn.transaction():
+            conn.execute(f"SET LOCAL statement_timeout = '{WRITE_TIMEOUT}'")
+            added = conn.execute(
+                "INSERT INTO voice_prints (person_id, kind, mic, embedding, speech_seconds,"
+                " model, source_score_id)"
+                " SELECT %s, 'recent', mic, embedding, speech_seconds, COALESCE(model, ''), id"
+                " FROM voice_scores WHERE id = ANY(%s) AND embedding IS NOT NULL ORDER BY id"
+                " ON CONFLICT (source_score_id) DO NOTHING RETURNING mic",
+                (person_id, rows),
+            ).fetchall()
+            for mic in {r[0] for r in added}:
+                conn.execute(
+                    "DELETE FROM voice_prints WHERE id IN (SELECT id FROM voice_prints"
+                    " WHERE person_id = %s AND mic = %s AND kind = 'recent'"
+                    " ORDER BY created_at DESC, id DESC OFFSET %s)",
+                    (person_id, mic, MAX_LEARNED_PER_MIC),
+                )
+        return len(added)
+
+    def forget_learned(self, person_id: int, since: datetime | None) -> int:
+        with self._pool.connection() as conn, conn.transaction():
+            conn.execute(f"SET LOCAL statement_timeout = '{WRITE_TIMEOUT}'")
+            cur = conn.execute(
+                "DELETE FROM voice_prints WHERE person_id = %s AND kind = 'recent'"
+                " AND (%s::timestamptz IS NULL OR created_at >= %s::timestamptz)",
+                (person_id, since, since),
+            )
+            return cur.rowcount
+
+    def sample_counts(self, person_id: int) -> dict[str, tuple[int, int]]:
+        with self._pool.connection() as conn:
+            rows = conn.execute(
+                "SELECT mic, count(*) FILTER (WHERE kind = 'anchor'),"
+                " count(*) FILTER (WHERE kind = 'recent') FROM voice_prints"
+                " WHERE person_id = %s GROUP BY mic",
+                (person_id,),
+            ).fetchall()
+        return {r[0]: (r[1], r[2]) for r in rows}

@@ -7,7 +7,8 @@ from app.memory.migrate import apply_migrations
 def test_first_run_applies_every_migration(fresh_conn):
     assert apply_migrations(fresh_conn) == [
         "001_archive", "002_embed_failures", "003_memories", "004_extraction",
-        "005_people_unique", "006_messages_interrupted", "007_voiceid"]
+        "005_people_unique", "006_messages_interrupted", "007_voiceid",
+        "008_voice_levels", "009_voice_level_undone_at"]
 
 
 def test_second_run_applies_nothing(fresh_conn):
