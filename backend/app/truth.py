@@ -18,12 +18,11 @@ _WEATHER_RE = re.compile(
     rf"({_NUMBER})\s*(?i:°\s*[FC]?|mph\b|km/h|(?:%|percent)\s+chance\b)"
     rf"|({_NUMBER})[FC]\b"
 )
-# "degrees" is also an angle: weather only with a temperature cue and no angle word.
+# "degrees" is also an angle: weather unless the sentence has an angle word.
 _DEGREES_RE = re.compile(rf"({_NUMBER})\s*degrees?\b", re.IGNORECASE)
-_TEMP_CUE_RE = re.compile(
-    r"°|\b[FC]\b|\b(?:Fahrenheit|Celsius|temperature|outside|weather|high|low|feels"
-    r"|warm|cold|hot|forecast)\b", re.IGNORECASE)
-_ANGLE_RE = re.compile(r"\b(?:rotat|angle|turn|tilt|spin)\w*", re.IGNORECASE)
+_ANGLE_RE = re.compile(
+    r"\b(?:rotat|angle|turn|tilt|spin|radian|axis|axes|clockwise|counterclockwise)\w*",
+    re.IGNORECASE)
 _PERCENT_RE = re.compile(rf"({_NUMBER})\s*(?:%|percent\b)", re.IGNORECASE)
 _DECIMAL_RE = re.compile(r"(?<![\d.])(0\.\d+)(?!\.?\d)")
 _VOICE_WORD_RE = re.compile(r"\b(?:match(?:es|ed)?|voices?|scores?|levels?)\b", re.IGNORECASE)
@@ -64,7 +63,7 @@ class TruthCheck:
         """"weather" or "voice" when the sentence holds a live figure that no
         source backs, else None."""
         figures = [a or b for a, b in _WEATHER_RE.findall(sentence)]
-        if _TEMP_CUE_RE.search(sentence) and not _ANGLE_RE.search(sentence):
+        if not _ANGLE_RE.search(sentence):
             figures += _DEGREES_RE.findall(sentence)
         if any(_round(float(f)) not in self._weather for f in figures):
             return "weather"

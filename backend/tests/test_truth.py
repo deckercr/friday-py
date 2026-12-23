@@ -12,19 +12,20 @@ def test_ordinary_numbers_never_trigger():
     for s in ["Line 42 has the bug.", "I changed 3 files.", "Let's meet at 5 pm.",
               "It's December 22.", "Use version 2.0 of the library.", "That was in 2026.",
               "Your voice ID has three readings.", "Rotate the arm 30 degrees.",
-              "Make a 90 degree turn.", "Tilt it 45 degrees to the left.",
+              "Make a 90 degree turn.", "Tilt it 45 degrees to the left.", "A rotation of 90 degrees clockwise.",
+              "Spin it 180 degrees around the axis.",
               "The colour is #1f and 4c is a hex byte.", "I'm matching 80% of the pattern.",
               "It scored 0.62 on the test."]:
         assert t.check(s) is None
 
 
 def test_weather_figure_without_source_caught():
-    assert TruthCheck([]).check("It's 45 degrees outside.") == "weather"
+    assert TruthCheck([]).check("It's 45 degrees and cloudy.") == "weather"
 
 
 def test_other_weather_units_caught():
     t = TruthCheck([])
-    for s in ["It's 45°F out.", "It's 45 degrees F.", "A high of 70 degrees.", "About 7C today.", "Wind is 12 mph.", "Wind is 20 km/h.",
+    for s in ["It's 45 degrees and cloudy.", "It's 45°F out.", "It's 45 degrees F.", "A high of 70 degrees.", "About 7C today.", "Wind is 12 mph.", "Wind is 20 km/h.",
               "There's a 30% chance of rain.", "A 30 percent chance of rain."]:
         assert t.check(s) == "weather", s
 
