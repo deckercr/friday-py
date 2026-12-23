@@ -45,7 +45,7 @@ from app.sentence_chunker import SentenceChunker
 from app.speech import FenceFilter, ToolCallFilter, strip_tool_calls, to_speech
 from app.enrolment import STOPPED_TEXT, Enrolment, parse_command
 from app.tools import ToolBox, ToolContext
-from app.truth import CLAIM_NOTE, TRUTH_NOTE, UNCHECKED_TEXT, TruthCheck
+from app.truth import CLAIM_NOTE, NOT_MADE_TEXT, TRUTH_NOTE, UNCHECKED_TEXT, TruthCheck
 from app.tools.clock import now_line
 from app.tools.levels import EXPIRES_SECONDS, Proposal
 from app.memory.voicelevels import DEFAULT_BETWEEN
@@ -346,6 +346,7 @@ class VoiceSession:
         self._clock = clock
         # The latest turn whose voice was scored (whoever it matched), and when.
         self.last_scored: tuple[float, VoiceMatch] | None = None
+        self.level_changed_at: float | None = None
 
     def note_voice(self, match: VoiceMatch | None) -> None:
         if match is not None and match.reason == "scored":
@@ -1268,6 +1269,30 @@ def voice_line(match: VoiceMatch | None, *, typed: bool, done: bool) -> str:
     return prefix + "voice ID is unavailable."
 
 
+_AFFIRM = re.compile(
+    r"\b(?:yes|yeah|yep|yup|sure|ok(?:ay)?|go ahead|go on|do it|set (?:it|that)|"
+    r"make (?:that|the|it)|confirm|apply|please do)\b", re.IGNORECASE)
+_NEGATE = re.compile(
+    r"\b(?:no|nope|don'?t|do not|wait|cancel|stop|never ?mind|not|hold on)\b", re.IGNORECASE)
+_UNDO = re.compile(r"\b(?:undo|put it back|change it back|set it back|revert)\b", re.IGNORECASE)
+LEVEL_UNDO_WINDOW_SECONDS = 600
+
+
+def level_intent(transcript: str, session, clock: Callable[[], float] = time.monotonic) -> str | None:
+    """The voice level tool the user's words plainly ask for: confirm_match_level
+    for a yes while a proposal waits, undo_match_level for "undo that" within
+    ten minutes of a level change. None otherwise (the model decides)."""
+    if session is None or _NEGATE.search(transcript):
+        return None
+    if pending_line(getattr(session, "pending", None), clock) and _AFFIRM.search(transcript):
+        return "confirm_match_level"
+    changed = getattr(session, "level_changed_at", None)
+    if changed is not None and clock() - changed <= LEVEL_UNDO_WINDOW_SECONDS \
+            and _UNDO.search(transcript):
+        return "undo_match_level"
+    return None
+
+
 def pending_line(proposal, clock: Callable[[], float] = time.monotonic) -> str | None:
     """A line for her instructions while a level proposal waits: tool results
     stay within one turn, so without it she cannot confirm on the next turn."""
@@ -1368,6 +1393,7 @@ def _generate_and_synthesize(
     llm, tts, history, result_queue: queue.Queue, cancel: threading.Event | None = None,
     tools: ToolBox | None = None, ctx: ToolContext | None = None,
     gate: _CommitGate | None = None, truth: TruthCheck | None = None,
+    first_tool: str | None = None,
 ) -> None:
     """Stream the model's reply and voice it sentence by sentence onto
     result_queue. Once cancel is set it stops between deltas (and between
@@ -1549,9 +1575,10 @@ def _generate_and_synthesize(
         if {"role": "system", "content": note} not in lead:
             lead.append({"role": "system", "content": note})
 
-    def say_unchecked() -> None:
-        speak([UNCHECKED_TEXT], check=False)
-        rounds.append([UNCHECKED_TEXT])
+    def say_unchecked(kind) -> None:
+        text = NOT_MADE_TEXT if kind == "claim" else UNCHECKED_TEXT
+        speak([text], check=False)
+        rounds.append([text])
 
     def done() -> None:
         written = _join_rounds([strip_tool_calls("".join(text)) for text in rounds])
@@ -1568,6 +1595,11 @@ def _generate_and_synthesize(
             # again: a forced call, from the read-only tools only, so forcing can
             # never make a change. A caught voice-change claim is not forced.
             choice = None
+            if round_no == 0 and first_tool and offer is not None \
+                    and any(t["function"]["name"] == first_tool for t in offer):
+                # The user plainly said yes (or undo) to a voice level change:
+                # make the call, rather than trust her to (she often says "Done").
+                choice = {"type": "function", "function": {"name": first_tool}}
             if force_tool and offer is not None and read_only:
                 offer, choice = read_only, "required"
             force_tool = False
@@ -1577,10 +1609,11 @@ def _generate_and_synthesize(
             if cancel.is_set():
                 break
             if caught:
-                force_tool = caught != "claim"
+                kind = caught
+                force_tool = kind != "claim"
                 stop_caught_round(messages)
                 if offer is None:
-                    say_unchecked()
+                    say_unchecked(kind)
                     break
                 round_no += 1
                 continue
@@ -1595,8 +1628,9 @@ def _generate_and_synthesize(
                 spoken_before_round = len(spoken)
                 run([{"role": "system", "content": NO_TOOLS_NOTE}, *messages], None)
                 if caught:
+                    kind = caught
                     stop_caught_round(messages)
-                    say_unchecked()
+                    say_unchecked(kind)
             break
         if cancel.is_set():
             logger.info("reply stopped by a barge-in after %d sentences", len(spoken))
@@ -1845,7 +1879,8 @@ async def _handle_utterance(
             result_queue: queue.Queue = queue.Queue()
             worker = threading.Thread(
                 target=_generate_and_synthesize,
-                args=(llm, tts, messages, result_queue, cancel, tools, ctx, commit_gate, truth),
+                args=(llm, tts, messages, result_queue, cancel, tools, ctx, commit_gate, truth,
+                      level_intent(transcript, voice_session)),
                 daemon=True,
             )
             worker.start()

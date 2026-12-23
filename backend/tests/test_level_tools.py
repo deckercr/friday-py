@@ -395,3 +395,18 @@ def test_a_scored_unknown_voice_never_falls_back(lv):
     session.previous_voice = lambda within: match()
     text, status = run(tools, "confirm_match_level", {}, match(score=0.20), session)
     assert status == "error" and not lv.applied
+
+
+def test_a_too_short_undo_uses_the_previous_turns_voice(lv):
+    lv.own[2] = [0.55, 0.35]
+    lv.others.add(2)
+    lv.last[2] = [LevelRow("strong", 0.50, 0.55, 7), LevelRow("between", 0.35, 0.35, 7)]
+    lv.floors[2] = 0.30
+    tools, session, _ = make(lv)
+    session.previous_voice = lambda within: match(score=0.78)
+    text, status = run(tools, "undo_match_level", {}, _too_short(), session)
+    assert status == "ok", text
+    session.previous_voice = lambda within: None
+    lv.last[2] = [LevelRow("strong", 0.50, 0.55, 8)]
+    text, status = run(tools, "undo_match_level", {}, _too_short(), session)
+    assert status == "error"

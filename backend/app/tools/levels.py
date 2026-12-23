@@ -185,12 +185,17 @@ def level_tools(levels, clock: Callable[[], float] = time.monotonic,
         was = _r(getattr(_current(levels, proposal.scope_person_id), proposal.level))
         levels.apply(proposal.scope_person_id, values, changed_by=match.best_person_id)
         session.pending = None
+        session.level_changed_at = clock()
         whose = "the household's" if proposal.scope_person_id is None else "your"
         return (f"Done: {whose} {_LEVEL_NAMES[proposal.level]} level is now {proposal.value:.2f} "
                 f"(was {was:.2f}).")
 
     def undo(args: dict, ctx: ToolContext) -> str:
         match = ctx.speaker() if ctx.speaker else None
+        if match is not None and match.reason == "too_short" and ctx.session is not None:
+            # A quick "undo that": the session's latest scored voice, as for confirm.
+            earlier = getattr(ctx.session, "previous_voice", None)
+            match = earlier(EXPIRES_SECONDS) if earlier is not None else None
         if (match is None or match.reason != "scored" or match.best_person_id is None
                 or match.best_score is None):
             raise ToolFailed(NOT_CONFIRMED_TEXT)
@@ -221,6 +226,8 @@ def level_tools(levels, clock: Callable[[], float] = time.monotonic,
         if not ctx.may_write():
             raise ToolFailed(STOPPED_TEXT)
         levels.undo(group)
+        if ctx.session is not None:
+            ctx.session.level_changed_at = clock()
         whose = "the household's" if scope is None else "your"
         return "Undone: " + ", ".join(
             f"{whose} {_LEVEL_NAMES[level]} level is back to {value:.2f}" for level, value in restored.items()) + "."

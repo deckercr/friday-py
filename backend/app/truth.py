@@ -13,6 +13,7 @@ CLAIM_NOTE = (
     "You said a voice ID change happened, but no tool made it. "
     "Call the tool that makes the change now, or say plainly that it hasn't happened."
 )
+NOT_MADE_TEXT = "I haven't made that change."
 UNCHECKED_TEXT = "I couldn't check that just now."
 
 _NUMBER = r"\d+(?:\.\d+)?"

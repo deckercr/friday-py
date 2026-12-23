@@ -88,7 +88,7 @@ class StrataChat:
         history: list[dict],
         should_stop: Callable[[], bool] = lambda: False,
         tools: list[dict] | None = None,
-        tool_choice: str | None = None,
+        tool_choice: str | dict | None = None,
     ) -> Iterator[str | list[ToolCall]]:
         """Stream the reply: text deltas, then, when the model called tools,
         exactly one final list of ToolCall. Once should_stop() is true (checked before the

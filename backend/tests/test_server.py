@@ -2,6 +2,7 @@ import asyncio
 import base64
 import logging
 import json
+import queue
 import threading
 import time
 
@@ -5086,3 +5087,48 @@ def test_voice_session_keeps_the_latest_scored_voice_for_two_minutes():
     assert vs.previous_voice(120) is scored
     now[0] = 121.0
     assert vs.previous_voice(120) is None
+
+
+def test_level_intent_reads_a_plain_yes_or_undo():
+    from types import SimpleNamespace
+    from app.server import level_intent
+    from app.tools.levels import Proposal
+    waiting = SimpleNamespace(pending=Proposal("p1", 1, "strong", 0.51, 0.50, 3, 100.0),
+                              level_changed_at=None)
+    at = lambda: 130.0  # noqa: E731
+    assert level_intent("Yeah, go in and set that.", waiting, at) == "confirm_match_level"
+    assert level_intent("Yes, do it.", waiting, at) == "confirm_match_level"
+    assert level_intent("No, don't do that.", waiting, at) is None
+    assert level_intent("What's the weather?", waiting, at) is None
+    assert level_intent("Yes, do it.", waiting, lambda: 300.0) is None  # expired
+    changed = SimpleNamespace(pending=None, level_changed_at=100.0)
+    assert level_intent("Undo that.", changed, at) == "undo_match_level"
+    assert level_intent("Undo that.", changed, lambda: 800.0) is None
+    assert level_intent("Undo that.", SimpleNamespace(pending=None, level_changed_at=None), at) is None
+    assert level_intent("Yes, do it.", None, at) is None
+
+
+def test_a_named_first_tool_is_forced_on_the_first_round_only():
+    from app.server import _generate_and_synthesize
+    from app.tools import ToolContext
+    llm = ScriptedToolLlm(
+        [[ToolCall("c", "confirm_match_level", "{}")]],
+        ["Done, it's changed."],
+    )
+    box = _weather_and_change_box()
+    q: queue.Queue = queue.Queue()
+    _generate_and_synthesize(llm, FakeTts(), [{"role": "user", "content": "Yes, do it."}], q,
+                             threading.Event(), box, ToolContext(), None, None,
+                             "confirm_match_level")
+    assert llm.choices[0] == {"type": "function", "function": {"name": "confirm_match_level"}}
+    assert llm.choices[1] is None
+
+
+def test_caught_claims_in_the_last_round_say_the_change_was_not_made():
+    from app.truth import NOT_MADE_TEXT
+    claim = "I've undone the match level change."
+    llm = ScriptedToolLlm([claim], [claim], [claim], [claim])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, tools=_weather_and_change_box()))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        messages = _one_turn(ws)
+    assert _texts_of(messages)[-1] == NOT_MADE_TEXT
