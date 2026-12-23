@@ -1279,7 +1279,9 @@ LEVEL_UNDO_WINDOW_SECONDS = 600
 
 
 _CHANGE = re.compile(
-    r"\b(?:set|raise|lower|change|drop|bump|increase|decrease|move|put|make)\b", re.IGNORECASE)
+    r"\b(?:set|raise|lower|change|drop|bump|increase|decrease|move|put|make|bring|take|turn|"
+    r"push|adjust|update|go)\b", re.IGNORECASE)
+_CONFIRM_WORD = re.compile(r"\bconfirm(?:ed)?\b", re.IGNORECASE)
 _LEVEL_FIGURE = re.compile(r"\b\d+(?:\.\d+)?\s*(?:%|percent\b)|\b0?\.\d+\b", re.IGNORECASE)
 _LEVEL_WORDS = re.compile(r"\b(?:strong|in-between|between|match)\b[\w\s-]{0,12}\blevels?\b|"
                           r"\bmatch (?:level|percentage)\b", re.IGNORECASE)
@@ -1298,6 +1300,10 @@ def level_intent(transcript: str, session, clock: Callable[[], float] = time.mon
             and (_LEVEL_WORDS.search(transcript) or _LEVEL_WORDS.search(last_reply)):
         return "propose_match_level"
     if pending_line(getattr(session, "pending", None), clock) and _AFFIRM.search(transcript):
+        return "confirm_match_level"
+    # "Confirm" right after she talked about a level change, with nothing
+    # waiting: the confirm tool says so honestly instead of her inventing why.
+    if _CONFIRM_WORD.search(transcript) and _LEVEL_WORDS.search(last_reply):
         return "confirm_match_level"
     changed = getattr(session, "level_changed_at", None)
     if changed is not None and clock() - changed <= LEVEL_UNDO_WINDOW_SECONDS \

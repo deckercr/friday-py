@@ -348,7 +348,7 @@ def test_confirm_ignores_a_guessed_id(lv):
 def test_confirm_with_nothing_waiting_refused(lv):
     tools, session, _ = make(lv)
     text, status = confirm(tools, session, match(), pid="p1")
-    assert status == "error" and "no such proposal" in text and not lv.applied
+    assert status == "error" and "no change has been proposed" in text and not lv.applied
 
 
 def test_confirm_without_an_id_confirms_the_waiting_proposal(lv):
@@ -413,3 +413,21 @@ def test_a_too_short_undo_uses_the_previous_turns_voice(lv):
     lv.last[2] = [LevelRow("strong", 0.50, 0.55, 8)]
     text, status = run(tools, "undo_match_level", {}, _too_short(), session)
     assert status == "error"
+
+
+def test_a_too_short_propose_uses_the_previous_turns_voice(lv):
+    tools, session, _ = make(lv)
+    short = VoiceMatch("too_short", 0.8, "yeti")
+    session.previous_voice = lambda within: match(score=0.74)
+    text, status = run(tools, "propose_match_level", {"level": "strong", "value": 0.52}, short, session)
+    assert status == "ok", text
+    session.previous_voice = lambda within: None
+    text, status = run(tools, "propose_match_level", {"level": "strong", "value": 0.52}, short, session)
+    assert status != "ok"
+
+
+def test_confirm_with_nothing_waiting_says_nothing_was_proposed(lv):
+    tools, session, _ = make(lv)
+    session.pending = None
+    text, status = run(tools, "confirm_match_level", {}, match(), session)
+    assert status != "ok" and "no change has been proposed" in text

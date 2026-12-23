@@ -137,12 +137,6 @@ def level_tools(levels, clock: Callable[[], float] = time.monotonic,
         found = people_name(pid) if people_name else None
         return found or ("the admin" if pid == PRIMARY_PERSON_ID else "that person")
 
-    def known(ctx: ToolContext):
-        match = ctx.speaker() if ctx.speaker else None
-        if match is None or not match.known or match.best_person_id is None:
-            raise ToolFailed(NOT_CONFIRMED_TEXT)
-        return match
-
     def scope_for(args: dict, pid: int) -> int | None:
         if args.get("scope", "mine") == "household":
             if pid != PRIMARY_PERSON_ID:
@@ -151,7 +145,7 @@ def level_tools(levels, clock: Callable[[], float] = time.monotonic,
         return pid
 
     def propose(args: dict, ctx: ToolContext) -> str:
-        match = known(ctx)
+        match = confirming_voice(ctx)
         pid = match.best_person_id
         scope = scope_for(args, pid)
         level, value = args["level"], _r(float(args["value"]))
@@ -187,7 +181,8 @@ def level_tools(levels, clock: Callable[[], float] = time.monotonic,
         # One proposal waits per session; the id is not needed (she guesses ones
         # like "pending" or "last", since results stay within the turn they came in).
         if proposal is None:
-            raise ToolFailed("There's no such proposal waiting.")
+            raise ToolFailed("Nothing is waiting to confirm: no change has been proposed yet. "
+                             "Call propose_match_level first, then ask them to confirm.")
         if session.turn_no <= proposal.turn_no:
             raise ToolFailed("Please confirm on your next turn.")
         if clock() - proposal.at > EXPIRES_SECONDS:

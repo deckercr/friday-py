@@ -5171,3 +5171,23 @@ def test_a_bare_proposed_sentence_is_a_claim():
     assert t.check("Proposed raising your strong match level from 50% to 51%.") == "claim"
     t.ran("propose_match_level")
     assert t.check("Proposed raising your strong match level from 50% to 51%.") is None
+
+
+def test_level_intent_reads_bring_and_a_bare_confirm():
+    from types import SimpleNamespace
+    from app.server import level_intent
+    idle = SimpleNamespace(pending=None, level_changed_at=None)
+    at = lambda: 130.0  # noqa: E731
+    assert level_intent("Hey Friday, can you bring it back up to 52%?", idle, at,
+                        last_reply="Your strong level is at 50 percent.") == "propose_match_level"
+    assert level_intent("Confirm, confirm.", idle, at,
+                        last_reply="I can propose raising your strong level to 52%.") == "confirm_match_level"
+    assert level_intent("Confirm, confirm.", idle, at, last_reply="Sure, the timer is set.") is None
+
+
+def test_an_unchecked_voice_refusal_is_a_claim():
+    from app.truth import TruthCheck
+    t = TruthCheck([], [])
+    assert t.check("I couldn't verify your voice clearly this time.") == "claim"
+    t.tried("confirm_match_level")
+    assert t.check("I couldn't verify your voice clearly this time.") is None
