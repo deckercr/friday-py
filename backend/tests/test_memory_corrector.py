@@ -9,6 +9,7 @@ from psycopg_pool import ConnectionPool
 from app.llm import LlmUnavailable
 from app.memory.corrector import Corrector
 from app.memory.store import Store
+from app.memory.visibility import visible_layers
 
 NOW = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
 VECTOR = [0.1] * 1024
@@ -253,3 +254,51 @@ def test_forget_that_with_a_stub_as_latest_turn_takes_no_last_exchange(store, po
     llm = FakeLlm(ops({"op": "forget", "ids": [], "terms": ["sisterxyz"]}))
     outcome = corrector(store, llm).correct(1, cid, "forget that", [])
     assert not outcome.forgot_last_exchange
+
+
+def _remember(layer, text="Jenna likes tea", subject="user"):
+    return {"op": "remember", "text": text, "subject": subject, "layer": layer, "core": False}
+
+
+def _layers(pool, text):
+    with pool.connection() as conn:
+        return [r[0] for r in conn.execute(
+            "SELECT owner_layer FROM memories WHERE text = %s AND replaced_by IS NULL", (text,))]
+
+
+def test_guest_cannot_move_a_fact_to_household(store, pool, caplog):
+    caplog.set_level(logging.INFO, logger="app.memory.corrector")
+    with pool.connection() as conn:
+        guest = conn.execute(
+            "INSERT INTO people (relationship) VALUES ('guest') RETURNING id").fetchone()[0]
+    fid = add_fact(pool, "Guest likes tea.", owner=guest)
+    llm = FakeLlm(ops({"op": "move", "id": fid, "to": "household"},
+                      _remember("private", "Guest has a dog.")))
+    vis = visible_layers(guest, "guest", False)
+    outcome = corrector(store, llm).correct(
+        guest, None, "everyone can know that and remember I have a dog", [],
+        vis=vis, writable=frozenset({"person"}))
+    assert fact_row(pool, fid)[0] == "person"
+    assert outcome.moved == []
+    assert outcome.remembered == ["Guest has a dog."]
+    assert any("correction dropped: layer not allowed" in r.getMessage() for r in caplog.records)
+
+
+def test_family_member_cannot_write_friday_layer(store, pool):
+    llm = FakeLlm(ops(_remember("friday", "Friday likes jazz.", "friday"),
+                      _remember("household", "The house is blue.")))
+    outcome = corrector(store, llm).correct(
+        1, None, "remember these", [], vis=visible_layers(1),
+        writable=frozenset({"person", "household"}))
+    assert outcome.remembered == ["The house is blue."]
+    assert _layers(pool, "Friday likes jazz.") == []
+    assert _layers(pool, "The house is blue.") == ["household"]
+
+
+def test_fix_of_a_layer_not_writable_is_dropped(store, pool):
+    fid = add_fact(pool, "The house is blue.", layer="household")
+    llm = FakeLlm(ops({"op": "fix", "id": fid, "text": "The house is red."}))
+    outcome = corrector(store, llm).correct(
+        1, None, "change that", [], vis=visible_layers(1), writable=frozenset({"person"}))
+    assert outcome.fixed == []
+    assert fact_row(pool, fid)[1] == "The house is blue."

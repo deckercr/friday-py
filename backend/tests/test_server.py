@@ -1110,7 +1110,8 @@ class FakeCorrector:
         self.delay = delay
         self.calls = []
 
-    def correct(self, speaker_id, conversation_id, request, recent, should_stop=None):
+    def correct(self, speaker_id, conversation_id, request, recent, should_stop=None, **kw):
+        self.kwargs = kw
         self.calls.append((speaker_id, conversation_id, request, list(recent)))
         if self.delay:
             time.sleep(self.delay)
@@ -1319,7 +1320,8 @@ class StoppableCorrector:
         self.stopped = threading.Event()
         self.applied = False
 
-    def correct(self, speaker_id, conversation_id, request, recent, should_stop=None):
+    def correct(self, speaker_id, conversation_id, request, recent, should_stop=None, **kw):
+        self.kwargs = kw
         deadline = time.monotonic() + 3
         while time.monotonic() < deadline:
             if should_stop():
@@ -5445,3 +5447,32 @@ def test_archive_tier_names_match_identity():
     from app.memory import archive
 
     assert (archive.STRONG, archive.GUEST) == (identity.STRONG, identity.GUEST)
+
+
+def test_history_for_none_hides_every_private_exchange_even_unmarked_speaker():
+    from app.server import history_for
+
+    history = [*_said_pair("a", "b", None, True), *_said_pair("c", "d", None, False)]
+    assert [m["content"] for m in history_for(history, None)] == ["c", "d"]
+
+
+def test_between_correction_is_refused_with_the_fixed_line():
+    from app.server import UNCONFIRMED_CORRECTION_NOTE
+
+    corrector = FakeCorrector()
+    llm = FakeLlm(["Ok."])
+    stt = ScriptedStt("my secret is blue", "Remember that.")
+    _carry_turns(stt, SequenceVoiceId(CARRIE, SHORT), corrector=corrector, llm=llm)
+    assert corrector.calls == []
+    assert any(UNCONFIRMED_CORRECTION_NOTE in str(m.get("content"))
+               for m in llm.calls[-1])
+    assert "I'm not sure it's you, so I can't change memories right now." \
+        in UNCONFIRMED_CORRECTION_NOTE
+
+
+def test_strong_correction_passes_identity_to_the_corrector():
+    corrector = FakeCorrector()
+    _carry_turns(ScriptedStt("Remember that I like tea."), SequenceVoiceId(CARRIE),
+                 corrector=corrector)
+    assert corrector.kwargs["writable"] == frozenset({"person", "household"})
+    assert corrector.kwargs["vis"] == visible_layers(2, "strong", True)

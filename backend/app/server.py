@@ -33,6 +33,7 @@ from app.protocol import (
 from app.llm import LlmInterrupted, LlmUnavailable, ToolCall
 from app.identity import (
     GUEST, STRONG, IdentityCarry, PeopleCache, TurnIdentity, decide_identity, identity_line,
+    writable_layers,
 )
 from app.memory.archive import PRIMARY_PERSON_ID, Archive, SessionInfo, client_type
 from app.memory.corrections import (
@@ -1256,7 +1257,7 @@ def history_for(history: list, speaker_id: int | None) -> list[dict]:
     except another speaker's whose reply used private memories."""
     return [m for m in history
             if not (getattr(m, "private", False)
-                    and getattr(m, "speaker_id", None) != speaker_id)]
+                    and (speaker_id is None or getattr(m, "speaker_id", None) != speaker_id))]
 
 
 def _admin_identity(people: PeopleCache | None) -> TurnIdentity:
@@ -1417,6 +1418,11 @@ def _error_text(exc: Exception) -> str:
     return str(exc) or repr(exc)
 
 
+UNCONFIRMED_CORRECTION_NOTE = (
+    "Memory change: none. The speaker's voice wasn't confirmed this turn, so memories "
+    "can't be changed. Tell them: \"I'm not sure it's you, so I can't change memories "
+    "right now.\""
+)
 NO_TOOLS_NOTE = (
     "You have no tools: never write a tool call such as <tool_call>. What you "
     "remember is already in these notes. Answer the user directly from it, and "
@@ -1738,7 +1744,7 @@ async def _enrol_reply(enrolment: Enrolment, transcript: str,
     return reply or None
 
 
-async def _run_correction(corrector, recorder, speaker_id: int, transcript: str,
+async def _run_correction(corrector, recorder, identity: TurnIdentity, transcript: str,
                           recent: list) -> CorrectionOutcome:
     stop = threading.Event()
 
@@ -1746,7 +1752,9 @@ async def _run_correction(corrector, recorder, speaker_id: int, transcript: str,
         # Read the conversation id here, on the archive thread, after every
         # earlier write has set it.
         return corrector.correct(
-            speaker_id, recorder.conversation_id, transcript, recent, stop.is_set
+            identity.speaker_id, recorder.conversation_id, transcript, recent,
+            vis=visible_layers(identity.speaker_id, identity.tier, identity.family),
+            writable=writable_layers(identity), should_stop=stop.is_set,
         )
 
     try:
@@ -1895,13 +1903,15 @@ async def _handle_utterance(
         # draft could not undo (the session never drafts one; this is a backstop).
         correcting = corrector is not None and recorder is not None and on_commit is None \
             and wants_correction(transcript)
+        refused_note = None
         if correcting and identity.tier not in (STRONG, GUEST):
             # Only a sure voice (or a guest, for their own memories) changes memory.
             logger.info("correction skipped: %s speaker", identity.tier)
             correcting = False
+            refused_note = UNCONFIRMED_CORRECTION_NOTE
         if correcting:
             outcome = await _run_correction(
-                corrector, recorder, identity.speaker_id, transcript,
+                corrector, recorder, identity, transcript,
                 _recent_for_corrector(history, identity.speaker_id),
             )
             if (outcome.changed or outcome.failed) and gate is not None:
@@ -1936,7 +1946,7 @@ async def _handle_utterance(
         messages = [*seen, {"role": "user", "content": transcript}]
         # The model sees the date and voice ID line, the memories and the
         # correction note for this turn only; history never keeps them.
-        note = describe(outcome) if outcome is not None else None
+        note = describe(outcome) if outcome is not None else refused_note
         typed = not raw_audio
         checked, match = _finished_match(identify)
         now = f"{now_line(datetime.now().astimezone())}\n" \
