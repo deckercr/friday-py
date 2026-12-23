@@ -35,10 +35,22 @@ class VoiceLevels:
         self._pool = pool
         self._cache: dict[int | None, Levels] = {}
         self._lock = threading.Lock()
+        self._generation = 0
 
     def _clear(self) -> None:
         with self._lock:
+            self._generation += 1
             self._cache.clear()
+
+    def _store(self, key: int | None, levels: Levels, generation: int) -> None:
+        """Cache a loaded value only if no write cleared the cache since the load began."""
+        with self._lock:
+            if generation == self._generation:
+                self._cache[key] = levels
+
+    def _start(self) -> int:
+        with self._lock:
+            return self._generation
 
     def _load(self, scope: int | None) -> dict[str, float]:
         """Latest not-undone value per level for one scope (household when None)."""
@@ -56,13 +68,13 @@ class VoiceLevels:
             cached = self._cache.get(None)
         if cached is not None:
             return cached
+        generation = self._start()
         found = self._load(None)
         levels = Levels(
             found.get("strong", DEFAULT_STRONG), found.get("between", DEFAULT_BETWEEN),
             own=bool(found),
         )
-        with self._lock:
-            self._cache[None] = levels
+        self._store(None, levels, generation)
         return levels
 
     def for_person(self, person_id: int) -> Levels:
@@ -70,21 +82,21 @@ class VoiceLevels:
             cached = self._cache.get(person_id)
         if cached is not None:
             return cached
+        generation = self._start()
         found = self._load(person_id)
         base = self.household()
         levels = Levels(
             found.get("strong", base.strong), found.get("between", base.between),
             own=bool(found),
         )
-        with self._lock:
-            self._cache[person_id] = levels
+        self._store(person_id, levels, generation)
         return levels
 
     def inheriting(self) -> list[int]:
         with self._pool.connection() as conn:
             rows = conn.execute(
                 "SELECT DISTINCT v.person_id FROM voice_prints v"
-                " WHERE NOT EXISTS (SELECT 1 FROM voice_levels l"
+                " WHERE v.kind = 'anchor' AND NOT EXISTS (SELECT 1 FROM voice_levels l"
                 "  WHERE l.scope_person_id = v.person_id AND NOT l.undone)"
                 " ORDER BY v.person_id"
             ).fetchall()
@@ -94,14 +106,11 @@ class VoiceLevels:
         for level in values:
             if level not in LEVELS:
                 raise ValueError(f"unknown level {level!r}")
+        current = self.household() if scope_person_id is None else self.for_person(scope_person_id)
         try:
             with self._pool.connection() as conn, conn.transaction():
                 conn.execute(f"SET LOCAL statement_timeout = '{WRITE_TIMEOUT}'")
                 group = conn.execute("SELECT nextval('voice_level_groups')").fetchone()[0]
-                if scope_person_id is None:
-                    current = self.household()
-                else:
-                    current = self.for_person(scope_person_id)
                 for level, new in values.items():
                     conn.execute(
                         "INSERT INTO voice_levels (change_group, scope_person_id, level,"
@@ -163,7 +172,7 @@ class VoiceLevels:
     def household_floor(self) -> float | None:
         with self._pool.connection() as conn:
             enrolled = [r[0] for r in conn.execute(
-                "SELECT DISTINCT person_id FROM voice_prints").fetchall()]
+                "SELECT DISTINCT person_id FROM voice_prints WHERE kind = 'anchor'").fetchall()]
         rows = self._recent_scores()
         floors = [f for f in (self._floor(p, rows) for p in enrolled) if f is not None]
         return max(floors) if floors else None

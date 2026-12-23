@@ -149,3 +149,32 @@ def test_write_uses_statement_timeout(pool, levels, monkeypatch):
     monkeypatch.setattr(levels._pool, "connection", lambda *a, **k: Spy(real(*a, **k)))
     levels.apply(None, {"strong": 0.55}, changed_by=1)
     assert seen == ["5s"]
+
+
+def test_recent_only_person_is_not_inheriting_or_in_floor(pool, levels, scores, prints_with_people):
+    with pool.connection() as conn:
+        pid = conn.execute(
+            "INSERT INTO people (name, relationship) VALUES ('Kid', 'family') RETURNING id"
+        ).fetchone()[0]
+        conn.execute(
+            "INSERT INTO voice_prints (person_id, kind, mic, embedding, speech_seconds, model)"
+            " VALUES (%s, 'recent', 'yeti', %s, 2, 'm')", (pid, [0.0] * 256),
+        )
+    assert pid not in levels.inheriting()
+    scores(best=1, best_score=0.70, others={pid: 0.99})
+    assert levels.household_floor() is None or levels.household_floor() < 0.99
+
+
+def test_read_racing_a_write_does_not_cache_stale_value(levels, monkeypatch):
+    real_load = levels._load
+
+    def racing_load(scope):
+        monkeypatch.setattr(levels, "_load", real_load)
+        result = real_load(scope)
+        levels.apply(None, {"strong": 0.60}, changed_by=1)  # write lands after the read
+        return result
+
+    monkeypatch.setattr(levels, "_load", racing_load)
+    assert levels.household().strong == 0.50  # the stale read itself
+    monkeypatch.setattr(levels, "_load", real_load)
+    assert levels.household().strong == 0.60  # but it was not cached
