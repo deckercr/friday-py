@@ -45,7 +45,7 @@ from app.sentence_chunker import SentenceChunker
 from app.speech import FenceFilter, ToolCallFilter, strip_tool_calls, to_speech
 from app.enrolment import STOPPED_TEXT, Enrolment, parse_command
 from app.tools import ToolBox, ToolContext
-from app.truth import TRUTH_NOTE, UNCHECKED_TEXT, TruthCheck
+from app.truth import CLAIM_NOTE, TRUTH_NOTE, UNCHECKED_TEXT, TruthCheck
 from app.tools.clock import now_line
 from app.tools.levels import EXPIRES_SECONDS, Proposal
 from app.memory.voicelevels import DEFAULT_BETWEEN
@@ -1507,6 +1507,7 @@ def _generate_and_synthesize(
         """A round was stopped by the truth check: what was spoken stays as the
         round's text (code blocks too are dropped), with fresh splitters."""
         nonlocal chunker, fences, caught
+        note = CLAIM_NOTE if caught == "claim" else TRUTH_NOTE
         close_stream()
         said = " ".join(spoken[spoken_before_round:])
         rounds[-1] = [said] if said else []
@@ -1515,8 +1516,8 @@ def _generate_and_synthesize(
         caught = False
         if said:
             messages.append({"role": "assistant", "content": said})
-        if not lead:
-            lead.append({"role": "system", "content": TRUTH_NOTE})
+        if {"role": "system", "content": note} not in lead:
+            lead.append({"role": "system", "content": note})
 
     def say_unchecked() -> None:
         speak([UNCHECKED_TEXT], check=False)

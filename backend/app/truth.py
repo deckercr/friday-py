@@ -9,6 +9,10 @@ TRUTH_NOTE = (
     "You stated live information that no tool gave you this turn. "
     "Call the right tool now and answer from its result."
 )
+CLAIM_NOTE = (
+    "You said a voice ID change happened, but no tool made it. "
+    "Call the tool that makes the change now, or say plainly that it hasn't happened."
+)
 UNCHECKED_TEXT = "I couldn't check that just now."
 
 _NUMBER = r"\d+(?:\.\d+)?"

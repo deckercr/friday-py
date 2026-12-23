@@ -5061,3 +5061,15 @@ def test_pending_line_names_the_waiting_proposal_until_it_expires():
                     "If the speaker agrees now, call confirm_match_level.")
     assert pending_line(p, clock=lambda: 221.0) is None
     assert pending_line(None) is None
+
+
+def test_a_caught_voice_change_claim_gets_the_claim_note():
+    from app.truth import CLAIM_NOTE
+    llm = ScriptedToolLlm(
+        ["I've undone the match level change."],
+        ["Sorry, I haven't changed anything yet."],
+    )
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, tools=_weather_and_change_box()))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _one_turn(ws)
+    assert llm.calls[1][0] == {"role": "system", "content": CLAIM_NOTE}

@@ -334,11 +334,17 @@ def test_undo_refused_on_the_gap(lv):
     assert status == "error" and "above in-between" in text and not lv.undone
 
 
-def test_confirm_with_a_mismatched_id_refused(lv):
+def test_confirm_ignores_a_guessed_id(lv):
     tools, session, _ = make(lv)
     propose(tools, session, match())
     session.turn_no = 2
-    text, status = confirm(tools, session, match(), pid="p9")
+    text, status = confirm(tools, session, match(), pid="pending")
+    assert status == "ok" and lv.applied
+
+
+def test_confirm_with_nothing_waiting_refused(lv):
+    tools, session, _ = make(lv)
+    text, status = confirm(tools, session, match(), pid="p1")
     assert status == "error" and "no such proposal" in text and not lv.applied
 
 
