@@ -50,6 +50,18 @@ class ArchivedMessage:
     role: str
     content: str
     created_at: datetime
+    speaker_id: int = 0
+    confirmed: bool = True
+    no_extract: bool = False
+
+
+@dataclass
+class PersonInfo:
+    id: int
+    name: str | None
+    relationship: str
+    family: bool
+    admin_can_see: bool
 
 
 @dataclass
@@ -138,6 +150,7 @@ class Store:
 
     def __init__(self, pool: ConnectionPool):
         self._pool = pool
+        self._unknown_id: int | None = None
 
     @contextmanager
     def _recall_connection(self) -> Iterator[psycopg.Connection]:
@@ -186,26 +199,31 @@ class Store:
         at: datetime,
         forgotten: bool = False,
         interrupted: bool = False,
+        tier: str = "strong",
+        confirmed: bool = True,
+        no_extract: bool = False,
     ) -> tuple[int, int]:
         """Insert the user and assistant messages of one turn in a single transaction.
         With forgotten=True the rows are stubs: no text, forgotten_at = at, both ids
         in the forget log. interrupted=True marks the assistant message as a reply
-        the user cut off."""
+        the user cut off. tier/confirmed/no_extract go on both messages."""
         sql = (
             "INSERT INTO messages (conversation_id, speaker_id, role, content, created_at, "
-            "forgotten_at, interrupted) VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id"
+            "forgotten_at, interrupted, tier, confirmed, no_extract) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id"
         )
         stamp = at if forgotten else None
         with self._pool.connection() as conn, conn.transaction():
             user_id = conn.execute(
                 sql,
                 (conversation_id, speaker_id, "user", None if forgotten else user_text, at, stamp,
-                 False),
+                 False, tier, confirmed, no_extract),
             ).fetchone()[0]
             assistant_id = conn.execute(
                 sql,
                 (conversation_id, speaker_id, "assistant",
-                 None if forgotten else assistant_text, at, stamp, interrupted),
+                 None if forgotten else assistant_text, at, stamp, interrupted, tier, confirmed,
+                 no_extract),
             ).fetchone()[0]
             if forgotten:
                 with conn.cursor() as cur:
@@ -468,6 +486,7 @@ class Store:
                 "                WHERE pu.conversation_id = messages.conversation_id "
                 "                  AND pu.created_at = messages.created_at "
                 "                  AND pu.role = 'user' AND pu.forgotten_at IS NULL "
+                "                  AND pu.confirmed "
                 "                  AND pu.speaker_id = ANY(%(speakers)s)) "
                 "    AND (%(exclude)s::bigint IS NULL OR conversation_id <> %(exclude)s::bigint) "
                 "    AND 1 - (embedding <=> %(vector)s::vector) >= %(floor)s "
@@ -475,6 +494,7 @@ class Store:
                 ") h "
                 "JOIN messages u ON u.conversation_id = h.conversation_id "
                 "  AND u.created_at = h.created_at AND u.role = 'user' AND u.forgotten_at IS NULL "
+                "  AND u.confirmed "
                 "  AND u.speaker_id = ANY(%(speakers)s) "
                 "LEFT JOIN messages a ON a.conversation_id = h.conversation_id "
                 "  AND a.created_at = h.created_at AND a.role = 'assistant' AND a.forgotten_at IS NULL "
@@ -515,7 +535,8 @@ class Store:
         """Unforgotten messages of a conversation in id order, after `after_id`."""
         with self._pool.connection() as conn:
             rows = conn.execute(
-                "SELECT id, role, COALESCE(content, ''), created_at FROM messages "
+                "SELECT id, role, COALESCE(content, ''), created_at, speaker_id, confirmed, no_extract "
+                "FROM messages "
                 "WHERE conversation_id = %s AND forgotten_at IS NULL "
                 "AND (%s::bigint IS NULL OR id > %s::bigint) ORDER BY id LIMIT %s",
                 (conversation_id, after_id, after_id, limit),
@@ -524,8 +545,61 @@ class Store:
 
     def list_people(self) -> list[Person]:
         with self._pool.connection() as conn:
-            rows = conn.execute("SELECT id, name, relationship FROM people ORDER BY id").fetchall()
+            rows = conn.execute("SELECT id, name, relationship FROM people "
+                "WHERE relationship <> 'unknown' ORDER BY id").fetchall()
         return [Person(*row) for row in rows]
+
+    def person_info(self, person_id: int) -> PersonInfo | None:
+        with self._pool.connection() as conn:
+            row = conn.execute(
+                "SELECT id, name, relationship, family, admin_can_see FROM people WHERE id = %s",
+                (person_id,),
+            ).fetchone()
+        return PersonInfo(*row) if row else None
+
+    def set_family(self, person_id: int, family: bool) -> None:
+        with self._pool.connection() as conn:
+            conn.execute("UPDATE people SET family = %s WHERE id = %s", (family, person_id))
+
+    def unknown_person_id(self) -> int:
+        """The shared person for voices that match nobody (cached once read)."""
+        if self._unknown_id is None:
+            with self._pool.connection() as conn:
+                self._unknown_id = conn.execute(
+                    "SELECT id FROM people WHERE relationship = 'unknown'"
+                ).fetchone()[0]
+        return self._unknown_id
+
+    def confirm_turns(self, conversation_id: int, speaker_id: int) -> int:
+        """Mark this speaker's in-between messages (both sides of each turn) of the
+        conversation confirmed; returns the number of turns."""
+        with self._pool.connection() as conn:
+            rows = conn.execute(
+                "UPDATE messages SET confirmed = true WHERE conversation_id = %s "
+                "AND speaker_id = %s AND tier = 'between' AND NOT confirmed RETURNING role",
+                (conversation_id, speaker_id),
+            ).fetchall()
+            return sum(1 for (role,) in rows if role == "user")
+
+    def purge_unknown(self, before: datetime) -> int:
+        """Delete the unknown person's messages made before `before`, logging their ids."""
+        with self._pool.connection() as conn, conn.transaction():
+            ids = [
+                r[0]
+                for r in conn.execute(
+                    "DELETE FROM messages WHERE created_at < %s AND speaker_id = "
+                    "(SELECT id FROM people WHERE relationship = 'unknown') RETURNING id",
+                    (before,),
+                )
+            ]
+            if ids:
+                with conn.cursor() as cur:
+                    cur.executemany(
+                        "INSERT INTO forget_log (table_name, row_id, forgotten_at) "
+                        "VALUES ('messages', %s, now())",
+                        [(i,) for i in ids],
+                    )
+        return len(ids)
 
     def find_or_create_person(self, name: str, relationship: str) -> int:
         """The person with this name (case-insensitive), created if there is none.

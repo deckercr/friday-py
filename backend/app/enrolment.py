@@ -208,6 +208,8 @@ class Enrolment:
                     else PRIMARY_PERSON_ID
             else:
                 person_id = self._store.find_or_create_person(command.name, command.relationship)
+                if person_id != PRIMARY_PERSON_ID:
+                    self._store.set_family(person_id, True)
                 if person_id == PRIMARY_PERSON_ID:
                     self.end()
                     return THATS_YOU_TEXT
