@@ -13,6 +13,7 @@ from app.memory.corrections import (
     CORRECTION_SYSTEM_PROMPT,
     CorrectionOutcome,
     CorrectionPlan,
+    ForgetOp,
     build_correction_request,
     is_deictic_forget,
     parse_correction,
@@ -23,7 +24,7 @@ from app.memory.extraction import AddOp
 from app.memory.prompt import strip_code
 from app.memory.recall import CORE_LIMIT
 from app.memory.store import Fact, Store
-from app.memory.visibility import Visibility, visible_layers
+from app.memory.visibility import Visibility
 
 logger = logging.getLogger(__name__)
 
@@ -33,7 +34,6 @@ FORGET_MESSAGE_MIN_SIMILARITY = 0.75
 RECENT_EXCHANGES = 2
 CORRECTION_TIMEOUT_SECONDS = 20  # the server waits this long for a correction
 QUERY_MAX_CHARS = 500
-ALL_LAYERS = frozenset({"person", "household", "friday"})
 
 
 def _only_writable(plan: CorrectionPlan, offered: dict[int, Fact],
@@ -49,7 +49,12 @@ def _only_writable(plan: CorrectionPlan, offered: dict[int, Fact],
     fixes = [f for f in plan.fixes if ok(offered[f.fact_id].owner_layer)]
     moves = [m for m in plan.moves
              if ok(offered[m.fact_id].owner_layer) and ok(m.to_layer)]
-    return CorrectionPlan(plan.forget, adds, fixes, moves)
+    forget = plan.forget
+    if forget is not None:
+        forget = ForgetOp(tuple(i for i in forget.fact_ids
+                                if i not in offered or ok(offered[i].owner_layer)),
+                          forget.terms)
+    return CorrectionPlan(forget, adds, fixes, moves)
 
 
 class Corrector:
@@ -67,7 +72,7 @@ class Corrector:
 
     def correct(
         self, speaker_id: int, conversation_id: int | None, request: str, recent: list[dict],
-        *, vis: Visibility | None = None, writable: frozenset[str] = ALL_LAYERS,
+        *, vis: Visibility, writable: frozenset[str],
         should_stop: Callable[[], bool] = lambda: False,
     ) -> CorrectionOutcome:
         """should_stop is passed to the model request and checked before anything is
@@ -78,7 +83,7 @@ class Corrector:
         try:
             return self._correct(
                 speaker_id, conversation_id, request, recent, started, should_stop,
-                vis if vis is not None else visible_layers(speaker_id), writable,
+                vis, writable,
             )
         except Exception as exc:
             logger.warning(

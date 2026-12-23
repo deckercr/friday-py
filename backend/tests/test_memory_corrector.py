@@ -59,8 +59,17 @@ def add_fact(pool, text, layer="person", owner=1, core=False):
         ).fetchone()[0]
 
 
+class _OwnerCorrector(Corrector):
+    """Older tests act as the admin: sees and writes every layer."""
+
+    def correct(self, speaker_id, conversation_id, request, recent, **kw):
+        kw.setdefault("vis", visible_layers(speaker_id))
+        kw.setdefault("writable", frozenset({"person", "household", "friday"}))
+        return super().correct(speaker_id, conversation_id, request, recent, **kw)
+
+
 def corrector(store, llm, embedder=None):
-    return Corrector(store, embedder or FakeEmbedder(), llm, clock=lambda: NOW)
+    return _OwnerCorrector(store, embedder or FakeEmbedder(), llm, clock=lambda: NOW)
 
 
 def fact_row(pool, fid):
@@ -302,3 +311,15 @@ def test_fix_of_a_layer_not_writable_is_dropped(store, pool):
         1, None, "change that", [], vis=visible_layers(1), writable=frozenset({"person"}))
     assert outcome.fixed == []
     assert fact_row(pool, fid)[1] == "The house is blue."
+
+
+def test_family_member_cannot_forget_a_friday_layer_fact(store, pool):
+    fid = add_fact(pool, "Friday likes jazz.", layer="friday", core=True)
+    mine = add_fact(pool, "I like tea.", owner=1)
+    llm = FakeLlm(ops({"op": "forget", "ids": [fid, mine], "terms": []}))
+    outcome = corrector(store, llm).correct(
+        1, None, "forget those", [], vis=visible_layers(1),
+        writable=frozenset({"person", "household"}))
+    assert outcome.forgot_facts == 1
+    assert fact_row(pool, fid)[0] == "friday"
+    assert fact_row(pool, mine) is None
