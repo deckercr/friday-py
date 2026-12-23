@@ -5648,7 +5648,8 @@ def test_household_exchanges_are_hidden_from_guest_between_and_unknown_turns():
 
     everything = ["wifi password?", "It's cheese.", "time?", "Ten."]
     assert seen(TurnIdentity(2, STRONG, "Carrie", True, "scored")) == everything
-    assert seen(TurnIdentity(1, BETWEEN, "Rick", True, "short")) == everything  # his own
+    assert seen(TurnIdentity(1, BETWEEN, "Rick", True, "short", sure_carry=True)) \
+        == everything  # his own
     for identity in (TurnIdentity(5, GUEST, None, False, "scored"),
                      TurnIdentity(2, STRONG, "Sam", False, "scored"),
                      TurnIdentity(1, BETWEEN, "Rick", True, "scored"),
@@ -5731,5 +5732,51 @@ def test_awaits_yes_and_confirms():
     assert not awaits_yes(SimpleNamespace(pending=None, pending_removal=None,
                                           level_changed_at=None), at)
     assert not awaits_yes(None, at)
+    assert awaits_yes(SimpleNamespace(pending=None, pending_removal=None,
+                                      level_changed_at=0.0), at) == "undo"
     assert confirms("Confirm.") and confirms("Yes.") and confirms("Undo that.")
     assert not confirms("Thank you.") and not confirms("No, don't.")
+
+
+def test_short_carried_from_a_doubtful_voice_sees_no_private_exchange():
+    llm = FakeLlm(["Hi there."])
+    stt = ScriptedStt("what is my secret", "tell me more", "and?")
+    _carry_turns(stt, SequenceVoiceId(RICK, _match(person_id=1, score=0.4), SHORT),
+                 recall=PrivateRecall(), llm=llm)
+    assert [m["content"] for m in llm.calls[2] if m["role"] != "system"] == [
+        "tell me more", "Hi there.", "and?"]
+
+
+def test_short_carried_from_a_strong_voice_still_sees_the_private_exchange():
+    llm = FakeLlm(["Hi there."])
+    stt = ScriptedStt("what is my secret", "and?")
+    _carry_turns(stt, SequenceVoiceId(RICK, SHORT), recall=PrivateRecall(), llm=llm)
+    assert [m["content"] for m in llm.calls[1] if m["role"] != "system"] == [
+        "what is my secret", "Hi there.", "and?"]
+
+
+def test_only_undo_words_count_in_the_undo_only_window():
+    from app.server import confirms
+
+    assert confirms("Undo that.", "undo") and confirms("Put it back.", "undo")
+    assert not confirms("Yes.", "undo") and not confirms("Okay.", "undo")
+    assert not confirms("Confirm.", "undo") and not confirms("Undo.", None)
+
+
+def test_short_okay_in_the_undo_only_window_is_dropped(monkeypatch):
+    import app.server as server
+
+    class Undoable(server.VoiceSession):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.level_changed_at = time.monotonic()
+
+    monkeypatch.setattr(server, "VoiceSession", Undoable)
+    for text, dropped in (("Okay.", True), ("Undo that.", False)):
+        llm = ScriptedToolLlm(["Done."])
+        client = TestClient(create_app(RecordingStt(text), FakeTts(), llm,
+                                       partial_stt=FixedPartialStt()))
+        with client.websocket_connect("/ws/session") as ws:
+            assert _short_turn(ws) == {"type": "turn_end", "turn_id": 1, "dropped": dropped}
+            if not dropped:
+                _drain_reply(ws)

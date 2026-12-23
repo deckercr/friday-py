@@ -1118,7 +1118,7 @@ class _Session:
             if named is not None and not stream.follow_up and NAME_CALL.search(named):
                 dropped = False
                 logger.info("turn %d kept: short, but it named her (%r)", stream.turn_id, named)
-            elif named is not None and awaiting and confirms(named):
+            elif named is not None and confirms(named, awaiting):
                 dropped = False
                 logger.info("turn %d kept: short, but it confirms (%r)", stream.turn_id, named)
         logger.info(
@@ -1340,7 +1340,8 @@ def history_speaker(identity: TurnIdentity) -> int | None:
     at a sure tier or carried in-between; nobody's for a scored or typed
     in-between turn or an unknown one."""
     if identity.tier in (STRONG, GUEST) or (
-            identity.tier == BETWEEN and identity.source in CARRIED_SOURCES):
+            identity.tier == BETWEEN and identity.source in CARRIED_SOURCES
+            and identity.sure_carry):
         return identity.speaker_id
     return None
 
@@ -1416,23 +1417,30 @@ def _plain_yes(text: str) -> bool:
     return bool(_AFFIRM.search(text)) and not _HEDGE.search(text) and len(text.split()) <= 6
 
 
-def awaits_yes(session, clock: Callable[[], float] = time.monotonic) -> bool:
-    """Something of the session's waits for a yes (or an undo): a level
-    proposal, a removal, or a level change still undoable."""
+def awaits_yes(session, clock: Callable[[], float] = time.monotonic) -> str | None:
+    """What the session waits for: "yes" while a level proposal or a removal
+    waits, "undo" while only a level change is still undoable, else None."""
     if session is None:
-        return False
+        return None
     if pending_line(getattr(session, "pending", None), clock):
-        return True
+        return "yes"
     removal = getattr(session, "pending_removal", None)
     if removal is not None and clock() - removal[2] <= EXPIRES_SECONDS:
-        return True
+        return "yes"
     changed = getattr(session, "level_changed_at", None)
-    return changed is not None and clock() - changed <= LEVEL_UNDO_WINDOW_SECONDS
+    if changed is not None and clock() - changed <= LEVEL_UNDO_WINDOW_SECONDS:
+        return "undo"
+    return None
 
 
-def confirms(text: str) -> bool:
-    """The words are a yes or an undo, not a refusal."""
-    return bool(_AFFIRM.search(text) or _UNDO.search(text)) and not _NEGATE.search(text)
+def confirms(text: str, awaiting: str | None = "yes") -> bool:
+    """The words answer what waits: a yes or an undo while a yes waits, only
+    an undo while only an undo is possible; never a refusal."""
+    if awaiting is None or _NEGATE.search(text):
+        return False
+    if awaiting == "undo":
+        return bool(_UNDO.search(text))
+    return bool(_AFFIRM.search(text) or _UNDO.search(text))
 
 
 def level_intent(transcript: str, session, clock: Callable[[], float] = time.monotonic,

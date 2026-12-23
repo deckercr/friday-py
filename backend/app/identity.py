@@ -27,6 +27,9 @@ class TurnIdentity:
     family: bool
     # "scored" | "short" | "typed" | "unavailable" | "unfinished" | "no_prints" | "unknown_voice"
     source: str
+    # An in-between turn carried from a turn whose own voice was sure (strong
+    # or guest); a short turn after a doubtful voice is not.
+    sure_carry: bool = False
 
 
 _NOBODY = TurnIdentity(None, UNKNOWN, None, False, "unknown_voice")
@@ -96,7 +99,8 @@ class PeopleCache:
 def _in_between(carried: TurnIdentity | None, source: str) -> TurnIdentity:
     if carried is None:
         return TurnIdentity(None, UNKNOWN, None, False, source)
-    return TurnIdentity(carried.speaker_id, BETWEEN, carried.name, carried.family, source)
+    return TurnIdentity(carried.speaker_id, BETWEEN, carried.name, carried.family, source,
+                        sure_carry=carried.tier in (STRONG, GUEST))
 
 
 def decide_identity(match: VoiceMatch | None, *, typed: bool, finished: bool,
