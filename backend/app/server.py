@@ -298,9 +298,10 @@ class PendingTurn:
     no_extract: bool = False
     # The turn's voice id task, to file its score once the conversation exists.
     identify: asyncio.Task | None = None
-    # A filler went out before the reply: the client counts it as a played
-    # sentence, but it is not part of her answer.
-    filler: bool = False
+    # How many real sentences went out before a filler (None: no filler). The
+    # client counts the filler as a played sentence, but it is not part of her
+    # answer.
+    filler_at: int | None = None
 
 
 class _LockedSocket:
@@ -1188,8 +1189,8 @@ class _Session:
             return
         if sentences is None:
             sentences, complete = len(turn.sentences), not turn.interrupted
-        elif turn.filler:
-            sentences = max(0, sentences - 1)
+        elif turn.filler_at is not None and sentences > turn.filler_at:
+            sentences -= 1
         if complete:
             # She keeps her own code in the history so she can change it when asked.
             said = turn.written or " ".join(turn.sentences)
@@ -1503,9 +1504,17 @@ def level_intent(transcript: str, session, clock: Callable[[], float] = time.mon
 _NAME_ASK = re.compile(
     r"\b(?i:call\s+me|my\s+name\s+is|my\s+name's|(?:set|change|update)\s+my\s+name\s+to)"
     r"\s+([A-Z][\w'-]*)")
-_NOT_NAMES = {"I", "Back", "Later", "When", "If", "Tomorrow", "Tonight", "Today", "Now", "Soon",
+_NOT_NAMES = {"Monday", "Tuesday", "Wednesday", "Thursday", "Saturday", "Sunday",
+              "January", "February", "March", "April", "May", "June", "July", "August",
+              "September", "October", "November", "December",
+              "I", "Back", "Later", "When", "If", "Tomorrow", "Tonight", "Today", "Now", "Soon",
               "Again", "Up", "Out", "At", "On", "In", "After", "Before", "Please", "Friday",
               "Not", "Never", "Anytime", "Whenever", "Sometime"}
+
+
+_REPORTED = re.compile(
+    r"\b(?:said|says|told\s+(?:me|him|her|them|us)|asked|wrote|texted|goes)\s*[,:]?\s*[\"']?\s*$",
+    re.IGNORECASE)
 
 
 def name_intent(transcript: str) -> str | None:
@@ -1513,8 +1522,12 @@ def name_intent(transcript: str) -> str | None:
     if _NEGATE.search(transcript):
         return None
     for m in _NAME_ASK.finditer(transcript):
-        if m.group(1) not in _NOT_NAMES:
-            return "set_my_name"
+        name = m.group(1)
+        if name in _NOT_NAMES or (len(name) > 1 and name.isupper()):
+            continue  # a day, a month, or an abbreviation like ASAP
+        if _REPORTED.search(transcript[:m.start()]):
+            continue  # "he said call me Rick" is someone else's words
+        return "set_my_name"
     return None
 
 
@@ -2266,6 +2279,7 @@ async def _handle_utterance(
             sentences: list[str] = []
             sent = 0  # response_text messages that went out
             filler_sent = False
+            filler_at: int | None = None
             written_response = ""
             try:
                 while True:
@@ -2291,6 +2305,7 @@ async def _handle_utterance(
                             unless=cancel,
                         ):
                             filler_sent = True
+                            filler_at = sent
                     elif kind == "filler_audio":
                         if filler_sent:
                             await websocket.send_bytes(payload, unless=cancel)
@@ -2336,7 +2351,7 @@ async def _handle_utterance(
             or bool(voice_session and voice_session.private_used),
             household=block.household or seen_household,
             no_extract=seen_no_extract or bool(voice_session and voice_session.no_extract),
-            identify=identify, filler=filler_sent,
+            identify=identify, filler_at=filler_at,
         )
     except Exception as exc:
         logger.exception("Failed to handle utterance")

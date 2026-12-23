@@ -351,15 +351,27 @@ def test_thinking_then_a_tool_call_yields_only_the_call():
 def test_think_tags_in_content_are_stripped_even_when_split():
     body = _sse(_delta("<thi"), _delta("nk>plan the"), _delta(" answer</th"), _delta("ink>Hello"),
                 _delta(" there."), "[DONE]")
-    assert "".join(_chat(body).generate([{"role": "user", "content": "hi"}])) == "Hello there."
+    assert "".join(_chat(body).generate([{"role": "user", "content": "hi"}], think=True)) == "Hello there."
 
 
 def test_a_stray_closing_think_tag_is_dropped():
     body = _sse(_delta("Sure.</think> Done"), _delta(" now <b>ok</b>"), "[DONE]")
-    assert "".join(_chat(body).generate([{"role": "user", "content": "hi"}])) \
+    assert "".join(_chat(body).generate([{"role": "user", "content": "hi"}], think=True)) \
         == "Sure. Done now <b>ok</b>"
 
 
 def test_text_ending_like_a_tag_start_is_kept_at_the_end():
     body = _sse(_delta("a < b and x <"), "[DONE]")
-    assert "".join(_chat(body).generate([{"role": "user", "content": "hi"}])) == "a < b and x <"
+    assert "".join(_chat(body).generate([{"role": "user", "content": "hi"}], think=True)) == "a < b and x <"
+
+
+def test_an_ordinary_reply_keeps_think_like_text():
+    body = _sse(_delta("Use a <think> tag."), _delta(" Then </think>."), "[DONE]")
+    assert "".join(_chat(body).generate([{"role": "user", "content": "hi"}])) \
+        == "Use a <think> tag. Then </think>."
+
+
+def test_complete_keeps_think_like_text():
+    body = _sse(_delta('{"a": "<think>x</think>"}'), "[DONE]")
+    assert _chat(body).complete("sys", [{"role": "user", "content": "hi"}], 50) \
+        == '{"a": "<think>x</think>"}'

@@ -6072,3 +6072,36 @@ def test_a_name_claim_after_an_ok_set_my_name_is_spoken():
                              TruthCheck(["Yes."]))
     spoken, _ = _drain(q)[-1][1]
     assert spoken == ["Done. Your name is set to Rick."]
+
+
+def test_name_intent_skips_days_months_abbreviations_and_reported_speech():
+    from app.server import name_intent
+    for words in ("Call me Monday.", "Call me in May.", "call me ASAP", "Call me ASAP, okay?",
+                  "He said call me Rick.", "She said, call me Allie.", "My boss told me \"call me Dave\"."):
+        assert name_intent(words) is None, words
+    assert name_intent("Call me Al.") == "set_my_name"
+    assert name_intent("He's here. Call me Rick.") == "set_my_name"
+
+
+def test_a_filler_after_a_real_sentence_shifts_only_later_played_counts(quick_filler):
+    from app.server import FILLERS
+    # The catch's retry thinks, so its filler comes after a real sentence.
+    archive = FlagArchive()
+    llm = _SlowThinker(["Sure, I can do that now. ", GUESS],
+                       [[ToolCall("w", "weather", "{}")]],
+                       ["It's 55 degrees and overcast out there."])
+    client = TestClient(create_app(ScriptedStt("hello world", "utterance 2"), FakeTts(), llm,
+                                   archive, tools=_weather_box()))
+    with client.websocket_connect(TRAY_PLAYED) as ws:
+        texts = _texts_of(_one_turn(ws))
+        assert texts[0] == "Sure, I can do that now."
+        assert texts[1] in FILLERS
+        assert texts[2:] == ["It's 55 degrees and overcast out there."]
+        # Heard: the real first sentence only (count 1 is before the filler).
+        ws.send_text(json.dumps({"type": "played", "sentences": 1, "complete": False}))
+        assert _wait_until(lambda: _records(archive))
+        _one_turn(ws)
+    assert _records(archive)[0][2] == "Sure, I can do that now."
+    said = [m["content"] for m in llm.calls[-1] if m["role"] == "assistant"]
+    assert said[0] == "Sure, I can do that now. (cut off)"
+

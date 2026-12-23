@@ -176,3 +176,11 @@ def test_name_promises_questions_and_code_are_not_name_claims():
               "I'll set your name now.", "The file name has been changed in the code window.",
               "The variable name is now updated.", "I can change your name if you like."):
         assert t.check(s) is None, s
+
+
+def test_a_bare_apostrophe_s_name_claim_is_caught():
+    t = TruthCheck([])
+    for s in ("Your name's set to Rick.", "Your name's changed to Rick.", "Your name's updated to Rick."):
+        assert t.check(s) == "claim", s
+    t.ran("set_my_name")
+    assert t.check("Your name's set to Rick.") is None

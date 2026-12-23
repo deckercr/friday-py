@@ -127,7 +127,7 @@ class StrataChat:
             body["tools"] = tools
             if tool_choice:
                 body["tool_choice"] = tool_choice
-        yield from self._stream(body, require_text=True, should_stop=should_stop)
+        yield from self._stream(body, require_text=True, should_stop=should_stop, think=think)
 
     def complete(
         self,
@@ -150,14 +150,16 @@ class StrataChat:
         return "".join(c for c in chunks if isinstance(c, str))
 
     def _stream(
-        self, body: dict, require_text: bool, should_stop: Callable[[], bool] = lambda: False
+        self, body: dict, require_text: bool, should_stop: Callable[[], bool] = lambda: False,
+        think: bool = False,
     ) -> Iterator[str | list[ToolCall]]:
         if should_stop():
             raise LlmInterrupted("stopped before the request was sent")
         yielded = False
         done = False
         pending: dict[int, dict] = {}
-        thoughts = ThinkFilter()
+        # Only a thinking request can put reasoning tags in its answer.
+        thoughts = ThinkFilter() if think else None
         try:
             with httpx.Client(timeout=self._timeout_s, transport=self._transport) as client:
                 with client.stream("POST", f"{self._base_url}/v1/chat/completions", json=body) as response:
@@ -180,11 +182,12 @@ class StrataChat:
                             raise LlmUnavailable(
                                 f"model server sent an unexpected chunk: {type(exc).__name__}"
                             ) from exc
-                        content = thoughts.feed(content) if content else None
+                        if content and thoughts is not None:
+                            content = thoughts.feed(content)
                         if content:
                             yielded = True
                             yield content
-            rest = thoughts.flush()
+            rest = thoughts.flush() if thoughts is not None else ""
             if rest:
                 yielded = True
                 yield rest

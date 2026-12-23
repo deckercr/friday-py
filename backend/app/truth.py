@@ -116,7 +116,7 @@ _CLAIMS = (
     # true. "I'll call you Rick from now on" is a promise, not a claim.
     ("set_my_name", re.compile(
         r"\b(?:I'?ve|I have|I just|I)\s+(?:set|changed|updated|saved|stored)\s+your\s+name\b"
-        r"|\byour\s+name\s*(?:is|has\s+been|have\s+been|was|'?s\s+been|is\s+now|'?s\s+now)\s+(?:now\s+)?"
+        r"|\byour\s+name\s*(?:is|'s|has\s+been|have\s+been|was|'?s\s+been|is\s+now|'?s\s+now)\s+(?:now\s+)?"
         r"(?:set|changed|updated|saved|stored)\b"
         r"|\byour\s+name(?:\s+is|'s)\s+now\b", re.IGNORECASE), _NAME_RE),
     ("forget_learned_voice", re.compile(
