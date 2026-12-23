@@ -8,6 +8,7 @@ from dataclasses import dataclass, replace
 from typing import Callable
 
 from app.memory.archive import PRIMARY_PERSON_ID
+from app.memory.voicelevels import DEFAULT_BETWEEN
 from app.voiceid import (
     ANCHOR_MIN_SPEECH_SECONDS, MIN_SCORE_SPEECH_SECONDS, PROVISIONAL_MATCH_SCORE, VoiceMatch,
     spoken_name,
@@ -120,7 +121,10 @@ class Enrolment:
         elif person == PRIMARY_PERSON_ID:
             needed = NEW_MIC_ENROL_SCORE
         else:
-            return NOT_SURE_TEXT
+            # A family member on a mic with no readings of theirs yet: their own
+            # in-between ("maybe you") level, a higher bar than the admin's 0.30.
+            needed = match.between_level if match.between_level is not None \
+                else DEFAULT_BETWEEN
         return NOT_SURE_TEXT if match.best_score < needed else None
 
     def self_person(self, match: VoiceMatch) -> int:

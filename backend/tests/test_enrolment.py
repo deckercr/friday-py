@@ -41,9 +41,11 @@ class Clock:
         return self.now
 
 
-def reading(seconds=3.0, embedding=(1.0,), mic="mic-a", person=1, score=0.9, strong=None):
+def reading(seconds=3.0, embedding=(1.0,), mic="mic-a", person=1, score=0.9, strong=None,
+            between=None):
     return VoiceMatch("scored", seconds, mic, best_person_id=person, best_score=score,
-                      embedding=list(embedding) if embedding else None, strong_level=strong)
+                      embedding=list(embedding) if embedding else None, strong_level=strong,
+                      between_level=between)
 
 
 def make(prints=None, clock=None):
@@ -329,18 +331,22 @@ def test_family_member_redoes_own_readings():
     assert prints.saved[0][0] == 2
 
 
-def test_family_member_new_mic_uses_new_mic_rule():
+def test_admin_new_mic_uses_new_mic_rule():
     _, reply = _redo(FakePrints(), reading(person=1, score=0.31, mic="laptop"))
     assert reply.startswith("Okay.")
     _, reply = _redo(FakePrints(), reading(person=1, score=0.29, mic="laptop"))
     assert reply == NOT_SURE
 
 
-def test_family_member_cannot_enrol_on_a_new_mic():
+def test_family_member_on_a_new_mic_needs_their_own_in_between_level():
     _, reply = _redo(FakePrints(), reading(person=2, score=0.31, mic="laptop"))
     assert reply == NOT_SURE
-    _, reply = _redo(FakePrints(), reading(person=2, score=0.95, mic="laptop"))
+    _, reply = _redo(FakePrints(), reading(person=2, score=0.36, mic="laptop"))
+    assert reply.startswith("Okay.")
+    _, reply = _redo(FakePrints(), reading(person=2, score=0.38, mic="laptop", between=0.40))
     assert reply == NOT_SURE
+    _, reply = _redo(FakePrints(), reading(person=2, score=0.41, mic="laptop", between=0.40))
+    assert reply.startswith("Okay.")
 
 
 def test_unknown_voice_cannot_redo_when_people_enrolled():
