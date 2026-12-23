@@ -4,10 +4,12 @@ import pytest
 from pgvector.psycopg import register_vector
 from psycopg_pool import ConnectionPool
 
+from app.identity import BETWEEN, STRONG, UNKNOWN, TurnIdentity
 from app.memory.archive import Archive, SessionInfo, client_type
 from app.memory.store import Store
 
 T0 = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
+RICK = TurnIdentity(1, STRONG, "Rick", True, "scored")
 
 
 class FakeClock:
@@ -63,7 +65,7 @@ def messages(pool, conversation_id=None):
 
 
 def test_first_turn_starts_conversation_with_both_messages(archive, pool):
-    archive.record_turn(SessionInfo(client="tray"), "hi", "Hello.")
+    archive.record_turn(SessionInfo(client="tray"), RICK, "hi", "Hello.")
     convs = conversations(pool)
     assert len(convs) == 1
     assert convs[0][1] == 1 and convs[0][2] == "tray"
@@ -72,9 +74,9 @@ def test_first_turn_starts_conversation_with_both_messages(archive, pool):
 
 def test_turn_within_idle_window_continues_conversation(archive, clock, pool):
     session = SessionInfo(client="tray")
-    archive.record_turn(session, "a", "b")
+    archive.record_turn(session, RICK, "a", "b")
     clock.advance(599)
-    archive.record_turn(session, "c", "d")
+    archive.record_turn(session, RICK, "c", "d")
     convs = conversations(pool)
     assert len(convs) == 1
     assert convs[0][3] == clock.now
@@ -83,10 +85,10 @@ def test_turn_within_idle_window_continues_conversation(archive, clock, pool):
 
 def test_turn_after_idle_window_starts_new_and_ends_old(archive, clock, pool):
     session = SessionInfo(client="tray")
-    archive.record_turn(session, "a", "b")
+    archive.record_turn(session, RICK, "a", "b")
     first_turn = clock.now
     clock.advance(601)
-    archive.record_turn(session, "c", "d")
+    archive.record_turn(session, RICK, "c", "d")
     convs = conversations(pool)
     assert len(convs) == 2
     assert convs[0][4] == first_turn
@@ -96,18 +98,18 @@ def test_turn_after_idle_window_starts_new_and_ends_old(archive, clock, pool):
 
 def test_turn_after_sweep_starts_new_conversation(archive, store, clock, pool):
     session = SessionInfo(client="tray")
-    archive.record_turn(session, "a", "b")
+    archive.record_turn(session, RICK, "a", "b")
     old_id = session.conversation_id
     clock.advance(30)
     store.close_idle(clock.now + timedelta(seconds=1))
-    archive.record_turn(session, "c", "d")
+    archive.record_turn(session, RICK, "c", "d")
     assert session.conversation_id != old_id
     assert len(conversations(pool)) == 2
 
 
 def test_end_session_ends_conversation(archive, clock, pool):
     session = SessionInfo(client="browser")
-    archive.record_turn(session, "a", "b")
+    archive.record_turn(session, RICK, "a", "b")
     archive.end_session(session)
     ended = conversations(pool)[0][4]
     assert ended == clock.now
@@ -118,9 +120,9 @@ def test_end_session_ends_conversation(archive, clock, pool):
 
 def test_two_sessions_get_separate_conversations(archive, pool):
     tray, browser = SessionInfo(client="tray"), SessionInfo(client="browser")
-    archive.record_turn(tray, "t1", "ta1")
-    archive.record_turn(browser, "b1", "ba1")
-    archive.record_turn(tray, "t2", "ta2")
+    archive.record_turn(tray, RICK, "t1", "ta1")
+    archive.record_turn(browser, RICK, "b1", "ba1")
+    archive.record_turn(tray, RICK, "t2", "ta2")
     convs = conversations(pool)
     assert [c[2] for c in convs] == ["tray", "browser"]
     assert messages(pool, convs[0][0]) == [
@@ -131,12 +133,12 @@ def test_two_sessions_get_separate_conversations(archive, pool):
 
 def test_unicode_text_round_trips(archive, pool):
     text = "Café — naïve 😀"
-    archive.record_turn(SessionInfo(client="tray"), text, text)
+    archive.record_turn(SessionInfo(client="tray"), RICK, text, text)
     assert messages(pool) == [("user", text), ("assistant", text)]
 
 
 def test_unembedded_messages_skip_forgotten_and_set_embeddings(archive, store, pool):
-    archive.record_turn(SessionInfo(client="tray"), "keep", "me")
+    archive.record_turn(SessionInfo(client="tray"), RICK, "keep", "me")
     with pool.connection() as conn:
         conn.execute("UPDATE messages SET forgotten_at = now() WHERE content = 'me'")
     rows = store.unembedded_messages(10)
@@ -164,8 +166,8 @@ def test_failed_first_write_does_not_break_the_session(archive, store, pool, mon
 
     monkeypatch.setattr(store, "add_turn", flaky)
     with pytest.raises(RuntimeError):
-        archive.record_turn(session, "lost", "lost")
-    archive.record_turn(session, "a", "b")
+        archive.record_turn(session, RICK, "lost", "lost")
+    archive.record_turn(session, RICK, "a", "b")
     assert [m for m in messages(pool)] == [("user", "a"), ("assistant", "b")]
 
 
@@ -178,7 +180,7 @@ def test_add_turn_is_atomic(store, pool):
 
 
 def test_record_turn_forgotten_writes_a_stub(archive, pool):
-    archive.record_turn(SessionInfo(client="tray"), "secret", "reply", forgotten=True)
+    archive.record_turn(SessionInfo(client="tray"), RICK, "secret", "reply", forgotten=True)
     with pool.connection() as conn:
         rows = conn.execute(
             "SELECT role, content, forgotten_at FROM messages ORDER BY id"
@@ -195,12 +197,12 @@ def _interrupted_flags(pool):
 
 
 def test_turns_are_not_interrupted_by_default(archive, pool):
-    archive.record_turn(SessionInfo(client="tray"), "hi", "Hello.")
+    archive.record_turn(SessionInfo(client="tray"), RICK, "hi", "Hello.")
     assert _interrupted_flags(pool) == [("user", "hi", False), ("assistant", "Hello.", False)]
 
 
 def test_interrupted_turn_marks_only_the_assistant_message(archive, pool):
-    archive.record_turn(SessionInfo(client="tray"), "tell me", "First part.", interrupted=True)
+    archive.record_turn(SessionInfo(client="tray"), RICK, "tell me", "First part.", interrupted=True)
     assert _interrupted_flags(pool) == [
         ("user", "tell me", False), ("assistant", "First part.", True)]
 
@@ -213,9 +215,9 @@ def test_store_add_turn_records_interrupted(store, pool):
 
 def test_record_turn_uses_the_time_the_turn_ended(archive, clock, pool):
     session = SessionInfo(client="tray")
-    archive.record_turn(session, "a", "b")
+    archive.record_turn(session, RICK, "a", "b")
     clock.advance(2000)  # recorded late, well past the idle window
-    archive.record_turn(session, "c", "d", at=T0 + timedelta(seconds=100))
+    archive.record_turn(session, RICK, "c", "d", at=T0 + timedelta(seconds=100))
     convs = conversations(pool)
     assert len(convs) == 1
     assert convs[0][3] == T0 + timedelta(seconds=100)
@@ -223,3 +225,32 @@ def test_record_turn_uses_the_time_the_turn_ended(archive, clock, pool):
         stamps = conn.execute("SELECT created_at FROM messages ORDER BY id").fetchall()
     assert [s[0] for s in stamps] == [T0, T0, T0 + timedelta(seconds=100),
                                       T0 + timedelta(seconds=100)]
+
+
+def _rows(pool):
+    with pool.connection() as conn:
+        return conn.execute(
+            "SELECT role, content, speaker_id, tier, confirmed FROM messages ORDER BY id"
+        ).fetchall()
+
+
+def test_between_turn_is_unconfirmed_and_promoted_by_a_later_strong_turn(archive, store, pool):
+    with pool.connection() as conn:
+        allie = conn.execute("INSERT INTO people (name, relationship, family) "
+                             "VALUES ('Allie', 'partner', true) RETURNING id").fetchone()[0]
+    session = SessionInfo(client="tray")
+    archive.record_turn(session, TurnIdentity(allie, BETWEEN, "Allie", True, "scored"), "q1", "a1")
+    assert conversations(pool)[0][1] == allie
+    assert [r[2:] for r in _rows(pool)] == [(allie, BETWEEN, False)] * 2
+    archive.record_turn(session, RICK, "q2", "a2")
+    assert [r[4] for r in _rows(pool)] == [False, False, True, True]  # Rick's turn promotes none of hers
+    archive.record_turn(session, TurnIdentity(allie, STRONG, "Allie", True, "scored"), "q3", "a3")
+    assert [r[4] for r in _rows(pool)] == [True] * 6
+
+
+def test_unknown_turn_is_filed_under_the_unknown_person(archive, store, pool):
+    session = SessionInfo(client="tray")
+    archive.record_turn(session, TurnIdentity(None, UNKNOWN, None, False, "unknown_voice"), "q", "a")
+    unknown = store.unknown_person_id()
+    assert conversations(pool)[0][1] == unknown
+    assert [r[2:] for r in _rows(pool)] == [(unknown, UNKNOWN, False)] * 2

@@ -2,7 +2,7 @@ import logging
 from dataclasses import dataclass
 
 from app.memory.store import Exchange, Fact, Store
-from app.memory.visibility import visible_layers
+from app.memory.visibility import Visibility
 
 log = logging.getLogger(__name__)
 
@@ -29,9 +29,8 @@ class Recall:
         self._embedder = embedder
 
     def recall(
-        self, speaker_id: int | None, utterance: str, exclude_conversation_id: int | None
+        self, vis: Visibility, utterance: str, exclude_conversation_id: int | None
     ) -> RecallResult:
-        vis = visible_layers(speaker_id)
         core = self._store.core_facts(vis, CORE_LIMIT)
         try:
             vector = self._embedder.embed_query(utterance)

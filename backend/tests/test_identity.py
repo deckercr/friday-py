@@ -205,3 +205,29 @@ def test_identity_lines_exact():
         "and memories can't be changed.")
     assert identity_line(t(None, UNKNOWN, None, False, "unknown_voice")) == (
         "Speaker this turn: unknown: no private memories this turn, and memories can't be changed.")
+
+
+def test_identity_line_never_prints_none():
+    t = TurnIdentity
+    assert identity_line(t(1, STRONG, None, True, "no_prints")) == (
+        "Speaker this turn: someone (strong match): may use and change someone's private memories.")
+    assert identity_line(t(1, BETWEEN, None, True, "short")) == (
+        "Speaker this turn: probably someone (not confirmed): no private memories this turn, "
+        "and memories can't be changed.")
+
+
+def test_typed_turn_after_no_prints_is_admin_strong():
+    clock, carry, people = setup()
+    carry.note(decide(VoiceMatch("no_prints", 3.0, "mic"), carry, people))
+    clock.t = 120
+    ident = decide(None, carry, people, typed=True)
+    assert (ident.speaker_id, ident.tier, ident.source) == (1, STRONG, "typed")
+
+
+def test_people_cache_does_not_keep_a_missing_person():
+    store = FakeStore({})
+    cache = PeopleCache(store)
+    assert cache.get(4) is None
+    store.people = {4: PersonInfo(4, "Allie", "partner", True, True)}
+    assert cache.get(4).name == "Allie"
+    assert store.calls == 2

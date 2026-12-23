@@ -9,10 +9,12 @@ from psycopg_pool import ConnectionPool
 from app.memory.embedder import EmbeddingUnavailable
 from app.memory.recall import Recall
 from app.memory.store import Store
+from app.memory.visibility import Visibility, visible_layers
 
 DIM = 1024
 AT = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
 QUESTION = "what's my dog called?"
+RICK = visible_layers(1)
 
 
 def unit(axis: int) -> list[float]:
@@ -65,14 +67,14 @@ def add_exchange(store, pool, speaker, user, reply, user_vec=None, reply_vec=Non
 
 def test_recalls_an_earlier_exchange_with_its_reply(recall, store, pool):
     add_exchange(store, pool, 1, "my dog's name is Biscuit", "Biscuit is a great name", unit(0), unit(1))
-    result = recall.recall(1, QUESTION, exclude_conversation_id=None)
+    result = recall.recall(RICK, QUESTION, exclude_conversation_id=None)
     assert result.snippets[0].user_text == "my dog's name is Biscuit"
     assert result.snippets[0].assistant_text == "Biscuit is a great name"
 
 
 def test_current_conversation_is_not_recalled(recall, store, pool):
     current, _, _ = add_exchange(store, pool, 1, "my dog's name is Biscuit", "ok", unit(0))
-    assert recall.recall(1, QUESTION, exclude_conversation_id=current).snippets == []
+    assert recall.recall(RICK, QUESTION, exclude_conversation_id=current).snippets == []
 
 
 def test_snippets_hide_forgotten_and_other_speakers(recall, store, pool):
@@ -81,18 +83,18 @@ def test_snippets_hide_forgotten_and_other_speakers(recall, store, pool):
     _, user_id, _ = add_exchange(store, pool, 1, "my dog is Biscuit", "ok", unit(0))
     with pool.connection() as conn:
         conn.execute("UPDATE messages SET forgotten_at = now() WHERE id = %s", (user_id,))
-    assert recall.recall(1, QUESTION, exclude_conversation_id=None).snippets == []
+    assert recall.recall(RICK, QUESTION, exclude_conversation_id=None).snippets == []
 
 
 def test_one_exchange_matched_on_both_sides_appears_once(recall, store, pool):
     add_exchange(store, pool, 1, "my dog is Biscuit", "Biscuit it is", unit(0), unit(0))
-    snippets = recall.recall(1, QUESTION, None).snippets
+    snippets = recall.recall(RICK, QUESTION, None).snippets
     assert len(snippets) == 1 and snippets[0].assistant_text == "Biscuit it is"
 
 
 def test_reply_only_match_returns_the_exchange(recall, store, pool):
     add_exchange(store, pool, 1, "tell me about pets", "your dog is Biscuit", None, unit(0))
-    snippets = recall.recall(1, QUESTION, None).snippets
+    snippets = recall.recall(RICK, QUESTION, None).snippets
     assert [(s.user_text, s.assistant_text) for s in snippets] == [
         ("tell me about pets", "your dog is Biscuit")
     ]
@@ -102,7 +104,7 @@ def test_forgotten_reply_leaves_assistant_text_none(recall, store, pool):
     _, _, reply_id = add_exchange(store, pool, 1, "my dog is Biscuit", "nice", unit(0), None)
     with pool.connection() as conn:
         conn.execute("UPDATE messages SET forgotten_at = now() WHERE id = %s", (reply_id,))
-    snippets = recall.recall(1, QUESTION, None).snippets
+    snippets = recall.recall(RICK, QUESTION, None).snippets
     assert [(s.user_text, s.assistant_text) for s in snippets] == [("my dog is Biscuit", None)]
 
 
@@ -110,13 +112,13 @@ def test_below_similarity_floor_is_dropped_and_limit_applies(recall, store, pool
     add_exchange(store, pool, 1, "unrelated", "x", unit(5))
     for i in range(6):
         add_exchange(store, pool, 1, f"dog {i}", "x", unit(0))
-    snippets = recall.recall(1, QUESTION, None).snippets
+    snippets = recall.recall(RICK, QUESTION, None).snippets
     assert len(snippets) == 4
     assert all(s.user_text.startswith("dog") for s in snippets)
 
 
 def test_core_facts_still_come_back_when_embedding_fails(store):
-    result = Recall(store, FailingEmbedder()).recall(1, "hi", None)
+    result = Recall(store, FailingEmbedder()).recall(RICK, "hi", None)
     assert result.core and result.facts == [] and result.snippets == []
 
 
@@ -131,13 +133,25 @@ def test_forgotten_partner_exchanges_do_not_crowd_out_candidates(store, pool):
     assert sorted(e.user_text for e in found) == [f"ordinary {i}" for i in range(4)]
 
 
+def test_recall_takes_a_visibility(recall, store, pool):
+    add_exchange(store, pool, 1, "my dog's name is Biscuit", "nice", unit(0))
+    with pool.connection() as conn:
+        conn.execute("INSERT INTO memories (owner_layer, owner_person_id, text, core) "
+                     "VALUES ('person', 1, 'Rick hates olives.', true)")
+    nobody = recall.recall(Visibility((), False, True), QUESTION, None)
+    assert nobody.snippets == []
+    assert nobody.core and all(f.owner_layer == "friday" for f in nobody.core)
+    rick = recall.recall(RICK, QUESTION, None)
+    assert rick.snippets and any(f.text == "Rick hates olives." for f in rick.core)
+
+
 class SearchFailingStore(Store):
     def search_exchanges(self, *args, **kwargs):
         raise psycopg.errors.QueryCanceled("canceling statement due to statement timeout")
 
 
 def test_core_facts_still_come_back_when_a_search_fails(pool):
-    result = Recall(SearchFailingStore(pool), FakeEmbedder()).recall(1, "hi", None)
+    result = Recall(SearchFailingStore(pool), FakeEmbedder()).recall(RICK, "hi", None)
     assert result.core and result.facts == [] and result.snippets == []
 
 

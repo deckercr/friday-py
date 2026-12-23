@@ -41,7 +41,9 @@ class IdentityCarry:
         self._strong: tuple[TurnIdentity, float] | None = None
 
     def note(self, identity: TurnIdentity) -> None:
-        if identity.source != "scored":
+        """Only a turn's own voice moves the carry: a scored match, or no_prints
+        (nobody enrolled, so everyone is the admin at strong)."""
+        if identity.source not in ("scored", "no_prints"):
             return
         now = self._clock()
         if identity.tier in (STRONG, GUEST, BETWEEN):
@@ -83,7 +85,8 @@ class PeopleCache:
         except Exception:
             logger.warning("people lookup failed for %s", person_id, exc_info=True)
             return None
-        self._cache[person_id] = (info, now)
+        if info is not None:  # someone just enrolled must be found on the next turn
+            self._cache[person_id] = (info, now)
         return info
 
     def invalidate(self) -> None:
@@ -144,12 +147,12 @@ def writable_layers(identity: TurnIdentity) -> frozenset[str]:
 
 
 def identity_line(identity: TurnIdentity) -> str:
-    name = identity.name
+    name = identity.name or "someone"
     if identity.tier == STRONG:
         return (f"Speaker this turn: {name} (strong match): may use and change "
                 f"{name}'s private memories.")
     if identity.tier == GUEST:
-        return f"Speaker this turn: {name or 'a guest'} (guest): only this guest's own memories."
+        return f"Speaker this turn: {identity.name or 'a guest'} (guest): only this guest's own memories."
     if identity.tier == BETWEEN:
         return (f"Speaker this turn: probably {name} (not confirmed): no private memories "
                 "this turn, and memories can't be changed.")

@@ -11,6 +11,8 @@ import pytest
 from fastapi import WebSocketDisconnect
 from fastapi.testclient import TestClient
 
+from app.identity import BETWEEN, STRONG, IdentityCarry, TurnIdentity
+from app.memory.visibility import Visibility, visible_layers
 from app.server import MAX_HISTORY_MESSAGES, MAX_UTTERANCE_BYTES, _handle_utterance, create_app
 
 
@@ -695,18 +697,20 @@ def _wait_until(predicate, timeout=5.0):
 class FakeArchive:
     def __init__(self):
         self.calls = []
+        self.identities = []
 
-    def record_turn(self, session, user_text, assistant_text, forgotten=False,
-                    interrupted=False, at=None):
+    def record_turn(self, session, identity, user_text, assistant_text, forgotten=False,
+                    interrupted=False, at=None, no_extract=False):
         self.calls.append(("record", session.client, user_text, assistant_text))
+        self.identities.append(identity)
 
     def end_session(self, session):
         self.calls.append(("end", session.client))
 
 
 class FailingArchive:
-    def record_turn(self, session, user_text, assistant_text, forgotten=False,
-                    interrupted=False, at=None):
+    def record_turn(self, session, identity, user_text, assistant_text, forgotten=False,
+                    interrupted=False, at=None, no_extract=False):
         raise RuntimeError("database down")
 
     def end_session(self, session):
@@ -812,8 +816,8 @@ class SlowArchive:
         self.delay = delay
         self.calls = []
 
-    def record_turn(self, session, user_text, assistant_text, forgotten=False,
-                    interrupted=False, at=None):
+    def record_turn(self, session, identity, user_text, assistant_text, forgotten=False,
+                    interrupted=False, at=None, no_extract=False):
         time.sleep(self.delay)
         self.calls.append(("record", user_text))
 
@@ -856,11 +860,11 @@ class FakeRecall:
     def __init__(self):
         self.calls = []
 
-    def recall(self, speaker_id, utterance, exclude_conversation_id):
+    def recall(self, vis, utterance, exclude_conversation_id):
         from app.memory.recall import RecallResult
         from app.memory.store import Fact
 
-        self.calls.append((speaker_id, utterance, exclude_conversation_id))
+        self.calls.append((vis, utterance, exclude_conversation_id))
         fact = Fact(
             id=1, text=f"remembered {len(self.calls)}", owner_layer="friday", core=True,
             similarity=None,
@@ -914,10 +918,10 @@ class RecallThatBreaks:
 class ConversationArchive(FakeArchive):
     """Assigns conversation 42 on the first recorded turn, like the real archive."""
 
-    def record_turn(self, session, user_text, assistant_text, forgotten=False,
-                    interrupted=False, at=None):
+    def record_turn(self, session, identity, user_text, assistant_text, forgotten=False,
+                    interrupted=False, at=None, no_extract=False):
         session.conversation_id = 42
-        super().record_turn(session, user_text, assistant_text, forgotten, interrupted)
+        super().record_turn(session, identity, user_text, assistant_text, forgotten, interrupted)
 
 
 def _system_entries(call):
@@ -1017,15 +1021,15 @@ def test_cached_core_facts_are_kept_per_speaker():
     gate = RecallGate(RecallThatBreaks(then="fail"))
 
     async def turns():
-        first = await gate.memory_block(1, "hi", None)
-        other_speaker = await gate.memory_block(2, "hi", None)
-        same_speaker = await gate.memory_block(1, "hi", None)
+        first = await gate.memory_block(visible_layers(1), "hi", None)
+        other_speaker = await gate.memory_block(visible_layers(2), "hi", None)
+        same_speaker = await gate.memory_block(visible_layers(1), "hi", None)
         return first, other_speaker, same_speaker
 
     first, other_speaker, same_speaker = asyncio.run(turns())
-    assert IDENTITY in first
-    assert other_speaker is None
-    assert IDENTITY in same_speaker
+    assert IDENTITY in first.text
+    assert other_speaker.text is None
+    assert IDENTITY in same_speaker.text
 
 
 def test_without_recall_the_history_is_unchanged():
@@ -1045,8 +1049,6 @@ def test_without_recall_the_history_is_unchanged():
 
 
 def test_recall_excludes_the_current_conversation():
-    from app.memory.archive import PRIMARY_PERSON_ID
-
     recall = FakeRecall()
     archive = ConversationArchive()
     client = TestClient(create_app(FakeStt(), FakeTts(), FakeLlm(["Hi."]), archive, recall=recall))
@@ -1055,8 +1057,8 @@ def test_recall_excludes_the_current_conversation():
         assert _wait_until(lambda: any(c[0] == "record" for c in archive.calls))
         _one_turn(ws)
     assert recall.calls == [
-        (PRIMARY_PERSON_ID, "hello world", None),
-        (PRIMARY_PERSON_ID, "hello world", 42),
+        (visible_layers(1), "hello world", None),
+        (visible_layers(1), "hello world", 42),
     ]
 
 
@@ -1123,12 +1125,14 @@ class FormArchive:
     def __init__(self, first_delay=0.0):
         self.first_delay = first_delay
         self.calls = []
+        self.identities = []
 
-    def record_turn(self, session, user_text, assistant_text, forgotten=False,
-                    interrupted=False, at=None):
+    def record_turn(self, session, identity, user_text, assistant_text, forgotten=False,
+                    interrupted=False, at=None, no_extract=False):
         if self.first_delay and not self.calls:
             time.sleep(self.first_delay)
         self.calls.append(("record", user_text, forgotten))
+        self.identities.append(identity)
 
     def end_session(self, session):
         self.calls.append(("end",))
@@ -1278,9 +1282,9 @@ def test_forget_waits_for_earlier_archive_writes():
     corrector.correct = correct
 
     class OrderedArchive(FormArchive):
-        def record_turn(self, session, user_text, assistant_text, forgotten=False,
-                        interrupted=False, at=None):
-            super().record_turn(session, user_text, assistant_text, forgotten, interrupted)
+        def record_turn(self, session, identity, user_text, assistant_text, forgotten=False,
+                        interrupted=False, at=None, no_extract=False):
+            super().record_turn(session, identity, user_text, assistant_text, forgotten, interrupted)
             order.append(("record", user_text))
 
     archive = OrderedArchive(first_delay=0.3)
@@ -1353,11 +1357,11 @@ def test_failed_correction_clears_cached_core_facts():
 
 def test_corrector_gets_the_conversation_id_of_an_earlier_pending_write():
     class IdArchive(FormArchive):
-        def record_turn(self, session, user_text, assistant_text, forgotten=False,
-                        interrupted=False, at=None):
+        def record_turn(self, session, identity, user_text, assistant_text, forgotten=False,
+                        interrupted=False, at=None, no_extract=False):
             time.sleep(0.2)
             session.conversation_id = 42
-            super().record_turn(session, user_text, assistant_text, forgotten, interrupted)
+            super().record_turn(session, identity, user_text, assistant_text, forgotten, interrupted)
 
     corrector = FakeCorrector()
     client = _correction_app(
@@ -1513,8 +1517,8 @@ class FlagArchive:
         self.calls = []
         self.stamps = []
 
-    def record_turn(self, session, user_text, assistant_text, forgotten=False,
-                    interrupted=False, at=None):
+    def record_turn(self, session, identity, user_text, assistant_text, forgotten=False,
+                    interrupted=False, at=None, no_extract=False):
         self.calls.append(("record", user_text, assistant_text, forgotten, interrupted))
         self.stamps.append(at)
 
@@ -3506,13 +3510,14 @@ def test_unknown_voice_sends_null_name():
     assert voice_id["name"] is None and voice_id["score"] == 0.42
 
 
-def test_turn_sounding_like_another_enrolled_person_is_not_archived():
+def test_turn_sounding_like_another_enrolled_person_is_filed_under_them():
     archive = FakeArchive()
     voiceid = FakeVoiceId(_match(person_id=3, score=0.7, name="Sam"))
     with TestClient(_voice_app(voiceid, archive)).websocket_connect("/ws/session?client=tray") as ws:
         _turn_and_voice_id(ws)
     assert _wait_until(lambda: ("end", "tray") in archive.calls)
-    assert [c for c in archive.calls if c[0] == "record"] == []
+    assert [c[2] for c in archive.calls if c[0] == "record"] == ["hello world"]
+    assert [(i.speaker_id, i.tier) for i in archive.identities] == [(3, STRONG)]
 
 
 def test_turn_sounding_like_another_person_still_reaches_the_history():
@@ -3596,18 +3601,15 @@ def _correction_voice_app(voiceid, corrector, archive):
         stt, FakeTts(), FakeLlm(["Hi there."]), archive, corrector=corrector, voiceid=voiceid))
 
 
-def test_another_persons_correction_is_not_run_and_not_archived(caplog):
-    caplog.set_level(logging.INFO)
+def test_another_persons_correction_runs_for_that_person():
     corrector, archive = FakeCorrector(), FormArchive()
     voiceid = FakeVoiceId(_match(person_id=3, score=0.7, name="Sam"))
     with _correction_voice_app(voiceid, corrector, archive).websocket_connect(
             "/ws/session?client=tray") as ws:
         _turn_and_voice_id(ws)
     assert _wait_until(lambda: ("end",) in archive.calls)
-    assert corrector.calls == []
-    assert [c for c in archive.calls if c[0] == "record"] == []
-    assert any("correction skipped: sounded like person 3" in r.getMessage() for r in caplog.records)
-    assert any("turn not archived: sounded like person 3" in r.getMessage() for r in caplog.records)
+    assert [c[0] for c in corrector.calls] == [3]
+    assert [i.speaker_id for i in archive.identities] == [3]
 
 
 def test_the_users_correction_still_runs():
@@ -3619,16 +3621,19 @@ def test_the_users_correction_still_runs():
     assert len(corrector.calls) == 1 and corrector.calls[0][0] == 1
 
 
-def test_correction_runs_when_the_voice_id_is_not_ready(monkeypatch):
+def test_correction_is_skipped_when_the_voice_id_is_not_ready(monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger="app.server")
     monkeypatch.setattr("app.server.VOICE_ID_WAIT_SECONDS", 0.2)
     block = threading.Event()
     corrector, archive = FakeCorrector(), FormArchive()
-    voiceid = FakeVoiceId(_match(person_id=3, score=0.7, name="Sam"), block=block)
+    voiceid = FakeVoiceId(_match(person_id=1, score=0.9), block=block)
     try:
         with _correction_voice_app(voiceid, corrector, archive).websocket_connect(
                 "/ws/session?client=tray") as ws:
             _turn_and_voice_id(ws, wait_for_voice_id=False)
-        assert len(corrector.calls) == 1
+        assert corrector.calls == []
+        assert any("correction skipped: unknown speaker" in r.getMessage()
+                   for r in caplog.records)
     finally:
         block.set()
 
@@ -3819,39 +3824,45 @@ def _recorded(archive):
     return [c[1] for c in archive.calls if c[0] == "record"]
 
 
-def test_short_turn_after_a_known_other_person_is_not_archived():
+def _filed(archive):
+    time.sleep(0.3)
+    return [(i.speaker_id, i.tier) for i in archive.identities]
+
+
+def test_short_turn_after_a_known_other_person_is_filed_as_her_in_between():
     stt = ScriptedStt("tell me a story", "and another one")
     _, archive = _carry_turns(stt, SequenceVoiceId(CARRIE, SHORT))
-    assert _recorded(archive) == []
+    assert _recorded(archive) == ["tell me a story", "and another one"]
+    assert _filed(archive) == [(2, STRONG), (2, BETWEEN)]
 
 
-def test_short_turn_with_no_other_speaker_before_is_archived():
+def test_short_turn_after_the_user_is_filed_as_his_in_between():
     stt = ScriptedStt("tell me a story", "and another one")
     _, archive = _carry_turns(stt, SequenceVoiceId(RICK, SHORT))
-    assert _recorded(archive) == ["tell me a story", "and another one"]
+    assert _filed(archive) == [(1, STRONG), (1, BETWEEN)]
 
 
-def test_unavailable_voiceid_inherits_the_other_speaker():
+def test_unavailable_voiceid_is_the_last_strong_speaker_in_between():
     stt = ScriptedStt("tell me a story", "and another one")
     unavailable = VoiceMatch("unavailable", 3.0, "mic-a")
     _, archive = _carry_turns(stt, SequenceVoiceId(CARRIE, unavailable))
-    assert _recorded(archive) == []
+    assert _filed(archive) == [(2, STRONG), (2, BETWEEN)]
 
 
-def test_known_user_turn_ends_the_carry():
+def test_known_user_turn_moves_the_carry():
     stt = ScriptedStt("tell me a story", "hello again", "and another one")
     _, archive = _carry_turns(stt, SequenceVoiceId(CARRIE, RICK, SHORT))
-    assert _recorded(archive) == ["hello again", "and another one"]
+    assert _filed(archive) == [(2, STRONG), (1, STRONG), (1, BETWEEN)]
 
 
-def test_short_correction_after_another_person_is_skipped_and_never_sees_her_exchange(caplog):
+def test_short_correction_after_another_person_is_skipped(caplog):
     caplog.set_level(logging.INFO, logger="app.server")
     corrector = FakeCorrector()
     stt = ScriptedStt("my secret is blue", "Remember that.")
     _, archive = _carry_turns(stt, SequenceVoiceId(CARRIE, SHORT), corrector=corrector)
     assert corrector.calls == []
-    assert any("correction skipped" in r.getMessage() for r in caplog.records)
-    assert _recorded(archive) == []
+    assert any("correction skipped: between speaker" in r.getMessage() for r in caplog.records)
+    assert _filed(archive) == [(2, STRONG), (2, BETWEEN)]
 
 
 def test_skipped_exchange_is_not_in_the_correctors_recent_history():
@@ -3861,23 +3872,6 @@ def test_skipped_exchange_is_not_in_the_correctors_recent_history():
     assert len(corrector.calls) == 1
     recent = corrector.calls[0][3]
     assert all("secret is blue" not in m["content"] for m in recent)
-
-
-def test_speaker_carry_expires():
-    from app.server import SPEAKER_CARRY_SECONDS, SpeakerCarry
-
-    now = [100.0]
-    carry = SpeakerCarry(clock=lambda: now[0])
-    assert SPEAKER_CARRY_SECONDS == 600
-    assert carry.other_person() is None
-    carry.note(2)
-    now[0] += 599
-    assert carry.other_person() == 2
-    now[0] += 2
-    assert carry.other_person() is None
-    carry.note(2)
-    carry.note(1)
-    assert carry.other_person() is None
 
 
 def _recall_run(identify_match):
@@ -3899,10 +3893,9 @@ def _recall_run(identify_match):
     return recall, llm
 
 
-def test_other_person_turn_gets_no_memory_block():
+def test_other_person_turn_recalls_only_what_they_may_see():
     recall, llm = _recall_run(_match(person_id=3, score=0.7, name="Sam"))
-    assert recall.calls == []
-    assert _system_entries(llm.calls[0]) == []
+    assert [c[0] for c in recall.calls] == [visible_layers(3)]
 
 
 def test_user_turn_still_gets_the_memory_block():
@@ -3940,81 +3933,67 @@ def _late_identify(match, delay):
     return asyncio.ensure_future(finish())
 
 
-def test_draft_turn_identified_as_user_after_recall_is_archived():
-    from app.server import SpeakerCarry
-
-    carry = SpeakerCarry()
-    carry.note(2)
-
-    async def go():
-        pending = await _handle_utterance(
-            RecordingWebSocket(), b"\x00\x00" * 100, FakeStt(), FakeTts(), FakeLlm(["Hi."]),
-            asyncio.Lock(), [], transcript="hello.",
-            identify=_late_identify(_match(person_id=1, score=0.8), 0.2), carry=carry,
-        )
-        return pending
-
-    pending = asyncio.run(go())
-    assert pending.skip_archive is False
-    assert pending.other_person_id is None
-    assert carry.other_person() is None
-
-
-def test_unknown_identify_right_after_another_person_still_inherits():
-    from app.server import SpeakerCarry
-
-    carry = SpeakerCarry()
-    carry.note(2)
+def test_turn_waits_for_a_late_voice_id_before_deciding():
+    carry = IdentityCarry()
+    carry.note(TurnIdentity(2, STRONG, "Carrie", True, "scored"))
 
     async def go():
         return await _handle_utterance(
             RecordingWebSocket(), b"\x00\x00" * 100, FakeStt(), FakeTts(), FakeLlm(["Hi."]),
             asyncio.Lock(), [], transcript="hello.",
-            identify=_late_identify(SHORT, 0.0), carry=carry,
+            identify=_late_identify(_match(person_id=1, score=0.8), 0.2), identity_carry=carry,
         )
 
     pending = asyncio.run(go())
-    assert pending.other_person_id == 2
-    assert pending.skip_archive is True
+    assert (pending.identity.speaker_id, pending.identity.tier) == (1, STRONG)
+    assert carry.last_strong(600).speaker_id == 1
 
 
-def test_late_known_identify_updates_carry():
-    import app.server as server
-
-    server_wait = server.VOICE_ID_WAIT_SECONDS
-    carry = server.SpeakerCarry()
-    carry.note(2)
+def test_short_turn_right_after_another_person_is_her_in_between():
+    carry = IdentityCarry()
+    carry.note(TurnIdentity(2, STRONG, "Carrie", True, "scored"))
 
     async def go():
-        server.VOICE_ID_WAIT_SECONDS = 0.05
-        try:
-            identify = _late_identify(_match(person_id=1, score=0.8), 0.3)
-            server._note_when_known(identify, carry)
-            pending = await _handle_utterance(
-                RecordingWebSocket(), b"\x00\x00" * 100, FakeStt(), FakeTts(),
-                FakeLlm(["Hi."]), asyncio.Lock(), [], transcript="hello.",
-                identify=identify, carry=carry,
-            )
-            assert pending.other_person_id == 2  # not known within the wait
-            assert carry.other_person() == 2
-            await identify
-            await asyncio.sleep(0)
-        finally:
-            server.VOICE_ID_WAIT_SECONDS = server_wait
+        return await _handle_utterance(
+            RecordingWebSocket(), b"\x00\x00" * 100, FakeStt(), FakeTts(), FakeLlm(["Hi."]),
+            asyncio.Lock(), [], transcript="hello.",
+            identify=_late_identify(SHORT, 0.0), identity_carry=carry,
+        )
 
-    asyncio.run(go())
-    assert carry.other_person() is None
+    pending = asyncio.run(go())
+    assert (pending.identity.speaker_id, pending.identity.tier) == (2, BETWEEN)
+
+
+def test_voice_id_later_than_the_wait_is_the_carried_speaker_in_between(monkeypatch):
+    monkeypatch.setattr("app.server.VOICE_ID_WAIT_SECONDS", 0.05)
+    carry = IdentityCarry()
+    carry.note(TurnIdentity(2, STRONG, "Carrie", True, "scored"))
+
+    async def go():
+        identify = _late_identify(_match(person_id=1, score=0.8), 0.3)
+        pending = await _handle_utterance(
+            RecordingWebSocket(), b"\x00\x00" * 100, FakeStt(), FakeTts(),
+            FakeLlm(["Hi."]), asyncio.Lock(), [], transcript="hello.",
+            identify=identify, identity_carry=carry,
+        )
+        await identify
+        return pending
+
+    pending = asyncio.run(go())
+    assert (pending.identity.speaker_id, pending.identity.tier,
+            pending.identity.source) == (2, BETWEEN, "unfinished")
+    assert carry.last_strong(600).speaker_id == 2  # a late voice id never moves the carry
 
 
 def test_forget_that_skips_other_persons_exchange():
     from app.memory.archive import SessionInfo
-    from app.server import TurnRecorder, _SkippedMessage
+    from app.server import TurnRecorder, _Said
 
     history = [
-        {"role": "user", "content": "own question"},
-        {"role": "assistant", "content": "own answer"},
-        _SkippedMessage(role="user", content="her question"),
-        _SkippedMessage(role="assistant", content="her answer"),
+        _Said(role="user", content="own question", speaker_id=1),
+        _Said(role="assistant", content="own answer", speaker_id=1),
+        _Said(role="user", content="her question", speaker_id=2),
+        _Said(role="assistant", content="her answer", speaker_id=2),
     ]
     corrector = FakeCorrector(_outcome(forgot_exchanges=1, forgot_last_exchange=True,
                                        forget_requested=True))
@@ -4298,7 +4277,8 @@ def test_typed_turn_voice_line():
     with client.websocket_connect("/ws/session") as ws:
         _type(ws, "hello")
         _drain_utterance(ws)
-    assert llm.calls[0][0]["content"].endswith("\nVoice ID this turn: typed message, no voice.")
+    assert "\nVoice ID this turn: typed message, no voice.\nSpeaker this turn: " \
+        in llm.calls[0][0]["content"]
 
 
 def _line_match(reason, score=None, person=None, name=None):
@@ -5191,3 +5171,233 @@ def test_an_unchecked_voice_refusal_is_a_claim():
     assert t.check("I couldn't verify your voice clearly this time.") == "claim"
     t.tried("confirm_match_level")
     assert t.check("I couldn't verify your voice clearly this time.") is None
+
+
+# ---- Privacy by voice, step A: recall, archive and history by identity
+
+NOTHING_PRIVATE = Visibility((), False, True)
+
+
+class PrivateRecall(FakeRecall):
+    """Returns one private (person-layer) fact for a strong speaker, nothing private otherwise."""
+
+    def recall(self, vis, utterance, exclude_conversation_id):
+        from app.memory.store import Fact
+
+        result = super().recall(vis, utterance, exclude_conversation_id)
+        if vis.person_ids:
+            result.facts = [Fact(id=7, text="Rick's secret.", owner_layer="person", core=False,
+                                 similarity=0.9)]
+        return result
+
+
+def _said_pair(question, answer, speaker_id, private):
+    from app.server import _Said
+
+    return [_Said(role="user", content=question, speaker_id=speaker_id, private=private),
+            _Said(role="assistant", content=answer, speaker_id=speaker_id, private=private)]
+
+
+def _direct_turn(match, history=(), recall=None, llm=None, on_commit=None, carry=None):
+    from app.server import RecallGate
+
+    llm = llm or FakeLlm(["Hi."])
+
+    async def go():
+        identify = match if isinstance(match, asyncio.Future) else None
+        if identify is None:
+            identify = asyncio.get_running_loop().create_future()
+            identify.set_result(match)
+        return await _handle_utterance(
+            RecordingWebSocket(), b"\x00\x00" * 100, FakeStt(), FakeTts(), llm, asyncio.Lock(),
+            list(history), gate=RecallGate(recall) if recall is not None else None,
+            transcript="hello.", identify=identify, on_commit=on_commit,
+            identity_carry=carry if carry is not None else IdentityCarry(),
+        )
+
+    return asyncio.run(go()), llm
+
+
+def test_between_turn_gets_no_private_block():
+    recall = PrivateRecall()
+    pending, llm = _direct_turn(_match(person_id=1, score=0.4), recall=recall)
+    assert [c[0] for c in recall.calls] == [NOTHING_PRIVATE]
+    assert pending.identity.tier == BETWEEN and pending.private is False
+    assert all("Rick's secret." not in m["content"] for m in llm.calls[0])
+
+
+def test_voiceid_down_turn_gets_no_private_block():
+    recall = PrivateRecall()
+    pending, llm = _direct_turn(VoiceMatch("unavailable", 3.0, "mic-a"), recall=recall)
+    assert [c[0] for c in recall.calls] == [NOTHING_PRIVATE]
+    assert pending.identity.speaker_id is None and pending.private is False
+
+
+def test_voiceid_going_down_after_a_strong_turn_still_answers_without_private_memories():
+    recall = PrivateRecall()
+    llm = FakeLlm(["Hi there."])
+    stt = ScriptedStt("tell me a story", "and another one")
+    unavailable = VoiceMatch("unavailable", 3.0, "mic-a")
+    _carry_turns(stt, SequenceVoiceId(RICK, unavailable), recall=recall, llm=llm)
+    assert [c[0] for c in recall.calls] == [visible_layers(1), NOTHING_PRIVATE]
+    assert len(llm.calls) == 2
+
+
+def test_strong_turn_with_a_private_fact_is_marked_private():
+    pending, llm = _direct_turn(_match(person_id=1, score=0.8), recall=PrivateRecall())
+    assert pending.identity.tier == STRONG and pending.private is True
+    assert any("Rick's secret." in m["content"] for m in llm.calls[0])
+
+
+def test_a_tool_that_used_private_memories_marks_the_turn():
+    from app.server import RecallGate, VoiceSession
+
+    session = VoiceSession()
+    session.private_used = session.no_extract = True  # left over from an earlier turn
+
+    class MarkingLlm(FakeLlm):
+        def generate(self, history, should_stop=None, tools=None, tool_choice=None):
+            assert session.private_used is False and session.no_extract is False
+            session.private_used = session.no_extract = True  # what Task 7's tool will do
+            yield from super().generate(history)
+
+    async def go():
+        identify = asyncio.get_running_loop().create_future()
+        identify.set_result(_match(person_id=1, score=0.8))
+        return await _handle_utterance(
+            RecordingWebSocket(), b"\x00\x00" * 100, FakeStt(), FakeTts(), MarkingLlm(["Hi."]),
+            asyncio.Lock(), [], gate=RecallGate(FakeRecall()), transcript="hello.",
+            identify=identify, identity_carry=IdentityCarry(), voice_session=session,
+        )
+
+    pending = asyncio.run(go())
+    assert pending.private is True and pending.no_extract is True
+
+
+def test_other_speaker_does_not_see_private_exchanges():
+    history = [*_said_pair("my secret?", "It's blue.", 1, True),
+               *_said_pair("what time is it?", "Ten.", 1, False)]
+    _, llm = _direct_turn(_match(person_id=2, score=0.8, name="Carrie"), history=history)
+    assert [m["content"] for m in llm.calls[0] if m["role"] != "system"] == [
+        "what time is it?", "Ten.", "hello."]
+
+
+def test_same_speaker_sees_all_own_exchanges():
+    history = [*_said_pair("my secret?", "It's blue.", 1, True),
+               *_said_pair("what time is it?", "Ten.", 1, False)]
+    _, llm = _direct_turn(_match(person_id=1, score=0.4), history=history)  # in-between Rick
+    assert [m["content"] for m in llm.calls[0] if m["role"] != "system"] == [
+        "my secret?", "It's blue.", "what time is it?", "Ten.", "hello."]
+
+
+def test_private_exchange_is_hidden_from_the_next_speaker():
+    llm = FakeLlm(["Hi there."])
+    stt = ScriptedStt("what is my secret", "what did he ask")
+    _carry_turns(stt, SequenceVoiceId(RICK, CARRIE), recall=PrivateRecall(), llm=llm)
+    assert [m["content"] for m in llm.calls[1] if m["role"] != "system"] == ["what did he ask"]
+
+
+def test_turn_is_archived_with_its_identity():
+    archive = FakeArchive()
+    voiceid = FakeVoiceId(_match(person_id=1, score=0.4))
+    with TestClient(_voice_app(voiceid, archive)).websocket_connect("/ws/session?client=tray") as ws:
+        _turn_and_voice_id(ws)
+    assert _wait_until(lambda: archive.identities)
+    identity = archive.identities[0]
+    assert (identity.speaker_id, identity.tier, identity.source) == (1, BETWEEN, "scored")
+
+
+def test_typed_turn_soon_after_a_strong_voice_is_that_speaker():
+    archive = FakeArchive()
+    voiceid = FakeVoiceId(_match(person_id=2, score=0.8, name="Carrie"))
+    with TestClient(_voice_app(voiceid, archive)).websocket_connect("/ws/session?client=tray") as ws:
+        _turn_and_voice_id(ws)
+        _type(ws, "hello")
+        _drain_utterance(ws)
+    assert _wait_until(lambda: len(archive.identities) == 2)
+    assert [(i.speaker_id, i.tier, i.source) for i in archive.identities] == [
+        (2, STRONG, "scored"), (2, STRONG, "typed")]
+
+
+def test_identity_line_in_system_block():
+    llm = ScriptedToolLlm(["Hi."])
+    _direct_turn(_match(person_id=1, score=0.4, name="Rick"), llm=llm)
+    lines = llm.calls[0][0]["content"].split("\n")
+    assert lines[1].startswith("Voice ID this turn: ")
+    assert lines[2] == ("Speaker this turn: probably Rick (not confirmed): no private memories "
+                        "this turn, and memories can't be changed.")
+
+
+def test_draft_waits_for_voice_id_before_recall():
+    from app.server import RecallGate
+
+    seen = []
+    tasks = []
+
+    class CheckingRecall(FakeRecall):
+        def recall(self, vis, utterance, exclude_conversation_id):
+            seen.append((tasks[0].done(), vis))
+            return super().recall(vis, utterance, exclude_conversation_id)
+
+    async def commit(_transcript):
+        pass
+
+    async def go():
+        tasks.append(_late_identify(_match(person_id=1, score=0.8), 0.2))
+        return await _handle_utterance(
+            RecordingWebSocket(), b"\x00\x00" * 100, FakeStt(), FakeTts(), FakeLlm(["Hi."]),
+            asyncio.Lock(), [], gate=RecallGate(CheckingRecall()), transcript="hello.",
+            identify=tasks[0], on_commit=commit, identity_carry=IdentityCarry(),
+        )
+
+    pending = asyncio.run(go())
+    assert seen == [(True, visible_layers(1))]
+    assert pending.identity.tier == STRONG
+
+
+def test_no_voice_id_turns_are_the_admins_at_strong():
+    archive = FakeArchive()
+    recall = FakeRecall()
+    client = TestClient(create_app(FakeStt(), FakeTts(), FakeLlm(["Hi."]), archive, recall=recall))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _one_turn(ws)
+    assert _wait_until(lambda: archive.identities)
+    assert [(i.speaker_id, i.tier) for i in archive.identities] == [(1, STRONG)]
+    assert recall.calls[0][0] == visible_layers(1)
+
+
+def test_history_for_drops_only_other_speakers_private_exchanges():
+    from app.server import history_for
+
+    history = [*_said_pair("a", "b", 1, True), *_said_pair("c", "d", 2, True),
+               *_said_pair("e", "f", 1, False), {"role": "user", "content": "plain"}]
+    assert [m["content"] for m in history_for(history, 2)] == ["c", "d", "e", "f", "plain"]
+    assert [m["content"] for m in history_for(history, None)] == ["e", "f", "plain"]
+
+
+def test_memory_block_private_flag():
+    from app.memory.recall import RecallResult
+    from app.memory.store import Exchange, Fact
+    from app.server import RecallGate
+
+    def fact(layer):
+        return Fact(id=1, text=f"a {layer} fact", owner_layer=layer, core=True, similarity=None)
+
+    class Fixed:
+        def __init__(self, result):
+            self.result = result
+
+        def recall(self, vis, utterance, exclude_conversation_id):
+            return self.result
+
+    snippet = Exchange(conversation_id=1, at=_datetime(2026, 12, 1, tzinfo=_timezone.utc),
+                       user_text="q", assistant_text="a", similarity=0.9)
+    cases = [
+        (RecallResult([fact("friday"), fact("household")], [], []), False),
+        (RecallResult([fact("person")], [], []), True),
+        (RecallResult([], [fact("person")], []), True),
+        (RecallResult([fact("friday")], [], [snippet]), True),
+    ]
+    for result, private in cases:
+        block = asyncio.run(RecallGate(Fixed(result)).memory_block(visible_layers(1), "hi", None))
+        assert block.text is not None and block.private is private
