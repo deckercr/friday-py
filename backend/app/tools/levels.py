@@ -1,4 +1,5 @@
 """Tools to tune voice match levels: propose, confirm on a later turn, undo."""
+import logging
 import time
 from dataclasses import dataclass
 from typing import Callable
@@ -17,6 +18,7 @@ _EPS = 1e-9
 
 NOT_CONFIRMED_TEXT = "I couldn't confirm your voice this time; please say it again."
 STOPPED_TEXT = "Stopped."
+logger = logging.getLogger(__name__)
 _LEVEL_NAMES = {"strong": "strong", "between": "in-between"}
 _SCOPE = {"type": "string", "enum": ["mine", "household"]}
 
@@ -148,7 +150,12 @@ def level_tools(levels, clock: Callable[[], float] = time.monotonic,
         match = confirming_voice(ctx)
         pid = match.best_person_id
         scope = scope_for(args, pid)
-        level, value = args["level"], _r(float(args["value"]))
+        level, raw = args["level"], float(args["value"])
+        # She talks in percent and sometimes sends 51 for 0.51.
+        value = _r(raw / 100 if raw > 1 else raw)
+        logger.info("propose_match_level asked: %s %s -> %.2f (sent %s), %s", level,
+                    "household" if scope is None else f"person {scope}", value, raw,
+                    "speaker " + str(pid))
         reason = check_change(levels, scope, level, value)
         if reason:
             raise ToolFailed(reason)
@@ -189,6 +196,9 @@ def level_tools(levels, clock: Callable[[], float] = time.monotonic,
             session.pending = None
             raise ToolFailed("That proposal has expired.")
         match = confirming_voice(ctx)
+        logger.info("confirm_match_level asked: %s %s -> %.2f, speaker %s", proposal.level,
+                    "household" if proposal.scope_person_id is None
+                    else f"person {proposal.scope_person_id}", proposal.value, match.best_person_id)
         owner = PRIMARY_PERSON_ID if proposal.scope_person_id is None else proposal.scope_person_id
         if match.best_person_id != owner:
             raise ToolFailed(f"Only {name_of(owner)} can confirm that.")
@@ -211,6 +221,7 @@ def level_tools(levels, clock: Callable[[], float] = time.monotonic,
                 f"(was {was:.2f}).")
 
     def undo(args: dict, ctx: ToolContext) -> str:
+        logger.info("undo_match_level asked: scope %s", args.get("scope", "mine"))
         match = ctx.speaker() if ctx.speaker else None
         if match is not None and match.reason == "too_short" and ctx.session is not None:
             # A quick "undo that": the session's latest scored voice, as for confirm.
@@ -258,7 +269,9 @@ def level_tools(levels, clock: Callable[[], float] = time.monotonic,
              "they confirm on their next turn with confirm_match_level.",
              {"type": "object",
               "properties": {"level": {"type": "string", "enum": ["strong", "between"]},
-                             "value": {"type": "number"}, "scope": _SCOPE},
+                             "value": {"type": "number",
+                                       "description": "A fraction from 0 to 1, e.g. 0.51 for 51%."},
+                             "scope": _SCOPE},
               "required": ["level", "value"]},
              propose, note="checked voice levels"),
         Tool("confirm_match_level",

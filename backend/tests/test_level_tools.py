@@ -431,3 +431,15 @@ def test_confirm_with_nothing_waiting_says_nothing_was_proposed(lv):
     session.pending = None
     text, status = run(tools, "confirm_match_level", {}, match(), session)
     assert status != "ok" and "no change has been proposed" in text
+
+
+def test_propose_reads_a_percent_as_a_fraction(lv, caplog):
+    import logging
+    tools, session, _ = make(lv)
+    with caplog.at_level(logging.INFO, logger="app.tools.levels"):
+        text, status = run(tools, "propose_match_level", {"level": "strong", "value": 51}, match(), session)
+    assert status == "ok", text
+    assert session.pending.value == pytest.approx(0.51)
+    assert "propose_match_level asked: strong person 2 -> 0.51 (sent 51.0)" in caplog.text
+    text, status = run(tools, "propose_match_level", {"level": "strong", "value": 60}, match(), session)
+    assert status != "ok" and "0.05" in text  # the 5% step limit still applies after conversion
