@@ -5516,3 +5516,220 @@ def test_two_unknown_voice_turns_make_a_guest():
     assert prints.calls == [(77, "mic-a", 2, 6.0, "m1")]
     assert len(store.created) == 1 and store.created[0][0] == 42
     assert len(store.created[0][1]) == 2
+
+
+# ---- Final-review fixes: carried follow-ups, no_extract and household marks
+
+
+def _rick_carry():
+    from app.identity import TurnIdentity
+
+    carry = IdentityCarry()
+    carry.note(TurnIdentity(1, STRONG, "Rick", True, "scored"))
+    return carry
+
+
+def test_short_yes_after_ricks_private_exchange_sees_that_exchange():
+    recall = PrivateRecall()
+    llm = FakeLlm(["Hi there."])
+    stt = ScriptedStt("what is my secret", "yes")
+    _carry_turns(stt, SequenceVoiceId(RICK, SHORT), recall=recall, llm=llm)
+    assert [c[0] for c in recall.calls] == [visible_layers(1), NOTHING_PRIVATE]
+    assert [m["content"] for m in llm.calls[1] if m["role"] != "system"] == [
+        "what is my secret", "Hi there.", "yes"]
+
+
+def test_carried_short_turn_sees_own_private_but_gets_no_private_recall():
+    history = _said_pair("my secret?", "It's blue.", 1, True)
+    recall = PrivateRecall()
+    pending, llm = _direct_turn(SHORT, history=history, recall=recall, carry=_rick_carry())
+    assert (pending.identity.tier, pending.identity.source) == (BETWEEN, "short")
+    assert [c[0] for c in recall.calls] == [NOTHING_PRIVATE]
+    assert [m["content"] for m in llm.calls[0] if m["role"] != "system"] == [
+        "my secret?", "It's blue.", "hello."]
+    assert pending.private is True  # it saw a private exchange
+
+
+def test_scored_in_between_turn_after_rick_does_not_see_his_private_exchange():
+    llm = FakeLlm(["Hi there."])
+    stt = ScriptedStt("what is my secret", "and again")
+    _carry_turns(stt, SequenceVoiceId(RICK, _match(person_id=1, score=0.4)),
+                 recall=PrivateRecall(), llm=llm)
+    assert [m["content"] for m in llm.calls[1] if m["role"] != "system"] == ["and again"]
+
+
+def test_unavailable_carried_turn_sees_own_private_exchanges():
+    history = _said_pair("my secret?", "It's blue.", 1, True)
+    pending, llm = _direct_turn(VoiceMatch("unavailable", 3.0, "mic-a"), history=history,
+                                carry=_rick_carry())
+    assert (pending.identity.speaker_id, pending.identity.source) == (1, "unavailable")
+    assert [m["content"] for m in llm.calls[0] if m["role"] != "system"] == [
+        "my secret?", "It's blue.", "hello."]
+
+
+def test_typed_in_between_turn_does_not_see_private_exchanges():
+    from app.identity import TurnIdentity
+    from app.server import history_for, history_speaker
+
+    typed = TurnIdentity(1, BETWEEN, "Rick", True, "typed")
+    history = _said_pair("my secret?", "It's blue.", 1, True)
+    assert history_speaker(typed) is None
+    assert history_for(history, history_speaker(typed)) == []
+
+
+def test_next_exchange_after_a_person_recall_is_no_extract():
+    from app.server import _Said
+
+    history = [_Said(role="user", content="what do you know about Allie?", speaker_id=1,
+                     private=True, no_extract=True),
+               _Said(role="assistant", content="She likes tea.", speaker_id=1,
+                     private=True, no_extract=True)]
+    pending, _ = _direct_turn(_match(person_id=1, score=0.8), history=history)
+    assert pending.no_extract is True
+    pending, _ = _direct_turn(_match(person_id=1, score=0.8),
+                              history=_said_pair("time?", "Ten.", 1, True))
+    assert pending.no_extract is False
+
+
+def test_finalize_marks_history_with_no_extract_and_household():
+    from app.identity import TurnIdentity
+    from app.server import PendingTurn, _Session
+
+    history = []
+    session = _Session(RecordingWebSocket(), FakeStt(), FakeTts(), FakeLlm([]), asyncio.Lock(),
+                       history, None, None, None, None)
+    session._pending = PendingTurn(
+        transcript="q", sentences=["a"], written="a", leave_no_trace=False, interrupted=False,
+        at=_datetime(2026, 12, 23, tzinfo=_timezone.utc),
+        identity=TurnIdentity(1, STRONG, "Rick", True, "scored"),
+        private=True, household=True, no_extract=True)
+    session.finalize()
+    assert [(m.no_extract, m.household) for m in history] == [(True, True)] * 2
+
+
+class HouseholdRecall(FakeRecall):
+    """A household fact for anyone whose visibility includes the household."""
+
+    def recall(self, vis, utterance, exclude_conversation_id):
+        from app.memory.store import Fact
+
+        result = super().recall(vis, utterance, exclude_conversation_id)
+        if vis.household:
+            result.facts = [Fact(id=8, text="The wifi password is cheese.",
+                                 owner_layer="household", core=False, similarity=0.9)]
+        return result
+
+
+def _household_pair(speaker_id):
+    from app.server import _Said
+
+    return [_Said(role="user", content="wifi password?", speaker_id=speaker_id, household=True),
+            _Said(role="assistant", content="It's cheese.", speaker_id=speaker_id,
+                  household=True)]
+
+
+def test_a_turn_that_recalled_a_household_fact_is_marked_household():
+    pending, _ = _direct_turn(_match(person_id=1, score=0.8), recall=HouseholdRecall())
+    assert pending.household is True and pending.private is False
+    pending, _ = _direct_turn(_match(person_id=1, score=0.8), history=_household_pair(2))
+    assert pending.household is True  # it saw one: the mark carries forward
+
+
+def test_household_exchanges_are_hidden_from_guest_between_and_unknown_turns():
+    from app.identity import GUEST, UNKNOWN, TurnIdentity
+    from app.server import history_for, history_speaker
+
+    history = [*_household_pair(1), *_said_pair("time?", "Ten.", 1, False)]
+
+    def seen(identity):
+        return [m["content"] for m in history_for(
+            history, history_speaker(identity),
+            household=identity.tier == STRONG and identity.family)]
+
+    everything = ["wifi password?", "It's cheese.", "time?", "Ten."]
+    assert seen(TurnIdentity(2, STRONG, "Carrie", True, "scored")) == everything
+    assert seen(TurnIdentity(1, BETWEEN, "Rick", True, "short")) == everything  # his own
+    for identity in (TurnIdentity(5, GUEST, None, False, "scored"),
+                     TurnIdentity(2, STRONG, "Sam", False, "scored"),
+                     TurnIdentity(1, BETWEEN, "Rick", True, "scored"),
+                     TurnIdentity(2, BETWEEN, "Carrie", True, "short"),
+                     TurnIdentity(None, UNKNOWN, None, False, "unknown_voice")):
+        assert seen(identity) == ["time?", "Ten."], identity
+
+
+def test_household_exchange_is_hidden_from_a_scored_in_between_turn_end_to_end():
+    history = _household_pair(1)
+    pending, llm = _direct_turn(_match(person_id=1, score=0.4), history=history)
+    assert [m["content"] for m in llm.calls[0] if m["role"] != "system"] == ["hello."]
+    assert pending.household is False
+
+
+# ---- Short confirmations while something waits for a yes
+
+
+def _confirm_app(monkeypatch, stt, llm, waiting):
+    import app.server as server
+    from app.tools.levels import Proposal
+
+    class Waiting(server.VoiceSession):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            if waiting:
+                self.pending = Proposal("p1", 1, "strong", 0.55, 0.50, 0, time.monotonic())
+
+    monkeypatch.setattr(server, "VoiceSession", Waiting)
+    confirm = Tool("confirm_match_level", "Confirms.", {"type": "object", "properties": {}},
+                   lambda args, ctx: "confirmed")
+    return create_app(stt, FakeTts(), llm, partial_stt=FixedPartialStt(),
+                      tools=ToolBox([confirm]))
+
+
+def _short_turn(ws):
+    _stream_start(ws, 1)
+    ws.send_bytes(_pcm(1000, 0.32))
+    ws.send_bytes(_pcm(0, SILENCE_TO_END))
+    return _next_message(ws)
+
+
+def test_short_confirm_while_a_proposal_waits_is_kept_and_forces_the_confirm(monkeypatch):
+    llm = ScriptedToolLlm(["Done."])
+    client = TestClient(_confirm_app(monkeypatch, RecordingStt("Confirm."), llm, waiting=True))
+    with client.websocket_connect("/ws/session") as ws:
+        assert _short_turn(ws) == {"type": "turn_end", "turn_id": 1, "dropped": False}
+        transcript, _ = _drain_reply(ws)
+    assert transcript["text"] == "Confirm."
+    assert llm.choices[0] == {"type": "function", "function": {"name": "confirm_match_level"}}
+
+
+def test_short_confirm_with_nothing_waiting_is_dropped(monkeypatch):
+    llm = ScriptedToolLlm(["Done."])
+    client = TestClient(_confirm_app(monkeypatch, RecordingStt("Confirm."), llm, waiting=False))
+    with client.websocket_connect("/ws/session") as ws:
+        assert _short_turn(ws) == {"type": "turn_end", "turn_id": 1, "dropped": True}
+        assert _next_message(ws)["type"] == "response_complete"
+    assert llm.calls == []
+
+
+def test_short_cough_while_a_proposal_waits_is_dropped(monkeypatch):
+    llm = ScriptedToolLlm(["Done."])
+    client = TestClient(_confirm_app(monkeypatch, RecordingStt("Thank you."), llm, waiting=True))
+    with client.websocket_connect("/ws/session") as ws:
+        assert _short_turn(ws) == {"type": "turn_end", "turn_id": 1, "dropped": True}
+        assert _next_message(ws)["type"] == "response_complete"
+    assert llm.calls == []
+
+
+def test_awaits_yes_and_confirms():
+    from types import SimpleNamespace
+    from app.server import awaits_yes, confirms
+
+    at = lambda: 150.0  # noqa: E731
+    assert awaits_yes(SimpleNamespace(pending=None, pending_removal=(4, 1, 100.0),
+                                      level_changed_at=None), at)
+    assert awaits_yes(SimpleNamespace(pending=None, pending_removal=None,
+                                      level_changed_at=0.0), at)
+    assert not awaits_yes(SimpleNamespace(pending=None, pending_removal=None,
+                                          level_changed_at=None), at)
+    assert not awaits_yes(None, at)
+    assert confirms("Confirm.") and confirms("Yes.") and confirms("Undo that.")
+    assert not confirms("Thank you.") and not confirms("No, don't.")

@@ -33,8 +33,8 @@ from app.protocol import (
 from app.guests import GuestTracker
 from app.llm import LlmInterrupted, LlmUnavailable, ToolCall
 from app.identity import (
-    GUEST, STRONG, UNKNOWN, IdentityCarry, PeopleCache, TurnIdentity, decide_identity, identity_line,
-    writable_layers,
+    BETWEEN, GUEST, STRONG, UNKNOWN, IdentityCarry, PeopleCache, TurnIdentity, decide_identity,
+    identity_line, writable_layers,
 )
 from app.memory.archive import PRIMARY_PERSON_ID, Archive, SessionInfo, client_type
 from app.memory.corrections import (
@@ -101,15 +101,26 @@ MAX_TOOL_ROUNDS = 3
 class MemoryBlock:
     """A turn's recalled memories as her instructions show them (None: nothing),
     and whether they hold anything private: a person-layer fact or any earlier
-    exchange."""
+    exchange; and whether they hold a household-layer fact."""
 
     text: str | None
     private: bool
+    household: bool = False
 
 
 def _holds_private(result: RecallResult) -> bool:
     return bool(result.snippets) or any(
         f.owner_layer == "person" for f in (*result.core, *result.facts))
+
+
+def _holds_household(result: RecallResult) -> bool:
+    return any(f.owner_layer == "household" for f in (*result.core, *result.facts))
+
+
+def _block(result: RecallResult, text: str | None) -> MemoryBlock:
+    if text is None:
+        return MemoryBlock(None, False)
+    return MemoryBlock(text, _holds_private(result), _holds_household(result))
 
 
 class RecallGate:
@@ -156,7 +167,7 @@ class RecallGate:
             "recall took %d ms (%d core, %d facts, %d snippets)", _elapsed_ms(started),
             len(result.core), len(result.facts), len(result.snippets),
         )
-        return MemoryBlock(block, block is not None and _holds_private(result))
+        return _block(result, block)
 
     def forget_cached(self) -> None:
         """Drop every cached core fact, so a fallback never brings back
@@ -176,7 +187,7 @@ class RecallGate:
         )
         result = RecallResult(core=core, facts=[], snippets=[])
         block = format_memory_block(result, date.today())
-        return MemoryBlock(block, block is not None and _holds_private(result))
+        return _block(result, block)
 
 
 def _elapsed_ms(started: float) -> int:
@@ -276,6 +287,8 @@ class PendingTurn:
     identity: TurnIdentity
     # Her reply used private memories: another speaker's turns never see it.
     private: bool = False
+    # Her reply used household facts: only family at a strong match sees it.
+    household: bool = False
     # Archived but never extracted (a person-memory tool ran).
     no_extract: bool = False
     # The turn's voice id task, to file its score once the conversation exists.
@@ -1079,11 +1092,15 @@ class _Session:
         self._close_stream()
         dropped = reason in ("cancel", "replaced") or not stream.has_enough_speech()
         named = None
-        if dropped and reason not in ("cancel", "replaced") and not stream.follow_up:
+        awaiting = awaits_yes(self._voice_session)
+        if dropped and reason not in ("cancel", "replaced") \
+                and (not stream.follow_up or awaiting):
             # The tray counts a wake-word turn's pre-roll (which holds the wake
             # word) as no speech, so "Friday, are you there?" can fall short.
-            # If it really names her, answer it. A current speculation's text
-            # is used when there is one; otherwise the turn is transcribed.
+            # If it really names her, answer it. While something waits for a
+            # yes, a bare "Confirm." (under 0.5 s of speech) is answered too.
+            # A current speculation's text is used when there is one;
+            # otherwise the turn is transcribed.
             try:
                 if speculation is asyncio.current_task():
                     # This speculation is ending the turn itself: use its text.
@@ -1098,9 +1115,12 @@ class _Session:
             except Exception:
                 logger.exception("turn %d: transcribing a short turn failed", stream.turn_id)
                 named = None
-            if named is not None and NAME_CALL.search(named):
+            if named is not None and not stream.follow_up and NAME_CALL.search(named):
                 dropped = False
                 logger.info("turn %d kept: short, but it named her (%r)", stream.turn_id, named)
+            elif named is not None and awaiting and confirms(named):
+                dropped = False
+                logger.info("turn %d kept: short, but it confirms (%r)", stream.turn_id, named)
         logger.info(
             "turn %d ended (%s) after %.1f s, %.2f s speech%s", stream.turn_id, reason,
             stream.recorded_seconds, stream.voiced_seconds, ", dropped" if dropped else "",
@@ -1161,7 +1181,8 @@ class _Session:
                                       forgotten=True, at=turn.at, no_extract=turn.no_extract)
             self._score(turn.identify, turn)
             return
-        who = {"speaker_id": turn.identity.speaker_id, "private": turn.private}
+        who = {"speaker_id": turn.identity.speaker_id, "private": turn.private,
+               "no_extract": turn.no_extract, "household": turn.household}
         self._history.append(_Said({"role": "user", "content": turn.transcript}, **who))
         self._history.append(_Said({"role": "assistant", "content": said}, **who))
         _trim_history(self._history)
@@ -1282,21 +1303,46 @@ class _NoStore:
 
 
 class _Said(dict):
-    """A session history message, marked with the exchange's speaker and
-    whether her reply used private memories."""
+    """A session history message, marked with the exchange's speaker, whether
+    her reply used private memories, whether the exchange must never be
+    extracted, and whether her reply used household facts."""
 
-    def __init__(self, *args, speaker_id: int | None = None, private: bool = False, **kwargs):
+    def __init__(self, *args, speaker_id: int | None = None, private: bool = False,
+                 no_extract: bool = False, household: bool = False, **kwargs):
         super().__init__(*args, **kwargs)
         self.speaker_id = speaker_id
         self.private = private
+        self.no_extract = no_extract
+        self.household = household
 
 
-def history_for(history: list, speaker_id: int | None) -> list[dict]:
+def history_for(history: list, speaker_id: int | None, household: bool = False) -> list[dict]:
     """What the model sees of the session history this turn: every exchange,
-    except another speaker's whose reply used private memories."""
-    return [m for m in history
-            if not (getattr(m, "private", False)
-                    and (speaker_id is None or getattr(m, "speaker_id", None) != speaker_id))]
+    except another speaker's whose reply used private memories, or used
+    household facts when this turn may not see them (`household` false).
+    speaker_id None: no exchange counts as this turn's own."""
+    def hidden(m) -> bool:
+        if speaker_id is not None and getattr(m, "speaker_id", None) == speaker_id:
+            return False
+        return getattr(m, "private", False) or (getattr(m, "household", False) and not household)
+
+    return [m for m in history if not hidden(m)]
+
+
+# In-between turns whose speaker was carried over from an earlier turn of the
+# session (not scored by their own voice): a short follow-up keeps the
+# conversation, so it sees the carried speaker's own exchanges.
+CARRIED_SOURCES = frozenset({"short", "unfinished", "unavailable"})
+
+
+def history_speaker(identity: TurnIdentity) -> int | None:
+    """Whose own exchanges (private ones included) this turn sees: the speaker
+    at a sure tier or carried in-between; nobody's for a scored or typed
+    in-between turn or an unknown one."""
+    if identity.tier in (STRONG, GUEST) or (
+            identity.tier == BETWEEN and identity.source in CARRIED_SOURCES):
+        return identity.speaker_id
+    return None
 
 
 def _admin_identity(people: PeopleCache | None) -> TurnIdentity:
@@ -1362,13 +1408,31 @@ _LEVEL_WORDS = re.compile(r"\b(?:strong|in-between|between|match)\b[\w\s-]{0,12}
                           r"\bmatch (?:level|percentage)\b", re.IGNORECASE)
 
 
-_REMOVE_WORD = re.compile(r"\bremove\b", re.IGNORECASE)
 _HEDGE = re.compile(r"\b(?:but|wait|what|why|how|who|which)\b|\?", re.IGNORECASE)
 
 
 def _plain_yes(text: str) -> bool:
     """A short yes with no question or hedge in it: safe to force an irreversible step."""
     return bool(_AFFIRM.search(text)) and not _HEDGE.search(text) and len(text.split()) <= 6
+
+
+def awaits_yes(session, clock: Callable[[], float] = time.monotonic) -> bool:
+    """Something of the session's waits for a yes (or an undo): a level
+    proposal, a removal, or a level change still undoable."""
+    if session is None:
+        return False
+    if pending_line(getattr(session, "pending", None), clock):
+        return True
+    removal = getattr(session, "pending_removal", None)
+    if removal is not None and clock() - removal[2] <= EXPIRES_SECONDS:
+        return True
+    changed = getattr(session, "level_changed_at", None)
+    return changed is not None and clock() - changed <= LEVEL_UNDO_WINDOW_SECONDS
+
+
+def confirms(text: str) -> bool:
+    """The words are a yes or an undo, not a refusal."""
+    return bool(_AFFIRM.search(text) or _UNDO.search(text)) and not _NEGATE.search(text)
 
 
 def level_intent(transcript: str, session, clock: Callable[[], float] = time.monotonic,
@@ -1387,7 +1451,7 @@ def level_intent(transcript: str, session, clock: Callable[[], float] = time.mon
         return "confirm_match_level"
     removal = getattr(session, "pending_removal", None)
     if removal is not None and clock() - removal[2] <= EXPIRES_SECONDS \
-            and (_REMOVE_WORD.search(transcript) or _plain_yes(transcript)):
+            and _plain_yes(transcript):
         return "confirm_remove_person"
     # "Confirm" right after she talked about a level change, with nothing
     # waiting: the confirm tool says so honestly instead of her inventing why.
@@ -1990,11 +2054,16 @@ async def _handle_utterance(
             )
 
         # Exchanges that used private memories reach only the same speaker at a
-        # sure tier; an in-between or unknown turn sees none of them.
-        seen = history_for(
-            history, identity.speaker_id if identity.tier in (STRONG, GUEST) else None)
-        # A reply may repeat private things the model saw: the turn is private too.
+        # sure tier or carried in-between (a short follow-up); a scored or typed
+        # in-between turn or an unknown one sees none of them. Household facts
+        # reach family at a strong match (and the speaker's own carried turns).
+        seen = history_for(history, history_speaker(identity),
+                           household=identity.tier == STRONG and identity.family)
+        # A reply may repeat private or household things the model saw, or
+        # person memories that must never be extracted: the turn carries the marks.
         seen_private = any(getattr(m, "private", False) for m in seen)
+        seen_no_extract = any(getattr(m, "no_extract", False) for m in seen)
+        seen_household = any(getattr(m, "household", False) for m in seen)
         messages = [*seen, {"role": "user", "content": transcript}]
         # The model sees the date and voice ID line, the memories and the
         # correction note for this turn only; history never keeps them.
@@ -2102,7 +2171,9 @@ async def _handle_utterance(
             at=datetime.now(timezone.utc), identity=identity,
             private=block.private or seen_private
             or bool(voice_session and voice_session.private_used),
-            no_extract=bool(voice_session and voice_session.no_extract), identify=identify,
+            household=block.household or seen_household,
+            no_extract=seen_no_extract or bool(voice_session and voice_session.no_extract),
+            identify=identify,
         )
     except Exception as exc:
         logger.exception("Failed to handle utterance")

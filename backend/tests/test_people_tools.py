@@ -205,8 +205,17 @@ def test_loose_yes_does_not_force_the_removal():
     at = lambda: 150.0
     assert level_intent("Sure, but what happens to his messages?", s, at) is None
     assert level_intent("Yes", s, at) == "confirm_remove_person"
+    # A long sentence is no plain yes, even with "remove" in it: the model decides.
     assert level_intent("Yeah, go ahead and remove him, I think that's right for now.", s, at) \
-        == "confirm_remove_person"
+        is None
+
+
+def test_remove_in_a_question_or_a_new_request_does_not_force_the_removal():
+    s = SimpleNamespace(pending=None, pending_removal=(4, 1, 100.0), level_changed_at=None)
+    at = lambda: 150.0  # noqa: E731
+    assert level_intent("What happens if I remove him?", s, at) is None
+    assert level_intent("Remove Dave instead.", s, at) is None
+    assert level_intent("Yes, remove him.", s, at) == "confirm_remove_person"
 
 
 def test_remove_needs_a_yes_on_a_later_turn_within_two_minutes(env):

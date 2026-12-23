@@ -254,3 +254,32 @@ def test_unknown_turn_is_filed_under_the_unknown_person(archive, store, pool):
     unknown = store.unknown_person_id()
     assert conversations(pool)[0][1] == unknown
     assert [r[2:] for r in _rows(pool)] == [(unknown, UNKNOWN, False)] * 2
+
+
+def _flags(pool):
+    with pool.connection() as conn:
+        return conn.execute(
+            "SELECT content, confirmed, no_extract FROM messages WHERE role = 'user' ORDER BY id"
+        ).fetchall()
+
+
+def test_carried_short_turn_is_never_promoted_or_extracted(archive, pool):
+    session = SessionInfo(client="tray")
+    archive.record_turn(session, RICK, "q1", "a1")
+    archive.record_turn(session, TurnIdentity(1, BETWEEN, "Rick", True, "short"), "yes", "ok")
+    archive.record_turn(session, TurnIdentity(1, BETWEEN, "Rick", True, "scored"), "q3", "a3")
+    archive.record_turn(session, RICK, "q4", "a4")
+    assert _flags(pool) == [("q1", True, False), ("yes", False, True),
+                            ("q3", True, False), ("q4", True, False)]
+
+
+def test_guest_turn_promotes_the_guests_own_in_between_turns(archive, pool):
+    from app.identity import GUEST
+
+    with pool.connection() as conn:
+        guest = conn.execute("INSERT INTO people (relationship, family) "
+                             "VALUES ('guest', false) RETURNING id").fetchone()[0]
+    session = SessionInfo(client="tray")
+    archive.record_turn(session, TurnIdentity(guest, BETWEEN, None, False, "scored"), "q1", "a1")
+    archive.record_turn(session, TurnIdentity(guest, GUEST, None, False, "scored"), "q2", "a2")
+    assert [r[1] for r in _flags(pool)] == [True, True]

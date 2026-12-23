@@ -211,10 +211,12 @@ class Enrolment:
                 if person_id == PRIMARY_PERSON_ID:
                     self.end()
                     return THATS_YOU_TEXT
-            self._prints.replace_anchors(
-                person_id, match.mic, self._embeddings, self._seconds, self._model())
+            # Family first: a failed set_family leaves no prints on a non-family
+            # person; prints that then fail to save leave a harmless family flag.
             if command.kind != "self":
                 self._store.set_family(person_id, True)
+            self._prints.replace_anchors(
+                person_id, match.mic, self._embeddings, self._seconds, self._model())
         except Exception:
             logger.exception("Could not save the voice anchors")
             self.end()

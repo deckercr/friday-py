@@ -382,3 +382,37 @@ def test_first_self_enrolment_unchanged():
 
 
 NOT_SURE = "I'm not sure that's you, so I won't change how I know your voice."
+
+
+def test_failed_family_flag_saves_no_prints():
+    class FailingStore(FakeStore):
+        def set_family(self, person_id, family):
+            raise RuntimeError("db down")
+
+    prints = FakePrints()
+    e = Enrolment(prints, FailingStore(), Clock(), model=lambda: "m")
+    e.begin(parse_command("this is my wife Carrie"), reading())
+    e.take("x", reading(embedding=(1.0,), person=None, score=None))
+    e.take("x", reading(embedding=(2.0,), person=None, score=None))
+    assert e.take("x", reading(embedding=(3.0,), mic="mic-b", person=None, score=None)) \
+        == "Sorry, I couldn't save that. Please try again later."
+    assert prints.saved == [] and not e.active
+
+
+def test_family_flag_is_set_before_the_prints():
+    order = []
+
+    class OrderPrints(FakePrints):
+        def replace_anchors(self, *args):
+            order.append("prints")
+
+    class OrderStore(FakeStore):
+        def set_family(self, person_id, family):
+            order.append("family")
+
+    e = Enrolment(OrderPrints(), OrderStore(), Clock(), model=lambda: "m")
+    e.begin(parse_command("this is my wife Carrie"), reading())
+    e.take("x", reading(embedding=(1.0,), person=None, score=None))
+    e.take("x", reading(embedding=(2.0,), person=None, score=None))
+    e.take("x", reading(embedding=(3.0,), mic="mic-b", person=None, score=None))
+    assert order == ["family", "prints"]

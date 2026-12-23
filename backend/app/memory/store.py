@@ -683,11 +683,13 @@ class Store:
 
     def confirm_turns(self, conversation_id: int, speaker_id: int) -> int:
         """Mark this speaker's in-between messages (both sides of each turn) of the
-        conversation confirmed; returns the number of turns."""
+        conversation confirmed; returns the number of turns. no_extract turns are
+        skipped: carried (unscored) in-between turns are stored that way."""
         with self._pool.connection() as conn:
             rows = conn.execute(
                 "UPDATE messages SET confirmed = true WHERE conversation_id = %s "
-                "AND speaker_id = %s AND tier = 'between' AND NOT confirmed RETURNING role",
+                "AND speaker_id = %s AND tier = 'between' AND NOT confirmed "
+                "AND NOT no_extract RETURNING role",
                 (conversation_id, speaker_id),
             ).fetchall()
             return sum(1 for (role,) in rows if role == "user")

@@ -5,7 +5,10 @@ ALTER TABLE messages ADD COLUMN confirmed boolean NOT NULL DEFAULT true;
 ALTER TABLE messages ADD COLUMN no_extract boolean NOT NULL DEFAULT false;
 
 ALTER TABLE people ADD COLUMN family boolean NOT NULL DEFAULT false;
-UPDATE people SET family = true;
+-- Family: the admin and everyone with an enrolled voice; people only
+-- mentioned in conversation are not.
+UPDATE people SET family = true
+    WHERE id = 1 OR id IN (SELECT DISTINCT person_id FROM voice_prints);
 ALTER TABLE people ADD COLUMN admin_can_see boolean NOT NULL DEFAULT true;
 
 -- One shared "unknown" person for voices that match nobody.

@@ -11,6 +11,7 @@ if TYPE_CHECKING:  # app.identity imports this module
 PRIMARY_PERSON_ID = 1
 # Tier names, as in app.identity (which imports this module).
 STRONG = "strong"
+BETWEEN = "between"
 GUEST = "guest"
 IDLE_SECONDS = 600
 
@@ -47,8 +48,8 @@ class Archive:
         """Record one turn under its speaker (the shared unknown person when
         there is none). at is when the turn ended (default: now); a turn
         recorded late still lands at its own time, in its own conversation.
-        Only strong and guest turns are confirmed; a strong turn also confirms
-        the speaker's earlier in-between turns of the conversation."""
+        Only strong and guest turns are confirmed; a strong or guest turn also
+        confirms the speaker's earlier scored in-between turns of the conversation."""
         now = at if at is not None else self._clock()
         speaker = identity.speaker_id if identity.speaker_id is not None \
             else self._store.unknown_person_id()
@@ -64,12 +65,16 @@ class Archive:
             session.conversation_id = self._store.start_conversation(speaker, session.client, now)
         # Set before the writes so a failed write cannot leave the session half-initialised.
         session.last_turn_at = now
+        # An in-between turn its own voice did not score (its speaker carried
+        # over from an earlier turn, or typed) is never promoted or extracted:
+        # it is stored no_extract, and confirm_turns skips no_extract turns.
+        carried = identity.tier == BETWEEN and identity.source != "scored"
         self._store.add_turn(
             session.conversation_id, speaker, user_text, assistant_text, now,
             forgotten=forgotten, interrupted=interrupted, tier=identity.tier,
-            confirmed=identity.tier in (STRONG, GUEST), no_extract=no_extract,
+            confirmed=identity.tier in (STRONG, GUEST), no_extract=no_extract or carried,
         )
-        if identity.tier == STRONG:
+        if identity.tier in (STRONG, GUEST):
             self._store.confirm_turns(session.conversation_id, speaker)
 
     def end_session(self, session: SessionInfo) -> None:
