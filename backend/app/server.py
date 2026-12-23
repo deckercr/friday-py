@@ -1278,12 +1278,25 @@ _UNDO = re.compile(r"\b(?:undo|put it back|change it back|set it back|revert)\b"
 LEVEL_UNDO_WINDOW_SECONDS = 600
 
 
-def level_intent(transcript: str, session, clock: Callable[[], float] = time.monotonic) -> str | None:
-    """The voice level tool the user's words plainly ask for: confirm_match_level
-    for a yes while a proposal waits, undo_match_level for "undo that" within
-    ten minutes of a level change. None otherwise (the model decides)."""
+_CHANGE = re.compile(
+    r"\b(?:set|raise|lower|change|drop|bump|increase|decrease|move|put|make)\b", re.IGNORECASE)
+_LEVEL_FIGURE = re.compile(r"\b\d+(?:\.\d+)?\s*(?:%|percent\b)|\b0?\.\d+\b", re.IGNORECASE)
+_LEVEL_WORDS = re.compile(r"\b(?:strong|in-between|between|match)\b[\w\s-]{0,12}\blevels?\b|"
+                          r"\bmatch (?:level|percentage)\b", re.IGNORECASE)
+
+
+def level_intent(transcript: str, session, clock: Callable[[], float] = time.monotonic,
+                 last_reply: str = "") -> str | None:
+    """The voice level tool the user's words plainly ask for: propose_match_level
+    for "set/raise/lower ... level to N" (the level named now or in her last
+    reply), confirm_match_level for a yes while a proposal waits,
+    undo_match_level for "undo that" within ten minutes of a level change.
+    None otherwise (the model decides)."""
     if session is None or _NEGATE.search(transcript):
         return None
+    if _CHANGE.search(transcript) and _LEVEL_FIGURE.search(transcript) \
+            and (_LEVEL_WORDS.search(transcript) or _LEVEL_WORDS.search(last_reply)):
+        return "propose_match_level"
     if pending_line(getattr(session, "pending", None), clock) and _AFFIRM.search(transcript):
         return "confirm_match_level"
     changed = getattr(session, "level_changed_at", None)
@@ -1902,7 +1915,9 @@ async def _handle_utterance(
             worker = threading.Thread(
                 target=_generate_and_synthesize,
                 args=(llm, tts, messages, result_queue, cancel, tools, ctx, commit_gate, truth,
-                      level_intent(transcript, voice_session)),
+                      level_intent(transcript, voice_session,
+                                   last_reply=next((m["content"] for m in reversed(history)
+                                                    if m.get("role") == "assistant"), ""))),
                 daemon=True,
             )
             worker.start()

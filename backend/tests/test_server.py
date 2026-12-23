@@ -5144,3 +5144,30 @@ def test_voice_details_come_from_the_status_tool_for_a_known_voice():
     unknown = VM("scored", 3.0, "yeti", best_person_id=1, best_score=0.20, strong_level=0.50)
     assert asyncio.run(_voice_details(box, unknown)) is None
     assert asyncio.run(_voice_details(None, known)) is None
+
+
+def test_level_intent_proposes_when_asked_to_set_a_level_to_a_number():
+    from types import SimpleNamespace
+    from app.server import level_intent
+    from app.tools.levels import Proposal
+    idle = SimpleNamespace(pending=None, level_changed_at=None)
+    at = lambda: 130.0  # noqa: E731
+    assert level_intent("Can you raise my strong level to 52%?", idle, at) == "propose_match_level"
+    assert level_intent("Actually, can you set it to 51%?", idle, at,
+                        last_reply="I'll suggest raising your strong match level to 0.55.") \
+        == "propose_match_level"
+    assert level_intent("Actually, can you set it to 51%?", idle, at,
+                        last_reply="Sure, the timer is set.") is None
+    assert level_intent("Set the volume to 40%.", idle, at) is None
+    # a new number while a proposal waits is a new proposal, not a yes
+    waiting = SimpleNamespace(pending=Proposal("p1", 1, "strong", 0.55, 0.50, 3, 100.0),
+                              level_changed_at=None)
+    assert level_intent("Set the strong level to 51% instead.", waiting, at) == "propose_match_level"
+
+
+def test_a_bare_proposed_sentence_is_a_claim():
+    from app.truth import TruthCheck
+    t = TruthCheck(["0.51"], ["strong 0.50"])
+    assert t.check("Proposed raising your strong match level from 50% to 51%.") == "claim"
+    t.ran("propose_match_level")
+    assert t.check("Proposed raising your strong match level from 50% to 51%.") is None

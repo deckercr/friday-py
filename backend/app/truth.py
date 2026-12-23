@@ -97,7 +97,8 @@ _SAMPLE_RE = re.compile(r"\b(?:voice|learned)\s+samples?\b", re.IGNORECASE)
 _PAST = r"(?:I'?ve|I have|I just|I|has been|have been|was|were|is now|are now|now)"
 _CLAIMS = (
     ("propose_match_level", re.compile(
-        rf"\b(?:I'?ve|I have|I just|I|has been|have been|was)\s+proposed\b", re.IGNORECASE), _CONTEXT_RE),
+        rf"\b(?:I'?ve|I have|I just|I|has been|have been|was)\s+proposed\b"
+        r"|(?:^|[.!:]\s+)(?:Done[.,!]?\s+)?Proposed\b", re.IGNORECASE), _CONTEXT_RE),
     # "I tried to raise it, but..." is honest after any attempt, even a refused one.
     ("tried:", re.compile(r"\bI\s+(?:tried|attempted)\s+to\b", re.IGNORECASE), _CONTEXT_RE),
     ("confirm_match_level", re.compile(
