@@ -5919,20 +5919,34 @@ def _drain(q):
             return items
 
 
-def _run_worker(llm, *, think=True, ctx=None, gate=None, cancel=None, tools=None):
+def _run_worker(llm, *, think=True, ctx=None, gate=None, cancel=None, tools=None,
+                speech_ended=True):
     from app.server import _generate_and_synthesize
     from app.tools import ToolContext
     q: queue.Queue = queue.Queue()
     _generate_and_synthesize(llm, FakeTts(), [{"role": "user", "content": "hi"}], q,
                              cancel or threading.Event(), tools, ctx or ToolContext(), gate, None,
-                             None, think)
+                             None, think, time.monotonic() if speech_ended else None)
     return _drain(q)
 
 
 @pytest.fixture
 def quick_filler(monkeypatch):
     import app.server as server
-    monkeypatch.setattr(server, "FILLER_AFTER_SECONDS", 0.05)
+    monkeypatch.setattr(server, "FILLER_AFTER_SPEECH_SECONDS", 0.05)
+
+
+@pytest.fixture
+def spoken_turns(monkeypatch):
+    """Turns through the socket carry the moment the user's speech ended."""
+    import app.server as server
+    real = server._handle_utterance
+
+    async def with_speech_end(*args, **kwargs):
+        kwargs["speech_ended_at"] = time.monotonic()
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(server, "_handle_utterance", with_speech_end)
 
 
 def test_a_slow_thinking_reply_gets_one_filler_first(quick_filler):
@@ -5954,22 +5968,50 @@ def test_a_fast_thinking_reply_gets_no_filler(quick_filler):
     assert "filler" not in [k for k, _, _ in items]
 
 
-def test_a_reply_without_thinking_gets_no_filler(quick_filler):
-    items = _run_worker(_SlowThinker(["Here is the answer for you."]), think=False)
+def test_a_slow_reply_gets_a_filler_whether_or_not_it_thinks(quick_filler):
+    items = _run_worker(_SlowThinker(["Here is the answer for you."], delay=0.3))
+    assert [k for k, _, _ in items].count("filler") == 1
+
+
+def test_a_turn_with_no_speech_end_gets_no_filler(quick_filler):
+    items = _run_worker(_SlowThinker(["Here is the answer for you."]), speech_ended=False)
     assert "filler" not in [k for k, _, _ in items]
 
 
-def test_a_draft_says_no_filler_before_it_commits(quick_filler):
+def test_a_first_sentence_before_the_deadline_gets_no_filler(monkeypatch):
+    import app.server as server
+    monkeypatch.setattr(server, "FILLER_AFTER_SPEECH_SECONDS", 0.5)
+    items = _run_worker(_SlowThinker(["Here is the answer for you."], delay=0.1), think=False)
+    assert "filler" not in [k for k, _, _ in items]
+
+
+def test_a_turn_that_commits_late_says_its_filler_at_the_commit(quick_filler):
     from app.server import _CommitGate
     from app.tools import ToolContext
     gate = _CommitGate()
-    items = _run_worker(_SlowThinker(["Here is the answer for you."]),
+    threading.Timer(0.3, gate.committed.set).start()
+    items = _run_worker(_SlowThinker(["Here is the answer for you."], delay=0.5),
+                        ctx=ToolContext(draft=True), gate=gate)
+    kinds = [k for k, _, _ in items]
+    assert kinds.count("filler") == 1 and kinds.index("filler") < kinds.index("sentence")
+
+
+def test_a_late_commit_with_a_sentence_ready_gets_no_filler(quick_filler):
+    from app.server import _CommitGate
+    from app.tools import ToolContext
+    gate = _CommitGate()
+    threading.Timer(0.3, gate.committed.set).start()
+    items = _run_worker(_SlowThinker(["Here is the answer for you."], delay=0),
                         ctx=ToolContext(draft=True), gate=gate)
     assert "filler" not in [k for k, _, _ in items]
-    gate.committed.set()
+
+
+def test_a_draft_that_never_commits_gets_no_filler(quick_filler):
+    from app.server import _CommitGate
+    from app.tools import ToolContext
     items = _run_worker(_SlowThinker(["Here is the answer for you."]),
-                        ctx=ToolContext(draft=True), gate=gate)
-    assert [k for k, _, _ in items].count("filler") == 1
+                        ctx=ToolContext(draft=True), gate=_CommitGate())
+    assert "filler" not in [k for k, _, _ in items]
 
 
 def test_no_filler_after_a_cancel(quick_filler):
@@ -5992,7 +6034,7 @@ def test_the_filler_rotates():
     assert picks == set(FILLERS)
 
 
-def test_the_filler_is_heard_but_never_kept_in_history_or_archive(quick_filler):
+def test_the_filler_is_heard_but_never_kept_in_history_or_archive(quick_filler, spoken_turns):
     from app.server import FILLERS
     archive = FlagArchive()
     llm = _SlowThinker(THREE)
@@ -6084,28 +6126,20 @@ def test_name_intent_skips_days_months_abbreviations_and_reported_speech():
     assert name_intent("He's here. Call me Rick.") == "set_my_name"
 
 
-def test_a_filler_after_a_real_sentence_shifts_only_later_played_counts(quick_filler):
-    from app.server import FILLERS
-    # The catch's retry thinks, so its filler comes after a real sentence.
-    archive = FlagArchive()
+FILLERS_ALL = ("One moment.", "Give me a second.", "Let me work on that.")
+
+
+def test_no_filler_follows_a_real_sentence(quick_filler, spoken_turns):
+    # The catch's retry thinks slowly, but a sentence already went out.
     llm = _SlowThinker(["Sure, I can do that now. ", GUESS],
                        [[ToolCall("w", "weather", "{}")]],
-                       ["It's 55 degrees and overcast out there."])
-    client = TestClient(create_app(ScriptedStt("hello world", "utterance 2"), FakeTts(), llm,
-                                   archive, tools=_weather_box()))
+                       ["It's 55 degrees and overcast out there."], delay=0)
+    client = TestClient(create_app(ScriptedStt("hello world"), FakeTts(), llm,
+                                   tools=_weather_box()))
     with client.websocket_connect(TRAY_PLAYED) as ws:
         texts = _texts_of(_one_turn(ws))
-        assert texts[0] == "Sure, I can do that now."
-        assert texts[1] in FILLERS
-        assert texts[2:] == ["It's 55 degrees and overcast out there."]
-        # Heard: the real first sentence only (count 1 is before the filler).
-        ws.send_text(json.dumps({"type": "played", "sentences": 1, "complete": False}))
-        assert _wait_until(lambda: _records(archive))
-        _one_turn(ws)
-    assert _records(archive)[0][2] == "Sure, I can do that now."
-    said = [m["content"] for m in llm.calls[-1] if m["role"] == "assistant"]
-    assert said[0] == "Sure, I can do that now. (cut off)"
-
+    assert texts[0] == "Sure, I can do that now."
+    assert not set(texts) & set(FILLERS_ALL)
 
 
 # --- Live fixes round 3: fewer fillers, quick short answers -------------------
@@ -6143,9 +6177,9 @@ def test_confirm_while_a_proposal_waits_loads_the_levels_skill(monkeypatch):
     assert "Skill: changing a voice match level." in system
 
 
-def test_filler_waits_two_seconds():
-    from app.server import FILLER_AFTER_SECONDS
-    assert FILLER_AFTER_SECONDS == 2.0
+def test_filler_waits_three_and_a_half_seconds_after_speech_ended():
+    from app.server import FILLER_AFTER_SPEECH_SECONDS
+    assert FILLER_AFTER_SPEECH_SECONDS == 3.5
 
 
 def test_a_forced_tool_that_fails_leaves_thinking_on():

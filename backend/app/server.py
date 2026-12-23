@@ -97,9 +97,9 @@ MAX_PROBE_BYTES = SAMPLE_RATE * 2 * 5
 CUT_OFF_MARK = "(cut off)"
 # Rounds of tool calls one reply may make; the request after the last offers no tools.
 MAX_TOOL_ROUNDS = 3
-# A thinking request with no sentence ready after this long says a filler
-# first, so the pause doesn't sound like she missed it.
-FILLER_AFTER_SECONDS = 2.0
+# A spoken turn with no sentence of hers sent this long after the user's
+# speech ended says a filler, so the pause doesn't sound like she missed it.
+FILLER_AFTER_SPEECH_SECONDS = 3.5
 FILLERS = ("One moment.", "Give me a second.", "Let me work on that.")
 
 
@@ -539,6 +539,7 @@ class _Session:
         speculation: asyncio.Task | None = None,
         confirm: Callable[[], Awaitable[str | None]] | None = None,
         turn_id: int | None = None, mic: str = "browser",
+        speech_ended_at: float | None = None,
     ) -> threading.Event:
         """Answer a turn as a task; returns the event that cancels it. See
         _handle_utterance for transcript, on_commit (a draft), confirm and
@@ -571,7 +572,7 @@ class _Session:
                         tools=self._tools, voice_session=self._voice_session,
                         # Without voice ID every turn is the admin's, as before it.
                         identity_carry=self._identity_carry if self._voiceid is not None else None,
-                        people=self._people,
+                        people=self._people, speech_ended_at=speech_ended_at,
                     )
                 if pending is None and identify is not None:
                     identify.cancel()  # a cancelled draft or a dropped turn: no voice id to show
@@ -1027,7 +1028,7 @@ class _Session:
         cancel = self.start_turn(
             stream.audio(), follow_up=stream.follow_up, transcript=text, on_commit=on_commit,
             confirm=confirm if confirmed is not None else None,
-            turn_id=stream.turn_id, mic=self._mic,
+            turn_id=stream.turn_id, mic=self._mic, speech_ended_at=self._last_voice_at,
         )
         draft = self._draft = _Draft(stream=stream, cancel=cancel, text=text, confirmed=confirmed)
 
@@ -1183,7 +1184,7 @@ class _Session:
             last_voice_at = self._last_voice_at
             self.start_turn(stream.audio(), follow_up=stream.follow_up, speculation=speculation,
                             transcript=named, on_first_audio=log_first_audio,
-                            turn_id=stream.turn_id, mic=self._mic)
+                            turn_id=stream.turn_id, mic=self._mic, speech_ended_at=last_voice_at)
 
     def played(self, parsed: dict) -> None:
         sentences, complete = parsed.get("sentences"), parsed.get("complete")
@@ -1701,6 +1702,7 @@ def _generate_and_synthesize(
     tools: ToolBox | None = None, ctx: ToolContext | None = None,
     gate: _CommitGate | None = None, truth: TruthCheck | None = None,
     first_tool: str | None = None, think: bool = False,
+    speech_ended_at: float | None = None,
 ) -> None:
     """Stream the model's reply and voice it sentence by sentence onto
     result_queue. Once cancel is set it stops between deltas (and between
@@ -1722,7 +1724,8 @@ def _generate_and_synthesize(
     tool reasons first, until the forced tool (first_tool) returns ok: the
     action is done and she only words it; after a truth-check catch the rest
     of the turn thinks.
-    A thinking request with no sentence after FILLER_AFTER_SECONDS puts one
+    With speech_ended_at (time.monotonic() when the user stopped talking), no
+    sentence of hers by FILLER_AFTER_SPEECH_SECONDS after it puts one
     ("filler", text, rate) and its ("filler_audio") once per turn, only once the
     turn has committed (gate.committed) and never after a cancel."""
     cancel = cancel if cancel is not None else threading.Event()
@@ -1741,7 +1744,6 @@ def _generate_and_synthesize(
     # One sentence's voice at a time: a filler and the first real sentence
     # never interleave on result_queue.
     voice_lock = threading.Lock()
-    filler_used = False
     # System notes for the rounds after a catch, sent ahead of everything else
     # (the model's template takes system entries only at the front).
     lead: list[dict] = []
@@ -1789,27 +1791,34 @@ def _generate_and_synthesize(
             return True
         return gate is not None and gate.committed.is_set()
 
-    def filler_timer(spoken_at_start: int) -> threading.Timer | None:
-        """Arm the turn's one filler for a thinking request."""
-        if filler_used:
-            return None
+    filler_stop = threading.Event()
+    filler_thread: threading.Thread | None = None
 
-        def fire() -> None:
-            nonlocal filler_used
-            with voice_lock:
-                if filler_used or cancel.is_set() or len(spoken) != spoken_at_start \
-                        or not committed():
-                    return
-                filler_used = True
-                text = FILLERS[next_filler()]
-                logger.info("no sentence after %.1f s of thinking; saying %r",
-                            FILLER_AFTER_SECONDS, text)
-                voice(text, "filler", "filler_audio")
+    def fire_filler() -> None:
+        """Wait out the deadline, then (once the turn has committed) say the
+        filler unless a sentence is already out."""
+        deadline = speech_ended_at + FILLER_AFTER_SPEECH_SECONDS
+        if filler_stop.wait(max(0.0, deadline - time.monotonic())):
+            return
+        while not committed():
+            if filler_stop.wait(0.02) or cancel.is_set():
+                return
+        with voice_lock:
+            if filler_stop.is_set() or cancel.is_set() or spoken:
+                return
+            text = FILLERS[next_filler()]
+            logger.info("no sentence %.1f s after speech ended; saying %r",
+                        time.monotonic() - speech_ended_at, text)
+            voice(text, "filler", "filler_audio")
 
-        timer = threading.Timer(FILLER_AFTER_SECONDS, fire)
-        timer.daemon = True
-        timer.start()
-        return timer
+    def stop_filler() -> None:
+        filler_stop.set()
+        if filler_thread is not None and filler_thread is not threading.current_thread():
+            filler_thread.join()  # a filler already under way finishes first
+
+    if speech_ended_at:
+        filler_thread = threading.Thread(target=fire_filler, daemon=True)
+        filler_thread.start()
 
     stream = None
 
@@ -1825,13 +1834,7 @@ def _generate_and_synthesize(
         """One model reply, spoken as it streams. Returns whether it was
         nothing but raw tool-call text (so nothing to say), and the tool calls
         it ended with."""
-        timer = filler_timer(len(spoken)) if thinking else None
-        try:
-            return run_request(messages, offer, tool_choice, thinking)
-        finally:
-            if timer is not None:
-                timer.cancel()
-                timer.join()  # a filler already under way finishes first
+        return run_request(messages, offer, tool_choice, thinking)
 
     def run_request(messages, offer, tool_choice, thinking) -> tuple[bool, list[ToolCall]]:
         nonlocal stream, chunker, fences
@@ -1951,6 +1954,7 @@ def _generate_and_synthesize(
         rounds.append([text])
 
     def done() -> None:
+        stop_filler()
         written = _join_rounds([strip_tool_calls("".join(text)) for text in rounds])
         result_queue.put(("done", (list(spoken), written), None))
 
@@ -2023,6 +2027,7 @@ def _generate_and_synthesize(
         logger.exception("LLM generation / synthesis failed")
         result_queue.put(("error", _error_text(exc), None))
     finally:
+        stop_filler()
         close_stream()
 
 
@@ -2120,6 +2125,7 @@ async def _handle_utterance(
     voice_session: VoiceSession | None = None,
     identity_carry: IdentityCarry | None = None,
     people: PeopleCache | None = None,
+    speech_ended_at: float | None = None,
 ) -> PendingTurn | None:
     """Answer one utterance. Returns the finished reply as a PendingTurn for the
     session to finalize once it knows how much played, or None when there is
@@ -2319,7 +2325,8 @@ async def _handle_utterance(
             worker = threading.Thread(
                 target=_generate_and_synthesize,
                 args=(llm, tts, messages, result_queue, cancel, tools, ctx, commit_gate, truth,
-                      forced_tool(transcript, voice_session, last_reply=last_reply), bool(skills)),
+                      forced_tool(transcript, voice_session, last_reply=last_reply), bool(skills),
+                      speech_ended_at),
                 daemon=True,
             )
             worker.start()
