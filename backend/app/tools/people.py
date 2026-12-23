@@ -138,6 +138,20 @@ def people_tools(store, prints, people, clock: Callable[[], float] = time.monoto
         people.invalidate()
         return f"Done: the guest is now called {name}."
 
+    def set_my_name(args: dict, ctx: ToolContext) -> str:
+        speaker = strong_speaker(ctx, allow_guest=True, people=people)
+        name = args["name"].strip()
+        if not name or len(name) > MAX_NAME:
+            raise ToolFailed("That isn't a name I can use.")
+        if not ctx.may_write():
+            raise ToolFailed(STOPPED_TEXT)
+        try:
+            store.name_person(speaker, name)
+        except ValueError:
+            raise ToolFailed("Someone else already has that name.")
+        people.invalidate()
+        return f"Your name is now {name}."
+
     def merge_guest(args: dict, ctx: ToolContext) -> str:
         if strong_speaker(ctx, people=people) != PRIMARY_PERSON_ID:
             raise ToolFailed("Only the admin can merge people.")
@@ -225,6 +239,9 @@ def people_tools(store, prints, people, clock: Callable[[], float] = time.monoto
         Tool("name_guest", "Name a guest: the guest speaking, or the admin naming the latest guest.",
              {"type": "object", "properties": {"name": name_param}, "required": ["name"]},
              name_guest, changes_state=True),
+        Tool("set_my_name", "Set the speaker's own name (only theirs, never another person's).",
+             {"type": "object", "properties": {"name": name_param}, "required": ["name"]},
+             set_my_name, changes_state=True),
         Tool("merge_guest", "Admin only: fold a guest into another person (same person, new name).",
              {"type": "object", "properties": {"guest": name_param, "into": name_param},
               "required": ["guest", "into"]}, merge_guest, changes_state=True),

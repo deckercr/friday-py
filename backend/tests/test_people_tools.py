@@ -250,3 +250,28 @@ def test_level_intent_confirms_a_pending_removal():
     assert level_intent("Yes, do it.", s, lambda: 150.0) == "confirm_remove_person"
     assert level_intent("No, don't.", s, lambda: 150.0) is None
     assert level_intent("Yes.", s, lambda: 300.0) is None
+
+
+def test_set_my_name_renames_only_the_speaker(env):
+    text, status = env.run("set_my_name", {"name": "  Zoe "}, ident(1, STRONG))
+    assert status == "ok" and text == "Your name is now Zoe."
+    assert env.store.calls == [("name", 1, "Zoe")] and env.people.invalidated == 1
+    from app.identity import identity_line
+    assert identity_line(TurnIdentity(1, STRONG, "Zoe", True, "scored")).startswith(
+        "Speaker this turn: Zoe (strong")
+
+
+def test_set_my_name_refusals(env):
+    _, status = env.run("set_my_name", {"name": "Zoe"}, ident(1, BETWEEN))
+    assert status == "error"
+    text, status = env.run("set_my_name", {"name": "Allie"}, ident(1, STRONG))
+    assert status == "error" and "Someone else already has that name" in text
+    for bad in ("", "  ", "x" * 41):
+        _, status = env.run("set_my_name", {"name": bad}, ident(1, STRONG))
+        assert status == "error"
+    assert env.store.calls == []
+
+
+def test_set_my_name_never_renames_another_person(env):
+    env.run("set_my_name", {"name": "Zoe"}, ident(3, GUEST, family=False))
+    assert env.store.calls == [("name", 3, "Zoe")]
