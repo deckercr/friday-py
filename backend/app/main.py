@@ -16,8 +16,10 @@ from app.services import ServiceChecks, services_router
 from app.settings import SETTINGS_PATH, Settings, settings_router
 from app.status import SystemStatus, status_router
 from app.stt import SpeechToText
+from app.identity import PeopleCache
 from app.tools import ToolBox
 from app.tools.clock import current_time_tool
+from app.tools.people import people_tools
 from app.tools.voice import voice_tools
 from app.tools.weather import OpenMeteo, weather_tool
 from app.tts import TextToSpeech
@@ -62,6 +64,7 @@ def build_app():
             VoiceIdClient(voiceid_url), memory.voiceprints,
             levels=memory.voicelevels.for_person if memory.voicelevels is not None else None,
         )
+    people = PeopleCache(memory.store) if memory is not None else None
     app = create_app(
         stt, tts, llm,
         archive=memory.archive if memory is not None else None,
@@ -77,7 +80,10 @@ def build_app():
             *(voice_tools(memory.voiceprints, memory.voicelevels, memory.voiceprints.person_name)
               if memory is not None and memory.voiceprints is not None
               and memory.voicelevels is not None else []),
+            *(people_tools(memory.store, memory.voiceprints, people)
+              if memory is not None and people is not None else []),
         ]),
+        people=people,
     )
     app.include_router(status_router(SystemStatus()))
     app.include_router(settings_router(settings, places=open_meteo.search))

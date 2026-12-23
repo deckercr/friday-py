@@ -146,3 +146,14 @@ def test_set_admin_can_see(store):
     store.set_admin_can_see(1, False)
     assert store.person_info(1).admin_can_see is False
     store.set_admin_can_see(1, True)
+
+
+def test_person_facts_are_current_private_facts_only(store, pool):
+    with pool.connection() as conn:
+        old = conn.execute("INSERT INTO memories (owner_layer, owner_person_id, text) "
+                           "VALUES ('person', 1, 'old') RETURNING id").fetchone()[0]
+        new = conn.execute("INSERT INTO memories (owner_layer, owner_person_id, text) "
+                           "VALUES ('person', 1, 'new') RETURNING id").fetchone()[0]
+        conn.execute("UPDATE memories SET replaced_by=%s WHERE id=%s", (new, old))
+        conn.execute("INSERT INTO memories (owner_layer, text) VALUES ('household', 'shared')")
+    assert store.person_facts(1, 20) == ["new"]

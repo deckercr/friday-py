@@ -1,0 +1,200 @@
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from app.identity import BETWEEN, GUEST, STRONG, UNKNOWN, TurnIdentity
+from app.llm import ToolCall
+from app.memory.store import PersonInfo
+from app.server import VoiceSession, level_intent
+from app.tools import ToolBox, ToolContext
+from app.tools.people import people_tools
+from app.voiceid import VoiceMatch
+
+PEOPLE = {
+    1: PersonInfo(1, "Rick", "primary", True, True),
+    2: PersonInfo(2, "Allie", "family", True, True),
+    3: PersonInfo(3, None, "guest", False, True),
+    4: PersonInfo(4, "Sam", "guest", False, True),
+    9: PersonInfo(9, None, "unknown", False, False),
+}
+
+
+class FakeStore:
+    def __init__(self):
+        self.calls = []
+        self.facts = {2: ["Allie likes tea", "Allie's birthday is in May"]}
+
+    def list_people(self):
+        return [SimpleNamespace(id=i.id, name=i.name, relationship=i.relationship)
+                for i in PEOPLE.values() if i.relationship != "unknown"]
+
+    def set_admin_can_see(self, pid, on):
+        self.calls.append(("see", pid, on))
+
+    def person_facts(self, pid, limit):
+        return self.facts.get(pid, [])
+
+    def name_person(self, pid, name):
+        if name.lower() in ("rick", "allie", "sam"):
+            raise ValueError("taken")
+        self.calls.append(("name", pid, name))
+
+    def merge_person(self, a, b):
+        self.calls.append(("merge", a, b))
+
+    def remove_person(self, pid, at):
+        self.calls.append(("remove", pid))
+        return 5
+
+
+class FakePeople:
+    def __init__(self):
+        self.invalidated = 0
+
+    def get(self, pid):
+        return PEOPLE.get(pid)
+
+    def invalidate(self):
+        self.invalidated += 1
+
+
+class Clock:
+    t = 0.0
+
+    def __call__(self):
+        return self.t
+
+
+def ident(pid, tier, source="scored", family=True):
+    return TurnIdentity(pid, tier, "x", family, source)
+
+
+@pytest.fixture
+def env():
+    store, people, clock = FakeStore(), FakePeople(), Clock()
+    box = ToolBox(people_tools(store, None, people, clock))
+    session = VoiceSession()
+    session.turn_no = 1
+
+    def run(name, args, identity, match=None):
+        ctx = ToolContext(session=session, identity=lambda: identity, speaker=lambda: match)
+        return box.run_with_status(ToolCall("c", name, json.dumps(args)), ctx)
+
+    return SimpleNamespace(store=store, people=people, clock=clock, session=session, run=run)
+
+
+def test_only_the_person_can_turn_admin_can_see_back_on(env):
+    text, status = env.run("set_admin_can_see", {"person": "Allie", "on": True}, ident(1, STRONG))
+    assert status == "error" and "Only Allie" in text
+    _, status = env.run("set_admin_can_see", {"person": "me", "on": True}, ident(2, STRONG))
+    assert status == "ok" and env.store.calls == [("see", 2, True)]
+    assert env.people.invalidated == 1
+
+
+def test_admin_can_turn_anyones_off_but_never_on(env):
+    _, status = env.run("set_admin_can_see", {"person": "allie", "on": False}, ident(1, STRONG))
+    assert status == "ok" and env.store.calls == [("see", 2, False)]
+    _, status = env.run("set_admin_can_see", {"person": "Rick", "on": False}, ident(2, STRONG))
+    assert status == "error"  # not the admin's to change... and the admin can't be hidden from
+    _, status = env.run("set_admin_can_see", {"person": "Sam", "on": False}, ident(2, STRONG))
+    assert status == "error" and len(env.store.calls) == 1
+
+
+def test_recall_person_memories_refused_when_private(env):
+    PEOPLE[2] = PersonInfo(2, "Allie", "family", True, False)
+    try:
+        text, status = env.run("recall_person_memories", {"person": "Allie"}, ident(1, STRONG))
+    finally:
+        PEOPLE[2] = PersonInfo(2, "Allie", "family", True, True)
+    assert status == "error" and text == "Their memories are private."
+    assert not env.session.private_used
+
+
+def test_recall_person_memories_marks_the_turn_private_and_no_extract(env):
+    text, status = env.run("recall_person_memories", {"person": "Allie", "topic": "tea"},
+                           ident(1, STRONG))
+    assert status == "ok" and "likes tea" in text and "birthday" not in text
+    assert env.session.private_used and env.session.no_extract
+    _, status = env.run("recall_person_memories", {"person": "Rick"}, ident(1, STRONG))
+    assert status == "error"
+    _, status = env.run("recall_person_memories", {"person": "Allie"}, ident(2, STRONG))
+    assert status == "error"
+
+
+def test_between_speaker_is_refused_by_admin_tools(env):
+    for name, args in [("recall_person_memories", {"person": "Allie"}),
+                       ("merge_guest", {"guest": "Sam", "into": "Allie"}),
+                       ("remove_person", {"person": "Sam"}),
+                       ("name_guest", {"name": "Zed"}),
+                       ("set_admin_can_see", {"person": "Allie", "on": False})]:
+        text, status = env.run(name, args, ident(1, BETWEEN))
+        assert status == "error" and "couldn't confirm your voice" in text, name
+    _, status = env.run("recall_person_memories", {"person": "Allie"}, ident(None, UNKNOWN))
+    assert status == "error"
+    assert env.store.calls == []
+
+
+def test_short_turn_uses_previous_voice_for_admin_tools(env):
+    env.session.previous_voice = lambda within: VoiceMatch(
+        "scored", 3.0, "m", best_person_id=1, best_score=0.8, strong_level=0.5, between_level=0.35)
+    _, status = env.run("recall_person_memories", {"person": "Allie"},
+                        ident(1, BETWEEN, source="short"))
+    assert status == "ok"
+    env.session.previous_voice = lambda within: None
+    _, status = env.run("recall_person_memories", {"person": "Allie"},
+                        ident(1, BETWEEN, source="short"))
+    assert status == "error"
+
+
+def test_guest_names_itself_but_not_a_family_name(env):
+    text, status = env.run("name_guest", {"name": "Zed"}, ident(3, GUEST, family=False))
+    assert status == "ok" and env.store.calls == [("name", 3, "Zed")]
+    text, status = env.run("name_guest", {"name": "allie"}, ident(3, GUEST, family=False))
+    assert status == "error" and "taken" in text
+    env.session.last_guest_id = 3
+    _, status = env.run("name_guest", {"name": "Kim"}, ident(1, STRONG))
+    assert status == "ok" and env.store.calls[-1] == ("name", 3, "Kim")
+    _, status = env.run("name_guest", {"name": "Kim"}, ident(2, STRONG))
+    assert status == "error"
+
+
+def test_merge_guest_and_unknown_names(env):
+    _, status = env.run("merge_guest", {"guest": "Sam", "into": "Allie"}, ident(1, STRONG))
+    assert status == "ok" and env.store.calls == [("merge", 4, 2)]
+    text, status = env.run("merge_guest", {"guest": "Nobody", "into": "Allie"}, ident(1, STRONG))
+    assert status == "error" and "Nobody" in text
+
+
+def test_remove_needs_a_yes_on_a_later_turn_within_two_minutes(env):
+    _, status = env.run("remove_person", {"person": "Sam"}, ident(1, STRONG))
+    assert status == "ok" and env.session.pending_removal[0] == 4
+    text, status = env.run("confirm_remove_person", {}, ident(1, STRONG))
+    assert status == "error" and "next turn" in text
+    env.session.turn_no = 2
+    env.clock.t = 200
+    text, status = env.run("confirm_remove_person", {}, ident(1, STRONG))
+    assert status == "error" and "expired" in text and env.store.calls == []
+    env.run("remove_person", {"person": "Sam"}, ident(1, STRONG))
+    env.session.turn_no = 3
+    env.clock.t = 230
+    _, status = env.run("confirm_remove_person", {}, ident(2, STRONG))
+    assert status == "error" and env.store.calls == []
+    text, status = env.run("confirm_remove_person", {}, ident(1, STRONG))
+    assert status == "ok" and env.store.calls == [("remove", 4)]
+    assert env.session.pending_removal is None
+    _, status = env.run("remove_person", {"person": "Rick"}, ident(1, STRONG))
+    assert status == "error"
+
+
+def test_who_is_talking_reports_the_line(env):
+    text, status = env.run("who_is_talking", {}, ident(1, STRONG),
+                           VoiceMatch("scored", 3, "m", best_person_id=1, best_score=0.71))
+    assert status == "ok" and "strong match" in text and "0.71" in text
+
+
+def test_level_intent_confirms_a_pending_removal():
+    s = SimpleNamespace(pending=None, pending_removal=(4, 1, 100.0), level_changed_at=None)
+    assert level_intent("Yes, do it.", s, lambda: 150.0) == "confirm_remove_person"
+    assert level_intent("No, don't.", s, lambda: 150.0) is None
+    assert level_intent("Yes.", s, lambda: 300.0) is None

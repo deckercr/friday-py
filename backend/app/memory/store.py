@@ -557,6 +557,16 @@ class Store:
             ).fetchone()
         return PersonInfo(*row) if row else None
 
+    def person_facts(self, person_id: int, limit: int) -> list[str]:
+        """The texts of a person's current private facts, newest first."""
+        with self._pool.connection() as conn:
+            rows = conn.execute(
+                "SELECT text FROM memories WHERE owner_layer = 'person' "
+                "AND owner_person_id = %s AND replaced_by IS NULL ORDER BY id DESC LIMIT %s",
+                (person_id, limit),
+            ).fetchall()
+        return [r[0] for r in rows]
+
     def set_family(self, person_id: int, family: bool) -> None:
         with self._pool.connection() as conn:
             conn.execute("UPDATE people SET family = %s WHERE id = %s", (family, person_id))

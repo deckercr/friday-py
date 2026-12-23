@@ -381,6 +381,10 @@ class VoiceSession:
         # used private memories / the exchange must never be extracted.
         self.private_used = False
         self.no_extract = False
+        # (person_id, turn_no, at) while a removal waits for a yes.
+        self.pending_removal: tuple[int, int, float] | None = None
+        # The latest guest heard or made this session (the admin may name them).
+        self.last_guest_id: int | None = None
 
     def note_voice(self, match: VoiceMatch | None) -> None:
         if match is not None and match.reason == "scored":
@@ -441,7 +445,7 @@ class _Session:
     def __init__(self, websocket, stt, tts, llm, llm_lock, history, recorder, gate, corrector,
                  activity, reports_played: bool = False, partial_stt=None, voiceid=None,
                  enrolment: Enrolment | None = None, tools: ToolBox | None = None,
-                 store=None, voiceprints=None):
+                 store=None, voiceprints=None, people: PeopleCache | None = None):
         self.socket = _LockedSocket(websocket)
         self._tools = tools
         self._reports_played = reports_played
@@ -491,7 +495,8 @@ class _Session:
             enrolment, lambda: recorder.conversation_id if recorder is not None else None)
         # Who spoke recently on this session, for short, typed and unchecked turns.
         self._identity_carry = IdentityCarry()
-        self._people = PeopleCache(store if store is not None else _NoStore())
+        self._people = people if people is not None else PeopleCache(
+            store if store is not None else _NoStore())
         self._mic = "unknown"  # the open streamed turn's microphone
         self._store = store
         self._voiceprints = voiceprints
@@ -650,6 +655,7 @@ class _Session:
                 getattr(self._voiceid, "model", None) or "",
             )
             self._people.invalidate()
+            self._voice_session.last_guest_id = guest_id
             logger.info("guest created: person %d from %d turns", guest_id, len(cluster))
         except Exception:
             logger.exception("Failed to make a guest from unknown voices")
@@ -1174,7 +1180,7 @@ class _Session:
 def create_app(stt, tts, llm, archive: Archive | None = None, recall=None,
                activity: TurnActivity | None = None, corrector=None, partial_stt=None,
                voiceid=None, voiceprints=None, store=None,
-               tools: ToolBox | None = None) -> FastAPI:
+               tools: ToolBox | None = None, people: PeopleCache | None = None) -> FastAPI:
     app = FastAPI()
     llm_lock = asyncio.Lock()
     gate = RecallGate(recall) if recall is not None else None
@@ -1194,7 +1200,7 @@ def create_app(stt, tts, llm, archive: Archive | None = None, recall=None,
             partial_stt=partial_stt, voiceid=voiceid,
             enrolment=Enrolment(voiceprints, store, model=lambda: getattr(voiceid, "model", None) or "")
             if voiceprints is not None and store is not None else None,
-            tools=tools, store=store, voiceprints=voiceprints,
+            tools=tools, store=store, voiceprints=voiceprints, people=people,
         )
         try:
             while True:
@@ -1370,6 +1376,10 @@ def level_intent(transcript: str, session, clock: Callable[[], float] = time.mon
         return "propose_match_level"
     if pending_line(getattr(session, "pending", None), clock) and _AFFIRM.search(transcript):
         return "confirm_match_level"
+    removal = getattr(session, "pending_removal", None)
+    if removal is not None and clock() - removal[2] <= EXPIRES_SECONDS \
+            and _AFFIRM.search(transcript):
+        return "confirm_remove_person"
     # "Confirm" right after she talked about a level change, with nothing
     # waiting: the confirm tool says so honestly instead of her inventing why.
     if _CONFIRM_WORD.search(transcript) and _LEVEL_WORDS.search(last_reply):
@@ -1996,9 +2006,12 @@ async def _handle_utterance(
             for text in (now, block.text, note) if text is not None
         ]
         messages = [*leading, *messages]
+        if voice_session is not None and identity.tier == GUEST and identity.speaker_id is not None:
+            voice_session.last_guest_id = identity.speaker_id
         ctx = ToolContext(
             typed=typed, draft=on_commit is not None,
-            speaker=_speaker_waiter(identify), session=voice_session)
+            speaker=_speaker_waiter(identify), session=voice_session,
+            identity=lambda: identity)
         # Only the user's words, the date and voice line, and recent tool
         # results back a figure; never the memory block or the correction note.
         truth = TruthCheck(
