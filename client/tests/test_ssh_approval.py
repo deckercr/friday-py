@@ -1,10 +1,12 @@
 import subprocess
 import sys
+import threading
+import time
+import webbrowser
 
 import pytest
 
-import ssh_approval
-from ssh_approval import SshApproval, SshTry
+from ssh_approval import Question, SshApproval, SshTry
 
 LINK = "https://login.tailscale.com/a/g12ab"
 WAITING = f"# Tailscale SSH requires an additional check.\n# To authenticate, visit: {LINK}\n"
@@ -73,10 +75,18 @@ class Attempts:
         return One()
 
 
+class Answered:
+    def __init__(self, pressed):
+        self.pressed = lambda: pressed
+
+    def stop(self):
+        pass
+
+
 def make(attempts, pressed=True, home=False, remote="100.64.0.9"):
     said, asked, opened = [], [], []
     approval = SshApproval(lambda: "mindForge.local", lambda: remote, said.append, attempt=attempts,
-                           ask=lambda text: asked.append(text) or pressed, open_link=opened.append, reachable=lambda host: home)
+                           ask=lambda text: asked.append(text) or Answered(pressed), open_link=opened.append, reachable=lambda host: home)
     return approval, said, asked, opened
 
 
@@ -128,14 +138,104 @@ def test_the_menu_always_answers():
     assert "isn't known" in said[0]
 
 
-@pytest.mark.parametrize("out, pressed", [("approve\n", True), ("", False)])
-def test_the_notification(out, pressed):
+def stand_in(code):
     commands = []
-    assert ssh_approval.ask("Hello", run=lambda c, **kw: commands.append(c) or subprocess.CompletedProcess(c, 0, out)) is pressed
+
+    def popen(command, **kw):
+        commands.append(command)
+        return subprocess.Popen([sys.executable, "-c", code], **kw)
+    return popen, commands
+
+
+@pytest.mark.parametrize("out, pressed", [("approve", True), ("", False)])
+def test_the_notification(out, pressed):
+    popen, commands = stand_in(f"print({out!r})")
+    assert Question("Hello", popen).pressed() is pressed
     assert "--action=approve=Approve" in commands[0] and commands[0][-1] == "Hello"
 
 
 def test_no_notification_program():
     def missing(*a, **kw):
         raise FileNotFoundError
-    assert ssh_approval.ask("Hello", run=missing) is False
+    question = Question("Hello", missing)
+    assert question.pressed() is False
+    question.stop()
+
+
+class Unanswered:
+    """A notification nobody touches."""
+
+    def __init__(self, text):
+        self.gone = threading.Event()
+
+    def pressed(self):
+        self.gone.wait(10)
+        return False
+
+    def stop(self):
+        self.gone.set()
+
+
+def waiting(approval, name):
+    """Runs check() on a thread until it waits at `name`."""
+    thread = threading.Thread(target=approval.check, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 5
+    while getattr(approval, name) is None and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return thread
+
+
+def test_the_menu_takes_over_from_an_unanswered_notification():
+    approval, said, _, opened = make(Attempts("approve", "approve"))
+    approval._ask = Unanswered
+    thread = waiting(approval, "_question")
+    approval._request()
+    thread.join(5)
+    assert opened == [LINK] and said == ["SSH to Mindforge is approved."] and not thread.is_alive()
+
+
+def test_quitting_takes_the_notification_away():
+    approval, said, _, opened = make(Attempts("approve"))
+    approval._ask = lambda text: Question(text, stand_in("import time; time.sleep(30)")[0])
+    thread = waiting(approval, "_question")
+    process = approval._question._process
+    approval.stop()
+    thread.join(5)
+    assert not thread.is_alive() and process.poll() is not None and said == opened == []
+
+
+def test_quitting_ends_a_login_under_way():
+    logins = []
+
+    def attempt(address):
+        logins.append(SshTry(address, pretend(WAITING, "time.sleep(30)")[0]))
+        return logins[-1]
+    approval, said, _, opened = make(attempt)
+    thread = threading.Thread(target=approval._request, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 10
+    while not opened and time.monotonic() < deadline:
+        time.sleep(0.01)
+    approval.stop()
+    thread.join(5)
+    assert opened == [LINK] and not thread.is_alive() and logins[0]._process.poll() is not None and said == []
+
+
+def test_a_browser_that_does_not_open_is_said_at_once():
+    def broken(link):
+        raise webbrowser.Error("none")
+    for open_link in (lambda link: False, broken):
+        attempts = Attempts("approve")
+        approval, said, _, _ = make(attempts)
+        approval._open_link = open_link
+        approval._request()
+        assert len(said) == 1 and "browser didn't open" in said[0] and attempts.open == 0
+
+
+def test_an_address_changed_meanwhile_is_the_one_approved():
+    attempts, addresses = Attempts("approve", "approve"), ["old", "new"]
+    approval, _, _, _ = make(attempts)
+    approval._remote = lambda: addresses.pop(0)
+    approval.check()
+    assert attempts.addresses == ["old", "new"]

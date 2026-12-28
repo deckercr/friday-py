@@ -3,6 +3,7 @@ again some hours later. While Mindforge is only reachable over Tailscale, this
 checks whether that is due and, if so, says so once, with a button that opens
 the page. Friday herself doesn't use SSH; the hourly backup copy does."""
 import re
+import signal
 import socket
 import subprocess
 import threading
@@ -56,15 +57,30 @@ class SshTry:
         self._reader.join(3)
 
 
-def ask(text: str, run=subprocess.run) -> bool:
-    """A notification with a button that stays until it is answered. True when pressed."""
-    try:
-        done = run(["notify-send", "--app-name=Friday", "--icon=dialog-password", "--expire-time=0", "--action=approve=Approve",
-                    "Friday", text], capture_output=True, text=True, check=False)
-    except OSError as exc:
-        print(f"Could not ask for SSH approval ({exc!r})")
-        return False
-    return done.stdout.strip() == "approve"
+class Question:
+    """A notification with an Approve button that stays until it is answered."""
+
+    def __init__(self, text: str, popen=subprocess.Popen):
+        self._process = None
+        try:
+            self._process = popen(
+                ["notify-send", "--app-name=Friday", "--icon=dialog-password", "--expire-time=0", "--action=approve=Approve",
+                 "Friday", text], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        except OSError as exc:
+            print(f"Could not ask for SSH approval ({exc!r})")
+
+    def pressed(self) -> bool:
+        """Waits for the answer. False when it was closed or stopped."""
+        return self._process is not None and self._process.communicate()[0].strip() == "approve"
+
+    def stop(self) -> None:
+        if self._process is None or self._process.poll() is not None:
+            return
+        self._process.send_signal(signal.SIGINT)  # notify-send takes its notification away on this one
+        try:
+            self._process.wait(1)
+        except subprocess.TimeoutExpired:
+            self._process.kill()
 
 
 def reachable(host: str, timeout: float = 3.0) -> bool:
@@ -82,25 +98,36 @@ def reachable(host: str, timeout: float = 3.0) -> bool:
 class SshApproval:
     """`local()` and `remote()` give Mindforge's addresses, blank when unknown."""
 
-    def __init__(self, local, remote, notify, ask=ask, attempt=SshTry, open_link=webbrowser.open, reachable=reachable):
+    def __init__(self, local, remote, notify, ask=Question, attempt=SshTry, open_link=webbrowser.open, reachable=reachable):
         self._local, self._remote = local, remote
         self._notify, self._ask, self._attempt = notify, ask, attempt
         self._open_link, self._reachable = open_link, reachable
         self._busy = threading.Lock()
         self._ignored = False  # asked and not approved: not again until the menu, or a restart
+        self._stopped = threading.Event()
+        self._running_lock = threading.Lock()
+        self._question = None  # the notification waiting for an answer
+        self._login = None     # the SSH login under way
 
     def start(self) -> None:
         threading.Thread(target=self._loop, daemon=True, name="friday-ssh-approval").start()
 
+    def stop(self) -> None:
+        """Friday quits: take the notification away and end a login under way."""
+        self._stopped.set()
+        with self._running_lock:
+            running = [thing for thing in (self._question, self._login) if thing is not None]
+        for thing in running:
+            thing.stop()
+
     def _loop(self) -> None:
-        wait = threading.Event().wait
-        wait(FIRST_CHECK_SECONDS)
-        while True:
+        self._stopped.wait(FIRST_CHECK_SECONDS)
+        while not self._stopped.is_set():
             try:
                 self.check()
             except Exception as exc:  # noqa: BLE001 - only a convenience
                 print(f"SSH approval check failed ({exc!r})")
-            wait(CHECK_SECONDS)
+            self._stopped.wait(CHECK_SECONDS)
 
     def check(self) -> None:
         """Ask for approval if it is due and SSH has to go over Tailscale."""
@@ -112,7 +139,8 @@ class SshApproval:
             address = self._remote()
             if not address or self._look(address) != "approve":
                 return
-            if self._ask("Mindforge needs your approval for SSH.") and self._approve(address):
+            # The address may have been changed while the question stood there.
+            if self._pressed("Mindforge needs your approval for SSH.") and self._approve(self._remote() or address):
                 return
             self._ignored = True
         finally:
@@ -123,8 +151,12 @@ class SshApproval:
         threading.Thread(target=self._request, daemon=True, name="friday-ssh-request").start()
 
     def _request(self) -> None:
-        if not self._busy.acquire(blocking=False):
-            self._notify("SSH approval is already open. Look for its notification or browser page.")
+        with self._running_lock:
+            question = self._question
+        if question is not None:
+            question.stop()  # the menu answers it; what waited for it ends at once
+        if not self._busy.acquire(timeout=5 if question is not None else 0):
+            self._notify("SSH approval is already open. Look for its page in your browser.")
             return
         try:
             address = self._remote()
@@ -137,26 +169,54 @@ class SshApproval:
         finally:
             self._busy.release()
 
+    def _keep(self, name: str, thing):
+        """Remember what is running, so stop() finds it; it may have come first."""
+        with self._running_lock:
+            setattr(self, name, thing)
+        if thing is not None and self._stopped.is_set():
+            thing.stop()
+        return thing
+
+    def _pressed(self, text: str) -> bool:
+        question = self._keep("_question", self._ask(text))
+        try:
+            return question.pressed() and not self._stopped.is_set()
+        finally:
+            self._keep("_question", None)
+
     def _look(self, address: str) -> str:
-        attempt = self._attempt(address)
+        attempt = self._keep("_login", self._attempt(address))
         try:
             return attempt.answer(ANSWER_SECONDS)
         finally:
+            self._keep("_login", None)
             attempt.stop()
 
     def _approve(self, address: str) -> bool:
         # A new login, so the link is fresh however long the question stood there.
-        attempt = self._attempt(address)
+        attempt = self._keep("_login", self._attempt(address))
         try:
             answer = attempt.answer(ANSWER_SECONDS)
-            if answer == "approve":
-                self._open_link(attempt.link)
-                answer = "open" if attempt.approved(APPROVE_SECONDS) else "unfinished"
+            if answer == "approve" and not self._stopped.is_set():
+                if self._opened(attempt.link):
+                    answer = "open" if attempt.approved(APPROVE_SECONDS) else "unfinished"
+                else:
+                    answer = "no browser"
         finally:
+            self._keep("_login", None)
             attempt.stop()
+        if self._stopped.is_set():
+            return False
         if answer == "open":
             self._ignored = False
         self._notify({"open": "SSH to Mindforge is approved.",
                       "unfinished": "SSH wasn't approved. To try again, choose Approve SSH in Friday's tray menu.",
+                      "no browser": "Your browser didn't open, so SSH isn't approved. To try again, choose Approve SSH in Friday's tray menu.",
                       }.get(answer, "Mindforge didn't answer over SSH."))
         return answer == "open"
+
+    def _opened(self, link: str) -> bool:
+        try:
+            return self._open_link(link) is not False
+        except webbrowser.Error:
+            return False

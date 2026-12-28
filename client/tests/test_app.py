@@ -2356,8 +2356,6 @@ def test_the_menu_asks_for_ssh_approval_at_mindforges_tailscale_address(tmp_path
     item = next(i for i in app._icon.menu.items if i.text == "Connection")
     approve = next(i for i in item.submenu.items if i.text == "Approve SSH")
     monkeypatch.setattr(app._connection, "address", lambda side: "100.64.0.7")
-    approve(app._icon)
-    monkeypatch.setattr(app._connection, "address", lambda side: "")
     monkeypatch.setattr(app_module, "find_remote", lambda: ["100.64.0.9"])
     approve(app._icon)
 
@@ -2365,7 +2363,16 @@ def test_the_menu_asks_for_ssh_approval_at_mindforges_tailscale_address(tmp_path
         raise ValueError("Tailscale isn't running")
     monkeypatch.setattr(app_module, "find_remote", missing)
     approve(app._icon)
-    assert asked == ["100.64.0.7", "100.64.0.9", ""]
+    assert asked == ["100.64.0.9", "100.64.0.7"]
+
+
+def test_quit_ends_ssh_approval(tmp_path, monkeypatch):
+    app = _connected_app(tmp_path)
+    stopped = []
+    monkeypatch.setattr(app._ssh, "stop", lambda: stopped.append(True))
+    app._icon.stop = lambda: None
+    app._quit()
+    assert stopped == [True]
 
 
 def test_a_given_address_leaves_nothing_to_choose():

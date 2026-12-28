@@ -205,13 +205,11 @@ class FridayApp:
             pystray.MenuItem("Approve SSH", lambda icon, item: self._ssh.request())))]
 
     def _tailscale_address(self) -> str:
-        saved = self._connection.address("remote")
-        if saved:
-            return saved
+        """What Tailscale says, as the backup copy uses; the saved address if it can't tell."""
         try:
             return find_remote()[0]
-        except ValueError:
-            return ""
+        except (ValueError, OSError):
+            return self._connection.address("remote")
 
     def _notify(self, text: str) -> None:
         try:
@@ -559,6 +557,8 @@ class FridayApp:
         # daemons, so the process exits with it. The window goes with the tray.
         if self._mic_tuner is not None:
             self._mic_tuner.stop.set()  # a running tune stops at its next look
+        if self._ssh is not None:
+            self._ssh.stop()
         self._window.close()
         self._icon.stop()
 

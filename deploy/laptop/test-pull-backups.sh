@@ -57,7 +57,8 @@ fake_programs() { # dir home|tailscale|neither
   cat > "$1/bin/ssh" <<EOF
 #!/usr/bin/env bash
 echo "\$*" >> "$1/ssh.log"
-case "$2 \$*" in "home "*) exit 0 ;; "tailscale "*HostName=100.64.0.9*) exit 0 ;; esac
+case "$2 \$*" in "home "*) exit 0 ;; "tailscale "*HostName=100.64.0.9*) exit 0 ;;
+  "approval "*HostName=*) echo "# visit: https://login.tailscale.com/a/secret" >&2 ;; "neither "*HostName=*) echo "Host key verification failed." >&2 ;; esac
 exit 255
 EOF
   printf '#!/usr/bin/env bash\necho 100.64.0.9\n' > "$1/bin/tailscale"
@@ -67,18 +68,29 @@ EOF
 
 test_which_way_to_mindforge() {
   local d status way
-  for way in home tailscale neither; do
+  for way in home tailscale neither approval; do
     d="$TMP/way-$way"; fake_programs "$d" "$way"; make_dumps "$d/local" 20; status=0
-    PATH="$d/bin:$PATH" REMOTE="mindforge:backups/friday/" LOCAL="$d/local/" bash "$SCRIPT" 2>/dev/null || status=$?
+    PATH="$d/bin:$PATH" REMOTE="mindforge:backups/friday/" LOCAL="$d/local/" bash "$SCRIPT" 2>"$d/said" || status=$?
     case "$way" in
+      home|tailscale) check "$way: succeeds, newest 14 kept" "0 14" "$status $(count "$d/local")" ;;&
       home) check "home: plain ssh" "ssh -o BatchMode=yes -o ConnectTimeout=10" "$(grep ^ssh "$d/rsync.log")" ;;
       tailscale) check "away: over tailscale" "ssh -o BatchMode=yes -o ConnectTimeout=10 -o HostName=100.64.0.9" "$(grep ^ssh "$d/rsync.log")" ;;
-      neither) check "neither: fails" 1 "$status"; check "neither: nothing copied or pruned" "20 no" "$(count "$d/local") $([[ -e $d/rsync.log ]] && echo yes || echo no)" ;;
+      neither) check "neither: fails" 1 "$status"; check "neither: nothing copied or pruned" "20 no" "$(count "$d/local") $([[ -e $d/rsync.log ]] && echo yes || echo no)"
+        check "neither: says why" 1 "$(grep -c "Host key verification failed" "$d/said")" ;;
+      approval) check "approval due: says so, without the link" "1 0 1" "$status $(grep -c login.tailscale "$d/said") $(grep -c "needs approving" "$d/said")" ;;
     esac
   done
 }
 
+test_a_copy_that_hangs_is_ended() {
+  local d="$TMP/hang" status=0; fake_programs "$d" home; make_dumps "$d/local" 20
+  printf '#!/usr/bin/env bash\nsleep 30\n' > "$d/bin/rsync"
+  COPY_SECONDS=1 PATH="$d/bin:$PATH" REMOTE="mindforge:backups/friday/" LOCAL="$d/local/" timeout 10 bash "$SCRIPT" 2>/dev/null || status=$?
+  check "hanging copy: ends, nothing pruned" "1 20" "$status $(count "$d/local")"
+}
+
 test_which_way_to_mindforge
+test_a_copy_that_hangs_is_ended
 test_pull_keeps_newest_14
 test_pull_does_not_delete_when_remote_empty
 test_failed_rsync_does_not_prune

@@ -19,8 +19,14 @@ if [[ "$REMOTE" == *:* ]]; then
   host="${REMOTE%%:*}"
   if ! timeout 20 $SSH "$host" true </dev/null 2>/dev/null; then
     address="$(timeout 10 tailscale ip -4 "$host" 2>/dev/null | head -1)" || true
-    if [[ -z "$address" ]] || ! timeout 20 $SSH -o "HostName=$address" "$host" true </dev/null >/dev/null 2>&1; then
-      echo "friday-pull-backups: $host isn't reachable at home or over Tailscale (or SSH needs approving); will retry next run" >&2
+    why="Tailscale doesn't know it"
+    if [[ -z "$address" ]] || ! why="$(timeout 20 $SSH -o "HostName=$address" "$host" true </dev/null 2>&1)"; then
+      case "$why" in
+        *login.tailscale.com*) why="SSH needs approving: Friday's tray menu, Connection, Approve SSH" ;;
+        "") why="no answer" ;;
+        *) why="$(tail -n 1 <<<"$why")" ;;
+      esac
+      echo "friday-pull-backups: $host isn't reachable at home, nor over Tailscale ($why); will retry next run" >&2
       exit 1
     fi
     SSH="$SSH -o HostName=$address"
@@ -29,7 +35,8 @@ fi
 
 # BatchMode: fail instead of waiting at a password prompt nobody will answer.
 # A dump still being written on Mindforge is named *.partial; never copy one.
-if ! rsync -a --exclude='*.partial' -e "$SSH" "$REMOTE" "$LOCAL"; then
+# The time limit covers its own login too, which could still stop for approval.
+if ! timeout "${COPY_SECONDS:-1800}" rsync -a --exclude='*.partial' -e "$SSH" "$REMOTE" "$LOCAL"; then
   echo "friday-pull-backups: could not copy from $REMOTE; nothing pruned, will retry next run" >&2
   exit 1
 fi
