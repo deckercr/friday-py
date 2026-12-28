@@ -2264,3 +2264,99 @@ def test_app_publishes_speaker_to_the_feed(monkeypatch, capsys):
     _send(app)
     assert {"type": "speaker", "name": "Rick", "score": 0.712, "reason": "scored"} in feed.events
     assert "Voice ID: Rick 0.71 (mic Blue Yeti)" in capsys.readouterr().out
+
+
+# -- which address the backend is at
+
+
+class _MovingLauncher(_FakeLauncher):
+    url = None
+
+    def reopen(self, url):
+        self.events.append(url)
+
+
+class _MovingFeed(FakeFeed):
+    origin = None
+
+    def set_allowed_origin(self, origin):
+        self.origin = origin
+
+
+REMOTE_URL = "ws://100.64.0.9:8000/ws/session"
+
+
+def _connected_app(tmp_path):
+    path = tmp_path / "connection.json"
+    path.write_text('{"mode": "local", "local": "10.0.0.4", "remote": "100.64.0.9"}')
+    app = FridayApp(server_url="ws://unused", wake_models=[], window_launcher=_MovingLauncher(), feed=_MovingFeed(),
+                    connection_path=path)
+    app._icon.notify = lambda *args: None
+    return app
+
+
+def test_the_saved_address_is_used_everywhere(tmp_path):
+    app = _connected_app(tmp_path)
+    assert app._server_url == app._window.url == "ws://10.0.0.4:8000/ws/session"
+    assert app._feed.origin == "http://10.0.0.4:8000"
+
+
+def test_moving_drops_the_connection_and_reopens_the_window(tmp_path):
+    app = _connected_app(tmp_path)
+    closed = []
+    app._client = type("Client", (), {"close": lambda self: closed.append(True)})()
+    assert app._move_server(REMOTE_URL, quiet=True) is True
+    assert closed and app._client is None
+    assert app._server_url == REMOTE_URL
+    assert app._feed.origin == "http://100.64.0.9:8000"
+    assert app._window.events == [REMOTE_URL]
+    assert app._listener.begin_typed_turn()  # idle again
+
+
+def test_moving_waits_while_she_is_busy(tmp_path):
+    app = _connected_app(tmp_path)
+    assert app._listener.begin_typed_turn()
+    assert app._move_server(REMOTE_URL, quiet=False) is False
+    assert app._server_url != REMOTE_URL and app._window.events == []
+
+
+def test_only_a_chosen_move_ends_an_open_conversation(tmp_path):
+    app = _connected_app(tmp_path)
+    app._listener.begin_typed_turn()
+    app._listener.mark_sending_finished()
+    assert app._listener_state == "conversation"
+    assert app._move_server(REMOTE_URL, quiet=True) is False
+    assert app._move_server(REMOTE_URL, quiet=False) is True
+    assert app._listener_state == "listening"
+
+
+def test_window_commands_and_failed_turns_reach_the_connection(tmp_path):
+    app = _connected_app(tmp_path)
+    calls = []
+
+    class Manager:
+        mode = "local"
+
+        def __getattr__(self, name):
+            return lambda *args: calls.append((name, *args))
+
+    app._connection = Manager()
+    app._on_feed_command({"type": "server_mode", "mode": "auto"})
+    app._on_feed_command({"type": "server_save", "local": "a", "remote": "b"})
+    app._on_feed_command({"type": "server_find", "which": "local"})
+    app._discard_client()
+    assert calls == [("set_mode", "auto"), ("save_addresses", "a", "b"), ("find", "local"), ("recheck",)]
+
+
+def test_tray_menu_offers_the_connection(tmp_path):
+    app = _connected_app(tmp_path)
+    item = next(i for i in app._icon.menu.items if i.text == "Connection")
+    assert [(i.text, i.checked) for i in item.submenu.items] == [
+        ("Automatic", False), ("Local", True), ("Remote (Tailscale)", False)]
+
+
+def test_a_given_address_leaves_nothing_to_choose():
+    app = FridayApp(server_url="ws://test", wake_models=[], window_launcher=_FakeLauncher(), feed=FakeFeed())
+    assert "Connection" not in [i.text for i in app._icon.menu.items]
+    app._on_feed_command({"type": "server_mode", "mode": "auto"})
+    assert app._server_url == "ws://test"

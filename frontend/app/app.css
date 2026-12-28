@@ -116,3 +116,4 @@ body { background: #14161c; color: #dfe3ea; font: 13px system-ui, sans-serif; }
 .settings .places { display: flex; flex-direction: column; gap: 4px; }
 .settings .places:empty { display: none; }
 .settings .places button { text-align: left; background: #262b36; }
+.settings .addrlabel { width: 52px; }

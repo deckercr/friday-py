@@ -11,7 +11,8 @@ from websockets.asyncio.server import serve
 
 FEED_PORT = 8765
 HISTORY_TYPES = {"user", "reply", "reply_end", "dropped", "conversation_end", "pending", "sent", "failed"}
-COMMAND_TYPES = {"say", "end_conversation", "mute", "restart_audio", "set_mic", "set_speakers", "set_mic_volume", "set_speakers_volume", "settings_open"}
+COMMAND_TYPES = {"say", "end_conversation", "mute", "restart_audio", "set_mic", "set_speakers", "set_mic_volume", "set_speakers_volume", "settings_open",
+                 "server_mode", "server_save", "server_find"}
 _CLIENT_QUEUE_LIMIT = 1000  # a client this far behind is dropped
 
 
@@ -33,6 +34,7 @@ class LocalFeed:
         self._muted = False
         self._speaker: "dict | None" = None  # the last speaker event worth showing, for a new window
         self._mic_status: "dict | None" = None  # the latest mic_status event, for a new window
+        self._server: "dict | None" = None  # the latest server event, for a new window
         self._clients: dict = {}  # connection -> asyncio.Queue
         self._settings_windows: set = set()  # connections whose Settings pane is shown
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -116,6 +118,10 @@ class LocalFeed:
         except RuntimeError:
             pass
 
+    def set_allowed_origin(self, origin: str) -> None:
+        """The backend moved to another address: accept the page from there instead."""
+        self._allowed_origin = origin.lower()
+
     def set_mic_status(self, status: dict) -> None:
         loop = self._loop
         if loop is None or loop.is_closed():
@@ -140,6 +146,8 @@ class LocalFeed:
     def _broadcast(self, event: dict) -> None:
         if event.get("type") == "speaker" and event.get("reason") != "too_short":
             self._speaker = event  # a too-short turn leaves the last line as it was
+        if event.get("type") == "server":
+            self._server = event
         if event.get("type") in HISTORY_TYPES:
             self._history.append(event)
             del self._history[: -self._history_limit]
@@ -162,6 +170,8 @@ class LocalFeed:
         queue.put_nowait(json.dumps({"type": "mic", "muted": self._muted}))
         if self._mic_status is not None:
             queue.put_nowait(json.dumps(self._mic_status))
+        if self._server is not None:
+            queue.put_nowait(json.dumps(self._server))
         if self._speaker is not None:
             queue.put_nowait(json.dumps(self._speaker))
         self._clients[connection] = queue

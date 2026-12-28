@@ -13,7 +13,9 @@ from PIL import Image, ImageDraw
 from websockets.exceptions import WebSocketException
 
 from audio import MicStalled, Player, listen_chunks
+from connection import SETTINGS_PATH, ConnectionManager
 from feed import FEED_PORT, LocalFeed, origin_of
+from find_mindforge import find_local, find_remote
 from mic_status import ECHO_CANCEL_SCRIPT, MicStatus
 from mic_tune import ChunkTap, MicTuner
 from turn_outbox import TurnOutbox
@@ -64,6 +66,7 @@ class WindowLauncher:
         self._command = command
         self._popen = popen
         self._process = None
+        self.url = None  # the backend's address for the window, when the tray sets one
 
     def _running(self) -> bool:
         return self._process is not None and self._process.poll() is None
@@ -71,7 +74,14 @@ class WindowLauncher:
     def open(self) -> None:
         if self._running():
             return  # focusing it comes with the feed
-        self._process = self._popen(self._command)
+        self._process = self._popen(self._command + ([self.url] if self.url else []))
+
+    def reopen(self, url: str) -> None:
+        """The backend moved: an open window loads its page from the new address."""
+        self.url = url
+        if self._running():
+            self.close()
+            self.open()
 
     def close(self) -> None:
         if not self._running():
@@ -85,7 +95,7 @@ class WindowLauncher:
 
 class FridayApp:
     def __init__(self, server_url: str, wake_models, window_launcher=None, feed=None, audio_runner=subprocess.run,
-                 on_mic_event=None, mic_status=None, mic_tuner=None):
+                 on_mic_event=None, mic_status=None, mic_tuner=None, connection_path=None):
         self.on_mic_event = on_mic_event or (lambda kind: None)
         self._last_mic_event = None
         self._mic_status = mic_status or MicStatus()
@@ -117,6 +127,16 @@ class FridayApp:
         self._window = window_launcher or WindowLauncher(
             [sys.executable, str(Path(__file__).with_name("window.py"))]
         )
+        # Which address the backend is at (local or remote). None when the
+        # address was given outright (FRIDAY_SERVER_URL): there is nothing to choose.
+        self._connection = None
+        if connection_path is not None:
+            self._connection = ConnectionManager(
+                connection_path, apply=self._move_server, publish=self._publish, notify=self._notify,
+                finders={"local": find_local, "remote": find_remote})
+            self._server_url = self._connection.url
+            self._window.url = self._server_url
+            self._feed.set_allowed_origin(origin_of(self._server_url))
         self._client = None
         # One reply at a time, held until its playback (or barge-in drain) is
         # over, so the next turn's turn_start follows the "played" report; a
@@ -149,6 +169,7 @@ class FridayApp:
                 pystray.MenuItem("Open Friday", self._open_window, default=True),
                 pystray.MenuItem("Mute mic", self._toggle_mute, checked=lambda item: self._muted),
                 pystray.MenuItem("End conversation", self._end_conversation),
+                *self._connection_menu(),
                 pystray.MenuItem("Quit Friday", self._quit),
             ),
         )
@@ -162,6 +183,48 @@ class FridayApp:
             on_barge_in=self._on_barge_in,
             on_probe_ready=self._on_probe_ready,
         )
+
+    # -- where the backend is
+
+    def _connection_menu(self) -> list:
+        """The same choice as in Settings, which can't load when the address is wrong."""
+        if self._connection is None:
+            return []
+
+        def item(mode, label):
+            return pystray.MenuItem(label, lambda icon, item: self._connection.set_mode(mode),
+                                    checked=lambda item: self._connection.mode == mode, radio=True)
+
+        return [pystray.MenuItem("Connection", pystray.Menu(
+            item("auto", "Automatic"), item("local", "Local"), item("remote", "Remote (Tailscale)")))]
+
+    def _notify(self, text: str) -> None:
+        try:
+            self._icon.update_menu()
+            self._icon.notify(text, "Friday")
+        except Exception as exc:  # noqa: BLE001 - only a message
+            print(f"Could not show a notification ({exc!r}): {text}")
+
+    def _move_server(self, url: str, quiet: bool) -> bool:
+        """Use the backend at `url` from now on. False while she is busy (or,
+        when `quiet`, in a conversation). It starts a new conversation."""
+        if quiet and self._listener_state != "listening":
+            return False
+        if not self._listener.begin_typed_turn():
+            return False
+        try:
+            with self._reply_lock:
+                self._discard_client(recheck=False)
+                self._server_url = url
+            self._feed.set_allowed_origin(origin_of(url))
+        finally:
+            self._listener.mark_sending_finished(answered=False)
+            self._listener.end_conversation()
+        try:
+            self._window.reopen(url)
+        except OSError as exc:
+            print(f"Could not reopen the Friday window ({exc})")
+        return True
 
     def _make_feed(self, server_url: str):
         try:
@@ -236,6 +299,12 @@ class FridayApp:
             self._set_mic_volume(command.get("value"))
         elif kind == "set_speakers_volume":
             self._set_speakers_volume(command.get("value"))
+        elif kind == "server_mode" and self._connection is not None:
+            self._connection.set_mode(command.get("mode"))
+        elif kind == "server_save" and self._connection is not None:
+            self._connection.save_addresses(command.get("local"), command.get("remote"))
+        elif kind == "server_find" and self._connection is not None:
+            self._connection.find(command.get("which"))
         elif kind == "say":
             text = command.get("text")
             text = text.strip() if isinstance(text, str) else ""
@@ -873,7 +942,9 @@ class FridayApp:
             except (OSError, WebSocketException) as exc:
                 print(f"Could not report playback ({exc})")
 
-    def _discard_client(self) -> None:
+    def _discard_client(self, recheck: bool = True) -> None:
+        if recheck and self._connection is not None:
+            self._connection.recheck()  # perhaps the laptop left home
         with self._barge_lock:
             self._late_answers = 0  # they died with the connection
         client, self._client = self._client, None
@@ -984,6 +1055,8 @@ class FridayApp:
         threading.Thread(target=self._listen_forever, daemon=True).start()
         threading.Thread(target=self._mic_check_loop, daemon=True, name="friday-mic-status").start()
         threading.Thread(target=self._mic_level_loop, daemon=True, name="friday-mic-level").start()
+        if self._connection is not None:
+            self._connection.start()
         self._send_next_typed()
         self._icon.run()
 
@@ -993,9 +1066,12 @@ if __name__ == "__main__":
         OpenWakeWordModel(os.path.join(MODELS_DIR, "hey_friday.onnx"), "hey_friday"),
         OpenWakeWordModel(os.path.join(MODELS_DIR, "friday.onnx"), "friday"),
     ]
-    # Defaults to the backend on Mindforge; FRIDAY_SERVER_URL overrides it
-    # (e.g. ws://localhost:8000/ws/session for local development).
+    # The backend's address comes from the saved connection settings;
+    # FRIDAY_SERVER_URL overrides them (e.g. ws://localhost:8000/ws/session
+    # for local development).
+    override = os.environ.get("FRIDAY_SERVER_URL")
     FridayApp(
-        server_url=os.environ.get("FRIDAY_SERVER_URL", SERVER_URL),
+        server_url=override or SERVER_URL,
         wake_models=wake_models,
+        connection_path=None if override else SETTINGS_PATH,
     ).run()
