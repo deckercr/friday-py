@@ -4121,8 +4121,10 @@ def test_tool_round_runs_tool_and_speaks_continuation():
     assert round_two[-1]["role"] == "tool"
     assert round_two[-1]["tool_call_id"] == "c1"
     assert round_two[-1]["content"].startswith("Now: Tuesday, December 22, 2026, 10:40 AM")
-    # History keeps only the user/assistant pair.
-    assert _model_view(llm.calls[2]) == [
+    # History keeps the user/assistant pair, and that a tool ran, not what it said.
+    view = _model_view(llm.calls[2])
+    assert "10:40" not in str(view) and [m["role"] for m in view[1:3]] == ["assistant", "tool"]
+    assert view[:1] + view[3:] == [
         {"role": "user", "content": "hello world"},
         {"role": "assistant", "content": "Let me check. It's ten forty."},
         {"role": "user", "content": "hello world"},
@@ -6564,6 +6566,7 @@ def test_her_memory_light_counts_only_what_this_turn_looked_up(found, facts):
     ("A Friday, I don't actually see it. Can you please open up Qwen Code and continue the session?", "", "open_qwen_code"),
     ("Hey Friday, can you close Qwen Code while it's still running?", "", "close_qwen_code"),
     ("Hey Friday, close Qwen Code", "", "close_qwen_code"),
+    ("Friday, can you minimize Qwen Code?", "", "close_qwen_code"),
     ("Hey Friday, you didn't close it. Can you please close it?", "Closing Qwen Code now.", "close_qwen_code"),
     ("Friday. Can you tell me if Qwen Code is done?", "", "qwen_code_status"),
     ("Stop Qwen Code.", "", "stop_qwen_code"),
@@ -6661,3 +6664,75 @@ def test_every_clients_turn_ends_the_judging_of_the_last_answer():
         _type(ws, "hi")
         _read_turn(ws)
     assert judge.turns == 1 and judge.judged == []
+
+
+def test_later_turns_see_that_a_tool_did_it():
+    llm = ScriptedToolLlm([[ToolCall("c1", "close_qwen_code", "{}")]], ["It's closed."], ["Sure."])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, tools=ToolBox([_pane([], "close_qwen_code")])))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _type(ws, "Close Qwen Code")
+        _read_turn(ws)
+        _type(ws, "thanks")
+        _read_turn(ws)
+    past = [m for m in llm.calls[2] if m["role"] != "system"]
+    assert [m["role"] for m in past] == ["user", "assistant", "tool", "assistant", "user"]
+    call = past[1]["tool_calls"][0]
+    assert call["function"] == {"name": "close_qwen_code", "arguments": "{}"} and past[2]["tool_call_id"] == call["id"]
+    assert past[3]["content"] == "It's closed." and "Done then" in past[2]["content"]
+
+
+def test_past_calls_keep_no_result_and_only_valid_arguments():
+    from app.server import _past_arguments, _Said, with_calls
+    history = [_Said({"role": "user", "content": "a"}), _Said({"role": "assistant", "content": "b"}, calls=[("weather", "{}", "error"), ("weather", "{}", "ok")]),
+               {"role": "user", "content": "plain"}]
+    shown = with_calls(history)
+    assert len({c["id"] for c in shown[1]["tool_calls"]}) == 2 and "didn't work" in shown[2]["content"]
+    assert len(history) == 3 and shown[-1] == {"role": "user", "content": "plain"}
+    assert _past_arguments('{"a": 1}') == '{"a": 1}'
+    assert _past_arguments("not json") == _past_arguments("[1]") == _past_arguments('{"a": "' + "x" * 600 + '"}') == "{}"
+
+
+def test_old_orders_about_the_pane_are_not_recalled():
+    from app.memory.recall import RecallResult
+    from app.memory.store import Exchange
+    from app.server import RecallGate
+    from datetime import datetime, timezone
+    at = datetime(2026, 12, 28, tzinfo=timezone.utc)
+    said = ["Hey Friday, close Qwen Code", "Open Qwen Code", "Can you please close it?", "What did Qwen Code find in the clock test?"]
+
+    class Recall:
+        def recall(self, vis, utterance, exclude):
+            return RecallResult(core=[], facts=[], snippets=[Exchange(1, at, text, "Closing it now.", 0.9) for text in said])
+
+    block = asyncio.run(RecallGate(Recall()).memory_block(None, "close it", None))
+    assert "clock test" in block.text and block.text.count("the user said") == 1
+
+
+def test_voice_pieces_are_logged_once_a_turn_and_only_when_asked(monkeypatch, caplog):
+    import app.server as server
+    monkeypatch.setattr(server, "PIECES_WAIT_SECONDS", 0.0)
+
+    class Pieces(FakeVoiceId):
+        def pieces(self, pcm, mic):
+            return [(0.0, 0.61, 2300)]
+
+    for on in (False, True):
+        monkeypatch.setattr(server, "LOG_VOICE_PIECES", on)
+        caplog.clear()
+        with caplog.at_level("INFO"):
+            asyncio.run(_identify_once(Pieces()))
+        assert ("voice pieces turn 7" in caplog.text) is on
+
+
+async def _identify_once(voiceid):
+    from types import SimpleNamespace
+    import app.server as server
+    cls = next(c for c in vars(server).values() if isinstance(c, type) and hasattr(c, "_log_voice_pieces"))
+
+    async def send_text(data):
+        pass
+    me = SimpleNamespace(_voiceid=voiceid, socket=SimpleNamespace(send_text=send_text), _pieces_of=None, _pieces_task=None, _track=lambda t: t)
+    me._log_voice_pieces = lambda mic: cls._log_voice_pieces(me, mic)
+    await cls._identify(me, b"\0\0" * 100, "mic", 7)
+    if me._pieces_task is not None:
+        await me._pieces_task

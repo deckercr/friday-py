@@ -215,6 +215,7 @@ _CLOCK_RE = re.compile(
     r"(?:\s*o'?clock)?(?:\s*([ap])\.?\s?m\b)?", re.IGNORECASE)
 _OH = re.compile(r"\boh[\s-]+(one|two|three|four|five|six|seven|eight|nine)\b", re.IGNORECASE)
 _ABOUT = re.compile(r"\b(?:about|around|almost|nearly|just\s+(?:after|past|before)|past|to|till|until)\s+$", re.IGNORECASE)
+_IT_IS_DONE = re.compile(r"\bit(?:'s|\s+is|\s+has)\s+(?:now\s+|just\s+|already\s+|all\s+)*(?:finished|done|completed?)\b", re.IGNORECASE)
 _TIME_PART = re.compile(r"[,;\u2014\u2013]|\s-\s|\b(?:and|but|while|so)\b", re.IGNORECASE)
 _UNTIL = re.compile(r"\b(?:until|till|before|to\s+go|away|left|from)\b", re.IGNORECASE)
 _IT_IS = re.compile(r"\b(?:it'?s|it\s+is|time\s+is|time's)\b", re.IGNORECASE)
@@ -352,7 +353,9 @@ class TruthCheck:
                 return "claim"
         if not (self.about_work or _QWEN.search(sentence)):
             return None
-        for fact, pattern, context in _WORK_CLAIMS:
+        # After a look at the job, "it's done" is about the job.
+        looked = (("qwen:done", _IT_IS_DONE, _ANY),) if "qwen_code_status" in self._tried else ()
+        for fact, pattern, context in (*_WORK_CLAIMS, *looked):
             if any(known in self._ran or known in self._backed for known in (fact, *_BACKED_BY.get(fact, ()))) \
                     or not context.search(sentence):
                 continue

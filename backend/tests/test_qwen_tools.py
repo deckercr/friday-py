@@ -309,6 +309,20 @@ def test_an_earlier_job_does_not_make_a_new_one_asked():
     assert pane("ask_qwen_code").check("I've asked Qwen Code to add a test.") is None
 
 
+@pytest.mark.parametrize("text,kind", [
+    ("Yes, it's done.", "work"), ("It has finished.", "work"), ("It isn't done yet.", None), ("It's not done yet.", None),
+    ("I'll tell you when it's done.", None), ("You'll get a note once it's finished.", None),
+])
+def test_its_done_after_a_look_needs_a_job_that_ended(text, kind):
+    looked = pane("qwen_code_status")
+    for fact in facts(WORKING):
+        looked.back(fact)
+    assert looked.check(text) == kind
+    looked.back("qwen:done")
+    assert looked.check(text) is None
+    assert pane("close_qwen_code").check(text) is None
+
+
 def test_other_things_may_be_open():
     assert pane(about=False).check("It's open until nine.") is None
     looked = pane()

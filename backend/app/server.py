@@ -2,14 +2,16 @@ import asyncio
 import base64
 import binascii
 import contextlib
+import json
 import logging
+import os
 import queue
 import re
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timezone
 from urllib.parse import urlsplit
 
@@ -180,6 +182,9 @@ class RecallGate:
 
         def run():
             result = without_live(self._recall.recall(vis, utterance, exclude_conversation_id))
+            # An old "close Qwen Code" only teaches her to say it's closed.
+            result = replace(result, snippets=[
+                s for s in result.snippets if work_intent(s.user_text, "Qwen Code") not in _PANE_TOOLS])
             return result, format_memory_block(result, date.today())
 
         try:
@@ -322,6 +327,9 @@ class PendingTurn:
     household: bool = False
     # It told of the admin's work in Qwen Code: nobody else's turns see it.
     work: bool = False
+    # The tools this reply used, as (name, arguments, status): later turns see
+    # that an action came from a tool, not from saying so.
+    calls: list[tuple[str, str, str]] = field(default_factory=list)
     # Archived but never extracted (a person-memory tool ran).
     no_extract: bool = False
     # The turn's voice id task, to file its score once the conversation exists.
@@ -397,6 +405,9 @@ def _running(task: asyncio.Task | None) -> bool:
 # What Whisper makes of a cough or a tap.
 COUGH_TEXTS = frozenset({"thank you", "thanks"})
 
+# Scores only, never audio or words; for deciding whose voice a turn follows.
+LOG_VOICE_PIECES = os.environ.get("FRIDAY_LOG_VOICE_PIECES") == "1"
+PIECES_WAIT_SECONDS = 6.0
 NAME_CALL = re.compile(r"\bfriday\b", re.I)
 
 
@@ -558,6 +569,8 @@ class _Session:
         self._voiceprints = voiceprints
         self._guests = GuestTracker()
         self._identifies: set[asyncio.Task] = set()
+        self._pieces_of: tuple[int, bytes] | None = None  # see LOG_VOICE_PIECES
+        self._pieces_task: asyncio.Task | None = None
 
     def _turn_running(self) -> bool:
         return self._task is not None and not self._task.done()
@@ -656,7 +669,23 @@ class _Session:
             await self.socket.send_text(encode(_voice_id_message(match, turn_id)))
         except Exception:
             logger.exception("Failed to send the voice id to the client")
+        if LOG_VOICE_PIECES and turn_id is not None:
+            self._pieces_of = (turn_id, raw_audio)  # a draft's audio is replaced by the whole turn's
+            if self._pieces_task is None or self._pieces_task.done():
+                self._pieces_task = self._track(asyncio.create_task(self._log_voice_pieces(mic)))
         return match
+
+    async def _log_voice_pieces(self, mic: str) -> None:
+        """Measuring only: how well each second of the turn matches, once the reply is out."""
+        await asyncio.sleep(PIECES_WAIT_SECONDS)
+        turn_id, audio = self._pieces_of
+        try:
+            pieces = await asyncio.to_thread(self._voiceid.pieces, audio, mic)
+        except Exception:
+            logger.exception("the turn's voice pieces can't be scored")
+            return
+        logger.info("voice pieces turn %s (second score/loudness): %s", turn_id,
+                    " ".join(f"{at:.1f} {score:.2f}/{rms}" for at, score, rms in pieces))
 
     def close_identifies(self) -> None:
         """The session is closing: stop waiting for any voice id still running."""
@@ -1267,7 +1296,7 @@ class _Session:
         who = {"speaker_id": turn.identity.speaker_id, "private": turn.private,
                "no_extract": turn.no_extract, "household": turn.household, "work": turn.work}
         self._history.append(_Said({"role": "user", "content": turn.transcript}, **who))
-        self._history.append(_Said({"role": "assistant", "content": said}, **who))
+        self._history.append(_Said({"role": "assistant", "content": said}, calls=turn.calls, **who))
         _trim_history(self._history)
         if self._recorder is not None:
             # The archive keeps everything she wrote (code included) for a reply
@@ -1399,13 +1428,34 @@ class _Said(dict):
     extracted, and whether her reply used household facts."""
 
     def __init__(self, *args, speaker_id: int | None = None, private: bool = False,
-                 no_extract: bool = False, household: bool = False, work: bool = False, **kwargs):
+                 no_extract: bool = False, household: bool = False, work: bool = False,
+                 calls: list | None = None, **kwargs):
         super().__init__(*args, **kwargs)
         self.speaker_id = speaker_id
         self.private = private
         self.no_extract = no_extract
         self.household = household
         self.work = work  # it told of the admin's work in Qwen Code
+        self.calls = calls or []  # the tools her reply used
+
+
+def with_calls(history: list) -> list[dict]:
+    """The history as the model sees it: each reply after the tool calls it came
+    from. With only her words she learns that "Closing it now" is all it takes,
+    and stops calling the tool (9 of 40 replays of a live talk; none with this).
+    What a tool returned is left out: it is out of date, and her words tell it."""
+    shown: list[dict] = []
+    for i, m in enumerate(history):
+        calls = [(f"past_{i}_{n}", *call) for n, call in enumerate(getattr(m, "calls", ()))]
+        if calls:
+            shown.append({"role": "assistant", "content": "", "tool_calls": [
+                {"id": call_id, "type": "function", "function": {"name": name, "arguments": arguments}}
+                for call_id, name, arguments, _ in calls]})
+            shown += [{"role": "tool", "tool_call_id": call_id,
+                       "content": "Done then. For anything current, call it again." if status == "ok" else f"It didn't work ({status})."}
+                      for call_id, _, _, status in calls]
+        shown.append(m)
+    return shown
 
 
 def history_for(history: list, speaker_id: int | None, household: bool = False, work: bool = False) -> list[dict]:
@@ -1620,7 +1670,8 @@ _NOT_AN_ORDER = re.compile(
     r"\b(?:don'?t|do\s+not|didn'?t|did|never|why|how|if|when|after|before|unless|is|was|are|were|leave|keep|without|instead)\b", re.IGNORECASE)
 _OPEN_IT, _CLOSE_IT = (
     (re.compile(rf"\b{verb}\s+{_PANE}", re.IGNORECASE), re.compile(rf"\b{verb}\s+{_IT}", re.IGNORECASE))
-    for verb in (r"(?:(?:re)?open(?:\s+up)?|bring\s+up|pull\s+up|launch)", r"(?:close(?:\s+(?:up|out|down))?|hide)"))
+    for verb in (r"(?:(?:re)?open(?:\s+up)?|bring\s+up|pull\s+up|launch)", r"(?:close(?:\s+(?:up|out|down))?|hide|minimi[sz]e)"))
+_PANE_TOOLS = frozenset({"open_qwen_code", "close_qwen_code", "stop_qwen_code"})
 _STOP_IT = re.compile(rf"\b(?:stop|cancel|abort)\s+(?:what\s+)?{_PANE}", re.IGNORECASE)
 _HOW_IS_IT = re.compile(
     r"\bhow(?:'s|\s+is)\s+(?:it|that|things|the\s+(?:job|work|code|coding|tests?))\s+(?:going|coming(?:\s+along)?|doing)\b"
@@ -1720,6 +1771,14 @@ def _voice_id_message(match: VoiceMatch, turn_id: int | None) -> VoiceIdMessage:
         turn_id=turn_id, reason=match.reason, name=name, score=match.best_score,
         second_name=match.second_name, second_score=match.second_score, mic=match.mic,
     )
+
+
+def _past_arguments(arguments: str) -> str:
+    """A call's arguments as kept in the history: valid JSON, and short."""
+    try:
+        return arguments if len(arguments) <= 500 and isinstance(json.loads(arguments), dict) else "{}"
+    except ValueError:
+        return "{}"
 
 
 def _trim_history(history: list) -> None:
@@ -2016,6 +2075,7 @@ def _generate_and_synthesize(
                 speak([*sentences, *([rest] if rest else [])], check=False)
                 rounds.append([result])
                 return False
+            result_queue.put(("called", (call.name, _past_arguments(call.arguments), status), None))
             if truth is not None:
                 truth.results.append(f"Tool {call.name} ({status}): {result}")
                 truth.tried(call.name)
@@ -2416,7 +2476,7 @@ async def _handle_utterance(
         seen_no_extract = any(getattr(m, "no_extract", False) for m in seen)
         seen_household = any(getattr(m, "household", False) for m in seen)
         seen_work = any(getattr(m, "work", False) for m in seen)
-        messages = [*seen, {"role": "user", "content": transcript}]
+        messages = [*with_calls(seen), {"role": "user", "content": transcript}]
         # The model sees the date and voice ID line, the memories and the
         # correction note for this turn only; history never keeps them.
         note = describe(outcome) if outcome is not None else refused_note
@@ -2474,6 +2534,7 @@ async def _handle_utterance(
             work is not None and bool(_QWEN_NAMED.search(last_reply) or re.search(r"\b(?:window|pane)\b", transcript, re.IGNORECASE)))
         truth.about_work = working is not None or truth.about_pane
         tool_notes: list[str] = []
+        used: list[tuple[str, str, str]] = []
         # The lights under her avatar, for a client that shows them.
         mind = MindMessage(
             turn=mind_turn, facts=block.facts, chats=block.chats,
@@ -2543,6 +2604,8 @@ async def _handle_utterance(
                     elif kind == "tool":
                         if payload not in tool_notes:
                             tool_notes.append(payload)
+                    elif kind == "called":
+                        used.append(payload)
                     elif kind == "window":
                         if committed:
                             await websocket.send_text(encode(WindowMessage(qwen=payload)))
@@ -2593,7 +2656,7 @@ async def _handle_utterance(
             household=block.household or seen_household,
             work=seen_work or working is not None or truth.about_pane or truth.used_work() or bool(_QWEN_NAMED.search(written_response)),
             no_extract=seen_no_extract or bool(voice_session and voice_session.no_extract),
-            identify=identify, filler_at=filler_at,
+            identify=identify, filler_at=filler_at, calls=used,
         )
     except Exception as exc:
         logger.exception("Failed to handle utterance")

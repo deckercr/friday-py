@@ -148,6 +148,21 @@ class VoiceId:
         """Keep a turn's score for the measurement (blocking; runs on the archive thread)."""
         self._store.record_score(match, conversation_id, self.model or "")
 
+    def pieces(self, pcm: bytes, mic: str, seconds: float = 1.0, most: int = 60) -> list[tuple[float, float, int]]:
+        """The best match of each voiced piece, every half second: (starts at,
+        score, loudness). Blocking; a measurement."""
+        prints = self._store.all_prints()
+        size = int(seconds * SAMPLE_RATE) * 2
+        found = []
+        for start in range(0, max(len(pcm) - size, 0) + 1, size // 2):
+            audio, voiced = voiced_audio(pcm[start:start + size])
+            if voiced < 0.3 or not prints or len(found) == most:
+                continue
+            samples = np.frombuffer(audio, dtype="<i2").astype(np.float64)
+            found.append((start / 2 / SAMPLE_RATE, max(score_people(self._client.embed(audio), prints, mic).values()),
+                          int(np.sqrt((samples**2).mean()))))
+        return found
+
     def identify(self, pcm: bytes, mic: str) -> VoiceMatch:
         """Blocking; never raises."""
         audio, seconds = voiced_audio(pcm)
