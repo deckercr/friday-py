@@ -50,9 +50,11 @@ def test_a_failed_pairing_keeps_the_old_one(paired, code, output):
     assert pairing.load() == paired
 
 
-@pytest.mark.parametrize("hostname, name", [("cerberus", "cerberus"), ("Rick's Mac", "Rick-s-Mac"), ("--;", "laptop")])
+@pytest.mark.parametrize("hostname, name", [("cerberus", "cerberus"), ("Rick's Mac", "Rick-s-Mac"), ("--;", "laptop"), ("x" * 300, "x" * 50)])
 def test_device_name(hostname, name):
-    assert pair.device_name(hostname) == name
+    made = pair.device_name(hostname, "one")
+    assert made.rsplit("-", 1)[0] == name and len(made) <= 64
+    assert made == pair.device_name(hostname, "one") != pair.device_name(hostname, "two")
 
 
 class EchoServer:

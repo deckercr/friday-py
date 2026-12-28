@@ -105,14 +105,16 @@ def build_app():
 
 
 def serve(app, pairing: Pairing | None = None, run=uvicorn.run) -> None:
-    """Open on port 8000 until a device is paired; from then on encrypted, and
-    only for paired devices (see app/pairing.py)."""
+    """On the network only encrypted and for paired devices (see
+    app/pairing.py). With nothing paired, or the pairing lost, only this
+    machine itself is answered, without a key."""
     pairing = pairing or Pairing()
-    options = {"host": os.environ.get("FRIDAY_HOST", "127.0.0.1"), "port": 8000}
     if pairing.closed:
-        app = RequireKey(app, pairing)
-        options.update(ssl_certfile=str(pairing.cert), ssl_keyfile=str(pairing.key))
-    run(app, **options)
+        run(RequireKey(app, pairing), host=os.environ.get("FRIDAY_HOST", "127.0.0.1"), port=8000,
+            ssl_certfile=str(pairing.cert), ssl_keyfile=str(pairing.key))
+        return
+    print("No device is paired: answering on 127.0.0.1 only. Pair one with client/pair.py, then restart.", flush=True)
+    run(app, host="127.0.0.1", port=8000)
 
 
 if __name__ == "__main__":

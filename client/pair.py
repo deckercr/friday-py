@@ -3,24 +3,38 @@
 uv run python pair.py [ssh-host] [--address IP]
 """
 import argparse
+import hashlib
 import re
 import socket
 import subprocess
 import sys
+import uuid
+from pathlib import Path
 
 import pairing
 
 REMOTE = "cd ~/Projects/friday/backend && ~/.local/bin/uv run python -m app.pairing add {name}"
 
 
-def device_name(hostname: str) -> str:
-    return re.sub(r"[^A-Za-z0-9_.-]", "-", hostname).strip("-_.")[:64] or "laptop"
+def machine_id() -> str:
+    """Something that stays the same on this computer and differs on others."""
+    try:
+        return Path("/etc/machine-id").read_text().strip() or str(uuid.getnode())
+    except OSError:
+        return str(uuid.getnode())
+
+
+def device_name(hostname: str, machine: str) -> str:
+    """The computer's name plus a short ID, so two with the same name don't
+    replace each other's key, while pairing again replaces this one's."""
+    name = re.sub(r"[^A-Za-z0-9_.-]", "-", hostname).strip("-_.")[:50] or "laptop"
+    return f"{name}-{hashlib.sha256(b'friday ' + machine.encode()).hexdigest()[:6]}"
 
 
 def pair(host: str, address: str | None = None, run=subprocess.run, name: str | None = None) -> pairing.Pairing:
     """Ask Mindforge for a key and save it. ValueError, worded for the user, if that fails."""
     command = ["ssh", *(["-o", f"HostName={address}"] if address else []), "--", host,
-               REMOTE.format(name=name or device_name(socket.gethostname()))]
+               REMOTE.format(name=name or device_name(socket.gethostname(), machine_id()))]
     # Its messages (a password, Tailscale's link) go straight to the terminal.
     result = run(command, stdout=subprocess.PIPE, text=True, check=False)
     if result.returncode != 0:
@@ -44,7 +58,7 @@ def main() -> int:
     except (OSError, ValueError) as exc:
         print(exc, file=sys.stderr)
         return 1
-    print(f"Paired as {made.device}. If this was the first device, lock Mindforge now by restarting Friday there:\n"
+    print(f"Paired as {made.device}. If this was the first device, restart Friday on Mindforge once:\n"
           "  systemctl --user restart friday-backend")
     return 0
 

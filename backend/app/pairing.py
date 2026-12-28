@@ -4,6 +4,8 @@ certificate those devices check.
 On Mindforge, in backend/:  uv run python -m app.pairing add NAME | remove NAME | list
 """
 import argparse
+import contextlib
+import fcntl
 import hashlib
 import hmac
 import json
@@ -62,26 +64,36 @@ class Pairing:
     def names(self) -> list[tuple[str, str]]:
         return [(name, d.get("added", "")) for name, d in sorted(self._load().items())]
 
+    @contextlib.contextmanager
+    def _changing(self):
+        """One change at a time, across processes: a change that read the list
+        before another one wrote it would bring a removed key back."""
+        self.folder.mkdir(parents=True, exist_ok=True)
+        self.folder.chmod(0o700)
+        with open(self.folder / ".lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+
     def add(self, name: str) -> dict:
         """Pair `name` (again: its old key stops working). The key is only ever shown here."""
         if not _NAME.fullmatch(name):
             raise ValueError("a device name is letters, digits, dots, dashes and underscores")
-        devices = self._load()
-        self.folder.mkdir(parents=True, exist_ok=True)
-        self.folder.chmod(0o700)
-        if not (self.cert.exists() and self.key.exists()):
-            self._make_certificate()
-        key = secrets.token_urlsafe(32)
-        devices[name] = {"key_sha256": _digest(key), "added": date.today().isoformat()}
-        _write_private(self._devices, json.dumps(devices, indent=2) + "\n")
-        return {"device": name, "key": key, "certificate": self.cert.read_text()}
+        with self._changing():
+            devices = self._load()
+            if not (self.cert.exists() and self.key.exists()):
+                self._make_certificate()
+            key = secrets.token_urlsafe(32)
+            devices[name] = {"key_sha256": _digest(key), "added": date.today().isoformat()}
+            _write_private(self._devices, json.dumps(devices, indent=2) + "\n")
+            return {"device": name, "key": key, "certificate": self.cert.read_text()}
 
     def remove(self, name: str) -> bool:
-        devices = self._load()
-        if devices.pop(name, None) is None:
-            return False
-        _write_private(self._devices, json.dumps(devices, indent=2) + "\n")
-        return True
+        with self._changing():
+            devices = self._load()
+            if devices.pop(name, None) is None:
+                return False
+            _write_private(self._devices, json.dumps(devices, indent=2) + "\n")
+            return True
 
     def _make_certificate(self) -> None:
         old_umask = os.umask(0o077)

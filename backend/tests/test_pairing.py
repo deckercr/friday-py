@@ -1,5 +1,6 @@
 import json
 import stat
+import threading
 
 import pytest
 from fastapi import FastAPI, WebSocket
@@ -111,16 +112,43 @@ def test_command_line(pairing, capsys):
     assert main(["add", "two words"], pairing) == 1
 
 
-def test_the_backend_is_encrypted_once_paired(pairing):
+def test_only_paired_devices_are_answered_on_the_network(pairing, monkeypatch):
     from app.main import serve
 
+    monkeypatch.setenv("FRIDAY_HOST", "0.0.0.0")
     ran = []
     run = lambda app, **options: ran.append((app, options))  # noqa: E731
     serve("app", pairing, run)
-    assert ran[0][0] == "app" and "ssl_certfile" not in ran[0][1]
+    assert ran[0] == ("app", {"host": "127.0.0.1", "port": 8000})
     pairing.add("laptop")
     serve("app", pairing, run)
     app, options = ran[1]
     assert isinstance(app, RequireKey)
-    assert options["ssl_certfile"] == str(pairing.cert) and options["ssl_keyfile"] == str(pairing.key)
-    assert options["port"] == 8000
+    assert options == {"host": "0.0.0.0", "port": 8000, "ssl_certfile": str(pairing.cert), "ssl_keyfile": str(pairing.key)}
+
+
+def test_pairing_one_device_never_brings_a_removed_one_back(pairing, monkeypatch):
+    lost = pairing.add("lost")["key"]
+    reading, go_on = threading.Event(), threading.Event()
+    adding = Pairing(pairing.folder)
+    load = adding._load
+
+    def slow_load():
+        devices = load()
+        reading.set()
+        go_on.wait(5)
+        return devices
+
+    monkeypatch.setattr(adding, "_load", slow_load)
+    adder = threading.Thread(target=adding.add, args=("new",))
+    adder.start()
+    assert reading.wait(5)
+    remover = threading.Thread(target=pairing.remove, args=("lost",))
+    remover.start()
+    remover.join(0.3)
+    assert remover.is_alive()  # waits for the other change
+    go_on.set()
+    adder.join(5)
+    remover.join(5)
+    assert [name for name, _ in pairing.names()] == ["new"]
+    assert not pairing.allows(f"Bearer {lost}")
