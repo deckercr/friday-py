@@ -1,0 +1,17 @@
+[Unit]
+Description=Friday's box: Qwen Code and her own copy of the code
+After=friday-gate.service
+Wants=friday-gate.service
+
+[Service]
+Type=simple
+ExecStart=%h/Projects/friday/deploy/mindforge/workshop/workshop run
+ExecStop=/usr/bin/podman stop -t 10 friday-workshop
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=30
+# Friday's own work comes first when the processor is busy.
+CPUWeight=20
+
+[Install]
+WantedBy=default.target

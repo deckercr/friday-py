@@ -4,7 +4,7 @@ After=network.target
 
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/strata serve --profile %h/.config/friday/strata-profile.json --host 127.0.0.1 --port 8080
+ExecStart=%h/.local/bin/strata serve --profile %h/.config/friday/strata-profile.json --host 127.0.0.1 --port 8080 --parallel 2
 Restart=on-failure
 RestartSec=10
 TimeoutStartSec=600

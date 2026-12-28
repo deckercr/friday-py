@@ -1,0 +1,72 @@
+{
+  "version": 3,
+  "lines": [
+    [
+      {
+        "id": "1",
+        "type": "model",
+        "color": "cyan"
+      },
+      {
+        "id": "2",
+        "type": "separator"
+      },
+      {
+        "id": "25475035-f8b5-478c-a639-b3f8e283cf95",
+        "type": "context-percentage"
+      },
+      {
+        "id": "4",
+        "type": "separator"
+      },
+      {
+        "id": "5d8f2d4a-0901-4dff-ac93-f71c64857cd4",
+        "type": "custom-command",
+        "commandPath": "printenv FRIDAY_SPEED"
+      },
+      {
+        "id": "6",
+        "type": "separator"
+      },
+      {
+        "id": "eb3dfdcf-37b4-42a2-816e-833b998f24ea",
+        "type": "session-clock"
+      }
+    ],
+    [
+      {
+        "id": "cc8fe545-f5b8-41c2-bf55-7c746e92f708",
+        "type": "git-branch"
+      },
+      {
+        "id": "f4fabcee-ec91-4c72-adfd-814a0c5bc829",
+        "type": "separator"
+      },
+      {
+        "id": "2bbd8eec-51cc-4db1-894d-88b041299e59",
+        "type": "git-worktree"
+      }
+    ],
+    []
+  ],
+  "flexMode": "full-minus-40",
+  "compactThreshold": 60,
+  "colorLevel": 2,
+  "inheritSeparatorColors": false,
+  "globalBold": false,
+  "gitCacheTtlSeconds": 5,
+  "minimalistMode": false,
+  "powerline": {
+    "enabled": false,
+    "separators": [
+      ""
+    ],
+    "separatorInvertBackground": [
+      false
+    ],
+    "startCaps": [],
+    "endCaps": [],
+    "autoAlign": false,
+    "continueThemeAcrossLines": false
+  }
+}
