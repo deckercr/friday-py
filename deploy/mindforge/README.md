@@ -9,8 +9,24 @@ Four systemd **user** services (plus the memory timer, see [Memory](#memory)):
 | `friday-embed` | Qwen3-Embedding-0.6B on the CPU, for memory | `127.0.0.1:8081` only |
 | `friday-backend` | FastAPI backend: STT, Strata client, TTS, web page | `0.0.0.0:8000` (home LAN) |
 
-The laptop tray app connects to `ws://mindForge.local:8000/ws/session` by default.
-Port 8000 has no authentication: keep it on the home network.
+Until a device is paired, port 8000 is open to anyone who can reach it.
+
+### Pairing devices
+
+On the laptop, in `client/`: `uv run python pair.py` (away from home:
+`uv run python pair.py --address <Tailscale IP>`). Then restart `friday-backend` once: from
+then on port 8000 is encrypted and answers paired devices only.
+
+On Mindforge, in `backend/`:
+
+```bash
+uv run python -m app.pairing list
+uv run python -m app.pairing remove NAME    # a lost laptop; restart friday-backend to cut an open connection
+```
+
+The certificate, its key and the paired devices are in `~/.config/friday/pairing/`. Removing
+every device leaves the port closed. To open it again (nobody needs a key then), move that
+folder away and restart `friday-backend`; every device must then be paired again.
 
 ## One-time setup
 

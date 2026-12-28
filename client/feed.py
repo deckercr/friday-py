@@ -118,27 +118,9 @@ class LocalFeed:
         except RuntimeError:
             pass
 
-    def set_allowed_origin(self, origin: str) -> None:
-        """The backend moved to another address: accept the page from there
-        instead, and drop pages still open from the old address."""
-        self._allowed_origin = origin.lower()
-        loop = self._loop
-        if loop is None or loop.is_closed():
-            return
-        try:
-            loop.call_soon_threadsafe(self._drop_foreign_clients)
-        except RuntimeError:
-            pass
-
     def _origin_ok(self, connection) -> bool:
         origin = connection.request.headers.get("Origin")
         return origin is None or origin.lower() == self._allowed_origin
-
-    def _drop_foreign_clients(self) -> None:
-        for connection in list(self._clients):
-            if not self._origin_ok(connection):
-                self._clients.pop(connection, None)
-                asyncio.ensure_future(connection.close(1008, "origin not allowed"))
 
     def set_mic_status(self, status: dict) -> None:
         loop = self._loop
@@ -195,8 +177,7 @@ class LocalFeed:
         sender = asyncio.ensure_future(self._send_loop(connection, queue))
         try:
             async for message in connection:
-                if connection in self._clients:  # not one just dropped
-                    self._handle_message(message, connection)
+                self._handle_message(message, connection)
         except Exception:  # noqa: BLE001 - a broken client is just dropped
             pass
         finally:

@@ -11,6 +11,7 @@ from app.llm import DEFAULT_MODEL, DEFAULT_URL, StrataChat
 from app.logging_setup import configure_logging
 from app.memory import build_memory
 from app.memory.embedder import DEFAULT_EMBED_URL
+from app.pairing import Pairing, RequireKey
 from app.server import create_app
 from app.services import ServiceChecks, services_router
 from app.settings import SETTINGS_PATH, Settings, settings_router
@@ -103,6 +104,17 @@ def build_app():
     return app
 
 
+def serve(app, pairing: Pairing | None = None, run=uvicorn.run) -> None:
+    """Open on port 8000 until a device is paired; from then on encrypted, and
+    only for paired devices (see app/pairing.py)."""
+    pairing = pairing or Pairing()
+    options = {"host": os.environ.get("FRIDAY_HOST", "127.0.0.1"), "port": 8000}
+    if pairing.closed:
+        app = RequireKey(app, pairing)
+        options.update(ssl_certfile=str(pairing.cert), ssl_keyfile=str(pairing.key))
+    run(app, **options)
+
+
 if __name__ == "__main__":
     configure_logging()
-    uvicorn.run(build_app(), host=os.environ.get("FRIDAY_HOST", "127.0.0.1"), port=8000)
+    serve(build_app())

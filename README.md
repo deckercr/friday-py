@@ -115,8 +115,11 @@ uv sync
 uv run python app.py
 ```
 
-By default the native client connects to `ws://mindForge.local:8000/ws/session`
-(the GPU host on the LAN) and listens continuously for the wake word ("Hey Friday" or "Friday") — no
+By default the native client connects to `mindForge.local` (the GPU host on the
+LAN), encrypted and with this laptop's own key, so pair it first: in `client/`,
+`uv run python pair.py` (it asks the GPU host over SSH; add `--address` with the
+Tailscale address when away from home). Settings > Connection, or the tray menu,
+chooses between the local and the Tailscale address. The client listens continuously for the wake word ("Hey Friday" or "Friday") — no
 key to hold. To point it elsewhere (e.g. a backend running on the same
 machine), set `FRIDAY_SERVER_URL` before starting it, e.g.
 `FRIDAY_SERVER_URL=ws://localhost:8000/ws/session`. It expects trained
@@ -129,7 +132,8 @@ derives the WebSocket URL from whatever address loaded the page, since the
 backend serves that page itself.
 
 For the browser client, once the backend is running, open
-`http://localhost:8000/` (or the backend host's address) in a browser.
+`http://localhost:8000/` in a browser. This works only while no device is
+paired with that backend; after that it answers paired devices only.
 
 ### Tests
 

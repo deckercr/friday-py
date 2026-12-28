@@ -7,11 +7,12 @@ from urllib.parse import parse_qs, urlsplit
 
 from websockets.sync.client import connect
 
+import pairing
 from turn_outbox import CANCEL, END, TurnOutbox
 
 # The backend runs on Mindforge (the GPU host). FRIDAY_SERVER_URL overrides
 # this, e.g. ws://localhost:8000/ws/session for local development.
-SERVER_URL = "ws://mindForge.local:8000/ws/session"
+SERVER_URL = "wss://mindForge.local:8000/ws/session"
 RECV_TIMEOUT_SECONDS = 90  # above the backend's 60 s model timeout, so its answer or error still arrives
 CONNECT_TIMEOUT_SECONDS = 10
 
@@ -173,6 +174,22 @@ def _ipv4_socket(host: str, port: int, timeout: float) -> socket.socket | None:
     return sock
 
 
+def _paired_connection(url: str, sock, parts, port: int, connector):
+    """Encrypt first, checking that this is Mindforge, then send the key."""
+    paired = pairing.load()
+    if paired is None:
+        if sock is not None:
+            sock.close()
+        raise OSError("this laptop isn't paired with Mindforge; run pair.py")
+    if sock is None:
+        sock = socket.create_connection((parts.hostname, port), timeout=CONNECT_TIMEOUT_SECONDS)
+    secured = paired.secure(sock, CONNECT_TIMEOUT_SECONDS)
+    # ws, not wss: the socket is encrypted already, by a class that is safe to
+    # read and write from two threads (see tls_socket.py).
+    return connector(parts._replace(scheme="ws", query=urlsplit(url).query).geturl(), sock=secured, max_queue=None,
+                     additional_headers=paired.headers)
+
+
 def connect_to_server(url: str = SERVER_URL, open_ipv4=_ipv4_socket, connector=connect) -> FridayClient:
     parts = urlsplit(url)
     query = parse_qs(parts.query)
@@ -193,6 +210,8 @@ def connect_to_server(url: str = SERVER_URL, open_ipv4=_ipv4_socket, connector=c
     # queue the connection then stops reading the socket, misses the server's
     # pongs, and the keepalive check hangs up mid-reply. A reply is a few MB at
     # most, so let it queue in full.
+    if parts.scheme == "wss":
+        return FridayClient(_paired_connection(url, sock, parts, port, connector))
     if sock is None:
         return FridayClient(connector(url, max_queue=None))
     return FridayClient(connector(url, sock=sock, max_queue=None))
