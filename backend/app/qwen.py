@@ -52,12 +52,13 @@ class HoldBox:
     def start(self) -> None:
         with self._changed:
             self._turns += 1
+            self._until = 0.0  # the turn holds the box now; only words heard from here on count
             self._wake()
 
     def stop(self) -> None:
         with self._changed:
             self._turns -= 1
-            self._until = self._clock() + self.AFTER_SECONDS
+            self._until = max(self._until, self._clock() + self.AFTER_SECONDS)
             self._wake()
 
     def _wake(self) -> None:
@@ -107,6 +108,11 @@ def qwen_router(socket: Path = SOCKET) -> APIRouter:
 
     @router.websocket("/api/qwen/screen")
     async def screen(websocket: WebSocket, start: str = "attach") -> None:
+        # Friday's window comes through the tray, which sends no Origin. A web
+        # page always does, and none may have a command line, paired or not.
+        if "origin" in websocket.headers:
+            await websocket.close(1008)
+            return
         await websocket.accept()
         if start not in STARTS:
             await websocket.close(1008)

@@ -6,6 +6,7 @@ from websockets.exceptions import ConnectionClosed
 from websockets.sync.client import connect
 from websockets.sync.server import serve
 
+import page_proxy
 from page_proxy import PageProxy
 from tests.conftest import KEY, server_context
 
@@ -108,3 +109,22 @@ def test_a_refused_key(screen, certificates):
     import pairing
     pairing.save(pairing.Pairing("laptop", "another", (certificates["mindforge"] / "cert.pem").read_text()))
     assert answer(screen[0]) == 502
+
+
+def test_a_mindforge_that_never_answers_is_given_up_on(certificates, paired, monkeypatch):
+    monkeypatch.setattr(page_proxy, "ANSWER_TIMEOUT_SECONDS", 0.3)
+    silent = socket.create_server(("127.0.0.1", 0))
+    kept = []
+
+    def take():
+        kept.append(server_context(certificates["mindforge"]).wrap_socket(silent.accept()[0], server_side=True))
+
+    threading.Thread(target=take, daemon=True).start()
+    proxy = PageProxy(port=0, target_port=silent.getsockname()[1])
+    proxy.target = lambda: "127.0.0.1"
+    proxy.start()
+    try:
+        assert answer(proxy) == 502
+    finally:
+        proxy.stop()
+        silent.close()
