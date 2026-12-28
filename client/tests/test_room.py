@@ -18,7 +18,10 @@ def test_a_quiet_room_keeps_the_old_limit():
 
 def test_a_tv_raises_the_limit_but_never_past_half_of_the_persons_voice():
     assert _room(1000).limit == 1500
-    assert _room(1000, 5000).limit == 1500
+    assert _room(1000, 5000).limit == 1800
+    assert _room(700, 3000).limit == 1200
+    assert _room(700, 11000).limit == 1800  # a soft "yes" is over it
+    assert _room(1500, 5000).limit == 2250
     assert _room(1000, 2400).limit == 1200
     assert _room(1000, 400).limit == 300
     assert _room(9000).limit == 3000
@@ -46,7 +49,7 @@ def test_with_a_tv_on_the_turn_ends_when_the_person_stops():
     for _ in range(100):
         listener.process_chunk(_chunk(1000))
     listener.process_chunk(_chunk(4000))       # her name
-    assert listener.state == "recording" and listener.turn_limit == 1500
+    assert listener.state == "recording" and listener.turn_limit == 1600
     for _ in range(12):
         listener.process_chunk(_chunk(4000))
     for _ in range(51):
@@ -71,7 +74,7 @@ def test_the_tv_starts_no_follow_up_and_no_barge_in_but_the_person_does():
     assert not barged
     for _ in range(2):  # a "stop" is no longer
         listener.process_chunk(_chunk(4000))
-    assert barged == [1]
+    assert barged == [1] and listener.barge_in_waits
 
 
 def test_a_quiet_room_still_needs_a_longer_sound():
@@ -98,7 +101,7 @@ def test_her_name_over_her_reply_interrupts_at_once_however_quiet():
     listener.begin_typed_turn()
     listener.set_playing(True)
     listener.process_chunk(_chunk(100))
-    assert barged == [1] and listener.barge_in_called
+    assert barged == [1] and listener.barge_in_called and not listener.barge_in_waits
 
 
 def test_called_goes_out_in_its_place_in_the_turn():

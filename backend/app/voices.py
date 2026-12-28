@@ -32,6 +32,11 @@ SAME_MIC = 0.15              # samples from this very talk match everything here
 HER_NAME_FIRST = re.compile(r"^\W*(?:(?:hey|hi|okay|ok|yo|good)\W+)?friday\b", re.IGNORECASE)
 _STOP = re.compile(r"^\W*(?:please\W+)?(?:stop|wait|hold on|be quiet|friday)\b", re.IGNORECASE)
 
+_ONLY_STOP = re.compile(
+    r"^\W*(?:(?:hey|okay|ok|please|no|friday)\W+)*"
+    r"(?:stop(?:\s+(?:talking|there))?|wait|hold\s+on|be\s+quiet|quiet|shut\s+up|hush|(?:that'?s\s+)?enough|never\s*mind)"
+    r"(?:\W+(?:stop|wait|please|now|friday|thanks|thank\s+you))*\W*$", re.IGNORECASE)
+
 
 @dataclass
 class Voice:
@@ -157,6 +162,17 @@ def for_her(pieces: list[Piece]) -> bool:
     Over many pieces, one bare match is luck."""
     theirs = [p for p in pieces if p.theirs]
     return any(p.score >= CLEAR for p in theirs) or bool(theirs) and 2 * len(theirs) >= len(pieces)
+
+
+def over_her(pieces: list[Piece], limit: float) -> bool:
+    """Whether a followed voice talks over her. In a noisy room a short sound
+    needs a real match: a noise at 0.17 once stopped her as "Okay."."""
+    return for_her(pieces) and (limit <= TURN_SILENCE_RMS or any(p.theirs and p.score >= THEIRS for p in pieces))
+
+
+def only_stop(text: str) -> bool:
+    """Said over her reply, this asks for nothing but quiet."""
+    return bool(_ONLY_STOP.match(text))
 
 
 def wants_quiet(text: str) -> bool:

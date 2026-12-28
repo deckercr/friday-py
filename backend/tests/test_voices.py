@@ -1,8 +1,10 @@
+import base64
+
 import numpy as np
 import pytest
 
 from app.turn_stream import CHUNK_BYTES
-from app.voices import FORGET_SECONDS, HER_NAME_FIRST, PIECE_CHUNKS, Piece, Voices, for_her, keep, wants_quiet
+from app.voices import FORGET_SECONDS, HER_NAME_FIRST, PIECE_CHUNKS, Piece, Voices, for_her, keep, only_stop, over_her, wants_quiet
 
 ME, FRIEND, TV, STRANGER = 400, 700, 1500, 2200
 
@@ -133,9 +135,21 @@ def test_names_and_stops():
     assert wants_quiet("Stop.") and wants_quiet("hold on") and not wants_quiet("They stop there")
 
 
+def test_only_stop():
+    for words in ("Stop.", "Okay, stop.", "Friday, stop talking please.", "Wait.", "Be quiet.", "Stop, stop.", "Never mind."):
+        assert only_stop(words), words
+    for words in ("Stop. What about Sunday?", "Stop Qwen Code.", "Wait, I have a question.", "Okay.", "Friday.", ""):
+        assert not only_stop(words), words
+
+
+def test_a_noise_over_her_needs_a_real_match_in_a_noisy_room():
+    noise, soft = Piece(0, .17, 2200, .24, True), Piece(0, .21, 2200, .24, True)
+    assert not over_her([noise], 1500) and over_her([soft], 1500) and over_her([noise], 300)
+
+
 # -- whole turns, through the server
 
-def _turns(monkeypatch, steps, transcript="What time is it?"):
+def _turns(monkeypatch, steps, transcript="What time is it?", over=None):
     import json
     from fastapi.testclient import TestClient
     from app.server import create_app
@@ -150,10 +164,15 @@ def _turns(monkeypatch, steps, transcript="What time is it?"):
             return FakeVoiceId.identify(self, pcm, mic)
 
     stt = FakeStt()
-    stt.transcribe = lambda audio, **kw: transcript
+    stt.transcribe = lambda audio, **kw: transcript(audio) if callable(transcript) else transcript
     app, verdicts = create_app(stt, FakeTts(), FakeLlm(["Hi there."]), voiceid=Both()), []
     with TestClient(app).websocket_connect("/ws/session") as ws:
         for n, (follow_up, pcm, extra) in enumerate(steps, 1):
+            if over is not None and n == 2:  # said over her first reply
+                ws.send_text(json.dumps({"type": "maybe_interrupt", "limit": 1500, "level": 4000,
+                                         "audio": base64.b64encode(over).decode()}))
+                while "interrupt_confirmed" not in (ws.receive().get("text") or ""):
+                    pass
             ws.send_text(json.dumps({"type": "turn_start", "turn_id": n, "follow_up": follow_up, "limit": 1500, "level": 4000}))
             half = len(pcm) // 2 // CHUNK_BYTES * CHUNK_BYTES
             for i in range(0, half, CHUNK_BYTES):
@@ -183,6 +202,26 @@ def test_follow_ups_come_only_from_followed_voices(monkeypatch):
         (True, sound(ME, 4000, 24) + rest, None),
         (True, sound(ME, 4000, 4) + rest, None),
     ], transcript="Yes.") == ["answered", "dropped", "dropped", "answered", "answered"]
+
+
+@pytest.mark.parametrize("then,verdict", [
+    (sound(TV, 1000, 40), "dropped"),                          # quiet, for this room
+    (sound(TV, 4000, 40), "dropped"),                          # the TV goes on, loud
+    (sound(ME, 4000, 24) + sound(TV, 1000, 40), "answered"),   # there was more to say
+], ids=["quiet", "loud tv", "more"])
+def test_stop_over_her_reply_gets_no_answer(monkeypatch, then, verdict):
+    stop = sound(ME, 4000, 8) + sound(TV, 1000, 4)
+    assert _turns(monkeypatch, [
+        (False, sound(ME, 4000, 24) + sound(TV, 1000, 40), None), (True, stop + then, None),
+    ], transcript=lambda audio: "Stop." if len(audio) < 26 * 1280 else "Stop. What about Sunday?", over=stop) == ["answered", verdict]
+
+
+def test_a_stop_after_her_name_gets_no_answer_either(monkeypatch):
+    def heard(audio):
+        return "Friday, wait." if len(audio) < 15 * 1280 else "Friday, stop."
+    rest = sound(TV, 1000, 40)
+    assert _turns(monkeypatch, [(False, sound(ME, 4000, 24) + rest, None), (True, sound(ME, 4000, 24) + rest, None)],
+                  transcript=heard, over=sound(ME, 4000, 12)) == ["answered", "dropped"]
 
 
 def test_somebody_new_joins_by_calling_her(monkeypatch):

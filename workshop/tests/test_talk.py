@@ -172,6 +172,26 @@ def test_a_start_that_failed_is_not_a_start(monkeypatch):
     assert not talk.begin()["ok"]
 
 
+def test_a_fresh_session_closes_the_old_one_but_never_one_at_work(monkeypatch):
+    here, told = [True], []
+
+    def tmux(*args):
+        told.append(args[0])
+        here[0] = False
+        return True
+    monkeypatch.setattr(talk, "there", lambda: here[0])
+    monkeypatch.setattr(talk, "tmux", tmux)
+    monkeypatch.setattr(talk, "begin", lambda: {"ok": True, "started": not here[0]})
+    monkeypatch.setattr(talk, "busy", lambda: True)
+    assert "still working" in talk.fresh()["why"] and here[0] and not told
+    monkeypatch.setattr(talk, "busy", lambda: False)
+    assert talk.fresh() == {"ok": True, "started": True} and told == ["kill-session"]
+    here[0] = True
+    monkeypatch.setattr(talk, "tmux", lambda *a: False)
+    monkeypatch.setattr(talk, "STOP_SECONDS", 0)
+    assert not talk.fresh()["ok"]
+
+
 def test_stopped_only_when_it_shows(monkeypatch):
     monkeypatch.setattr(talk, "tmux", lambda *a: True)
     monkeypatch.setattr(talk, "STOP_SECONDS", 0.05)

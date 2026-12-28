@@ -493,6 +493,7 @@ import queue as _queue
 class FakeListener:
     turn_limit = 300.0
     barge_in_called = False
+    barge_in_waits = False
     room = types.SimpleNamespace(level=None)
 
     def __init__(self, cancel_result=True):
@@ -895,6 +896,19 @@ def test_barge_in_end_to_end_with_the_real_listener(monkeypatch):
         listener.process_chunk(quiet)
     assert delivered == [True, True]
     assert listener.state == "sending"
+
+
+def test_with_other_sound_in_the_room_she_talks_on_until_the_voice_is_known(monkeypatch):
+    listener = FakeListener()
+    listener.barge_in_waits = True
+    app, client, player, listener = _idle_app(monkeypatch, listener=listener)
+    app._on_barge_in()
+    app._settle_barge_in("resume")
+    assert "pause" not in player.history and "drop" not in player.history
+    app._on_barge_in()
+    app._settle_barge_in("interrupt_confirmed")
+    assert "pause" not in player.history and "drop" in player.history
+    assert "confirm" in listener.calls
 
 
 # --- fix round 1 ---------------------------------------------------------------

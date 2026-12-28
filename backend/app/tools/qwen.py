@@ -21,6 +21,9 @@ STOP_WORDS = re.compile(r"\b(?:(?:stop|cancel|abort|halt|quit|kill|paus|interrup
                         re.IGNORECASE)
 NOT_ASKED_TO_STOP = ("The user didn't ask for the work to be stopped, so it carries on. Closing the pane is close_qwen_code; "
                      "if they may want it stopped, ask.")
+STILL_WORKING = ("Qwen Code is still working on {asked}, and a new session would end that. Nothing was changed. Ask the user: "
+                 "should I stop it and start a new session?")
+_REFUSED = re.compile(r"\b(?:no|not|don'?t|never|nope|without)\b", re.IGNORECASE)
 NOT_ALLOWED = "Only the admin's own voice, or a typed message, can use Qwen Code."
 FOLLOW_SECONDS = 5.0
 # It can read pages but has no search of its own.
@@ -131,6 +134,11 @@ class QwenWork:
                 self._pending[job] = words
         self.follow()
 
+    def fresh(self) -> None:
+        """A new session: the last one's work is no longer what "it" means."""
+        with self._lock:
+            self._latest = None
+
     def facts(self) -> set[str]:
         return facts(self.latest())
 
@@ -203,7 +211,33 @@ def qwen_tools(work: QwenWork, people=None) -> list[Tool]:
         started = work.tell("/begin/continue" if args.get("continue_last") else "/begin/new").get("started")
         ctx.window("open")
         ctx.back("qwen:session")
-        return "Qwen Code is open in the window" + (", with a new start." if started else ", as it was left.")
+        if started and not args.get("continue_last"):
+            ctx.back("qwen:new")
+        return "Qwen Code is open in the window" + (
+            ", as it was left: the same session, not a new one." if not started
+            else ", with the last conversation." if args.get("continue_last") else ", with a new session.")
+
+    def fresh(args: dict, ctx: ToolContext) -> str:
+        allow(ctx)
+        report = work.report()
+        if report.get("state") == "working":
+            asked = ctx.asked or ""
+            if not STOP_WORDS.search(asked) or _REFUSED.search(asked):
+                for fact in facts(report):  # so she may say what it is doing
+                    ctx.back(fact)
+                raise ToolFailed(STILL_WORKING.format(asked=_quote(report.get("asked"), 100)))
+            go(ctx)
+            try:
+                work.tell("/stop")
+            except ToolFailed as exc:  # it may have just ended; if not, the box refuses the new session
+                logger.info("stopping before a new session: %s", exc)
+        go(ctx)
+        work.tell("/begin/fresh")
+        work.fresh()
+        ctx.window("open")
+        ctx.back("qwen:session")
+        ctx.back("qwen:new")
+        return "A new Qwen Code session is open in the window. The one before is closed; /resume in the pane brings it back."
 
     def close_it(args: dict, ctx: ToolContext) -> str:
         allow(ctx)
@@ -251,9 +285,14 @@ def qwen_tools(work: QwenWork, people=None) -> list[Tool]:
     return [
         Tool("open_qwen_code",
              "Open Qwen Code, the coding program in your own box, in a pane beside this window. "
-             "continue_last picks up the last conversation instead of a new one.",
+             "A session that is already there comes back as it was left; for a new one use new_qwen_session. "
+             "continue_last picks up the last conversation if none is there.",
              {"type": "object", "properties": {"continue_last": {"type": "boolean"}}},
              open_it, timeout_s=30, changes_state=True, note="opened Qwen Code", **shared),
+        Tool("new_qwen_session",
+             "Close the Qwen Code session and start a new, empty one. Only when the user asks for a new or fresh session. "
+             "If it is still working, this says so and changes nothing until the user agrees.", _NONE,
+             fresh, timeout_s=60, changes_state=True, note="started a new Qwen Code session", **shared),
         Tool("close_qwen_code", "Close the Qwen Code pane. Its work carries on, so never stop it first.", _NONE,
              close_it, changes_state=True, note="closed Qwen Code", **shared),
         Tool("ask_qwen_code",

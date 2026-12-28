@@ -119,6 +119,8 @@ class WakeWordListener:
         self.room = Room()
         self.turn_limit = silence_rms_threshold  # this recording's; fixed when it starts
         self.barge_in_called = False
+        # Other sound in the room: she talks on until the backend knows the voice.
+        self.barge_in_waits = False
         self._loudness = []  # this recording's chunks
         self._fresh = False
         # Chunks arrive on the mic thread; mark_sending_finished and
@@ -353,6 +355,7 @@ class WakeWordListener:
             self._barge_in_sent = False
             self._probe_sent = False
             self._barge_in_count += 1
+            self.barge_in_waits = self.room.noisy and not self.barge_in_called
             self._on_barge_in()
             self._start_recording(follow_up=True)
 

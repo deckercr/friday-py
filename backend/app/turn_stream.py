@@ -94,6 +94,9 @@ class TurnStream:
         self.called = not follow_up
         self.joined = False
         self.cut: int | None = None
+        # It began over her reply, and whether all it said so far was "stop".
+        self.interrupting = False
+        self.stop_said = False
         self.turn_id = turn_id
         self.follow_up = follow_up
         self.recorded_seconds = 0.0

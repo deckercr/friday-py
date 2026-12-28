@@ -67,7 +67,8 @@ from app.tools.clock import now_line
 from app.tools.levels import EXPIRES_SECONDS, Proposal
 from app.memory.voicelevels import DEFAULT_BETWEEN
 from app.voices import (
-    HER_NAME_FIRST, LEVEL_SHARE, NOT_THEIRS, PIECE_CHUNKS, STEP_CHUNKS, Piece, Voices, for_her, keep, wants_quiet,
+    HER_NAME_FIRST, LEVEL_SHARE, NOT_THEIRS, PIECE_CHUNKS, STEP_CHUNKS, THEIRS, Piece, Voices, for_her, keep, only_stop,
+    over_her, wants_quiet,
 )
 from app.voiceid import PROVISIONAL_MATCH_SCORE, VoiceMatch, spoken_name
 from app.turn_stream import (
@@ -104,6 +105,10 @@ RECALL_TIMEOUT_SECONDS = 0.3
 MIN_SPOKEN_WORDS = 4
 # A probe counts only text Whisper is sure is speech. Measured on the echo-cancelled
 # Yeti (2026-12-19): words scored 0.00-0.02, coughs and claps 0.27-0.79.
+# A turn that begins this soon after a voice stopped her came with that voice.
+AFTER_STOP_SECONDS = 10.0
+QUIET_AFTER_STOP_SECONDS = 1.0
+UNANSWERED = ("cancel", "replaced", "others", "stopped")
 PROBE_MAX_NO_SPEECH_PROB = 0.15
 # A short answer in a followed voice, maybe over other sound, need not be as clear.
 FOLLOWED_MAX_NO_SPEECH_PROB = 0.5
@@ -581,6 +586,9 @@ class _Session:
         # Whose voices this talk follows; None without a voice ID that can say.
         self._voices = Voices(voiceid) if hasattr(voiceid, "embed") and hasattr(voiceid, "scores") else None
         self._judging: asyncio.Task | None = None
+        # When a voice last stopped her reply, and whether it only said "stop".
+        self._stopped_at: float | None = None
+        self._stop_said = False
         self._limit: float = TURN_SILENCE_RMS  # the open or last streamed turn's
         self._pieces_of: tuple[int, bytes] | None = None  # see LOG_VOICE_PIECES
         self._pieces_task: asyncio.Task | None = None
@@ -795,9 +803,9 @@ class _Session:
     @staticmethod
     def _may_interrupt(pieces: list[Piece] | None, text: str, parsed: dict) -> bool:
         """A followed voice may, and anybody with her name or a loud "stop"."""
-        if pieces is None or for_her(pieces) or HER_NAME_FIRST.search(text):
+        limit, level = _loudness(parsed)
+        if pieces is None or over_her(pieces, limit) or HER_NAME_FIRST.search(text):
             return True
-        _, level = _loudness(parsed)
         logger.info("barge-in probe: not a followed voice (best %.2f)", max((p.score for p in pieces), default=0.0))
         return wants_quiet(text) and any(level is None or p.loud >= LEVEL_SHARE * level for p in pieces)
 
@@ -813,7 +821,7 @@ class _Session:
                 raise ValueError(f"probe of {len(raw)} bytes is too long")
             called = parsed.get("called") is True
             pieces = None if called else await self._judge_probe(raw, parsed)
-            theirs = pieces is not None and for_her(pieces)
+            theirs = pieces is not None and over_her(pieces, _loudness(parsed)[0])
             if pieces is not None:
                 raw = keep(raw, _loudness(parsed)[0], pieces)  # their words, not the TV's
             text = "" if called else await asyncio.to_thread(
@@ -833,6 +841,7 @@ class _Session:
                 self._cancel.set()
             if self._pending is not None:
                 self._pending.interrupted = True
+            self._stopped_at, self._stop_said = time.monotonic(), only_stop(text)
         logger.info(
             "barge-in probe %s after %d ms", "confirmed" if confirmed else "resumed",
             _elapsed_ms(started),
@@ -871,6 +880,10 @@ class _Session:
             pre_roll_bytes=pre_roll_bytes, pre_roll_voiced_seconds=float(pre_roll_voiced),
             limit=self._limit, level=level,
         )
+        if self._stopped_at is not None and stream.follow_up:
+            stream.interrupting = time.monotonic() - self._stopped_at < AFTER_STOP_SECONDS
+            stream.stop_said = stream.interrupting and self._stop_said
+        self._stopped_at, self._stop_said = None, False
         if self._voices is not None:
             self._voices.opened()
         if self._voices is not None or stream.limit > TURN_SILENCE_RMS:
@@ -901,6 +914,8 @@ class _Session:
             await self._end_stream(reason)
             return
         self._judge_voice(stream)
+        if await self._ended_with_stop(stream):
+            return
         self._maybe_speculate()
         self._maybe_draft(stream)
         if stream.wants_partial() and not self._partial_running():
@@ -951,7 +966,27 @@ class _Session:
         if act and self._stream is stream and not stream.ended:
             await self._on_voice(stream)
 
+    @staticmethod
+    def _said_more(stream: TurnStream) -> bool:
+        return any(p.theirs and p.score >= THEIRS for p in stream.pieces if p.start >= PIECE_CHUNKS)
+
+    async def _ended_with_stop(self, stream: TurnStream) -> bool:
+        """"Stop" over her reply asks for no answer. The turn is over once they
+        say no more: quiet, or only other voices after it."""
+        if not stream.stop_said or self._stream is not stream or self._enrolling():
+            return False
+        after = [p for p in stream.pieces if p.start >= PIECE_CHUNKS]
+        if self._said_more(stream):
+            stream.stop_said = False  # "Stop. What about Sunday?"
+            return False
+        if stream.silence_seconds < QUIET_AFTER_STOP_SECONDS and len(after) < 2:
+            return False
+        await self._end_stream("stopped")
+        return True
+
     async def _on_voice(self, stream: TurnStream) -> None:
+        if await self._ended_with_stop(stream):
+            return
         if not self._hers_to_answer(stream):
             if stream.voiced_seconds >= OTHERS_AFTER_SECONDS \
                     and len(stream.pieces) >= (4 if any(p.theirs for p in stream.pieces) else 2):
@@ -1168,6 +1203,9 @@ class _Session:
             return
         short = not stream.has_enough_speech()
         accurate_done, accurate = self._current_result(self._accurate_result, stream)
+        if stream.interrupting and accurate_done and accurate and only_stop(accurate):
+            self._track(asyncio.create_task(self._end_stream_if_open(stream, "stopped")))
+            return
         fast_done, fast = self._current_result(self._fast_result, stream)
         if short and stream.follow_up:
             # A short follow-up drafts only on a lone answer word ("Yes.",
@@ -1315,21 +1353,26 @@ class _Session:
         speculation = self._current_speculation(stream) if reuse else None
         self._cancel_draft(reason)
         self._close_stream()
-        if reason not in ("cancel", "replaced", "others") and self._voices is not None:
+        if reason not in UNANSWERED and self._voices is not None:
             if _running(self._judging) and self._judging is not asyncio.current_task():
                 await self._judging
             if not self._hers_to_answer(stream) or not stream.joined and stream.called:
                 await self._judge_pieces(stream, act=False)
             if not self._hers_to_answer(stream):
                 reason = "others"
-        dropped = reason in ("cancel", "replaced", "others") or not stream.has_enough_speech()
+            elif stream.stop_said and len(self._voices) and not self._enrolling():
+                if stream.chunks >= stream.next_piece + PIECE_CHUNKS:
+                    await self._judge_pieces(stream, act=False)
+                if not self._said_more(stream):
+                    reason = "stopped"
+        dropped = reason in UNANSWERED or not stream.has_enough_speech()
         named = None
         awaiting = awaits_yes(self._voice_session)
         # In conversation a short "Yes." is real: when nothing awaits a yes,
         # keep what Whisper rates as speech (the probe's threshold) unless it
         # is a cough's "Thank you.".
         check_follow_up = stream.follow_up and not awaiting and stream.voiced_seconds > 0
-        if dropped and reason not in ("cancel", "replaced", "others"):
+        if dropped and reason not in UNANSWERED:
             # The tray counts a wake-word turn's pre-roll (which holds the wake
             # word) as no speech, so "Friday, are you there?" can fall short.
             # If it really names her, answer it. While something waits for a
@@ -1370,6 +1413,8 @@ class _Session:
                     and _normalised(named) not in COUGH_TEXTS:
                 dropped = False
                 logger.info("turn %d kept: short follow-up (%r)", stream.turn_id, named)
+            if named and stream.interrupting and only_stop(named):
+                dropped, reason = True, "stopped"
         logger.info(
             "turn %d ended (%s) after %.1f s, %.2f s speech%s", stream.turn_id, reason,
             stream.recorded_seconds, stream.voiced_seconds, ", dropped" if dropped else "",
@@ -1820,7 +1865,15 @@ _NOT_AN_ORDER = re.compile(
 _OPEN_IT, _CLOSE_IT = (
     (re.compile(rf"\b{verb}\s+{_PANE}", re.IGNORECASE), re.compile(rf"\b{verb}\s+{_IT}", re.IGNORECASE))
     for verb in (r"(?:(?:re)?open(?:\s+up)?|bring\s+up|pull\s+up|launch)", r"(?:close(?:\s+(?:up|out|down))?|hide|minimi[sz]e)"))
-_PANE_TOOLS = frozenset({"open_qwen_code", "close_qwen_code", "stop_qwen_code"})
+_PANE_TOOLS = frozenset({"open_qwen_code", "close_qwen_code", "stop_qwen_code", "new_qwen_session"})
+_NEW_SESSION = re.compile(
+    r"\b(?:start|open|begin|make|create|launch|bring\s+up|give\s+me|(?:i\s+)?(?:want|need)|i'd\s+like)\b[^.?!,;]*\b(?:new|fresh|clean|another)\b[^.?!,;]*"
+    r"\b(?:session|qwen(?:\s+code)?|one)\b|\bstart\s+(?:qwen(?:\s+code)?\s+)?(?:over|fresh)\b", re.IGNORECASE)
+_OFFERED_NEW = re.compile(r"\bstop\b[^?]*\b(?:new|fresh)\b[^?]*\?\W*$", re.IGNORECASE)
+_TIME_NOW = re.compile(
+    r"\bwhat(?:'s|\s+is)?\s+(?:the\s+)?(?:current\s+|exact\s+)?time(?:\s+is\s+it|\s+it\s+is)?(?:\s+(?:right\s+)?now|\s+please|\s+friday)*\W*$"
+    r"|\b(?:tell|give)\s+me\s+the\s+time(?:\s+(?:right\s+)?now|\s+please)*\W*$|\b(?:do\s+you\s+have|have\s+you\s+got)\s+the\s+time\W*$",
+    re.IGNORECASE)
 _STOP_IT = re.compile(rf"\b(?:stop|cancel|abort)\s+(?:what\s+)?{_PANE}", re.IGNORECASE)
 _HOW_IS_IT = re.compile(
     r"\bhow(?:'s|\s+is)\s+(?:it|that|things|the\s+(?:job|work|code|coding|tests?))\s+(?:going|coming(?:\s+along)?|doing)\b"
@@ -1835,6 +1888,11 @@ def work_intent(transcript: str, last_reply: str = "", working: bool = False) ->
     named = bool(_QWEN_NAMED.search(transcript))
     # "it" is Qwen Code when she or the user just spoke of it.
     meant = named or bool(_QWEN_NAMED.search(last_reply))
+    if meant and _plain_yes(transcript) and not _NEGATE.search(transcript) and _OFFERED_NEW.search(last_reply):
+        return "new_qwen_session"
+    for part in re.split(r"[.?!,;]", transcript):
+        if (meant or "session" in part.lower()) and _NEW_SESSION.search(part) and not _NOT_AN_ORDER.search(part):
+            return "new_qwen_session"
     for part in re.split(r"[.?!,;]|\bbut\b|\bwhile\b|\band\b", transcript):
         if _NOT_AN_ORDER.search(part):
             continue
@@ -1855,7 +1913,9 @@ def forced_tool(transcript: str, session, last_reply: str = "",
     level = level_intent(transcript, session, clock, last_reply=last_reply)
     if level is not None:
         return level
-    return name_intent(transcript) or (work_intent(transcript, last_reply, working) if work else None)
+    # Asked plainly for the time she would often guess first, and be caught.
+    return name_intent(transcript) or (work_intent(transcript, last_reply, working) if work else None) \
+        or ("current_time" if _TIME_NOW.search(transcript) else None)
 
 
 VOICE_DETAILS_SECONDS = 0.3
@@ -2299,7 +2359,7 @@ def _generate_and_synthesize(
                 # The user plainly said yes (or undo) to a voice level change:
                 # make the call, rather than trust her to (she often says "Done").
                 choice = {"type": "function", "function": {"name": first_tool}}
-            if held_to in ("open_qwen_code", "close_qwen_code") and offer is not None and truth.promised(spoken) == held_to:
+            if held_to in ("open_qwen_code", "close_qwen_code", "new_qwen_session") and offer is not None and truth.promised(spoken) == held_to:
                 choice = {"type": "function", "function": {"name": held_to}}
             if force_tool and offer is not None and read_only:
                 offer, choice = read_only, "required"

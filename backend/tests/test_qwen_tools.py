@@ -51,7 +51,7 @@ def test_a_typed_message_and_the_admins_voice_may_use_it():
 
 
 @pytest.mark.parametrize("ctx", [voice(2), voice(1, BETWEEN), ToolContext()])
-@pytest.mark.parametrize("name,args", [("ask_qwen_code", {"request": "x"}), ("open_qwen_code", {}), ("close_qwen_code", {}),
+@pytest.mark.parametrize("name,args", [("ask_qwen_code", {"request": "x"}), ("open_qwen_code", {}), ("close_qwen_code", {}), ("new_qwen_session", {}),
                                        ("stop_qwen_code", {}), ("qwen_code_status", {})])
 def test_nobody_else_may(ctx, name, args):
     gate, shown = Gate(DONE), []
@@ -68,6 +68,45 @@ def test_opening_and_closing():
     assert run(box(gate), "open_qwen_code", ctx, continue_last=True)[1] == "ok"
     assert run(box(gate), "close_qwen_code", ctx)[1] == "ok"
     assert gate.seen == [("/begin/new", ""), ("/begin/continue", "")] and shown == ["open", "open", "close"]
+
+
+def test_a_new_session_closes_the_old_one():
+    gate, shown, backed = Gate(DONE), [], []
+    ctx = ToolContext(typed=True, window=shown.append, back=backed.append, asked="Start a new session")
+    text, status = run(box(gate), "new_qwen_session", ctx)
+    assert status == "ok" and gate.seen == [("/begin/fresh", "")] and shown == ["open"] and "qwen:new" in backed
+
+
+@pytest.mark.parametrize("asked,ended", [
+    ("Start a new session", False), ("No, don't stop it", False), (None, False),
+    ("Stop it and start a new one", True), ("Yes. It's still working. Should I stop it and start a new session?", True),
+])
+def test_a_new_session_never_ends_work_unasked(asked, ended):
+    gate, truth = Gate(WORKING), pane()
+    text, status = run(box(gate), "new_qwen_session", ToolContext(typed=True, asked=asked, back=truth.back))
+    if ended:
+        assert status == "ok" and gate.seen == [("/stop", ""), ("/begin/fresh", "")]
+    else:
+        assert status == "error" and gate.seen == [] and "should I stop it" in text
+        assert truth.check("Qwen Code is still working on the clock.") is None
+        assert truth.check("I've started a new session.") == "work"
+
+
+def test_an_old_session_is_not_called_new():
+    backed = []
+    ctx = ToolContext(typed=True, back=backed.append)
+    assert "not a new one" in run(box(Gate()), "open_qwen_code", ctx)[0] and "qwen:new" not in backed
+    run(box(Gate(answer={"ok": True, "started": True})), "open_qwen_code", ctx)
+    assert "qwen:new" in backed
+
+
+@pytest.mark.parametrize("text", [
+    "I've started a new session.", "I've opened a fresh Qwen Code session.", "It's a clean slate.", "The new session is ready.", "You're starting fresh."])
+def test_a_new_session_is_claimed_only_when_there_is_one(text):
+    assert pane("open_qwen_code").check(text) == "work"
+    assert pane("new_qwen_session").check(text) is None
+    assert pane("open_qwen_code").check("It's the same session, not a new one.") is None
+    assert pane("new_qwen_session").check("Qwen Code is open.") is None
 
 
 def test_a_stopped_turn_passes_nothing_on():
@@ -124,7 +163,7 @@ def test_following_ends_with_the_work(monkeypatch):
 
 def test_only_lookups_can_be_forced():
     tools = box(Gate())
-    assert tools.lookups() == [] and len(tools.schemas(typed=True)) == 5
+    assert tools.lookups() == [] and len(tools.schemas(typed=True)) == 6
 
 
 @pytest.mark.parametrize("text", [
@@ -338,7 +377,7 @@ def test_a_word_elsewhere_excuses_no_claim(text):
 @pytest.mark.parametrize("text,tool", [
     ("Closing it now.", "close_qwen_code"), ("Opening Qwen Code now.", "open_qwen_code"), ("Opening it and picking up where it left off.", "open_qwen_code"),
     ("Let me close it.", "close_qwen_code"), ("I'll hand that to Qwen Code.", "ask_qwen_code"), ("Stopping it first, then closing the pane.", "close_qwen_code"),
-    ("Want me to close it?", None), ("If you like, I'll open it.", None), ("Open it with the Qwen button.", None),
+    ("Starting a new session now.", "new_qwen_session"), ("Want me to start a new session?", None), ("Want me to close it?", None), ("If you like, I'll open it.", None), ("Open it with the Qwen button.", None),
     ("I'll tell you when Qwen Code is done.", None), ("What should it work on?", None),
 ])
 def test_what_she_says_she_is_doing(text, tool):

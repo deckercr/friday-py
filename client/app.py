@@ -897,13 +897,15 @@ class FridayApp:
 
     def _on_barge_in(self) -> None:
         """The user started talking over her: pause until the backend says
-        whether it was words."""
+        whether it was words. With a TV on it is mostly the TV, so then she
+        talks on until the backend knows the voice."""
         with self._barge_lock:
             self._barge_seq += 1  # counts every call, to stay in step with the listener
             if self._player is None or self._barge == "confirmed":
                 return
             self._barge = "pending"
-            self._player.pause()
+            if not self._listener.barge_in_waits:
+                self._player.pause()
 
     def _on_probe_ready(self, audio_bytes: bytes) -> None:
         with self._barge_lock:

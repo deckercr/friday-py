@@ -187,7 +187,7 @@ class ScreenGate:
             self._hold.release()
         elif what == ("GET", "/report"):
             status, body = 200, json.dumps(await self._report()).encode()
-        elif what in (("POST", "/begin/new"), ("POST", "/begin/continue")):
+        elif what in (("POST", "/begin/new"), ("POST", "/begin/continue"), ("POST", "/begin/fresh")):
             status, body = 200, json.dumps(await self._talk("begin", scope["path"].rpartition("/")[2])).encode()
         elif what == ("POST", "/stop"):
             status, body = 200, json.dumps(await self._talk("stop")).encode()
