@@ -1,13 +1,17 @@
 import asyncio
 import json
+import socket
 import threading
 import time
 
 import pytest
+import uvicorn
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 from websockets.asyncio.server import unix_serve
+from websockets.exceptions import ConnectionClosed
+from websockets.sync.client import unix_connect as unix_page
 
 import app.qwen as qwen
 from app.activity import TurnActivity
@@ -22,11 +26,14 @@ def gate(tmp_path):
 
     async def screen(ws):
         seen.append(ws.request.path)
-        async for message in ws:
-            if message == b"end":
-                await ws.send('{"type":"ended"}')
-                return
-            await ws.send(message)
+        try:
+            async for message in ws:
+                if message == b"end":
+                    await ws.send('{"type":"ended"}')
+                    return
+                await ws.send(message)
+        except ConnectionClosed:
+            pass
         seen.append("left")
 
     async def http(connection, request):
@@ -70,14 +77,29 @@ def test_the_screen_is_passed_on_unread(gate):
     assert seen[0] == "/screen?start=new"
 
 
-def test_a_page_that_leaves_lets_the_gate_know(gate):
+@pytest.mark.parametrize("politely", [True, False])
+def test_a_page_that_leaves_lets_the_gate_know(gate, tmp_path, politely):
+    """Against a real server: the test client ends its loop before a goodbye is through."""
     path, seen = gate
-    with client(path).websocket_connect("/api/qwen/screen") as ws:
-        ws.send_bytes(b"x")
-        ws.receive_bytes()
-    deadline = time.monotonic() + 3
+    app = FastAPI()
+    app.include_router(qwen_router(path))
+    server = uvicorn.Server(uvicorn.Config(app, uds=str(tmp_path / "back.sock"), log_level="warning"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 5
+    while not server.started and time.monotonic() < deadline:
+        time.sleep(0.01)
+    page = unix_page(str(tmp_path / "back.sock"), "ws://x/api/qwen/screen")
+    page.send(b"x")
+    assert page.recv(5) == b"x"
+    if politely:
+        page.close()
+    else:
+        page.socket.shutdown(socket.SHUT_RDWR)  # the laptop is gone
     while "left" not in seen and time.monotonic() < deadline:
         time.sleep(0.01)
+    server.should_exit = True
+    thread.join(5)
     assert seen == ["/screen?start=attach", "left"]
 
 
