@@ -6731,7 +6731,7 @@ async def _identify_once(voiceid):
 
     async def send_text(data):
         pass
-    me = SimpleNamespace(_voiceid=voiceid, socket=SimpleNamespace(send_text=send_text), _pieces_of=None, _pieces_task=None, _track=lambda t: t)
+    me = SimpleNamespace(_voiceid=voiceid, socket=SimpleNamespace(send_text=send_text), _pieces_of=None, _pieces_task=None, _track=lambda t: t, _limit=300.0)
     me._log_voice_pieces = lambda mic: cls._log_voice_pieces(me, mic)
     await cls._identify(me, b"\0\0" * 100, "mic", 7)
     if me._pieces_task is not None:

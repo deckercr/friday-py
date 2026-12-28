@@ -1,4 +1,5 @@
 import threading
+import types
 import time
 from types import SimpleNamespace
 
@@ -490,6 +491,10 @@ import queue as _queue
 
 
 class FakeListener:
+    turn_limit = 300.0
+    barge_in_called = False
+    room = types.SimpleNamespace(level=None)
+
     def __init__(self, cancel_result=True):
         self.calls = []
         self.cancel_result = cancel_result
@@ -655,7 +660,8 @@ def test_resume_continues_playback(monkeypatch):
     assert player.writes == [b"\x01", b"\x02"]
     assert "cancel" in listener.calls
     probe = [m for m in client.sent if m["type"] == "maybe_interrupt"]
-    assert probe == [{"type": "maybe_interrupt", "audio": base64.b64encode(b"\x05\x00").decode()}]
+    assert probe == [{"type": "maybe_interrupt", "audio": base64.b64encode(b"\x05\x00").decode(),
+                      "limit": 300, "called": False}]
     assert client.played() == [{"type": "played", "sentences": 1, "complete": True}]
     assert listener.calls[-1] == ("finished", True)
 

@@ -13,10 +13,14 @@ import threading
 
 END = object()
 CANCEL = object()
+CALLED = object()  # her name was said at this point of the turn
 
 
 class TurnOutbox:
-    def __init__(self, turn_id: int, follow_up: bool, pre_roll_bytes: int, pre_roll_voiced_seconds: float):
+    def __init__(self, turn_id: int, follow_up: bool, pre_roll_bytes: int, pre_roll_voiced_seconds: float,
+                 limit: float = 300.0, level: "float | None" = None):
+        self.limit = limit  # what counts as speech in this room
+        self.level = level  # how loud the person talks, once known
         self.turn_id = turn_id
         self.follow_up = follow_up
         self.pre_roll_bytes = pre_roll_bytes
@@ -52,6 +56,9 @@ class TurnOutbox:
                 return
             self._items.append(chunk)
             self._cond.notify_all()
+
+    def put_called(self) -> None:
+        self.put_audio(CALLED)
 
     def end(self, send: bool) -> None:
         """END when send, else CANCEL; only the first call counts."""

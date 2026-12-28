@@ -299,7 +299,7 @@ def test_stream_turn_sends_turn_start_audio_then_end_utterance():
     assert events == [("turn_end", False)]
     assert json.loads(connection.sent[0]) == {
         "type": "turn_start", "turn_id": 4, "follow_up": True, "pre_roll_bytes": 2, "pre_roll_voiced_seconds": 0.32,
-        "mic": "unknown",
+        "mic": "unknown", "limit": 300,
     }
     assert connection.sent[1:3] == [b"\x01\x01", b"\x02\x02"]
     assert json.loads(connection.sent[3]) == {"type": "end_utterance", "turn_id": 4}

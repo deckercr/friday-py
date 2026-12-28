@@ -1,0 +1,221 @@
+import numpy as np
+import pytest
+
+from app.turn_stream import CHUNK_BYTES
+from app.voices import FORGET_SECONDS, HER_NAME_FIRST, PIECE_CHUNKS, Piece, Voices, for_her, keep, wants_quiet
+
+ME, FRIEND, TV, STRANGER = 400, 700, 1500, 2200
+
+
+def sound(freq, loud, chunks=PIECE_CHUNKS):
+    t = np.arange(chunks * 1280) / 16000
+    return (np.sin(2 * np.pi * freq * t) * loud * np.sqrt(2)).astype("<i2").tobytes()
+
+
+class ToneVoiceId:
+    """Each tone is a voice: its embedding says how much of each it holds."""
+    tones = (ME, FRIEND, TV, STRANGER)
+    people = {1: ME, 4: FRIEND}
+
+    def __init__(self):
+        self.broken = False
+
+    def embed(self, pcm):
+        if self.broken:
+            raise OSError("down")
+        s = np.frombuffer(pcm, dtype="<i2").astype(float)
+        t = np.arange(len(s)) / 16000
+        return [abs(np.sum(s * np.exp(-2j * np.pi * f * t))) for f in self.tones]
+
+    def scores(self, embedding, mic):
+        return {p: float(embedding[self.tones.index(f)]) for p, f in self.people.items()}
+
+
+@pytest.fixture
+def voices():
+    return Voices(ToneVoiceId())
+
+
+def judge(voices, freq, loud, limit=1500, level=4000, chunks=PIECE_CHUNKS):
+    pcm = sound(freq, loud, chunks) + bytes((PIECE_CHUNKS - chunks) * CHUNK_BYTES)
+    return voices.judge(pcm, 0, limit, level, "mic")
+
+
+def test_only_the_voice_that_called_her_is_followed(voices):
+    assert voices.join(sound(ME, 4000), "mic") and len(voices) == 1
+    assert judge(voices, ME, 4000).theirs
+    assert not judge(voices, TV, 4000).theirs
+    assert not judge(voices, FRIEND, 4000).theirs
+
+
+def test_a_second_person_joins_and_the_first_stays(voices):
+    voices.join(sound(ME, 4000), "mic")
+    voices.join(sound(FRIEND, 4000), "mic")
+    voices.join(sound(ME, 4000), "mic")
+    assert len(voices) == 2 and judge(voices, ME, 4000).theirs and judge(voices, FRIEND, 4000).theirs
+
+
+def test_a_stranger_is_followed_by_what_was_just_heard(voices):
+    voices.join(sound(STRANGER, 4000), "mic")
+    assert judge(voices, STRANGER, 4000).theirs and not judge(voices, TV, 4000).theirs
+
+
+def test_a_short_yes_counts_and_too_little_sound_cannot_be_judged(voices):
+    voices.join(sound(ME, 4000), "mic")
+    assert judge(voices, ME, 4000, chunks=2).theirs
+    assert judge(voices, ME, 4000, chunks=1) is None
+    assert judge(voices, TV, 1000) is None  # under the room's limit
+
+
+def test_without_voice_id_loudness_decides(voices):
+    voices.join(sound(ME, 4000), "mic")
+    voices._voiceid.broken = True
+    assert judge(voices, TV, 4000).theirs and not voices.join(sound(TV, 4000), "mic")
+
+
+def test_a_talk_long_over_is_forgotten():
+    now = [0.0]
+    voices = Voices(ToneVoiceId(), clock=lambda: now[0])
+    voices.join(sound(ME, 4000), "mic")
+    now[0] = FORGET_SECONDS
+    voices.opened()
+    assert len(voices) == 1
+    now[0] += 1
+    voices.opened()
+    assert len(voices) == 0
+
+
+def test_keep_drops_the_tv_between_and_after_the_words():
+    talk, tv = sound(ME, 4000), sound(TV, 1000, 60)
+    kept = keep(talk + tv + talk, 1500, [])
+    assert len(kept) == (12 + 6 + 6 + 12) * CHUNK_BYTES
+    assert keep(talk + tv, 300, []) == talk + tv      # a quiet room changes nothing
+    assert keep(sound(ME, 4000, 2), 1500, []) == sound(ME, 4000, 2)
+    assert keep(b"", 1500, []) == b""
+
+
+def test_keep_drops_somebody_else_as_loud_but_far_from_the_followed_voice():
+    pcm = sound(ME, 4000, 12) + sound(TV, 4000, 60)
+    pieces = [Piece(0, .6, 4000, .96, True), Piece(12, .05, 4000, .96, False), Piece(48, .05, 4000, .96, False)]
+    assert len(keep(pcm, 300, pieces)) == 60 * CHUNK_BYTES
+
+
+def test_keep_ends_with_the_followed_voice_when_the_tv_gets_loud():
+    pcm = sound(ME, 4000, 12) + sound(TV, 2000, 24)
+    mine, other = Piece(0, .6, 4000, .96, True), [Piece(n, .05, 2000, .96, False) for n in (12, 18, 24)]
+    assert len(keep(pcm, 1500, [mine, *other])) == 18 * CHUNK_BYTES
+    unsure = Piece(18, .18, 2000, .96, False)  # may still be them
+    assert len(keep(pcm, 1500, [mine, other[0], unsure])) == 36 * CHUNK_BYTES
+
+
+def test_one_lucky_match_among_many_is_not_enough():
+    def piece(score, theirs):
+        return Piece(0, score, 4000, .96, theirs)
+    other = piece(.05, False)
+    assert for_her([piece(.22, True)]) and for_her([piece(.22, True), other])
+    assert not for_her([piece(.22, True), other, other]) and not for_her([other]) and not for_her([])
+    assert for_her([piece(.31, True), other, other, other])
+
+
+def test_in_a_noisy_room_somebody_with_samples_is_known_by_those_alone(voices):
+    from app.voiceid import VoiceMatch
+    voices.join(sound(ME, 4000), "mic")
+    mixed = VoiceMatch("scored", 3.0, "mic", best_person_id=1, best_score=.6, embedding=[1, 0, 1, 0])
+    voices.learn(mixed, noisy=True)
+    assert not judge(voices, TV, 4000).theirs
+    voices.learn(VoiceMatch("scored", 3.0, "mic", best_person_id=1, best_score=.6, embedding=[1, 0, 0, 0]))
+    assert len(voices._voices[0].heard) == 1
+
+
+def test_names_and_stops():
+    assert HER_NAME_FIRST.search("Hey Friday, hi") and HER_NAME_FIRST.search("Friday.")
+    assert not HER_NAME_FIRST.search("See you on Friday")
+    assert wants_quiet("Stop.") and wants_quiet("hold on") and not wants_quiet("They stop there")
+
+
+# -- whole turns, through the server
+
+def _turns(monkeypatch, steps, transcript="What time is it?"):
+    import json
+    from fastapi.testclient import TestClient
+    from app.server import create_app
+    from tests.test_server import FakeLlm, FakeStt, FakeTts, FakeVoiceId
+
+    class Both(ToneVoiceId, FakeVoiceId):
+        def __init__(self):
+            ToneVoiceId.__init__(self)
+            FakeVoiceId.__init__(self)
+
+        def identify(self, pcm, mic, limit=300):
+            return FakeVoiceId.identify(self, pcm, mic)
+
+    stt = FakeStt()
+    stt.transcribe = lambda audio, **kw: transcript
+    app, verdicts = create_app(stt, FakeTts(), FakeLlm(["Hi there."]), voiceid=Both()), []
+    with TestClient(app).websocket_connect("/ws/session") as ws:
+        for n, (follow_up, pcm, extra) in enumerate(steps, 1):
+            ws.send_text(json.dumps({"type": "turn_start", "turn_id": n, "follow_up": follow_up, "limit": 1500, "level": 4000}))
+            half = len(pcm) // 2 // CHUNK_BYTES * CHUNK_BYTES
+            for i in range(0, half, CHUNK_BYTES):
+                ws.send_bytes(pcm[i:i + CHUNK_BYTES])
+            if extra:
+                ws.send_text(json.dumps({"type": extra, "turn_id": n}))
+            for i in range(half, len(pcm), CHUNK_BYTES):
+                ws.send_bytes(pcm[i:i + CHUNK_BYTES])
+            ws.send_text(json.dumps({"type": "end_utterance", "turn_id": n}))
+            while True:
+                message = ws.receive()
+                if message.get("text"):
+                    parsed = json.loads(message["text"])
+                    if parsed["type"] == "turn_end":
+                        verdicts.append("dropped" if parsed["dropped"] else "answered")
+                    if parsed["type"] == "response_complete":
+                        break
+    return verdicts
+
+
+def test_follow_ups_come_only_from_followed_voices(monkeypatch):
+    rest = sound(TV, 1000, 40)
+    assert _turns(monkeypatch, [
+        (False, sound(ME, 4000, 24) + rest, None),
+        (True, sound(TV, 4000, 30) + rest, None),
+        (True, sound(FRIEND, 4000, 30) + rest, None),
+        (True, sound(ME, 4000, 24) + rest, None),
+        (True, sound(ME, 4000, 4) + rest, None),
+    ], transcript="Yes.") == ["answered", "dropped", "dropped", "answered", "answered"]
+
+
+def test_somebody_new_joins_by_calling_her(monkeypatch):
+    rest = sound(TV, 1000, 40)
+    assert _turns(monkeypatch, [
+        (False, sound(ME, 4000, 24) + rest, None),
+        (True, sound(FRIEND, 4000, 60), "called"),
+        (True, sound(FRIEND, 4000, 24) + rest, None),
+        (True, sound(ME, 4000, 24) + rest, None),
+    ])[-2:] == ["answered", "answered"]
+
+
+@pytest.mark.parametrize("freq,text,extra,answer", [
+    (ME, "What about tomorrow?", {}, "interrupt_confirmed"),
+    (TV, "What about tomorrow?", {}, "resume"),
+    (FRIEND, "Stop.", {}, "interrupt_confirmed"),
+    (TV, "Friday, wait", {}, "interrupt_confirmed"),
+    (TV, "", {"called": True}, "interrupt_confirmed"),
+])
+def test_who_may_interrupt_her(freq, text, extra, answer):
+    import asyncio, base64, json
+    from types import SimpleNamespace
+    from app.server import _Session
+    from tests.test_server import FakeLlm, FakeStt, FakeTts
+    sent = []
+
+    async def go():
+        async def send_text(data):
+            sent.append(json.loads(data)["type"])
+        stt = FakeStt()
+        stt.transcribe = lambda audio, **kw: text
+        me = _Session(SimpleNamespace(send_text=send_text), stt, FakeTts(), FakeLlm([]), asyncio.Lock(), [], None, None, None, None, voiceid=ToneVoiceId())
+        me._voices.join(sound(ME, 4000), "mic")
+        await me.probe(base64.b64encode(sound(freq, 4000, 14)).decode(), {"limit": 1500, "level": 4000, **extra})
+    asyncio.run(go())
+    assert sent == [answer]

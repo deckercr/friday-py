@@ -151,7 +151,7 @@ def test_tap_collects_only_while_waiting_and_stops_on_event():
     tap = ChunkTap()
     tap.feed(block(1))  # nobody waiting: dropped
     got = []
-    t = threading.Thread(target=lambda: got.extend(tap.collect(0.2, threading.Event(), grace=2)))
+    t = threading.Thread(target=lambda: got.extend(tap.collect(0.24, threading.Event(), grace=2)))
     t.start()
     while tap._wanted is None:
         pass
