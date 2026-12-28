@@ -5,6 +5,7 @@
 <title>Friday</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="stylesheet" href="vendor/highlight-dark.min.css">
+<link rel="stylesheet" href="vendor/xterm/xterm.css">
 <link rel="stylesheet" href="app.css">
 <script type="importmap">
 { "imports": {
@@ -19,6 +20,7 @@
   <nav class="tabs" id="tabs">
     <button class="tab on" data-tab="chat"><b>💬</b>Chat</button>
     <button class="tab" data-tab="code"><b>&lt;/&gt;</b>Code</button>
+    <button class="tab" id="qwen-toggle" aria-expanded="false" aria-controls="qwen" title="Qwen Code"><b>&gt;_</b>Qwen<span class="busy"></span></button>
     <button class="tab" data-tab="settings"><b>⚙</b>Settings</button>
   </nav>
   <div class="main">
@@ -177,12 +179,31 @@
     <div class="light" id="light"><span class="dot"></span><span class="word">idle</span></div>
     <div class="speaker" id="speaker"></div>
   </aside>
+  <section class="qwen" id="qwen" aria-label="Qwen Code" inert>
+    <div class="qwen-in">
+      <div class="qwen-head"><b>Qwen Code</b><span class="grow"></span>
+        <span class="qwen-working" data-qwen="working" hidden><span class="dot"></span>working</span>
+        <button type="button" data-qwen="close" aria-label="Close Qwen Code. Its work carries on." title="Close. Its work carries on.">✕</button></div>
+      <div class="qwen-note" data-qwen="note"><span>What you type here can end up on public websites or in your public repository, so leave out passwords.</span>
+        <button type="button" data-qwen="note-ok">OK</button></div>
+      <div class="qwen-body">
+        <div class="qwen-screen" data-qwen="screen"></div>
+        <div class="qwen-cover" data-qwen="cover"><div data-qwen="text" role="status"></div>
+          <div class="qwen-choices" data-qwen="choices" hidden><button type="button" data-qwen="new">New session</button>
+            <button type="button" data-qwen="continue">Continue the last one</button></div>
+          <button type="button" data-qwen="again" hidden>Try again</button></div>
+      </div>
+    </div>
+  </section>
 </div>
 <script src="vendor/highlight.min.js"></script>
 <script src="status.js"></script>
 <script src="code.js"></script>
 <script src="chat.js"></script>
 <script src="settings.js"></script>
+<script src="vendor/xterm/xterm.js"></script>
+<script src="vendor/xterm/addon-fit.js"></script>
+<script src="qwen.js"></script>
 <script src="app.js"></script>
 <script type="module" src="avatar.js" onerror="document.getElementById('avatar-box').hidden=true"></script>
 <script>

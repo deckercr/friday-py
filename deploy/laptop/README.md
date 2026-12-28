@@ -20,6 +20,11 @@ systemctl --user enable --now friday-backup-pull.timer
 Needs `rsync` and the SSH alias `mindforge` (key login). Dumps land in
 `~/backups/friday-mindforge/`.
 
+Away from home it goes over Tailscale. Tailscale SSH asks for approval in the browser now and then; Friday's tray app
+shows a notification with an **Approve** button when that is due (also in the tray menu, under Connection).
+On a new laptop, log in that way once by hand, to check and accept Mindforge's host key at that address:
+`ssh -o HostName=$(tailscale ip -4 mindforge) mindforge true`. Nothing unattended accepts a new key.
+
 Check it: `systemctl --user list-timers friday-backup-pull.timer` and
 `systemctl --user start friday-backup-pull.service`.
 

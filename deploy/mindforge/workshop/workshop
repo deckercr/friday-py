@@ -31,7 +31,12 @@ case "${1:-}" in
   start) systemctl --user start friday-gate friday-workshop ;;
   stop)  systemctl --user stop friday-workshop ;;
   shell) need_running; need_code; exec "$ENGINE" exec -it -w "$CODE" "$NAME" bash ;;
-  qwen)  need_running; need_code; shift; exec "$ENGINE" exec -it -e TERM="${TERM:-xterm-256color}" -e COLORTERM="${COLORTERM:-truecolor}" -w "$CODE" "$NAME" qwen "$@" ;;
+  session)  # the one Qwen Code session, the same as in Friday's window
+    need_running; need_code
+    exec "$ENGINE" exec -it -e TERM="${TERM:-xterm-256color}" -e COLORTERM=truecolor "$NAME" /opt/friday/session.sh "${2:-new}" ;;
+  qwen)  need_running; need_code; shift
+    [ $# -gt 0 ] || exec "$0" session
+    exec "$ENGINE" exec -it -e TERM="${TERM:-xterm-256color}" -e COLORTERM="${COLORTERM:-truecolor}" -w "$CODE" "$NAME" qwen "$@" ;;
   status)
     if running; then
       echo "running"
@@ -52,5 +57,5 @@ case "${1:-}" in
     [ "$ENGINE" != podman ] || systemctl --user stop friday-workshop
     "$ENGINE" volume rm "$NAME"
     [ "$ENGINE" != podman ] || systemctl --user start friday-workshop ;;
-  *) echo "usage: workshop build | start | stop | shell | qwen [options] | status | reset" >&2; exit 2 ;;
+  *) echo "usage: workshop build | start | stop | shell | qwen [options] | session [new|continue|attach] | status | reset" >&2; exit 2 ;;
 esac

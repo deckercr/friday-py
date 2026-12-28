@@ -12,6 +12,7 @@ from app.logging_setup import configure_logging
 from app.memory import build_memory
 from app.memory.embedder import DEFAULT_EMBED_URL
 from app.pairing import Pairing, RequireKey, devices_router
+from app.qwen import HoldBox, qwen_router
 from app.server import create_app
 from app.services import ServiceChecks, services_router
 from app.settings import SETTINGS_PATH, Settings, settings_router
@@ -47,7 +48,7 @@ def build_app(pairing: Pairing | None = None):
         base_url=os.environ.get("FRIDAY_LLM_URL", DEFAULT_URL),
         model=os.environ.get("FRIDAY_LLM_MODEL", DEFAULT_MODEL),
     )
-    activity = TurnActivity()
+    activity = TurnActivity(box=HoldBox())
     memory = build_memory(
         os.environ.get("FRIDAY_DATABASE_URL"),
         os.environ.get("FRIDAY_EMBED_URL", DEFAULT_EMBED_URL),
@@ -106,6 +107,7 @@ def build_app(pairing: Pairing | None = None):
     )))
     app.include_router(avatar_router(AVATAR_PATH))
     app.include_router(devices_router(pairing or Pairing()))
+    app.include_router(qwen_router())
     app.mount("/app", StaticFiles(directory=str(BASE_DIR.parent / "frontend" / "app"), html=True), name="app")
     app.mount("/", StaticFiles(directory=str(BASE_DIR.parent / "frontend"), html=True), name="frontend")
     return app
