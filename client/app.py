@@ -15,7 +15,7 @@ from websockets.exceptions import WebSocketException
 
 import pairing
 from audio import MicStalled, Player, listen_chunks
-from connection import SETTINGS_PATH, ConnectionManager
+from connection import SETTINGS_PATH, ConnectionManager, renew_key
 from feed import FEED_PORT, LocalFeed, origin_of
 from find_mindforge import find_local, find_remote
 from mic_status import ECHO_CANCEL_SCRIPT, MicStatus
@@ -120,6 +120,7 @@ class FridayApp:
         self._listener_state = "listening"
         self._speaking = False
         self._page = page_proxy  # goes with connection_path
+        self._renewing = threading.Lock()
         self._feed = feed if feed is not None else self._make_feed(page_proxy.origin if page_proxy else server_url)
         self._window = window_launcher or WindowLauncher(
             [sys.executable, str(Path(__file__).with_name("window.py"))]
@@ -202,6 +203,19 @@ class FridayApp:
             self._icon.notify(text, "Friday")
         except Exception as exc:  # noqa: BLE001 - only a message
             print(f"Could not show a notification ({exc!r}): {text}")
+
+    def _renew_key(self) -> None:
+        """The window asked for a new key. The key itself stays in the tray."""
+        if not self._renewing.acquire(blocking=False):
+            return
+        try:
+            self._publish({"type": "device_key", "state": "working", "detail": ""})
+            renew_key(urlsplit(self._server_url).hostname or "")
+            self._publish({"type": "device_key", "state": "done", "detail": ""})
+        except Exception as exc:  # noqa: BLE001 - shown beside the button
+            self._publish({"type": "device_key", "state": "error", "detail": str(exc) or type(exc).__name__})
+        finally:
+            self._renewing.release()
 
     def _can_move(self, quiet: bool) -> bool:
         return not self._speaking and self._listener_state in (("listening",) if quiet else ("listening", "conversation"))
@@ -299,6 +313,8 @@ class FridayApp:
             self._connection.save_addresses(command.get("local"), command.get("remote"), command.get("request"))
         elif kind == "server_find" and self._connection is not None:
             self._connection.find(command.get("which"))
+        elif kind == "new_key" and self._connection is not None:
+            threading.Thread(target=self._renew_key, daemon=True, name="friday-new-key").start()
         elif kind == "say":
             text = command.get("text")
             text = text.strip() if isinstance(text, str) else ""

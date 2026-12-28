@@ -11,6 +11,7 @@ import socket
 import threading
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import unquote
 
 import pairing
 from connection import PORT, resolve
@@ -101,6 +102,11 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if not self.path.startswith(("/app/", "/api/")):
             self._answer(404, "application/json", b'{"detail":"Not Found"}')
+            return
+        if unquote(self.path.split("?")[0]).rstrip("/") == "/api/devices/new-key":
+            # Its answer is a key: the tray asks for that itself. Decoded first,
+            # as Mindforge does, or %6eew-key would slip past.
+            self._answer(403, "application/json", b'{"detail":"Only the tray app may do that"}')
             return
         body = None
         if changes:

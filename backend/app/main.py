@@ -11,7 +11,7 @@ from app.llm import DEFAULT_MODEL, DEFAULT_URL, StrataChat
 from app.logging_setup import configure_logging
 from app.memory import build_memory
 from app.memory.embedder import DEFAULT_EMBED_URL
-from app.pairing import Pairing, RequireKey
+from app.pairing import Pairing, RequireKey, devices_router
 from app.server import create_app
 from app.services import ServiceChecks, services_router
 from app.settings import SETTINGS_PATH, Settings, settings_router
@@ -35,7 +35,7 @@ PARTIAL_STT_MODEL = "tiny.en"
 DEFAULT_VOICEID_URL = "http://127.0.0.1:8082"
 
 
-def build_app():
+def build_app(pairing: Pairing | None = None):
     stt = SpeechToText()
     partial_stt = SpeechToText(PARTIAL_STT_MODEL)
     piper = TextToSpeech(model_path=str(BASE_DIR / "models" / "en_GB-southern_english_female-low.onnx"))
@@ -105,6 +105,7 @@ def build_app():
         home / ".local" / "state" / "friday" / "restore-status.json",
     )))
     app.include_router(avatar_router(AVATAR_PATH))
+    app.include_router(devices_router(pairing or Pairing()))
     app.mount("/app", StaticFiles(directory=str(BASE_DIR.parent / "frontend" / "app"), html=True), name="app")
     app.mount("/", StaticFiles(directory=str(BASE_DIR.parent / "frontend"), html=True), name="frontend")
     return app
@@ -125,4 +126,5 @@ def serve(app, pairing: Pairing | None = None, run=uvicorn.run) -> None:
 
 if __name__ == "__main__":
     configure_logging()
-    serve(build_app())
+    paired = Pairing()
+    serve(build_app(paired), paired)
