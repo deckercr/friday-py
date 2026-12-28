@@ -6445,3 +6445,49 @@ def test_a_name_check_loads_the_identity_skill_and_forces_no_write():
     assert llm.choices[0] is None and events == []
     system = " ".join(m["content"] for m in llm.calls[0] if m["role"] == "system")
     assert "Skill: saying who is talking." in system
+
+
+def _read_turn(ws):
+    messages = []
+    while not messages or messages[-1][0] not in ("response_complete", "error"):
+        message = ws.receive()
+        if message.get("bytes") is None:
+            told = json.loads(message["text"])
+            messages.append((told["type"], told))
+    return messages
+
+
+def _qwen_tool(ran, **kw):
+    def handler(args, ctx):
+        ran.append(args)
+        ctx.window("open")
+        ctx.back("qwen:session")
+        return "Open."
+    return Tool("open_qwen_code", "Open.", {"type": "object", "properties": {}}, handler, changes_state=True,
+                note="opened Qwen Code", typed_ok=True, thinks=True, backs_figures=False, **kw)
+
+
+def test_a_typed_turn_opens_the_pane_after_thinking():
+    ran = []
+    llm = ScriptedToolLlm(["Sure.", [ToolCall("c1", "open_qwen_code", "{}")]], [[ToolCall("c2", "open_qwen_code", "{}")]],
+                          ["Qwen Code is open."])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, tools=ToolBox([_qwen_tool(ran)])))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _type(ws, "bring up the coder")  # no skill loads for this
+        messages = _read_turn(ws)
+    assert ran == [{}]  # not on the round that hadn't thought
+    assert ("window", {"type": "window", "qwen": "open"}) in [(k, m) for k, m in messages if k == "window"]
+    assert messages[-1][1]["tools"] == ["opened Qwen Code"]
+    assert _texts_of(messages) == ["Sure.", "Qwen Code is open."]
+
+
+def test_a_claim_about_work_nothing_backs_is_not_spoken():
+    from app.truth import WORK_NOTE
+    ran = []
+    llm = ScriptedToolLlm(["I've opened Qwen Code."], [[ToolCall("c1", "open_qwen_code", "{}")]], ["It's open now."])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, tools=ToolBox([_qwen_tool(ran)])))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _type(ws, "open Qwen Code")
+        messages = _read_turn(ws)
+    assert ran == [{}] and _texts_of(messages) == ["It's open now."]
+    assert llm.calls[1][0] == {"role": "system", "content": WORK_NOTE}

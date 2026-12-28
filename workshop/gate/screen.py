@@ -21,6 +21,10 @@ from gate.hold import Hold
 WORKSHOP = Path(__file__).resolve().parents[2] / "deploy" / "mindforge" / "workshop" / "workshop"
 BOX = "friday-workshop"
 STARTS = ("attach", "new", "continue")
+TALK_SECONDS = 30.0    # starting Qwen Code takes a few of them
+TALK_BYTES = 64 * 1024 # the most the box may answer
+ASK_BYTES = 32 * 1024  # the most that is passed on
+STUCK_SECONDS = 20     # a step came back, the model isn't asked, nothing more happens
 LEAVE = b"\x1b[9999~"  # tmux.conf: this viewer goes, the session stays
 LEAVE_SECONDS = 3.0
 SIZE_SECONDS = 5.0     # how long to wait for the viewer's first size
@@ -44,6 +48,38 @@ async def ask_box() -> dict:
         code = None
     # 0: there is one. 3: none. 4: her copy of the code is still being fetched.
     return {"running": code in (0, 3, 4), "session": code == 0}
+
+
+async def talk_to_box(*what: str, words: bytes = b"") -> dict:
+    """Run talk.py in the box. What it answers is the box's word, nothing more."""
+    try:
+        process = await asyncio.create_subprocess_exec(
+            "podman", "exec", "-i", BOX, "/opt/friday/talk.py", *what,
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    except OSError:
+        return {"ok": False, "why": "My box isn't running."}
+    try:
+        async with asyncio.timeout(TALK_SECONDS):
+            with contextlib.suppress(OSError):
+                process.stdin.write(words)
+                await process.stdin.drain()
+                process.stdin.close()
+            told = b""
+            while len(told) <= TALK_BYTES and (piece := await process.stdout.read(READ_BYTES)):
+                told += piece
+            if len(told) <= TALK_BYTES:
+                await process.wait()
+        answer = json.loads(told) if len(told) <= TALK_BYTES else None
+        if isinstance(answer, dict) and isinstance(answer.get("ok"), bool):
+            return answer
+    except (TimeoutError, ValueError):
+        pass
+    finally:
+        if process.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
+            await process.wait()
+    return {"ok": False, "why": "My box isn't running." if process.returncode in (125, 126, 127) else "My box didn't answer."}
 
 
 def view(start: str) -> list[str]:
@@ -127,8 +163,9 @@ class Terminal:
 
 
 class ScreenGate:
-    def __init__(self, hold: Hold, working: Callable[[], bool] = lambda: False, ask=ask_box, command=view):
-        self._hold, self._working, self._ask, self._command = hold, working, ask, command
+    def __init__(self, hold: Hold, working: Callable[[], bool] = lambda: False, ask=ask_box, command=view,
+                 talk=talk_to_box):
+        self._hold, self._working, self._ask, self._command, self._talk = hold, working, ask, command, talk
 
     async def __call__(self, scope, receive, send) -> None:
         if scope["type"] == "lifespan":
@@ -148,11 +185,31 @@ class ScreenGate:
             self._hold.hold()
         elif what == ("POST", "/release"):
             self._hold.release()
+        elif what == ("GET", "/report"):
+            status, body = 200, json.dumps(await self._report()).encode()
+        elif what in (("POST", "/begin/new"), ("POST", "/begin/continue")):
+            status, body = 200, json.dumps(await self._talk("begin", scope["path"].rpartition("/")[2])).encode()
+        elif what == ("POST", "/stop"):
+            status, body = 200, json.dumps(await self._talk("stop")).encode()
+        elif what == ("POST", "/ask"):
+            words = await _body(receive)
+            if words is None:
+                status = 413
+            else:
+                status, body = 200, json.dumps(await self._talk("ask", words=words)).encode()
         else:
             status = 404
         await send({"type": "http.response.start", "status": status, "headers": [
             (b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())]})
         await send({"type": "http.response.body", "body": body})
+
+    async def _report(self) -> dict:
+        report = await self._talk("report")
+        # Stopped while a step ran, it says nothing more: only the silence shows it.
+        if (report.get("state") == "working" and report.get("now") is None and not self._working()
+                and isinstance(report.get("quiet"), int) and report["quiet"] > STUCK_SECONDS):
+            report["state"] = "stopped"
+        return report
 
     async def _screen(self, scope, receive, send) -> None:
         await receive()  # websocket.connect
@@ -218,6 +275,17 @@ class ScreenGate:
         if over:
             await say({"type": "ended"})
             await send({"type": "websocket.close", "code": 1000})
+
+
+async def _body(receive) -> bytes | None:
+    told = b""
+    while True:
+        message = await receive()
+        told += message.get("body", b"")
+        if len(told) > ASK_BYTES or message["type"] == "http.disconnect":
+            return None
+        if not message.get("more_body"):
+            return told
 
 
 def _size(message: dict) -> tuple[int, int] | None:

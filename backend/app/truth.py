@@ -13,6 +13,11 @@ CLAIM_NOTE = (
     "You said a change happened (to voice ID or a name), but no tool made it. "
     "Call the tool that makes the change now, or say plainly that it hasn't happened."
 )
+WORK_NOTE = (
+    "You said something about Qwen Code or its work that nothing backs. Call the Qwen Code tool "
+    "that does it or tells you now, and say only what its result says."
+)
+WORK_TEXT = "I'm not sure about that; I'd have to check on Qwen Code first."
 NOT_MADE_TEXT = "I haven't made that change."
 UNCHECKED_TEXT = "I couldn't check that just now."
 
@@ -123,6 +128,42 @@ _CLAIMS = (
         rf"\b(?:I'?ve|I have|I|has been|have been|was)\s+(?:forgot(?:ten)?|removed|deleted)\b", re.IGNORECASE), _SAMPLE_RE),
 )
 
+# Claims about Qwen Code's work, and the fact (tools/qwen.py) that makes each true.
+_QWEN = re.compile(r"\bqwen\b", re.IGNORECASE)
+_ANY = re.compile(r"")
+_BY = r"(?:I|we|it|qwen(?:\s+code)?)(?:'?ve|'s|\s+have|\s+has)?\s+(?:just\s+|now\s+|already\s+|also\s+|successfully\s+)*"
+_WORK_CLAIMS = (
+    ("qwen:pushed", re.compile(
+        rf"\b{_BY}(?:pushed|merged|deployed)\b"
+        rf"|\b{_BY}(?:opened|created|submitted|made)\s+(?:a|the|your)\s+(?:new\s+)?(?:pull\s+request|PR)\b"
+        r"|\b(?:has|have|been|was|were|is|are)\s+(?:now\s+|just\s+)?(?:pushed|merged|deployed)\b"
+        r"|\b(?:pull\s+request|PR)\s+(?:is|was|has\s+been)\s+(?:now\s+)?(?:open(?:ed)?|created|submitted|ready|up)\b",
+        re.IGNORECASE), _ANY),
+    ("qwen:passed", re.compile(
+        r"\btests?\b[^.?!;]{0,30}\b(?:pass(?:ed|es|ing)?|succeed(?:ed)?|green)\b"
+        r"|\b(?:pass(?:ed|es|ing)?)\b[^.?!;]{0,20}\btests?\b", re.IGNORECASE), _ANY),
+    ("qwen:done", re.compile(
+        r"\bqwen(?:\s+code)?(?:'s|\s+has|\s+is)?\s+(?:now\s+|just\s+|already\s+|all\s+)*(?:finished|done|completed?)\b"
+        r"|\b(?:the\s+)?(?:work|job|task|change|fix)\s+(?:is|has\s+been)\s+(?:now\s+)?(?:finished|done|complete(?:d)?)\b",
+        re.IGNORECASE), _ANY),
+    ("qwen:worked", re.compile(
+        rf"\b(?:it|qwen(?:\s+code)?)(?:'s|\s+has)?\s+(?:just\s+|now\s+|already\s+|also\s+)*"
+        r"(?:fixed|wrote|written|added|created|changed|updated|edited)\b", re.IGNORECASE), _QWEN),
+    ("qwen:asked", re.compile(
+        r"\b(?:I'?ve|I\s+have|I)\s+(?:just\s+|now\s+|already\s+)*(?:asked|told|passed|sent|handed|given|gave|started|had)\b"
+        r"|\bqwen(?:\s+code)?(?:'s|\s+is)\s+(?:now\s+|already\s+|still\s+)*(?:working|on\s+it|running|starting|busy)\b",
+        re.IGNORECASE), _QWEN),
+    ("qwen:window", re.compile(
+        r"\b(?:I'?ve|I\s+have|I)\s+(?:just\s+|now\s+)*(?:opened|closed|stopped)\b"
+        r"|\bqwen(?:\s+code)?(?:'s|\s+is)\s+(?:now\s+)?(?:open|closed|stopped)\b", re.IGNORECASE), _QWEN),
+)
+# Not a claim: denied, supposed, planned or asked for.
+_NOT_CLAIMED = re.compile(
+    r"\b(?:not|never|no|none|nothing|if|once|until|unless|when|whether|should|would|could|can|will|make\s+sure|to\s+see|"
+    r"before|after|haven't|hasn't|isn't|aren't|wasn't|weren't|didn't|doesn't|don't|won't|can't|couldn't|failed)\b|\b\w+'ll\b", re.IGNORECASE)
+_BACKED_BY = {"qwen:window": ("qwen:session", "open_qwen_code", "close_qwen_code", "stop_qwen_code"),
+              "qwen:asked": ("ask_qwen_code",)}
+
 
 def _round(x: float) -> int:
     return math.floor(x + 0.5)
@@ -139,6 +180,8 @@ class TruthCheck:
         self._decimals: set[str] = set()
         self._ran: set[str] = set()
         self._tried: set[str] = set()
+        self._backed: set[str] = set()
+        self.about_work = False  # this turn is about Qwen Code: "the tests pass" is a claim
         for text in sources:
             self.add(text)
         for text in voice_sources:
@@ -151,6 +194,10 @@ class TruthCheck:
     def tried(self, tool_name: str) -> None:
         """A tool was called this turn, whatever came of it."""
         self._tried.add(tool_name)
+
+    def back(self, fact: str) -> None:
+        """A tool or its report makes this true."""
+        self._backed.add(fact)
 
     def add(self, text: str) -> None:
         text = words_to_digits(text)
@@ -170,7 +217,8 @@ class TruthCheck:
     def check(self, sentence: str) -> str | None:
         """"weather" or "voice" when the sentence holds a live figure that no
         source backs, "claim" when it says a voice change happened that no tool
-        did this turn, else None."""
+        did this turn, "work" when it says something of Qwen Code's work that no
+        report backs, else None."""
         sentence = words_to_digits(sentence)
         kind = self._figure_kind(sentence)
         if kind is not None:
@@ -181,6 +229,14 @@ class TruthCheck:
             done = bool(self._tried) if tool == "tried:" else tool in self._ran
             if not done and pattern.search(sentence) and context.search(sentence):
                 return "claim"
+        if _NOT_CLAIMED.search(sentence):
+            return None
+        for fact, pattern, context in _WORK_CLAIMS:
+            if not (self.about_work or _QWEN.search(sentence)):
+                break
+            if pattern.search(sentence) and context.search(sentence) and fact not in self._backed \
+                    and not any(also in self._ran or also in self._backed for also in _BACKED_BY.get(fact, ())):
+                return "work"
         return None
 
     def _figure_kind(self, sentence: str) -> str | None:

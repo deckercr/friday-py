@@ -41,6 +41,10 @@ class ToolContext:
     # A state-changing handler calls this right before its write; False means
     # the call was already given up on and it must write nothing.
     may_write: Callable[[], bool] = lambda: True
+    # Tells the window something ("open", "close" or "refresh" the Qwen Code pane).
+    window: Callable[[str], None] = lambda what: None
+    # A fact this turn may now state (see truth.py).
+    back: Callable[[str], None] = lambda fact: None
 
 
 @dataclass(frozen=True)
@@ -52,6 +56,9 @@ class Tool:
     timeout_s: float = 5.0
     changes_state: bool = False
     note: str = ""
+    typed_ok: bool = False  # a typed message may use it although it changes something
+    thinks: bool = False  # never called without reasoning first
+    backs_figures: bool = True  # figures in its result may be stated as live ones
 
 
 _TYPES = {
@@ -83,17 +90,25 @@ def _validate(schema: dict, args: dict) -> str | None:
 
 
 class ToolBox:
-    def __init__(self, tools: list[Tool]):
+    def __init__(self, tools: list[Tool], work=None):
+        self.work = work  # QwenWork, for what she is told of it each turn
         self._tools = {t.name: t for t in tools}
 
     def schemas(self, typed: bool) -> list[dict]:
+        return self._schemas(lambda t: not typed or t.typed_ok or not t.changes_state)
+
+    def lookups(self) -> list[dict]:
+        """The tools that only look up live figures."""
+        return self._schemas(lambda t: t.backs_figures and not t.changes_state)
+
+    def _schemas(self, wanted: Callable[[Tool], bool]) -> list[dict]:
         return [
             {
                 "type": "function",
                 "function": {"name": t.name, "description": t.description, "parameters": t.parameters},
             }
             for t in self._tools.values()
-            if not (typed and t.changes_state)
+            if wanted(t)
         ]
 
     def get(self, name: str) -> Tool | None:
@@ -131,7 +146,7 @@ class ToolBox:
         reason = _validate(tool.parameters, args)
         if reason:
             return f"Invalid arguments for {name}: {reason}.", "error"
-        if tool.changes_state and ctx.typed:
+        if tool.changes_state and ctx.typed and not tool.typed_ok:
             return "That can't be done from a typed message.", "refused"
 
         box: dict = {}

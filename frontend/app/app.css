@@ -41,6 +41,7 @@ body { background: #14161c; color: #dfe3ea; font: 13px system-ui, sans-serif; }
 .bubble .muted, .bubble .label { color: #9aa3b2; font-size: 11px; }
 .bubble .label { display: block; font-style: italic; }
 .bubble .label.failed { color: #d9737b; }
+.bubble.notice { align-self: stretch; max-width: none; background: none; border: 1px solid #262b36; color: #a9b1c0; font-size: 12px; white-space: pre-wrap; }
 .divider { border-top: 1px solid #262b36; margin: 4px 0; flex: none; }
 .composer { display: flex; gap: 8px; padding: 10px 14px; border-top: 1px solid #262b36; }
 .composer textarea { flex: 1; resize: none; background: #1e222b; color: #dfe3ea; border: 1px solid #262b36; border-radius: 8px; padding: 7px 10px; font: inherit; }

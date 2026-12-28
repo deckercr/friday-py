@@ -543,6 +543,14 @@ class FridayApp:
                     else:
                         self._listener.mark_sending_finished(answered=False)
 
+    def _show_qwen(self, what) -> None:
+        """She was asked to open or close the Qwen Code pane."""
+        if what not in ("open", "close", "refresh"):
+            return
+        if what == "open":
+            self._open_window()  # nothing if it is there; a new one hears of it once it is
+        self._publish({"type": "qwen", "show": what})
+
     def _open_window(self, icon=None, item=None) -> None:
         try:
             self._window.open()
@@ -749,6 +757,9 @@ class FridayApp:
                     continue
                 if kind == "tools":
                     tools = list(payload)
+                    continue
+                if kind == "window":
+                    self._show_qwen(payload)
                     continue
                 if self._barge_state() == "confirmed":
                     continue  # she stopped: drain the rest of the reply unplayed

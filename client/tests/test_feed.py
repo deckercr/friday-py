@@ -277,3 +277,35 @@ def test_connection_commands_reach_on_command(feed):
             client.send(json.dumps(command))
         assert wait_for(lambda: len(feed.commands) == 3)
     assert feed.commands == commands
+
+
+def _shown(client):
+    """What a window hears of the Qwen Code pane as it connects."""
+    feed_says = []
+    try:
+        while True:
+            feed_says.append(recv_json(client, timeout=0.3))
+    except TimeoutError:
+        return [e["show"] for e in feed_says if e["type"] == "qwen"]
+
+
+def test_a_window_still_starting_hears_that_the_pane_was_asked_for_once(feed):
+    feed.publish({"type": "qwen", "show": "open"})
+    with open_client(feed) as client:
+        assert _shown(client) == ["open"]
+        feed.publish({"type": "qwen", "show": "close"})
+        assert _shown(client) == ["close"]
+    with open_client(feed) as again:
+        assert _shown(again) == []
+
+
+def test_an_old_or_withdrawn_wish_for_the_pane_is_forgotten(feed, monkeypatch):
+    feed.publish({"type": "qwen", "show": "open"})
+    feed.publish({"type": "qwen", "show": "close"})
+    with open_client(feed) as client:
+        assert _shown(client) == []
+    assert wait_for(lambda: not feed.has_clients)
+    monkeypatch.setattr("feed._QWEN_OPEN_SECONDS", 0)
+    feed.publish({"type": "qwen", "show": "open"})
+    with open_client(feed) as client:
+        assert _shown(client) == []

@@ -20,8 +20,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends tmux && rm -rf 
 RUN usermod -l friday -d /home/friday node && groupmod -n friday node && rm -rf /home/node \
  && install -d -o friday -g friday /home/friday
 COPY qwen-settings.json /etc/qwen-code/settings.json
-COPY ccstatusline.json statusline.py start-inside.sh session.sh tmux.conf /opt/friday/
-RUN chmod 755 /opt/friday /opt/friday/start-inside.sh /opt/friday/session.sh /opt/friday/statusline.py && chmod 644 /opt/friday/ccstatusline.json /opt/friday/tmux.conf /etc/qwen-code/settings.json
+COPY ccstatusline.json statusline.py start-inside.sh session.sh talk.py tmux.conf /opt/friday/
+RUN chmod 755 /opt/friday /opt/friday/start-inside.sh /opt/friday/session.sh /opt/friday/talk.py /opt/friday/statusline.py && chmod 644 /opt/friday/ccstatusline.json /opt/friday/tmux.conf /etc/qwen-code/settings.json
 
 ENV HTTP_PROXY=http://127.0.0.1:3128 HTTPS_PROXY=http://127.0.0.1:3128 NO_PROXY=127.0.0.1,localhost \
     http_proxy=http://127.0.0.1:3128 https_proxy=http://127.0.0.1:3128 no_proxy=127.0.0.1,localhost \

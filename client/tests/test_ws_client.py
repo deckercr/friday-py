@@ -509,3 +509,9 @@ def test_voice_id_message_is_yielded():
 
     assert ("voice_id", voice_id) in events
     assert events.index(("voice_id", voice_id)) > events.index(("response_text", "Hi."))
+
+
+def test_read_reply_passes_on_what_the_window_should_show():
+    connection = FakeConnection([json.dumps({"type": "window", "qwen": "open"}),
+                                 json.dumps({"type": "response_complete", "written": "Hi."})])
+    assert list(FridayClient(connection)._read_reply()) == [("window", "open"), ("written", "Hi.")]

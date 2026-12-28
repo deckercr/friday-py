@@ -1,9 +1,17 @@
 import logging
+import re
 
 import numpy as np
 from faster_whisper import WhisperModel
 
 logger = logging.getLogger(__name__)
+# How Whisper writes a name it doesn't know.
+_QWEN_CODE = re.compile(r"\b(?:qu?w?[ei]nn?s?|kw[ei]n|gw[ei]n+|queen|quinn|qu[ao]n)[\s-]?(code|coder)\b", re.IGNORECASE)
+
+
+def hear_names(text: str) -> str:
+    """The names this assistant knows, spelled right."""
+    return _QWEN_CODE.sub("Qwen Code", text)
 
 
 class SpeechToText:
@@ -40,4 +48,4 @@ class SpeechToText:
             if not segments:
                 logger.info("probe heard nothing")
             segments = [s for s in segments if s.no_speech_prob < max_no_speech_prob]
-        return " ".join(segment.text.strip() for segment in segments)
+        return hear_names(" ".join(segment.text.strip() for segment in segments))

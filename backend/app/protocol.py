@@ -48,6 +48,13 @@ class ResponseCompleteMessage:
 
 
 @dataclass
+class WindowMessage:
+    """Server -> client: open, close or refresh the Qwen Code pane."""
+    qwen: str
+    type: str = "window"
+
+
+@dataclass
 class MaybeInterruptMessage:
     """Client -> server: the user started talking over the reply. Playback is
     paused; audio is about 1 s of their voice, base64 16 kHz mono int16."""

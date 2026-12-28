@@ -92,6 +92,25 @@ ENROLMENT = Skill(
     "what it returns. Never say a voice was learned unless a tool returned ok.",
 )
 
+QWEN = Skill(
+    "qwen code",
+    re.compile(r"\bqwen\b|\byour\s+(?:own\s+)?(?:box|workshop|code|source)\b|\bpull\s+request\b"
+               r"|\b(?:search|look(?:ing)?\s+(?:it\s+|that\s+|this\s+)?up|find)\b[^.?!]*\b(?:web|online|internet)\b"
+               r"|\b(?:web\s?site|web\s?page|url|https?)\b", _I),
+    "working with Qwen Code, the coding program in your own box. 'Open' or 'close' it: call open_qwen_code or "
+    "close_qwen_code. Anything to build, fix, run, test, review or look up on the web: call ask_qwen_code with the whole "
+    "job in plain words, then say in one sentence that it's on it; a note appears in the chat when it ends, so never promise to speak up yourself. 'How is it going', 'is it done', 'what did it do': "
+    "call qwen_code_status and answer in a sentence or two from the report. 'Stop it': call stop_qwen_code. The user's "
+    "words come from speech recognition, so read 'Quinn code' or 'Queen code' as Qwen Code. Never say something was "
+    "asked, opened, finished, tested or fixed unless a tool said so this turn. You can't push code or open pull "
+    "requests yet; if asked, say so.",
+)
+_PROGRESS = re.compile(
+    r"\bhow(?:'s|\s+is|\s+are)\s+(?:it|that|things|the\s+\w+)\b|\bis\s+(?:it|that)\s+(?:done|finished|ready|working|still)\b"
+    r"|\b(?:progress|status|finished|done\s+yet)\b|\bwhat\s+(?:did|has|is)\s+it\b|\bdid\s+it\b"
+    r"|\b(?:stop|cancel|close|open|tell|ask|have)\s+(?:it|that)\b|\b(?:the\s+)?tests?\b", _I)
+
+
 _CHECK = r"\b(?:check|verify|confirm|make\s+sure|double[\s-]check|see\s+if)\b"
 IDENTITY = Skill(
     "identity",
@@ -117,17 +136,21 @@ def is_check(transcript: str) -> bool:
     text = transcript or ""
     return bool(_IS_CHECK.search(text) or _ASKS.match(text))
 
-SKILLS = (NAME, IDENTITY, LEVELS, REMOVAL, ENROLMENT)
+SKILLS = (NAME, IDENTITY, LEVELS, REMOVAL, ENROLMENT, QWEN)
 
 
 def skills_for(transcript: str, last_reply: str | None, *, proposal_waits: bool = False,
-               undoable: bool = False) -> list[Skill]:
+               undoable: bool = False, work: bool = False) -> list[Skill]:
     """The skills whose triggers match the user's words or her last reply; the
     levels skill by wants_level_step (proposal_waits: a level proposal waits
-    for a yes; undoable: a level change can still be undone)."""
+    for a yes; undoable: a level change can still be undone; work: Qwen Code was
+    given something lately)."""
     found = [s for s in SKILLS
              if (wants_level_step(transcript, proposal_waits, undoable) if s is LEVELS
                  else s.matches(transcript, last_reply))]
+    # While Qwen Code has work of hers, "how's it going?" is about that.
+    if work and QWEN not in found and _PROGRESS.search(transcript or ""):
+        found.append(QWEN)
     # "Verify my name is Rick" checks the name; it asks for no change.
     if IDENTITY in found and is_check(transcript):
         found = [s for s in found if s is not NAME]

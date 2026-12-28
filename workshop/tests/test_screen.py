@@ -187,3 +187,60 @@ while True:
         server.should_exit = True
         await asyncio.wait_for(serving, 10)
     asyncio.run(go())
+
+
+def asking(answer, working=False):
+    said = []
+
+    async def talk(*what, words=b""):
+        said.append((*what, words))
+        return dict(answer)
+    return ScreenGate(Hold(), working=lambda: working, ask=None, talk=talk), said
+
+
+def ask_gate(gate, *requests):
+    async def go():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(gate), base_url="http://x") as http:
+            return [await http.request(method, path, content=body) for method, path, body in requests]
+    return asyncio.run(go())
+
+
+def test_friday_talks_to_the_box():
+    gate, said = asking({"ok": True})
+    answers = ask_gate(gate, ("POST", "/begin/new", b""), ("POST", "/begin/continue", b""), ("POST", "/stop", b""),
+                       ("POST", "/ask", "Größe".encode()), ("POST", "/begin/other", b""), ("GET", "/ask", b""),
+                       ("POST", "/ask", b"x" * (screen.ASK_BYTES + 1)))
+    assert [a.status_code for a in answers] == [200, 200, 200, 200, 404, 404, 413]
+    assert said == [("begin", "new", b""), ("begin", "continue", b""), ("stop", b""), ("ask", "Größe".encode())]
+
+
+@pytest.mark.parametrize("report,busy,state", [
+    ({"state": "working", "now": None, "quiet": 60}, False, "stopped"),
+    ({"state": "working", "now": None, "quiet": 60}, True, "working"),
+    ({"state": "working", "now": {"tool": "x"}, "quiet": 600}, False, "working"),
+    ({"state": "working", "now": None, "quiet": 3}, False, "working"),
+    ({"state": "done", "now": None, "quiet": 60}, False, "done"),
+])
+def test_silence_after_a_step_is_a_stop(report, busy, state):
+    gate, _ = asking({"ok": True, **report}, busy)
+    assert ask_gate(gate, ("GET", "/report", b""))[0].json()["state"] == state
+
+
+@pytest.mark.parametrize("script,ok,why", [
+    ("import sys; print('{\"ok\": true, \"n\": %d}' % len(sys.stdin.read()))", True, None),
+    ("print('nonsense')", False, "answer"),
+    ("print('[1]')", False, "answer"),
+    ("print('x' * 200000)", False, "answer"),
+    ("import time; time.sleep(30)", False, "answer"),
+    ("raise SystemExit(125)", False, "running"),
+])
+def test_what_the_box_answers_is_not_trusted(monkeypatch, script, ok, why):
+    real = asyncio.create_subprocess_exec
+
+    async def instead(*_, **kw):
+        return await real(sys.executable, "-c", script, **kw)
+    monkeypatch.setattr(screen.asyncio, "create_subprocess_exec", instead)
+    monkeypatch.setattr(screen, "TALK_SECONDS", 1.5)
+    answer = asyncio.run(screen.talk_to_box("ask", words=b"hello"))
+    assert answer["ok"] is ok
+    assert answer.get("n") == 5 if ok else why in answer["why"]

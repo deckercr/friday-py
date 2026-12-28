@@ -14,6 +14,11 @@ function startChat({ chat, input, send, light, speaker, codeTab }, { port }) {
       return true;
     },
     connected() { return !!ws && ws.readyState === WebSocket.OPEN; },
+    note(text) { // from the window itself, not from her
+      const atBottom = chat.scrollHeight - chat.scrollTop - chat.clientHeight < 40;
+      bubble("notice", text);
+      if (atBottom) chat.scrollTop = chat.scrollHeight;
+    },
     on(type, fn) { if (!listeners.has(type)) listeners.set(type, []); listeners.get(type).push(fn); },
   };
   let replyBubble = null;   // the left bubble the next `reply` text joins
@@ -167,7 +172,7 @@ function startChat({ chat, input, send, light, speaker, codeTab }, { port }) {
   }
 
   function onMessage(ev) {
-    if (["mic", "audio", "mic_status", "mic_level", "server", "server_saved", "server_found", "device_key"].includes(ev.type)) return emit(ev.type, ev); // not chat: no bubbles, no scrolling
+    if (["mic", "audio", "mic_status", "mic_level", "server", "server_saved", "server_found", "device_key", "qwen"].includes(ev.type)) return emit(ev.type, ev); // not chat: no bubbles, no scrolling
     if (ev.type === "level") return apply(ev);  // no layout reads or scrolling
     const atBottom = chat.scrollHeight - chat.scrollTop - chat.clientHeight < 40;
     if (ev.type === "history") {

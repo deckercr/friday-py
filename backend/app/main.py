@@ -22,6 +22,7 @@ from app.identity import PeopleCache
 from app.tools import ToolBox
 from app.tools.clock import current_time_tool
 from app.tools.people import people_tools
+from app.tools.qwen import QwenWork, qwen_tools
 from app.tools.voice import voice_tools
 from app.tools.weather import OpenMeteo, weather_tool
 from app.tts import TextToSpeech
@@ -49,6 +50,7 @@ def build_app(pairing: Pairing | None = None):
         model=os.environ.get("FRIDAY_LLM_MODEL", DEFAULT_MODEL),
     )
     activity = TurnActivity(box=HoldBox())
+    work = QwenWork()
     memory = build_memory(
         os.environ.get("FRIDAY_DATABASE_URL"),
         os.environ.get("FRIDAY_EMBED_URL", DEFAULT_EMBED_URL),
@@ -78,13 +80,14 @@ def build_app(pairing: Pairing | None = None):
         voiceprints=memory.voiceprints if memory is not None else None,
         store=memory.store if memory is not None else None,
         tools=ToolBox([
+            *qwen_tools(work, people),
             current_time_tool(), weather_tool(settings, open_meteo),
             *(voice_tools(memory.voiceprints, memory.voicelevels, memory.voiceprints.person_name)
               if memory is not None and memory.voiceprints is not None
               and memory.voicelevels is not None else []),
             *(people_tools(memory.store, memory.voiceprints, people)
               if memory is not None and people is not None else []),
-        ]),
+        ], work=work),
         people=people,
     )
     app.include_router(status_router(SystemStatus()))
@@ -107,7 +110,7 @@ def build_app(pairing: Pairing | None = None):
     )))
     app.include_router(avatar_router(AVATAR_PATH))
     app.include_router(devices_router(pairing or Pairing()))
-    app.include_router(qwen_router())
+    app.include_router(qwen_router(work=work))
     app.mount("/app", StaticFiles(directory=str(BASE_DIR.parent / "frontend" / "app"), html=True), name="app")
     app.mount("/", StaticFiles(directory=str(BASE_DIR.parent / "frontend"), html=True), name="frontend")
     return app

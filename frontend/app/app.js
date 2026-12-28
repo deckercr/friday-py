@@ -36,4 +36,6 @@ window.fridayQwen = startQwen({
   pane: document.getElementById("qwen"),
   button: document.getElementById("qwen-toggle"),
   backTo: document.getElementById("chat-input"),
+  note: (text) => window.fridayTray.note(text),
 });
+window.fridayTray.on("qwen", (ev) => window.fridayQwen.told(ev.show));

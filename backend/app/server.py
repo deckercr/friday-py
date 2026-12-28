@@ -9,7 +9,7 @@ import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
 
 import numpy as np
@@ -22,6 +22,7 @@ from app.protocol import (
     PartialTranscriptMessage,
     ResponseCompleteMessage,
     ResumeMessage,
+    WindowMessage,
     SAMPLE_RATE,
     ResponseTextMessage,
     TranscriptMessage,
@@ -53,7 +54,9 @@ from app.skills import is_check, skill_lines, skills_for
 from app.speech import FenceFilter, ToolCallFilter, strip_tool_calls, to_speech
 from app.enrolment import STOPPED_TEXT, Enrolment, parse_command
 from app.tools import ToolBox, ToolContext
-from app.truth import CLAIM_NOTE, NOT_MADE_TEXT, TRUTH_NOTE, UNCHECKED_TEXT, TruthCheck
+from app.truth import (
+    CLAIM_NOTE, NOT_MADE_TEXT, TRUTH_NOTE, UNCHECKED_TEXT, WORK_NOTE, WORK_TEXT, TruthCheck,
+)
 from app.tools.clock import now_line
 from app.tools.levels import EXPIRES_SECONDS, Proposal
 from app.memory.voicelevels import DEFAULT_BETWEEN
@@ -1748,6 +1751,8 @@ def _generate_and_synthesize(
     turn has committed (gate.committed) and never after a cancel."""
     cancel = cancel if cancel is not None else threading.Event()
     ctx = ctx if ctx is not None else ToolContext()
+    ctx = replace(ctx, window=lambda what: result_queue.put(("window", what, None)),
+                  back=truth.back if truth is not None else ctx.back)
     schemas = (tools.schemas(ctx.typed) or None) if tools is not None else None
     fences = FenceFilter()
     chunker = SentenceChunker(min_words=MIN_SPOKEN_WORDS)
@@ -1775,6 +1780,8 @@ def _generate_and_synthesize(
             if kind is not None:
                 if kind == "claim":
                     logger.info("truth check caught a change claim no tool made")
+                elif kind == "work":
+                    logger.info("truth check caught a claim about Qwen Code nothing backs")
                 else:
                     logger.info("truth check caught a %s figure with no source", kind)
                 caught = kind
@@ -1938,10 +1945,12 @@ def _generate_and_synthesize(
                 truth.tried(call.name)
             if status == "ok" and forced is not None and call.name == forced:
                 forced_done = True
-            if status == "ok" and ctx.session is not None:
+            figures = tool is None or tool.backs_figures
+            if status == "ok" and ctx.session is not None and figures:
                 ctx.session.add_result(result)
             if status == "ok" and truth is not None:
-                truth.add(result)
+                if figures:
+                    truth.add(result)
                 truth.ran(call.name)
             if status == "ok" and tool is not None and tool.note:
                 result_queue.put(("tool", tool.note, None))
@@ -1954,7 +1963,7 @@ def _generate_and_synthesize(
         """A round was stopped by the truth check: what was spoken stays as the
         round's text (code blocks too are dropped), with fresh splitters."""
         nonlocal chunker, fences, caught
-        note = CLAIM_NOTE if caught == "claim" else TRUTH_NOTE
+        note = {"claim": CLAIM_NOTE, "work": WORK_NOTE}.get(caught, TRUTH_NOTE)
         close_stream()
         said = " ".join(spoken[spoken_before_round:])
         rounds[-1] = [said] if said else []
@@ -1967,7 +1976,7 @@ def _generate_and_synthesize(
             lead.append({"role": "system", "content": note})
 
     def say_unchecked(kind) -> None:
-        text = NOT_MADE_TEXT if kind == "claim" else UNCHECKED_TEXT
+        text = {"claim": NOT_MADE_TEXT, "work": WORK_TEXT}.get(kind, UNCHECKED_TEXT)
         speak([text], check=False)
         rounds.append([text])
 
@@ -1980,7 +1989,7 @@ def _generate_and_synthesize(
         messages = list(history)
         round_no = 0
         force_tool = False
-        read_only = (tools.schemas(True) or None) if tools is not None else None
+        read_only = (tools.lookups() or None) if tools is not None else None
         while not cancel.is_set():
             offer = schemas if round_no < MAX_TOOL_ROUNDS else None
             # The round right after a caught figure must look it up, not guess
@@ -2007,12 +2016,22 @@ def _generate_and_synthesize(
                 kind = caught
                 # The retry thinks: it must look it up or own up, not guess again.
                 think = True
-                force_tool = kind != "claim"
+                force_tool = kind not in ("claim", "work")
                 stop_caught_round(messages)
                 if offer is None:
                     say_unchecked(kind)
                     break
                 round_no += 1
+                continue
+            if calls and offer is not None and not thinking and not isinstance(choice, dict) \
+                    and any(t is not None and t.thinks for t in (tools.get(c.name) for c in calls)):
+                # She reached for it without thinking: the same again, reasoned.
+                logger.info("asking again with thinking before %s", calls[0].name)
+                think = True
+                said = " ".join(spoken[spoken_before:])
+                rounds[-1] = [said] if said else []
+                if said:
+                    messages.append({"role": "assistant", "content": said})
                 continue
             if calls and offer is not None:
                 forced = choice["function"]["name"] if isinstance(choice, dict) else None
@@ -2310,12 +2329,18 @@ async def _handle_utterance(
         details = await _voice_details(tools, match, voice_session) if not typed else None
         if details:
             now += "\nYour voice ID details (current; answer from these): " + details
+        # The work in her box is the admin's business: others aren't told of it.
+        work = tools.work if tools is not None and (
+            typed or (identity.tier == STRONG and identity.speaker_id == PRIMARY_PERSON_ID)) else None
+        working = work.line() if work is not None else None
+        if working:
+            now += "\n" + working
         last_reply = next((m["content"] for m in reversed(history)
                            if m.get("role") == "assistant"), "")
         # A multi-step tool task gets its how-to, and the turn thinks first.
         proposal_waits, undoable = level_state(voice_session)
         skills = skills_for(transcript, last_reply, proposal_waits=proposal_waits,
-                            undoable=undoable)
+                            undoable=undoable, work=working is not None)
         if skills:
             now += "\n" + skill_lines(skills)
             logger.info("skills loaded: %s", ", ".join(sk.name for sk in skills))
@@ -2336,6 +2361,10 @@ async def _handle_utterance(
             [transcript, *(voice_session.recent_texts() if voice_session is not None else [])],
             [now],
         )
+        if working:
+            for fact in work.facts():
+                truth.back(fact)
+        truth.about_work = working is not None or any(sk.name == "qwen code" for sk in skills)
         tool_notes: list[str] = []
 
         async with llm_lock:
@@ -2385,6 +2414,9 @@ async def _handle_utterance(
                     elif kind == "tool":
                         if payload not in tool_notes:
                             tool_notes.append(payload)
+                    elif kind == "window":
+                        if committed:
+                            await websocket.send_text(encode(WindowMessage(qwen=payload)))
                     elif kind == "await_commit":
                         # A draft reached a state-changing tool: it runs only
                         # once the turn is committed.

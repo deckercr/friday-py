@@ -114,6 +114,8 @@ class FridayClient:
                 yield ("response_text", parsed["text"])
                 # Rate of the audio that follows; older servers only sent 16kHz.
                 yield ("sample_rate", int(parsed.get("sample_rate", 16000)))
+            elif kind == "window":
+                yield ("window", parsed.get("qwen"))
             elif kind in _PROBE_ANSWERS:
                 # The answer to a barge-in probe; can land mid-reply.
                 yield (kind, None)
