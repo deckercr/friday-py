@@ -8,7 +8,7 @@ const QWEN_STATE_MS = 5000;
 function startQwen({ pane, button, backTo, storage = window.localStorage }) {
   const at = (name) => pane.querySelector(`[data-qwen="${name}"]`);
   const host = at("screen"), cover = at("cover"), text = at("text"), choices = at("choices"), again = at("again");
-  let term = null, fit = null, socket = null, open = false, tries = 0, retry = null, here = null;
+  let term = null, fit = null, socket = null, open = false, tries = 0, retry = null, here = null, opening = null;
 
   const seen = () => { try { return storage.getItem("qwen-note") === "1"; } catch { return false; } };
   at("note").hidden = seen();
@@ -126,6 +126,7 @@ function startQwen({ pane, button, backTo, storage = window.localStorage }) {
     open = wanted;
     button.classList.toggle("on", open);
     button.setAttribute("aria-expanded", String(open));
+    clearTimeout(opening); // closed and opened again at once: only the last one counts
     if (!open) {
       drop();
       pane.classList.remove("out");
@@ -139,8 +140,7 @@ function startQwen({ pane, button, backTo, storage = window.localStorage }) {
     grow("pane_open", QWEN_PANE_WIDTH);
     pane.classList.add("out");
     // The terminal takes its size once the pane has its own, not on the way.
-    setTimeout(() => {
-      if (!open) return;
+    opening = setTimeout(() => {
       if (!term) makeTerminal();
       refit();
       connect("attach");

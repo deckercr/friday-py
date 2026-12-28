@@ -117,6 +117,14 @@ def test_other_starts_are_refused(gate):
     assert closed.value.code == 1008 and gate[1] == []
 
 
+@pytest.mark.parametrize("origin", ["http://evil.example", "http://testserver", "null"])
+def test_no_web_page_gets_the_screen(gate, origin):
+    with pytest.raises(WebSocketDisconnect):
+        with client(gate[0]).websocket_connect("/api/qwen/screen", headers={"Origin": origin}):
+            pass
+    assert gate[1] == []
+
+
 def test_state_and_no_gate(gate, tmp_path):
     assert client(gate[0]).get("/api/qwen/state").json() == {"working": True}
     nobody = client(tmp_path / "none.sock")
@@ -167,6 +175,21 @@ def test_the_box_is_held_from_the_first_word_until_after_the_turn(quick):
     told.until(["hold", "hold", "release"])
     time.sleep(0.3)
     assert told == ["hold", "hold", "release"]
+
+
+def test_someone_heard_during_a_turn_keeps_the_box_held_after_it():
+    now = [100.0]
+    box = HoldBox(post=lambda what: None, clock=lambda: now[0])
+    box.heard()
+    box.start()
+    now[0] += 2
+    box.stop()
+    assert box._until == 107.0  # her own words don't count again
+    box.start()
+    box.heard()
+    now[0] += 2
+    box.stop()
+    assert box._until == 132.0
 
 
 def test_a_failed_turn_and_one_that_never_comes_let_go_too(quick):
