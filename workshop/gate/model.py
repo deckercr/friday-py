@@ -10,6 +10,7 @@ import logging
 import httpx
 
 MAX_BODY_BYTES = 8 * 1024 * 1024
+MAX_AT_ONCE = 8  # one is answered, the rest wait with their whole request in memory
 log = logging.getLogger("gate")
 
 
@@ -25,6 +26,7 @@ class ModelGate:
     def __init__(self, upstream: str, model: str, places: int = 1, transport: httpx.AsyncBaseTransport | None = None):
         self._model = model
         self._places = asyncio.Semaphore(places)
+        self._inside = 0
         # Reading a very long prompt takes minutes before the first word.
         self._http = httpx.AsyncClient(base_url=upstream, transport=transport, trust_env=False,
                                        timeout=httpx.Timeout(900, connect=10))
@@ -39,6 +41,16 @@ class ModelGate:
                     return
         if scope["type"] != "http":
             return
+        if self._inside >= MAX_AT_ONCE:
+            await self._answer(send, *_problem(503, "Too many requests are waiting for the model"))
+            return
+        self._inside += 1
+        try:
+            await self._serve(scope, receive, send)
+        finally:
+            self._inside -= 1
+
+    async def _serve(self, scope, receive, send) -> None:
         # raw_path: "/v1/../x" and "/v1/%2e%2e/x" are not on the list as sent.
         path = scope.get("raw_path", scope["path"].encode()).decode("latin-1")
         body = b""

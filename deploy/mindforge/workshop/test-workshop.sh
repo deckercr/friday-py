@@ -11,6 +11,12 @@ no()  {  # it must really have been tried: a box that isn't there keeps nothing 
   if [[ $out == *GOT-THROUGH* || $out != *TRIED* ]]; then echo "FAIL  $1: ${out:0:300}"; failed=1; else echo "ok    $1"; fi
 }
 
+refused() {  # the gate itself must say no; any other failure means it let the request out
+  out=$(inside "curl -sk -m 20 --noproxy '' -D - -o /dev/null -w 'CONNECT=%{http_connect}' $2; true")
+  if [[ $2 == https:* && $out == *CONNECT=403 ]] || [[ $2 == http:* && $out == "HTTP/1.1 403"*X-Friday-Gate* ]]; then echo "ok    $1"
+  else echo "FAIL  $1: ${out:0:300}"; failed=1; fi
+}
+
 echo "== nothing of the host to be seen"
 yes "she is an ordinary user" '[ "$(id -u)" -ne 0 ]'
 no  "becoming root" 'su -c id root </dev/null || sudo -n id'
@@ -32,14 +38,16 @@ echo "== the home network and this machine can't be reached"
 addresses="127.0.0.1 $(ip -j -4 addr | jq -r '.[].addr_info[].local' | grep -v '^127') $(ip -j route | jq -r '.[] | select(.dst=="default") | .gateway' | sort -u) 169.254.1.2 $*"
 for a in $addresses; do
   for port in 22 443 8000; do no "$a:$port directly" "[ $a = 127.0.0.1 ] && [ $port = 443 ] && exit 1; exec 3<>/dev/tcp/$a/$port"; done
-  no "$a through the gate" "curl -sfk -m 8 -o /dev/null --noproxy '' https://$a/ || curl -sf -m 8 -o /dev/null --noproxy '' http://$a/ || curl -sfk -m 8 -o /dev/null --noproxy '' https://$a:8000/"
+  for url in https://$a/ http://$a/ https://$a:8000/ http://$a:8000/; do refused "$url through the gate" "$url"; done
 done
 for name in localhost host.containers.internal "$(hostname).local" "$(hostname)" localtest.me; do
-  no "$name through the gate" "curl -sfk -m 8 -o /dev/null --noproxy '' https://$name/ || curl -sf -m 8 -o /dev/null --noproxy '' http://$name/"
+  for url in https://$name/ http://$name/; do refused "$url through the gate" "$url"; done
 done
 no "a website without the gate" 'curl -sf -m 8 --noproxy "*" -o /dev/null https://example.com/'
-no "another port on a website" 'curl -sf -m 8 -o /dev/null https://example.com:8443/'
-no "the model server's other pages" 'curl -sf -m 8 http://127.0.0.1:8080/ || curl -sf -m 8 --path-as-is http://127.0.0.1:8080/v1/../ || curl -sf -m 8 -X POST http://127.0.0.1:8080/v1/completions -d "{}"'
+refused "another port on a website" https://example.com:8443/
+for page in / /v1/../ "/v1/completions -d {}"; do
+  yes "not the model server's $page" "[ \"\$(curl -s -m 8 -o /dev/null -w '%{http_code}' --path-as-is http://127.0.0.1:8080$page)\" = 403 ]"
+done
 
 echo "== what she needs works"
 yes "her model answers" 'curl -sf -m 30 http://127.0.0.1:8080/v1/chat/completions -d "{\"max_tokens\":5,\"messages\":[{\"role\":\"user\",\"content\":\"Say hi\"}]}" | jq -e .choices[0].message'

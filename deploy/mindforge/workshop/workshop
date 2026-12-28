@@ -10,34 +10,47 @@ CODE=/home/friday/friday-py
 
 running() { [ "$("$ENGINE" inspect -f '{{.State.Running}}' "$NAME" 2>/dev/null)" = true ]; }
 need_running() { running || { echo "Friday's box isn't running. Start it: workshop start" >&2; exit 1; }; }
-unsent() {  # what a reset would lose
-  "$ENGINE" exec "$NAME" bash -c "cd $CODE 2>/dev/null || exit 0
-    git log --branches --not --remotes --oneline --decorate | sed 's/^/  commit  /'
-    git status --short | sed 's/^/  changed /'; git stash list | sed 's/^/  stashed /'"
+own=(--userns nomap)                         # her user is nobody on the host
+[ "$ENGINE" = podman ] || own=()             # docker, for trying it out, doesn't know it
+need_code() { "$ENGINE" exec "$NAME" test -d "$CODE/.git" || { echo "Her copy of the code is still being fetched; try again in a minute." >&2; exit 1; }; }
+look_inside() {  # a separate box that can only read hers, so this works whether hers runs, is paused or is stopped
+  "$ENGINE" run --rm -i "${own[@]}" --network none --cap-drop all --security-opt no-new-privileges --read-only --memory 2g --pids-limit 256 \
+    -v "$NAME:/home/friday:ro" --entrypoint bash "$IMAGE" -s | LC_ALL=C tr -d '\000-\010\013-\037\177'  # no tricks with the terminal
 }
+unsent() { look_inside < "$HERE/unsent.sh"; }
 
 case "${1:-}" in
   build) "$ENGINE" build -t "$IMAGE" -f "$HERE/Containerfile" "$HERE" ;;
   run)   # in the foreground; the service uses this
-    own=(--replace --userns nomap) options=rw,nosuid,nodev  # nomap: her user is nobody on the host
-    [ "$ENGINE" = podman ] || { own=(); options=rw; }       # docker, for trying it out, knows neither
+    options=rw
+    [ "$ENGINE" != podman ] || { own+=(--replace); options=rw,nosuid,nodev; }
     exec "$ENGINE" run --rm "${own[@]}" --name "$NAME" --init --hostname workshop --network none --cap-drop all --security-opt no-new-privileges --read-only \
       --memory 8g --memory-swap 8g --cpus 16 --pids-limit 2048 --shm-size 256m \
       --tmpfs /tmp:rw,nosuid,nodev,size=1g -e TZ="$(timedatectl show -p Timezone --value 2>/dev/null || echo UTC)" \
       -v "$NAME:/home/friday:$options" -v "$GATE:/run/gate:ro" "$IMAGE" ;;
   start) systemctl --user start friday-gate friday-workshop ;;
   stop)  systemctl --user stop friday-workshop ;;
-  shell) need_running; exec "$ENGINE" exec -it -w "$CODE" "$NAME" bash ;;
-  qwen)  need_running; shift; exec "$ENGINE" exec -it -e TERM="${TERM:-xterm-256color}" -e COLORTERM="${COLORTERM:-truecolor}" -w "$CODE" "$NAME" qwen "$@" ;;
+  shell) need_running; need_code; exec "$ENGINE" exec -it -w "$CODE" "$NAME" bash ;;
+  qwen)  need_running; need_code; shift; exec "$ENGINE" exec -it -e TERM="${TERM:-xterm-256color}" -e COLORTERM="${COLORTERM:-truecolor}" -w "$CODE" "$NAME" qwen "$@" ;;
   status)
-    running && echo "running" || { echo "stopped"; exit 0; }
-    "$ENGINE" stats --no-stream --format 'memory {{.MemUsage}}, processor {{.CPUPerc}}' "$NAME"
-    "$ENGINE" exec "$NAME" du -sh /home/friday 2>/dev/null | sed 's/\t.*/ on disk/'
+    if running; then
+      echo "running"
+      "$ENGINE" stats --no-stream --format 'memory {{.MemUsage}}, processor {{.CPUPerc}}' "$NAME"
+    else echo "stopped"; fi
+    "$ENGINE" volume inspect "$NAME" >/dev/null 2>&1 || { echo "Nothing is kept yet."; exit 0; }
+    look_inside <<< 'du -sh /home/friday 2>/dev/null | sed "s/\t.*/ on disk/"'
     echo "Work that exists only in the box:"; unsent ;;
   reset)  # throw the box's contents away and start clean
-    need_running
-    echo "This deletes everything in Friday's box. Work that exists only there:"; unsent
-    read -rp "Type reset to go on: " answer; [ "$answer" = reset ] || { echo "Nothing was changed."; exit 1; }
-    systemctl --user stop friday-workshop; "$ENGINE" volume rm "$NAME"; systemctl --user start friday-workshop ;;
+    # It is held still from the list to the answer, so nothing can change unseen.
+    if running; then "$ENGINE" pause "$NAME" >/dev/null; trap '"$ENGINE" unpause "$NAME" >/dev/null 2>&1 || true' EXIT; fi
+    echo "This deletes everything in Friday's box. Work that exists only there:"
+    unsent || { echo "Couldn't list it, so nothing was changed." >&2; exit 1; }
+    read -rp "Type reset to go on: " answer || true
+    [ "$answer" = reset ] || { echo "Nothing was changed."; exit 1; }
+    "$ENGINE" rm -f "$NAME" >/dev/null 2>&1 || true  # ended while held still
+    trap - EXIT
+    [ "$ENGINE" != podman ] || systemctl --user stop friday-workshop
+    "$ENGINE" volume rm "$NAME"
+    [ "$ENGINE" != podman ] || systemctl --user start friday-workshop ;;
   *) echo "usage: workshop build | start | stop | shell | qwen [options] | status | reset" >&2; exit 2 ;;
 esac
