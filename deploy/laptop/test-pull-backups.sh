@@ -52,6 +52,33 @@ test_partial_dump_is_not_copied() {
   check "partial others copied" 2 "$(count "$d/local")"
 }
 
+fake_programs() { # dir home|tailscale|neither
+  mkdir -p "$1/bin"
+  cat > "$1/bin/ssh" <<EOF
+#!/usr/bin/env bash
+echo "\$*" >> "$1/ssh.log"
+case "$2 \$*" in "home "*) exit 0 ;; "tailscale "*HostName=100.64.0.9*) exit 0 ;; esac
+exit 255
+EOF
+  printf '#!/usr/bin/env bash\necho 100.64.0.9\n' > "$1/bin/tailscale"
+  printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$@" > "%s/rsync.log"\n' "$1" > "$1/bin/rsync"
+  chmod +x "$1"/bin/*
+}
+
+test_which_way_to_mindforge() {
+  local d status way
+  for way in home tailscale neither; do
+    d="$TMP/way-$way"; fake_programs "$d" "$way"; make_dumps "$d/local" 20; status=0
+    PATH="$d/bin:$PATH" REMOTE="mindforge:backups/friday/" LOCAL="$d/local/" bash "$SCRIPT" 2>/dev/null || status=$?
+    case "$way" in
+      home) check "home: plain ssh" "ssh -o BatchMode=yes -o ConnectTimeout=10" "$(grep ^ssh "$d/rsync.log")" ;;
+      tailscale) check "away: over tailscale" "ssh -o BatchMode=yes -o ConnectTimeout=10 -o HostName=100.64.0.9" "$(grep ^ssh "$d/rsync.log")" ;;
+      neither) check "neither: fails" 1 "$status"; check "neither: nothing copied or pruned" "20 no" "$(count "$d/local") $([[ -e $d/rsync.log ]] && echo yes || echo no)" ;;
+    esac
+  done
+}
+
+test_which_way_to_mindforge
 test_pull_keeps_newest_14
 test_pull_does_not_delete_when_remote_empty
 test_failed_rsync_does_not_prune

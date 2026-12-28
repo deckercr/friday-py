@@ -226,6 +226,10 @@ class ConnectionManager:
     def mode(self) -> str:
         return self._settings.mode
 
+    def address(self, side: str) -> str:
+        """The saved address for "local" or "remote"; may be blank."""
+        return self._address(side)
+
     # -- requests, from any thread
 
     def set_mode(self, mode) -> None:

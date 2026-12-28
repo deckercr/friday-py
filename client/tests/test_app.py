@@ -3,6 +3,7 @@ import time
 from types import SimpleNamespace
 
 import numpy as np
+import pystray
 import pytest
 
 from audio import MicStalled
@@ -2343,7 +2344,28 @@ def test_tray_menu_offers_the_connection(tmp_path):
     app = _connected_app(tmp_path)
     item = next(i for i in app._icon.menu.items if i.text == "Connection")
     assert [(i.text, i.checked) for i in item.submenu.items] == [
-        ("Automatic", False), ("Local", True), ("Remote (Tailscale)", False)]
+        ("Automatic", False), ("Local", True), ("Remote (Tailscale)", False), (pystray.Menu.SEPARATOR.text, None), ("Approve SSH", None)]
+
+
+def test_the_menu_asks_for_ssh_approval_at_mindforges_tailscale_address(tmp_path, monkeypatch):
+    import app as app_module
+
+    app = _connected_app(tmp_path)
+    asked = []
+    monkeypatch.setattr(app._ssh, "request", lambda: asked.append(app._tailscale_address()))
+    item = next(i for i in app._icon.menu.items if i.text == "Connection")
+    approve = next(i for i in item.submenu.items if i.text == "Approve SSH")
+    monkeypatch.setattr(app._connection, "address", lambda side: "100.64.0.7")
+    approve(app._icon)
+    monkeypatch.setattr(app._connection, "address", lambda side: "")
+    monkeypatch.setattr(app_module, "find_remote", lambda: ["100.64.0.9"])
+    approve(app._icon)
+
+    def missing():
+        raise ValueError("Tailscale isn't running")
+    monkeypatch.setattr(app_module, "find_remote", missing)
+    approve(app._icon)
+    assert asked == ["100.64.0.7", "100.64.0.9", ""]
 
 
 def test_a_given_address_leaves_nothing_to_choose():

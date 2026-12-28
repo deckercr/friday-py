@@ -20,6 +20,9 @@ systemctl --user enable --now friday-backup-pull.timer
 Needs `rsync` and the SSH alias `mindforge` (key login). Dumps land in
 `~/backups/friday-mindforge/`.
 
+Away from home it goes over Tailscale. Tailscale SSH asks for approval in the browser now and then; Friday's tray app
+shows a notification with an **Approve** button when that is due (also in the tray menu, under Connection).
+
 Check it: `systemctl --user list-timers friday-backup-pull.timer` and
 `systemctl --user start friday-backup-pull.service`.
 

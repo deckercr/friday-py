@@ -21,6 +21,7 @@ from find_mindforge import find_local, find_remote
 from mic_status import ECHO_CANCEL_SCRIPT, MicStatus
 from mic_tune import ChunkTap, MicTuner
 from page_proxy import NOT_PAIRED, PageProxy
+from ssh_approval import SshApproval
 from turn_outbox import TurnOutbox
 from wake_listener import CHUNK_SAMPLES, SAMPLE_RATE, WakeWordListener
 from wake_word_model import OpenWakeWordModel
@@ -136,6 +137,10 @@ class FridayApp:
             self._server_url = self._connection.url
             self._window.url = self._page.origin
             self._page.target = lambda: urlsplit(self._server_url).hostname or ""
+        # SSH over Tailscale needs approving in the browser now and then.
+        self._ssh = None
+        if self._connection is not None:
+            self._ssh = SshApproval(lambda: self._connection.address("local"), self._tailscale_address, self._notify)
         self._client = None
         # One reply at a time, held until its playback (or barge-in drain) is
         # over, so the next turn's turn_start follows the "played" report; a
@@ -195,7 +200,18 @@ class FridayApp:
                                     checked=lambda item: self._connection.mode == mode, radio=True)
 
         return [pystray.MenuItem("Connection", pystray.Menu(
-            item("auto", "Automatic"), item("local", "Local"), item("remote", "Remote (Tailscale)")))]
+            item("auto", "Automatic"), item("local", "Local"), item("remote", "Remote (Tailscale)"),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("Approve SSH", lambda icon, item: self._ssh.request())))]
+
+    def _tailscale_address(self) -> str:
+        saved = self._connection.address("remote")
+        if saved:
+            return saved
+        try:
+            return find_remote()[0]
+        except ValueError:
+            return ""
 
     def _notify(self, text: str) -> None:
         try:
@@ -1070,6 +1086,7 @@ class FridayApp:
                 print(NOT_PAIRED)
             self._page.start()
             self._connection.start()
+            self._ssh.start()
         self._send_next_typed()
         self._icon.run()
 
