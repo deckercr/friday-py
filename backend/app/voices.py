@@ -139,20 +139,32 @@ class Voices:
                 self._voices.append(Voice(None, [embedding]))
         return True
 
+    def _unknown(self, embedding: np.ndarray) -> Voice | None:
+        """The followed voice without a name that this sounds like."""
+        return next((v for v in reversed(self._voices) if v.person_id is None and self._score(v, embedding, {}) >= CLEAR), None)
+
+    def follow(self, person_id: int) -> None:
+        """Somebody was just introduced to her."""
+        with self._lock:
+            self._last = self._clock()
+            if all(v.person_id != person_id for v in self._voices):
+                self._voices.append(Voice(person_id))
+
     def learn(self, match, noisy: bool = False) -> None:
         """A whole turn's match: more to go by than the second she was called in.
         In a noisy room it holds the noise as well, so somebody with samples is
-        known by those alone."""
+        known by those alone. It never brings a voice in: only calling her does,
+        and the match may be of somebody else who talked during the turn."""
         if match is None or match.embedding is None or match.reason != "scored":
             return
         embedding = _unit(match.embedding)
         with self._lock:
             if match.best_score is not None and match.best_score >= (match.between_level or 0.35):
                 voice = next((v for v in self._voices if v.person_id == match.best_person_id), None)
-                if voice is None:
-                    self._voices.append(voice := Voice(match.best_person_id))
+                if voice is None and (voice := self._unknown(embedding)) is not None:
+                    voice.person_id = match.best_person_id  # now there was enough to tell who called
             else:
-                voice = next((v for v in reversed(self._voices) if v.person_id is None), None)
+                voice = self._unknown(embedding)
             if voice is not None and not (noisy and voice.person_id is not None):
                 voice.heard = [*voice.heard, embedding][-3:]
 

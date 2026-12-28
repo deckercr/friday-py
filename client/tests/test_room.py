@@ -104,6 +104,29 @@ def test_her_name_over_her_reply_interrupts_at_once_however_quiet():
     assert barged == [1] and listener.barge_in_called and not listener.barge_in_waits
 
 
+def test_her_name_over_her_reply_goes_with_the_turn():
+    called, turns = [], TurnRecorder()
+    listener = _listener(turns, FakeWakeModel(trigger_on_call=1), on_called=called.append)
+    listener.room.level = 8000
+    listener.begin_typed_turn()
+    listener.set_playing(True)
+    for _ in range(12):
+        listener.process_chunk(_chunk(2000))
+    assert turns.starts[0][1] is True and called == [1]
+    listener.turn_ended(1, False)
+    assert listener.room.level == 2000  # somebody else's loudness no longer counts
+
+
+def test_her_own_voice_is_not_the_rooms_noise():
+    listener = _listener(TurnRecorder(), FakeWakeModel())
+    listener.room.level = 4000
+    listener.begin_typed_turn()
+    listener.set_playing(True)
+    for _ in range(400):
+        listener.process_chunk(_chunk(280))
+    assert listener.room.limit == 300
+
+
 def test_called_goes_out_in_its_place_in_the_turn():
     from turn_outbox import CALLED, END, TurnOutbox
     outbox = TurnOutbox(3, True, 0, 0.3)

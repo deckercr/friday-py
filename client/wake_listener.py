@@ -301,9 +301,10 @@ class WakeWordListener:
             if self._muted:
                 return
             if self._state == SENDING:
-                self.room.hear(_rms(chunk))
                 if self._playing:
                     self._check_barge_in_onset(chunk)
+                else:  # what is left of her own voice is not the room
+                    self.room.hear(_rms(chunk))
                 return
             if self._state == CONVERSATION and self._clock() >= self._conversation_deadline:
                 self._conversation_deadline = None
@@ -358,6 +359,15 @@ class WakeWordListener:
             self.barge_in_waits = self.room.noisy and not self.barge_in_called
             self._on_barge_in()
             self._start_recording(follow_up=True)
+            if self.barge_in_called:
+                self._name_in_follow_up()
+
+    def _name_in_follow_up(self) -> None:
+        """Maybe somebody new: the turn is told, and the loudness starts over."""
+        self._follow_up = False
+        self._fresh = True
+        self.barge_in_called = True
+        self._on_called(self._turn_id)
 
     def _clear_barge_in(self) -> None:
         self._playing = False
@@ -417,9 +427,7 @@ class WakeWordListener:
         self._peak_rms = max(self._peak_rms, rms)
         if self._follow_up and self._name_score(chunk) >= self._wake_threshold:
             self._on_event("her name heard in the follow-up")
-            self._follow_up = False
-            self.barge_in_called = True
-            self._on_called(self._turn_id)
+            self._name_in_follow_up()
         if rms < self.turn_limit:
             self._silence_seconds += self._chunk_seconds
         else:

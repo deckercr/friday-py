@@ -92,7 +92,9 @@ class TurnStream:
         self.pieces: list = []
         self.next_piece = 0
         self.called = not follow_up
+        self.called_at = 0  # the chunk where she was called
         self.joined = False
+        self._words = (None, None)
         self.cut: int | None = None
         # It began over her reply, and whether all it said so far was "stop".
         self.interrupting = False
@@ -175,6 +177,20 @@ class TurnStream:
     def audio(self) -> bytes:
         """What was said to her: all of it, unless others were heard too."""
         return bytes(self._received) if self.keep is None else self.keep(bytes(self._received))
+
+    @property
+    def words(self) -> tuple:
+        """What a transcript must match to still be current: how much was said,
+        and which of it is for her (a piece judged since can take some away)."""
+        seen = (self.voiced_seconds, len(self.pieces), self.cut)
+        if self._words[0] != seen:
+            kept = None
+            if self.keep is not None:
+                audio = self.audio()
+                chunks = (audio[i:i + CHUNK_BYTES] for i in range(0, len(audio) - CHUNK_BYTES + 1, CHUNK_BYTES))
+                kept = hash(tuple(c for c in chunks if _rms(c) >= self.limit))
+            self._words = (seen, (self.voiced_seconds, kept))
+        return self._words[1]
 
     @property
     def chunks(self) -> int:

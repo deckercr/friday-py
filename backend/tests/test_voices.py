@@ -129,6 +129,124 @@ def test_in_a_noisy_room_somebody_with_samples_is_known_by_those_alone(voices):
     assert len(voices._voices[0].heard) == 1
 
 
+def test_only_her_name_or_an_introduction_brings_a_voice_in(voices):
+    from app.voiceid import VoiceMatch
+    voices.join(sound(ME, 4000), "mic")
+    voices.learn(VoiceMatch("scored", 3.0, "mic", best_person_id=4, best_score=.6, embedding=[0, 1, 0, 0]))
+    assert len(voices) == 1 and not judge(voices, FRIEND, 4000).theirs
+    voices.follow(4)
+    voices.follow(4)
+    assert len(voices) == 2 and judge(voices, FRIEND, 4000).theirs
+
+
+def test_a_caller_not_known_at_first_is_known_after_a_whole_turn(voices):
+    from app.voiceid import VoiceMatch
+    voices.join(sound(STRANGER, 4000), "mic")
+    voices.learn(VoiceMatch("scored", 3.0, "mic", best_person_id=9, best_score=.6, embedding=[0, 0, 0, 1]))
+    assert [v.person_id for v in voices._voices] == [9]
+    voices.learn(VoiceMatch("scored", 3.0, "mic", best_score=.1, embedding=[0, 0, 1, 0]))
+    assert len(voices._voices[0].heard) == 2
+
+
+def _session(voiceid=None, heard="Hello."):
+    import asyncio
+    from types import SimpleNamespace
+    from app.server import _Session
+    from tests.test_server import FakeLlm, FakeStt, FakeTts
+
+    async def send_text(data):
+        pass
+    stt = FakeStt()
+    stt.transcribe = lambda audio, **kw: heard
+    return _Session(SimpleNamespace(send_text=send_text), stt, FakeTts(), FakeLlm([]), asyncio.Lock(), [], None, None, None, None,
+                    voiceid=voiceid or ToneVoiceId())
+
+
+def _stream(pcm, **about):
+    from app.turn_stream import TurnStream
+    stream = TurnStream(1, follow_up=True, limit=1500, level=4000, **about)
+    stream.keep = lambda audio: keep(audio, stream.limit, stream.pieces)
+    stream.feed(pcm)
+    return stream
+
+
+def test_joining_is_tried_again_when_voice_id_was_away():
+    import asyncio
+    voiceid = ToneVoiceId()
+
+    async def go():
+        me = _session(voiceid)
+        me._voices.join(sound(ME, 4000), "mic")
+        me._stream = stream = _stream(sound(TV, 4000, 12) + sound(FRIEND, 4000, 12))
+        voiceid.broken = True
+        await me.called(1)
+        assert not stream.joined and len(me._voices) == 1
+        voiceid.broken = False
+        stream.feed(sound(FRIEND, 4000, 12))
+        await me._judge_pieces(stream, act=False)
+        assert stream.joined and [v.person_id for v in me._voices._voices] == [1, 4]
+    asyncio.run(go())
+
+
+def test_the_end_of_a_turn_cut_off_mid_word_is_judged_too():
+    import asyncio
+
+    async def go():
+        me = _session()
+        me._voices.join(sound(ME, 4000), "mic")
+        pcm = sound(ME, 4000, 18) + sound(TV, 4000, 36) + sound(ME, 4000, 5)
+        stream = _stream(pcm)
+        await me._judge_pieces(stream, act=False)
+        assert stream.pieces[-1].start == stream.chunks - PIECE_CHUNKS
+        count = len(stream.pieces)
+        await me._judge_pieces(stream, act=False)
+        assert len(stream.pieces) == count
+    asyncio.run(go())
+
+
+def test_words_that_turn_out_to_be_someone_elses_make_a_transcript_stale():
+    stream = _stream(sound(ME, 4000, 12) + sound(TV, 2000, 24))
+    before = stream.words
+    assert stream.words == before
+    stream.pieces.append(Piece(0, .6, 4000, .96, True))
+    assert stream.words == before  # nothing was taken away
+    stream.pieces += [Piece(n, .05, 2000, .96, False) for n in (12, 18, 24)]
+    assert stream.words != before
+
+
+def test_the_answer_uses_only_what_is_left_once_all_is_judged():
+    import asyncio
+    heard = []
+
+    async def go():
+        me = _session()
+        me._voices.join(sound(ME, 4000), "mic")
+        me.start_turn = lambda audio, **kw: heard.append((len(audio) // CHUNK_BYTES, kw["speculation"]))
+        me._stream = stream = _stream(sound(ME, 4000, 12) + sound(TV, 4000, 30))
+        stream.pieces.append(Piece(0, .6, 4000, .96, True))  # only the first was judged so far
+        me._speculation = asyncio.ensure_future(asyncio.sleep(0, "What time is it? And now the news."))
+        me._speculation_words = stream.words
+        await me._end_stream("silence")
+    asyncio.run(go())
+    (chunks, reused), = heard
+    assert chunks <= 30 and reused is None  # of 42: the news is gone, and so is its transcript
+
+
+def test_a_turns_noise_is_its_own():
+    import asyncio
+    from app.voiceid import VoiceMatch
+
+    async def go():
+        me = _session()
+        me._voices.join(sound(ME, 4000), "mic")
+        done = asyncio.get_running_loop().create_future()
+        done.set_result(VoiceMatch("scored", 3.0, "mic", best_person_id=1, best_score=.6, embedding=[1, 0, 1, 0]))
+        me._limit = 300  # a quieter turn has begun since
+        me._note_voice(done, noisy=True)
+        assert not judge(me._voices, TV, 4000).theirs
+    asyncio.run(go())
+
+
 def test_names_and_stops():
     assert HER_NAME_FIRST.search("Hey Friday, hi") and HER_NAME_FIRST.search("Friday.")
     assert not HER_NAME_FIRST.search("See you on Friday")

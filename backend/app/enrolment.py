@@ -83,6 +83,7 @@ class Enrolment:
         self._seconds: list[float] = []
         self._checking = False
         self._last = 0.0
+        self.on_learned: Callable[[int], None] = lambda person_id: None
 
     @property
     def active(self) -> bool:
@@ -222,6 +223,7 @@ class Enrolment:
             self.end()
             return SAVE_FAILED_TEXT
         self.end()
+        self.on_learned(person_id)
         if command.kind == "self":
             return "Thanks. I'll know your voice now."
         return f"Thanks, {command.name}. I'll know your voice now."
