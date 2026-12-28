@@ -17,12 +17,19 @@ MAX_HEAD_BYTES = 64 * 1024
 CONNECT_SECONDS = 15
 IDLE_SECONDS = 600
 MAX_CONNECTIONS = 200
-OWN_ADDRESSES_SECONDS = 600
+OWN_ADDRESSES_SECONDS = 60
+OWN_ADDRESSES_STALE_SECONDS = 600
+ASK_AGAIN_SECONDS = 5
 log = logging.getLogger("gate")
 
 
 class Refused(Exception):
-    pass
+    status = b"403 Forbidden"
+
+
+class Unanswered(Refused):
+    """Allowed and tried, but nobody was there."""
+    status = b"502 Bad Gateway"
 
 
 def is_public(address: str, own: frozenset[str] = frozenset()) -> bool:
@@ -37,16 +44,20 @@ def is_public(address: str, own: frozenset[str] = frozenset()) -> bool:
 
 def own_addresses() -> frozenset[str]:
     """This machine's addresses and the one the house has on the internet, as
-    far as Tailscale knows it: a router can answer to that from inside."""
+    Tailscale knows it: a router can answer to that from inside. Raises
+    LookupError unless both are known, so half an answer never counts."""
     found = set()
     for command, pick in (
             (["ip", "-j", "-4", "addr"], lambda d: [a["local"] for i in d for a in i.get("addr_info", [])]),
             (["tailscale", "status", "--json"], lambda d: [a.rsplit(":", 1)[0] for a in d["Self"].get("Addrs") or []])):
         try:
             out = subprocess.run(command, capture_output=True, text=True, timeout=5, check=True).stdout
-            found.update(pick(json.loads(out)))
-        except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
-            log.warning("couldn't ask %s for this machine's addresses (%r)", command[0], exc)
+            some = pick(json.loads(out))
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise LookupError(f"{command[0]} didn't tell this machine's addresses ({exc!r})") from exc
+        found.update(some)
+    if not any(is_public(a) for a in some):
+        raise LookupError("tailscale doesn't know the home's internet address yet")
     return frozenset(found)
 
 
@@ -62,7 +73,7 @@ class WebGate:
     def __init__(self, resolve=look_up, own=own_addresses, connect=asyncio.open_connection):
         self._resolve, self._own_addresses, self._connect = resolve, own, connect
         self._own: frozenset[str] = frozenset()
-        self._own_at: float | None = None
+        self._own_at = self._asked_at = float("-inf")
         self._own_lock = asyncio.Lock()
         self._open = 0
 
@@ -71,10 +82,17 @@ class WebGate:
 
     async def _known_own(self) -> frozenset[str]:
         async with self._own_lock:
-            if self._own_at is None or time.monotonic() - self._own_at > OWN_ADDRESSES_SECONDS:
-                # Kept when it can't be asked again: forgetting would open it up.
-                self._own |= await asyncio.to_thread(self._own_addresses)
-                self._own_at = time.monotonic()
+            now = time.monotonic()
+            if now - self._own_at > OWN_ADDRESSES_SECONDS and now - self._asked_at > ASK_AGAIN_SECONDS:
+                self._asked_at = now
+                try:
+                    # Old ones are kept: forgetting would open them up.
+                    self._own |= await asyncio.to_thread(self._own_addresses)
+                    self._own_at = time.monotonic()
+                except LookupError as exc:
+                    log.warning("%s", exc)
+            if time.monotonic() - self._own_at > OWN_ADDRESSES_STALE_SECONDS:
+                raise Refused("No websites until this machine's own addresses are known")
             return self._own
 
     async def _reach(self, host: str, port: int):
@@ -88,7 +106,7 @@ class WebGate:
         try:
             return await asyncio.wait_for(self._connect(addresses[0], port), CONNECT_SECONDS)
         except (OSError, asyncio.TimeoutError):
-            raise Refused(f"{host} didn't answer") from None
+            raise Unanswered(f"{host} didn't answer") from None
 
     async def _client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         self._open += 1
@@ -97,10 +115,10 @@ class WebGate:
                 raise Refused("Too many connections")
             await self._handle(reader, writer)
         except Refused as exc:
-            log.info("refused: %s", exc)
+            log.info("%s: %s", "no answer" if isinstance(exc, Unanswered) else "refused", exc)
             body = f"{exc}\n".encode("utf-8", "replace")
-            writer.write(b"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n"
-                         b"Content-Length: %d\r\n\r\n%s" % (len(body), body))
+            writer.write(b"HTTP/1.1 %s\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n"
+                         b"X-Friday-Gate: refused\r\nContent-Length: %d\r\n\r\n%s" % (exc.status, len(body), body))
         except (OSError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, asyncio.TimeoutError):
             pass  # the box or the site hung up
         finally:

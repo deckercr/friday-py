@@ -64,13 +64,15 @@ ln -sf $PWD/deploy/mindforge/friday-gate.service $PWD/deploy/mindforge/friday-wo
 ln -sf $PWD/deploy/mindforge/workshop/workshop ~/.local/bin/
 workshop build                              # again after changing the Containerfile
 systemctl --user daemon-reload
+systemctl --user restart friday-strata      # so it answers two at once (about 20 s without her)
 systemctl --user enable --now friday-gate friday-workshop
 deploy/mindforge/workshop/test-workshop.sh  # tries to get out; add a laptop's address to try that too
 ```
 
 `workshop qwen` opens Qwen Code, `workshop shell` a prompt, `workshop status` shows its use and the work that
 exists only there, `workshop reset` starts clean (it asks first). The system part is read-only: she can add node and
-Python packages herself, but system packages go in the `Containerfile`. Over 50 GB, the gate stops the box.
+Python packages herself, but system packages go in the `Containerfile`. Over 50 GB, or with
+less than 50 GB left on the disk, the gate stops the box; `status` and `reset` work then too.
 `journalctl --user -u friday-gate` lists the sites it visited and what was refused.
 
 ## Everyday commands

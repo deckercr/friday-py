@@ -7,6 +7,7 @@ import asyncio
 import logging
 import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -20,7 +21,8 @@ UPSTREAM = os.environ.get("FRIDAY_LLM_URL", "http://127.0.0.1:8080")
 MODEL = os.environ.get("FRIDAY_LLM_MODEL", "qwen4-35b-a3b-balanced")
 VOLUME = "friday-workshop"
 MAX_BOX_GB = int(os.environ.get("FRIDAY_BOX_MAX_GB", "50"))
-SIZE_CHECK_SECONDS = 1800
+MIN_FREE_GB = 50  # what Friday herself must always have left
+SIZE_CHECK_SECONDS = 60
 log = logging.getLogger("gate")
 
 
@@ -36,12 +38,30 @@ def box_gb() -> float | None:
         return None
 
 
-async def watch_size(measure=box_gb, stop=None, every: float = SIZE_CHECK_SECONDS) -> None:
-    stop = stop or (lambda: subprocess.run(["systemctl", "--user", "stop", "friday-workshop"], timeout=120))
+def free_gb() -> float:
+    return shutil.disk_usage(Path.home()).free / 1024 ** 3
+
+
+def stop_box() -> None:
+    subprocess.run(["systemctl", "--user", "stop", "friday-workshop"], timeout=120, check=True)
+
+
+async def watch_size(measure=box_gb, free=free_gb, stop=stop_box, every: float = SIZE_CHECK_SECONDS) -> None:
+    unknown = False
     while True:
-        size = await asyncio.to_thread(measure)
-        if size is not None and size > MAX_BOX_GB:
-            log.error("Friday's box takes %.0f GB, more than its %d GB: stopping it", size, MAX_BOX_GB)
+        # The disk's free space is known at once; counting the box takes a while.
+        left = await asyncio.to_thread(free)
+        size = await asyncio.to_thread(measure) if left >= MIN_FREE_GB else None
+        why = None
+        if left < MIN_FREE_GB:
+            why = f"only {left:.0f} GB is left on the disk"
+        elif size is not None and size > MAX_BOX_GB:
+            why = f"it takes {size:.0f} GB, more than its {MAX_BOX_GB} GB"
+        elif size is None and not unknown:
+            log.warning("can't tell how much Friday's box keeps on disk")
+        unknown = size is None and why is None
+        if why:
+            log.error("stopping Friday's box: %s", why)
             try:
                 await asyncio.to_thread(stop)
             except (OSError, subprocess.SubprocessError) as exc:

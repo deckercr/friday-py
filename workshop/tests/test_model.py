@@ -159,3 +159,19 @@ def test_strata_down_is_said_and_frees_the_place():
 
 def test_the_size_limit_is_generous_enough_for_a_full_context():
     assert model.MAX_BODY_BYTES > 262144 * 5 * 2
+
+
+def test_only_so_many_wait_with_their_request_in_memory(monkeypatch):
+    monkeypatch.setattr(model, "MAX_AT_ONCE", 3)
+
+    async def go(strata, gate):
+        calls = [Call(gate) for _ in range(5)]
+        await settle()
+        assert [c.status for c in calls] == [200, None, None, 503, 503]
+        strata.go.set()
+        await asyncio.gather(*(c.task for c in calls))
+        assert [c.status for c in calls[:3]] == [200] * 3
+        late = Call(gate)
+        await late.task
+        assert late.status == 200
+    run(go)
