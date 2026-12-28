@@ -154,6 +154,10 @@ class WakeWordListener:
         while it plays can speech during SENDING become a barge-in."""
         with self._lock:
             self._playing = playing
+            if playing:
+                # The name that started this turn is still in the models' memory;
+                # heard again it would stop the reply it asked for.
+                self._reset_wake_models()
             self._onset_seconds = 0.0
             self._pre_roll.clear()
 
