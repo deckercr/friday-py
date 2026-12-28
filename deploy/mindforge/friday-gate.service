@@ -1,0 +1,15 @@
+[Unit]
+Description=The only way out of Friday's box: her model, and public websites
+After=network-online.target friday-strata.service
+
+[Service]
+Type=simple
+WorkingDirectory=%h/Projects/friday/workshop
+Environment=FRIDAY_LLM_URL=http://127.0.0.1:8080
+ExecStart=%h/.local/bin/uv run --frozen python -m gate.main
+Restart=on-failure
+RestartSec=5
+MemoryMax=1G
+
+[Install]
+WantedBy=default.target
