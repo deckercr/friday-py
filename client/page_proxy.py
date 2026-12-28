@@ -173,11 +173,16 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             asked = {"Host": address, "Upgrade": "websocket", "Connection": "Upgrade", "Sec-WebSocket-Version": "13",
                      "Sec-WebSocket-Key": key, **paired.headers}
+            far.settimeout(ANSWER_TIMEOUT_SECONDS)
             far.sendall(f"GET {SCREEN_PATH}?start={start} HTTP/1.1\r\n".encode()
                         + "".join(f"{name}: {value}\r\n" for name, value in asked.items()).encode() + b"\r\n")
             head = b""
-            while b"\r\n\r\n" not in head and len(head) < 16384 and (piece := far.recv(4096)):
-                head += piece
+            try:
+                while b"\r\n\r\n" not in head and len(head) < 16384 and (piece := far.recv(4096)):
+                    head += piece
+            except TimeoutError:
+                self._problem("Mindforge didn't answer in time.")
+                return
             head, _, early = head.partition(b"\r\n\r\n")
             accept = re.search(rb"(?im)^sec-websocket-accept:[ \t]*([A-Za-z0-9+/=]+)[ \t]*\r?$", head)
             if not re.match(rb"HTTP/1\.1 101\b", head) or accept is None:
