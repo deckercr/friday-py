@@ -2342,10 +2342,10 @@ def test_window_commands_and_failed_turns_reach_the_connection(tmp_path):
 
     app._connection = Manager()
     app._on_feed_command({"type": "server_mode", "mode": "auto"})
-    app._on_feed_command({"type": "server_save", "local": "a", "remote": "b"})
+    app._on_feed_command({"type": "server_save", "local": "a", "remote": "b", "request": "r1"})
     app._on_feed_command({"type": "server_find", "which": "local"})
     app._discard_client()
-    assert calls == [("set_mode", "auto"), ("save_addresses", "a", "b"), ("find", "local"), ("recheck",)]
+    assert calls == [("set_mode", "auto"), ("save_addresses", "a", "b", "r1"), ("find", "local"), ("recheck",)]
 
 
 def test_tray_menu_offers_the_connection(tmp_path):

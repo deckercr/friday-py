@@ -343,9 +343,9 @@ def test_a_bad_address_is_refused_and_nothing_is_saved(tmp_path):
 
 def test_saving_tells_the_window_the_cleaned_addresses(tmp_path):
     rig = Rig(tmp_path, up={"home"}, mode="local")
-    rig.manager.save_addresses("home", " http://10.0.0.9:8000/app/ ")
+    rig.manager.save_addresses("home", " http://10.0.0.9:8000/app/ ", "r1")
     rig.run()
-    assert {"type": "server_saved", "local": "home", "remote": "10.0.0.9"} in rig.events
+    assert {"type": "server_saved", "local": "home", "remote": "10.0.0.9", "request": "r1"} in rig.events
 
 
 def test_find_suggests_only(tmp_path):

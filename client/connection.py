@@ -189,8 +189,9 @@ class ConnectionManager:
         if isinstance(mode, str) and mode in MODES:
             self._jobs.put(lambda: self._do_set_mode(mode))
 
-    def save_addresses(self, local, remote) -> None:
-        self._jobs.put(lambda: self._do_save(local, remote))
+    def save_addresses(self, local, remote, request=None) -> None:
+        """`request` comes back in the server_saved event, so a page knows its own save."""
+        self._jobs.put(lambda: self._do_save(local, remote, request))
 
     def find(self, which) -> None:
         if isinstance(which, str) and which in self._finders:
@@ -316,7 +317,7 @@ class ConnectionManager:
             self._answering = True
             self._switch(mode, host, quiet=False)
 
-    def _do_save(self, local, remote) -> None:
+    def _do_save(self, local, remote, request) -> None:
         self._error = ""
         try:
             local, remote = clean_host(local), clean_host(remote)
@@ -326,7 +327,7 @@ class ConnectionManager:
             return
         if not self._store(replace(self._settings, local=local, remote=remote)):
             return
-        self._publish({"type": "server_saved", "local": local, "remote": remote})
+        self._publish({"type": "server_saved", "local": local, "remote": remote, "request": request})
         if self._pending and self._address(self._pending[0]) != self._pending[1]:
             self._pending = self._undo_mode = None  # it waited for an address that has been replaced
         self._candidate = None

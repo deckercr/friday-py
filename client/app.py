@@ -308,7 +308,7 @@ class FridayApp:
         elif kind == "server_mode" and self._connection is not None:
             self._connection.set_mode(command.get("mode"))
         elif kind == "server_save" and self._connection is not None:
-            self._connection.save_addresses(command.get("local"), command.get("remote"))
+            self._connection.save_addresses(command.get("local"), command.get("remote"), command.get("request"))
         elif kind == "server_find" and self._connection is not None:
             self._connection.find(command.get("which"))
         elif kind == "say":
