@@ -99,7 +99,7 @@ class QwenWork:
         threading.Thread(target=self._follow, daemon=True, name="friday-qwen-work").start()
 
     def _follow(self) -> None:
-        misses = 0
+        misses = seen = 0
         while True:
             time.sleep(FOLLOW_SECONDS)
             try:
@@ -110,6 +110,8 @@ class QwenWork:
                     logger.warning("the box's report can't be read (%r)", exc)
                 working, misses = True, misses + 1
             with self._lock:  # with the lock, so a job passed on now is either seen here or starts a new follower
+                if self._given != seen:  # a new job gets its own three tries
+                    seen, misses = self._given, 0
                 if misses >= 3 or not (working or self._pending):
                     self._following = False
                     return

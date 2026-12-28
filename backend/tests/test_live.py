@@ -81,6 +81,7 @@ def test_weather_questions_load_the_skill():
     ("It's one oh seven PM.", "time"), ("It's one oh six PM.", None), ("It's 1:06.", None), ("It's 1:06 AM.", "time"), ("It's 13:06.", None),
     ("It's 1:06 here and 3:15 in London.", "time"), ("It's just after 1 PM.", None), ("It's 1 PM.", "time"), ("It's 12:45.", "time"),
     ("It's 1:06, so your 3:30 call is a while off.", None), ("It's 3:30.", "time"),
+    ("It's 1:06 here and it's 3:30 in London.", "time"), ("It's 1:06 and it's a while until 3:30.", None),
 ])
 def test_every_time_told_is_checked(text, kind):
     check = TruthCheck(["what time is it, my call is at 3:30", "I'll call at 12:45"], ["Now: Monday, December 28, 2026, 1:06 PM (CST)."])
@@ -97,3 +98,10 @@ def test_every_time_told_is_checked(text, kind):
 ])
 def test_lasting_facts_stay_and_readings_go(text, stays):
     assert bool(without_live(RecallResult(core=[], facts=[fact(text)], snippets=[])).facts) is stays
+
+
+def test_only_the_now_line_tells_the_time():
+    check = TruthCheck([], ["Now: Monday, December 28, 2026, 1:06 PM (CST).\nLast change at 9:15 AM.\nQwen Code: asked: \"call at 3:15 PM\"."])
+    check.about_time = True
+    assert check.check("It's 1:06 PM.") is None
+    assert check.check("It's 3:15 PM.") == check.check("It's 9:15 AM.") == "time"

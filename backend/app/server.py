@@ -1412,13 +1412,15 @@ def history_for(history: list, speaker_id: int | None, household: bool = False, 
     """What the model sees of the session history this turn: every exchange,
     except another speaker's whose reply used private memories, or used
     household facts when this turn may not see them (`household` false), or
-    told of the work in Qwen Code (`work` false).
+    told of the work in Qwen Code (`work` false; hidden from its own speaker
+    too, since without voice ID everyone counts as the admin).
     speaker_id None: no exchange counts as this turn's own."""
     def hidden(m) -> bool:
+        if getattr(m, "work", False) and not work:
+            return True
         if speaker_id is not None and getattr(m, "speaker_id", None) == speaker_id:
             return False
-        return getattr(m, "private", False) or (getattr(m, "household", False) and not household) \
-            or (getattr(m, "work", False) and not work)
+        return getattr(m, "private", False) or (getattr(m, "household", False) and not household)
 
     return [m for m in history if not hidden(m)]
 
@@ -2405,13 +2407,15 @@ async def _handle_utterance(
         # sure tier or carried in-between (a short follow-up); a scored or typed
         # in-between turn or an unknown one sees none of them. Household facts
         # reach family at a strong match (and the speaker's own carried turns).
-        seen = history_for(history, history_speaker(identity),
-                           household=identity.tier == STRONG and identity.family, work=may_see_work)
+        own = history_speaker(identity)
+        seen = history_for(history, own, household=identity.tier == STRONG and identity.family,
+                           work=may_see_work or (own == PRIMARY_PERSON_ID and identity.source in CARRIED_SOURCES))
         # A reply may repeat private or household things the model saw, or
         # person memories that must never be extracted: the turn carries the marks.
         seen_private = any(getattr(m, "private", False) for m in seen)
         seen_no_extract = any(getattr(m, "no_extract", False) for m in seen)
         seen_household = any(getattr(m, "household", False) for m in seen)
+        seen_work = any(getattr(m, "work", False) for m in seen)
         messages = [*seen, {"role": "user", "content": transcript}]
         # The model sees the date and voice ID line, the memories and the
         # correction note for this turn only; history never keeps them.
@@ -2457,7 +2461,7 @@ async def _handle_utterance(
         # results back a figure; never the memory block or the correction note.
         truth = TruthCheck(
             [transcript, *(voice_session.recent_texts() if voice_session is not None else [])],
-            [now],
+            [now.replace(working, "") if working else now],  # a job's own figures back nothing
         )
         if working:
             for fact in work.facts():
@@ -2587,7 +2591,7 @@ async def _handle_utterance(
             private=block.private or seen_private
             or bool(voice_session and voice_session.private_used),
             household=block.household or seen_household,
-            work=truth.about_pane or truth.used_work() or bool(_QWEN_NAMED.search(written_response)),
+            work=seen_work or working is not None or truth.about_pane or truth.used_work() or bool(_QWEN_NAMED.search(written_response)),
             no_extract=seen_no_extract or bool(voice_session and voice_session.no_extract),
             identify=identify, filler_at=filler_at,
         )

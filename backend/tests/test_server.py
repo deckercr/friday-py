@@ -6625,7 +6625,22 @@ def test_talk_of_the_work_stays_with_those_who_may_see_it():
     history = [_Said({"role": "user", "content": "a"}, speaker_id=1, work=True), _Said({"role": "user", "content": "b"}, speaker_id=1)]
     assert [m["content"] for m in history_for(history, 2)] == ["b"]
     assert [m["content"] for m in history_for(history, None)] == ["b"]
-    assert len(history_for(history, 1)) == len(history_for(history, None, work=True)) == 2
+    assert [m["content"] for m in history_for(history, 1)] == ["b"]  # everyone is "1" without voice ID
+    assert len(history_for(history, 1, work=True)) == len(history_for(history, None, work=True)) == 2
+
+
+def test_a_spoken_turn_without_voice_id_sees_no_talk_of_the_work():
+    llm = ScriptedToolLlm([[ToolCall("c1", "open_qwen_code", "{}")]], ["It's open."], ["The secret job is about cats."], ["Hello."])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, tools=ToolBox([_qwen_tool([])])))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _type(ws, "open Qwen Code")
+        _read_turn(ws)
+        _type(ws, "and what was it about")  # names nothing, calls nothing, but follows from it
+        _read_turn(ws)
+        _one_turn(ws)
+    typed, spoken = llm.calls[2], llm.calls[3]
+    assert any("It's open." in str(m["content"]) for m in typed)
+    assert not any("cats" in str(m["content"]) or "It's open." in str(m["content"]) for m in spoken)
 
 
 def test_no_other_web_page_may_talk_to_her():

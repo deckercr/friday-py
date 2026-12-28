@@ -241,6 +241,28 @@ def test_a_job_given_as_the_last_one_ends_is_followed_too(monkeypatch):
     assert [j["asked"] for j in work.ended()] == list("01234")
 
 
+def test_a_job_given_as_the_follower_gives_up_is_still_followed(monkeypatch):
+    monkeypatch.setattr("app.tools.qwen.FOLLOW_SECONDS", 0.01)
+    gate, asks = Jobs(), []
+
+    def request(method, path, words=""):
+        if path == "/report":
+            asks.append(path)
+            if len(asks) == 3:  # the third miss, with a new job passed on during it
+                work.given("B", gate("POST", "/ask", "B")["job"])
+                gate.ends(0)
+            if len(asks) <= 3:
+                raise OSError("down")
+        return gate(method, path, words)
+
+    work = QwenWork(request=request)
+    work.given("A")
+    deadline = time.monotonic() + 3
+    while not work.ended() and time.monotonic() < deadline:
+        time.sleep(0.005)
+    assert [j["asked"] for j in work.ended()] == ["B"]
+
+
 def test_everyone_counting_as_the_admin_is_not_enough():
     gate = Gate()
     nobody_enrolled = ToolContext(identity=lambda: TurnIdentity(1, STRONG, "x", True, "no_prints"))

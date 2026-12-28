@@ -215,6 +215,8 @@ _CLOCK_RE = re.compile(
     r"(?:\s*o'?clock)?(?:\s*([ap])\.?\s?m\b)?", re.IGNORECASE)
 _OH = re.compile(r"\boh[\s-]+(one|two|three|four|five|six|seven|eight|nine)\b", re.IGNORECASE)
 _ABOUT = re.compile(r"\b(?:about|around|almost|nearly|just\s+(?:after|past|before)|past|to|till|until)\s+$", re.IGNORECASE)
+_TIME_PART = re.compile(r"[,;\u2014\u2013]|\s-\s|\b(?:and|but|while|so)\b", re.IGNORECASE)
+_UNTIL = re.compile(r"\b(?:until|till|before|to\s+go|away|left|from)\b", re.IGNORECASE)
 _IT_IS = re.compile(r"\b(?:it'?s|it\s+is|time\s+is|time's)\b", re.IGNORECASE)
 
 
@@ -267,7 +269,8 @@ class TruthCheck:
             self.add(text)
         for text in voice_sources:
             self._add_voice(text)
-            self.add_clock(text)
+            # Only the Now line: past changes and jobs in these notes have times of their own.
+            self.add_clock("\n".join(line for line in text.splitlines() if line.startswith("Now")))
 
     def ran(self, tool_name: str) -> None:
         """A tool finished with status ok this turn."""
@@ -320,6 +323,10 @@ class TruthCheck:
                 return "time"
             if other and not now and _IT_IS.search(sentence):
                 return "time"
+            for part in _TIME_PART.split(sentence):  # "it's 11:52 here and it's 3:15 in London"
+                told = _clock_times(part)
+                if told and not told & now and _IT_IS.search(part) and not _UNTIL.search(part):
+                    return "time"
             days = {d.lower() for d in _DAY_RE.findall(sentence)}
             if days and self._days and not days & self._days:
                 return "time"
