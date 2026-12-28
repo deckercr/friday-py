@@ -17,8 +17,12 @@ mkdir -p -m 1777 /tmp/.X11-unix; Xvfb "$DISPLAY" -screen 0 1280x800x24 >/dev/nul
 
 git config --global user.name >/dev/null || git config --global user.name "Friday"
 git config --global user.email >/dev/null || git config --global user.email "friday@localhost"
-until [ -d "$HOME/friday-py/.git" ]; do
-  git clone -q --branch "${FRIDAY_BRANCH:-mindforge/remote-backend}" https://github.com/deckercr/friday-py.git "$HOME/friday-py" \
+# Fetched beside its place and moved there when complete, so half a copy never counts.
+NEW=$HOME/.friday-py.new
+until [ -e "$HOME/friday-py" ]; do
+  rm -rf "$NEW"
+  { git clone -q --branch "${FRIDAY_BRANCH:-mindforge/remote-backend}" https://github.com/deckercr/friday-py.git "$NEW" \
+      && mv -T "$NEW" "$HOME/friday-py"; } \
     || { echo "couldn't fetch the code yet; trying again in 15 seconds"; sleep 15; }
 done
 echo "the box is ready"
