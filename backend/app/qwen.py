@@ -136,8 +136,9 @@ def qwen_router(socket: Path = SOCKET) -> APIRouter:
         finally:
             for way in ways:
                 way.cancel()
+            # Shielded: if this is itself cancelled, the gate must still hear that nobody watches.
+            await asyncio.shield(asyncio.ensure_future(box.close()))
             results = await asyncio.gather(*ways, return_exceptions=True)
-            await box.close()
         for result in results:
             if isinstance(result, Exception) and not isinstance(
                     result, (WebSocketException, WebSocketDisconnect, TimeoutError, OSError, RuntimeError)):
