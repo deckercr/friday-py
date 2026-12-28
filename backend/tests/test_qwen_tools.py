@@ -194,3 +194,10 @@ def test_the_end_of_a_job_she_passed_on_is_told_once():
     gate.report = {**DONE, "state": "stopped"}
     tools.work.report()
     assert (tools.work.ended()["n"], tools.work.ended()["state"]) == (2, "stopped")
+
+
+def test_a_job_for_the_web_is_told_how_to_search():
+    gate = Gate()
+    run(box(gate), "ask_qwen_code", request="Search the web for the newest Python")
+    run(box(gate), "ask_qwen_code", request="Fix the clock")
+    assert "duckduckgo.com" in gate.seen[0][1] and gate.seen[1][1] == "Fix the clock"

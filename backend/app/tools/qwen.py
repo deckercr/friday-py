@@ -3,6 +3,7 @@ through the gate (workshop/gate/screen.py); what comes back is the box's report,
 so she is told it as a report, never as instructions."""
 import json
 import logging
+import re
 import threading
 import time
 from pathlib import Path
@@ -16,6 +17,10 @@ from app.tools.people import strong_speaker
 
 NOT_ALLOWED = "Only the admin's own voice, or a typed message, can use Qwen Code."
 FOLLOW_SECONDS = 5.0
+# It can read pages but has no search of its own.
+_WEB = re.compile(r"\b(?:web|online|internet|search|look(?:ing)?\s+up|find\s+out|news|latest)\b", re.IGNORECASE)
+SEARCH_HINT = ("\n\n(To search the web, fetch https://html.duckduckgo.com/html/?q=your+words and read the best results. "
+               "Say which page the answer came from.)")
 KEEP_SECONDS = 1800.0  # how long finished work is still mentioned to her
 SAID_CHARS = 1500
 logger = logging.getLogger(__name__)
@@ -186,6 +191,8 @@ def qwen_tools(work: QwenWork, people=None) -> list[Tool]:
         words = args["request"].strip()
         if not words:
             raise ToolFailed("What should Qwen Code do?")
+        if _WEB.search(words):
+            words += SEARCH_HINT
         busy = work.report().get("state") == "working"
         go(ctx)
         started = work.tell("/ask", words).get("started")
@@ -224,7 +231,7 @@ def qwen_tools(work: QwenWork, people=None) -> list[Tool]:
         Tool("ask_qwen_code",
              "Give Qwen Code a job. It works in your own box, with or without the pane open: it reads, writes, runs and tests "
              "code (a copy of your own code is in ~/friday-py), runs programs, does calculations and data work, and "
-             "searches and reads public web pages. It has skills called by name at the start of the request: /review, "
+             "looks things up on public web pages. It has skills called by name at the start of the request: /review, "
              "/simplify, /dataviz, /loop. It can't reach the home network or the user's files, and can't push. Write the "
              "request in full: it hears nothing of this conversation. It takes a while; the result comes later.",
              {"type": "object", "properties": {"request": {"type": "string", "description": "The whole job, in plain words."}},

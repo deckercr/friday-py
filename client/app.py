@@ -758,6 +758,9 @@ class FridayApp:
                 if kind == "tools":
                     tools = list(payload)
                     continue
+                if kind == "mind":
+                    self._publish(payload)
+                    continue
                 if kind == "window":
                     self._show_qwen(payload)
                     continue

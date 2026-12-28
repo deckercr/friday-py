@@ -114,6 +114,8 @@ class FridayClient:
                 yield ("response_text", parsed["text"])
                 # Rate of the audio that follows; older servers only sent 16kHz.
                 yield ("sample_rate", int(parsed.get("sample_rate", 16000)))
+            elif kind == "mind":
+                yield ("mind", parsed)
             elif kind == "window":
                 yield ("window", parsed.get("qwen"))
             elif kind in _PROBE_ANSWERS:
@@ -203,6 +205,8 @@ def connect_to_server(url: str = SERVER_URL, open_ipv4=_ipv4_socket, connector=c
         # This client reports how much of each reply was heard ("played"), so
         # the backend keeps a cut-off reply only up to where it was cut.
         extra.append("played=1")
+    if "mind" not in query:
+        extra.append("mind=1")  # this client shows the lights under her avatar
     if extra:
         url = parts._replace(query="&".join(filter(None, [parts.query, *extra]))).geturl()
     port = parts.port or (443 if parts.scheme == "wss" else 80)

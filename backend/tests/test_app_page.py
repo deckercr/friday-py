@@ -188,3 +188,10 @@ def test_page_has_weather_settings_and_chat_tool_note():
     assert "toolnote" in make_client().get("/app/chat.js").text
     js = make_client().get("/app/settings.js").text
     assert "/api/settings/places" in js and "innerHTML" not in js
+
+
+def test_page_has_her_lights():
+    html = make_client().get("/app/").text
+    assert 'data-mind="memory"' in html and 'data-mind="conscience"' in html
+    assert html.index('src="mind.js"') < html.index('src="chat.js"') < html.index('src="app.js"')
+    assert "innerHTML" not in make_client().get("/app/mind.js").text

@@ -2413,3 +2413,11 @@ def test_she_opens_the_window_for_the_pane_but_not_to_close_it(monkeypatch):
     for what in ("close", "refresh", "format-disk", None):
         app._show_qwen(what)
     assert opened == [1] and [e["show"] for e in feed.events if e["type"] == "qwen"] == ["open", "close", "refresh"]
+
+
+def test_her_lights_reach_the_window(monkeypatch):
+    app, feed = _feed_app(monkeypatch)
+    told = {"type": "mind", "turn": 1, "mode": "thinking", "facts": 1, "chats": 0, "changed": False, "caught": 0}
+    app._client = FakeClient([("transcript", "hi"), ("mind", told), ("response_text", "One."), ("sample_rate", 16000), ("audio", b"\x01")])
+    _send(app)
+    assert told in feed.events

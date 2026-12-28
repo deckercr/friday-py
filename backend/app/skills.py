@@ -10,6 +10,8 @@ without it she proposed a change when asked to check a level."""
 import re
 from dataclasses import dataclass
 
+from app.live import WEATHER
+
 
 @dataclass(frozen=True)
 class Skill:
@@ -111,6 +113,14 @@ _PROGRESS = re.compile(
     r"|\b(?:stop|cancel|close|open|tell|ask|have)\s+(?:it|that)\b|\b(?:the\s+)?tests?\b", _I)
 
 
+LIVE = Skill(
+    "live facts",
+    WEATHER,
+    "the weather. Call the weather tool this turn and answer only from what it returns, even if you were asked the same "
+    "before: earlier answers are out of date. If it fails, say you couldn't check; never answer from memory.",
+    user_only=True,
+)
+
 _CHECK = r"\b(?:check|verify|confirm|make\s+sure|double[\s-]check|see\s+if)\b"
 IDENTITY = Skill(
     "identity",
@@ -136,7 +146,7 @@ def is_check(transcript: str) -> bool:
     text = transcript or ""
     return bool(_IS_CHECK.search(text) or _ASKS.match(text))
 
-SKILLS = (NAME, IDENTITY, LEVELS, REMOVAL, ENROLMENT, QWEN)
+SKILLS = (NAME, IDENTITY, LEVELS, REMOVAL, ENROLMENT, LIVE, QWEN)
 
 
 def skills_for(transcript: str, last_reply: str | None, *, proposal_waits: bool = False,

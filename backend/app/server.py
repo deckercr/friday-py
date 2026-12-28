@@ -22,6 +22,7 @@ from app.protocol import (
     PartialTranscriptMessage,
     ResponseCompleteMessage,
     ResumeMessage,
+    MindMessage,
     WindowMessage,
     SAMPLE_RATE,
     ResponseTextMessage,
@@ -33,6 +34,8 @@ from app.protocol import (
 )
 from app.guests import GuestTracker
 from app.llm import LlmInterrupted, LlmUnavailable, ToolCall
+from app.conscience import Conscience
+from app.live import CLOCK, WEATHER, without_live
 from app.identity import (
     BETWEEN, GUEST, STRONG, UNKNOWN, IdentityCarry, PeopleCache, TurnIdentity, decide_identity,
     identity_line, writable_layers,
@@ -129,6 +132,9 @@ class MemoryBlock:
     text: str | None
     private: bool
     household: bool = False
+    # What recall found for this turn, beyond the core facts every turn has.
+    facts: int = 0
+    chats: int = 0
 
 
 def _holds_private(result: RecallResult) -> bool:
@@ -143,7 +149,8 @@ def _holds_household(result: RecallResult) -> bool:
 def _block(result: RecallResult, text: str | None) -> MemoryBlock:
     if text is None:
         return MemoryBlock(None, False)
-    return MemoryBlock(text, _holds_private(result), _holds_household(result))
+    return MemoryBlock(text, _holds_private(result), _holds_household(result),
+                       len(result.facts), len(result.snippets))
 
 
 class RecallGate:
@@ -171,7 +178,7 @@ class RecallGate:
         started = time.monotonic()
 
         def run():
-            result = self._recall.recall(vis, utterance, exclude_conversation_id)
+            result = without_live(self._recall.recall(vis, utterance, exclude_conversation_id))
             return result, format_memory_block(result, date.today())
 
         try:
@@ -488,7 +495,9 @@ class _Session:
     def __init__(self, websocket, stt, tts, llm, llm_lock, history, recorder, gate, corrector,
                  activity, reports_played: bool = False, partial_stt=None, voiceid=None,
                  enrolment: Enrolment | None = None, tools: ToolBox | None = None,
-                 store=None, voiceprints=None, people: PeopleCache | None = None):
+                 store=None, voiceprints=None, people: PeopleCache | None = None,
+                 conscience: Conscience | None = None):
+        self._conscience = conscience
         self.socket = _LockedSocket(websocket)
         self._tools = tools
         self._reports_played = reports_played
@@ -590,6 +599,7 @@ class _Session:
                         # Without voice ID every turn is the admin's, as before it.
                         identity_carry=self._identity_carry if self._voiceid is not None else None,
                         people=self._people, speech_ended_at=speech_ended_at,
+                        conscience=self._conscience,
                     )
                 if pending is None and identify is not None:
                     identify.cancel()  # a cancelled draft or a dropped turn: no voice id to show
@@ -1270,7 +1280,8 @@ class _Session:
 def create_app(stt, tts, llm, archive: Archive | None = None, recall=None,
                activity: TurnActivity | None = None, corrector=None, partial_stt=None,
                voiceid=None, voiceprints=None, store=None,
-               tools: ToolBox | None = None, people: PeopleCache | None = None) -> FastAPI:
+               tools: ToolBox | None = None, people: PeopleCache | None = None,
+               conscience: Conscience | None = None) -> FastAPI:
     app = FastAPI()
     llm_lock = asyncio.Lock()
     gate = RecallGate(recall) if recall is not None else None
@@ -1291,6 +1302,7 @@ def create_app(stt, tts, llm, archive: Archive | None = None, recall=None,
             enrolment=Enrolment(voiceprints, store, model=lambda: getattr(voiceid, "model", None) or "")
             if voiceprints is not None and store is not None else None,
             tools=tools, store=store, voiceprints=voiceprints, people=people,
+            conscience=conscience if websocket.query_params.get("mind") == "1" else None,
         )
         try:
             while True:
@@ -1723,7 +1735,7 @@ def _generate_and_synthesize(
     tools: ToolBox | None = None, ctx: ToolContext | None = None,
     gate: _CommitGate | None = None, truth: TruthCheck | None = None,
     first_tool: str | None = None, think: bool = False,
-    speech_ended_at: float | None = None,
+    speech_ended_at: float | None = None, lights: bool = False,
 ) -> None:
     """Stream the model's reply and voice it sentence by sentence onto
     result_queue. Once cancel is set it stops between deltas (and between
@@ -1763,6 +1775,11 @@ def _generate_and_synthesize(
     started = time.monotonic()
     first_audio_logged = False
 
+    def doing(what: str) -> None:
+        """For the light under her avatar."""
+        if lights:
+            result_queue.put(("mind", what, None))
+
     caught = False
     # One sentence's voice at a time: a filler and the first real sentence
     # never interleave on result_queue.
@@ -1783,7 +1800,8 @@ def _generate_and_synthesize(
                 elif kind == "work":
                     logger.info("truth check caught a claim about Qwen Code nothing backs")
                 else:
-                    logger.info("truth check caught a %s figure with no source", kind)
+                    logger.info("truth check caught %s with no source", kind)
+                truth.caught += 1
                 caught = kind
                 return
             sentence = to_speech(raw)
@@ -1874,6 +1892,7 @@ def _generate_and_synthesize(
             extra["tool_choice"] = tool_choice
         if thinking:
             extra["think"] = True
+        doing("thinking" if thinking else "answering")
         stream = llm.generate([*lead, *messages], should_stop=cancel.is_set, tools=offer, **extra)
         for delta in stream:
             if cancel.is_set():
@@ -1881,6 +1900,8 @@ def _generate_and_synthesize(
             if isinstance(delta, list):
                 calls = delta
                 continue
+            if thinking and not text:
+                doing("answering")
             text.append(delta)
             speak(chunker.feed(fences.feed(tool_calls.feed(delta))))
             if cancel.is_set():
@@ -1932,6 +1953,7 @@ def _generate_and_synthesize(
             tool = tools.get(call.name)
             if not may_run(tool):
                 return False
+            doing("tool")
             result, status = tools.run_with_status(call, ctx, should_stop=cancel.is_set)
             if status == "handover":
                 # The tool ends her reply: say its text and run no more rounds.
@@ -1942,6 +1964,7 @@ def _generate_and_synthesize(
                 rounds.append([result])
                 return False
             if truth is not None:
+                truth.results.append(f"Tool {call.name} ({status}): {result}")
                 truth.tried(call.name)
             if status == "ok" and forced is not None and call.name == forced:
                 forced_done = True
@@ -2163,6 +2186,7 @@ async def _handle_utterance(
     identity_carry: IdentityCarry | None = None,
     people: PeopleCache | None = None,
     speech_ended_at: float | None = None,
+    conscience: Conscience | None = None,
 ) -> PendingTurn | None:
     """Answer one utterance. Returns the finished reply as a PendingTurn for the
     session to finalize once it knows how much played, or None when there is
@@ -2190,6 +2214,9 @@ async def _handle_utterance(
     commit_gate = _CommitGate()
     if committed:
         commit_gate.committed.set()
+
+    # Whatever is being judged gives way to this turn.
+    mind_turn = conscience.new_turn() if conscience is not None else 0
 
     async def commit() -> bool:
         """True once the transcript has gone out; False for a draft cancelled
@@ -2364,8 +2391,24 @@ async def _handle_utterance(
         if working:
             for fact in work.facts():
                 truth.back(fact)
+        truth.about_weather = bool(WEATHER.search(transcript))
+        truth.about_time = bool(CLOCK.search(transcript))
         truth.about_work = working is not None or any(sk.name == "qwen code" for sk in skills)
         tool_notes: list[str] = []
+        # The lights under her avatar, for a client that shows them.
+        mind = MindMessage(
+            turn=mind_turn, facts=block.facts, chats=block.chats,
+            changed=bool(outcome and (outcome.forgot_facts or outcome.forgot_exchanges or outcome.fixed
+                                      or outcome.moved or outcome.remembered)),
+        ) if conscience is not None else None
+        shown: MindMessage | None = None
+
+        async def show_mind() -> None:
+            nonlocal shown
+            if mind is not None and committed and mind != shown:
+                shown = replace(mind)
+                await websocket.send_text(encode(mind))
+
 
         async with llm_lock:
             result_queue: queue.Queue = queue.Queue()
@@ -2373,7 +2416,7 @@ async def _handle_utterance(
                 target=_generate_and_synthesize,
                 args=(llm, tts, messages, result_queue, cancel, tools, ctx, commit_gate, truth,
                       forced_tool(transcript, voice_session, last_reply=last_reply), bool(skills),
-                      None if is_closing(transcript) else speech_ended_at),
+                      None if is_closing(transcript) else speech_ended_at, conscience is not None),
                 daemon=True,
             )
             worker.start()
@@ -2386,6 +2429,11 @@ async def _handle_utterance(
             try:
                 while True:
                     kind, payload, rate = await asyncio.to_thread(result_queue.get)
+                    if mind is not None:
+                        if kind == "mind":
+                            mind.mode = payload
+                        mind.caught = truth.caught
+                        await show_mind()
                     if kind == "sentence":
                         if not await commit():
                             continue
@@ -2445,6 +2493,13 @@ async def _handle_utterance(
 
         if not await commit():
             return None
+        if mind is not None:
+            mind.caught = truth.caught
+            await show_mind()
+            # What she had to go on, for her conscience; judged once this is out.
+            conscience.judge(mind.turn, transcript, "\n".join([
+                *(f"Earlier, {m['role']}: {m['content'][:400]}" for m in seen[-6:]),
+                *(m["content"] for m in leading), *truth.results]), " ".join(sentences))
         await websocket.send_text(
             encode(ResponseCompleteMessage(written=written_response, tools=tool_notes))
         )

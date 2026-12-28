@@ -4840,7 +4840,7 @@ def test_truth_check_log_line_has_no_figures(caplog):
         with client.websocket_connect("/ws/session?client=tray") as ws:
             _one_turn(ws)
     lines = [r.getMessage() for r in caplog.records if "truth check" in r.getMessage()]
-    assert lines == ["truth check caught a weather figure with no source"]
+    assert lines == ["truth check caught weather with no source"]
 
 
 def test_ordinary_turn_without_figures_is_unchanged_by_the_check():
@@ -6491,3 +6491,66 @@ def test_a_claim_about_work_nothing_backs_is_not_spoken():
         messages = _read_turn(ws)
     assert ran == [{}] and _texts_of(messages) == ["It's open now."]
     assert llm.calls[1][0] == {"role": "system", "content": WORK_NOTE}
+
+
+class _Judge:
+    def __init__(self):
+        self.turns, self.judged = 0, []
+
+    def new_turn(self):
+        self.turns += 1
+        return self.turns
+
+    def judge(self, turn, said, given, reply):
+        self.judged.append((turn, said, given, reply))
+
+
+def test_her_lights_go_to_a_client_that_shows_them():
+    judge = _Judge()
+    llm = ScriptedToolLlm(["Let me check.", [ToolCall("c1", "current_time", "{}")]], ["It's ten forty."])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, conscience=judge,
+                                   tools=ToolBox([current_time_tool(now=lambda: TEN_FORTY)])))
+    with client.websocket_connect("/ws/session?client=tray&mind=1") as ws:
+        _type(ws, "what time is it")
+        messages = _read_turn(ws)
+        lights = [m for kind, m in messages if kind == "mind"]
+        assert [m["mode"] for m in lights] == ["answering", "tool", "answering"]
+        assert {m["turn"] for m in lights} == {1} and lights[-1]["caught"] == 0
+        turn, said, given, reply = judge.judged[0]
+        assert (turn, said, reply) == (1, "what time is it", "Let me check. It's ten forty.")
+        assert "Tool current_time (ok): Now: Tuesday, December 22, 2026, 10:40 AM" in given
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _type(ws, "what time is it")
+        assert not [m for kind, m in _read_turn(ws) if kind == "mind"]
+    assert len(judge.judged) == 1
+
+
+def test_a_stopped_guess_shows_in_her_lights():
+    judge = _Judge()
+    llm = ScriptedToolLlm([GUESS], [[ToolCall("w", "weather", "{}")]], ["It's 55 degrees and overcast out there."])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, tools=_weather_box(), conscience=judge))
+    with client.websocket_connect("/ws/session?client=tray&mind=1") as ws:
+        _type(ws, "how is it outside")
+        lights = [m for kind, m in _read_turn(ws) if kind == "mind"]
+    assert lights[-1]["caught"] == 1
+    assert "thinking" in [m["mode"] for m in lights]
+
+
+@pytest.mark.parametrize("found,facts", [(0, 0), (2, 2)])
+def test_her_memory_light_counts_only_what_this_turn_looked_up(found, facts):
+    from app.memory.recall import RecallResult
+    from app.memory.store import Fact
+
+    class Recall(FakeRecall):
+        def recall(self, vis, utterance, exclude_conversation_id):
+            core = Fact(id=1, text="I am Friday.", owner_layer="friday", core=True, similarity=None)
+            extra = [Fact(id=9 + n, text=f"Tea {n}", owner_layer="household", core=False, similarity=0.9) for n in range(found)]
+            return RecallResult(core=[core], facts=extra, snippets=[])
+
+    judge = _Judge()
+    client = TestClient(create_app(FakeStt(), FakeTts(), FakeLlm(["Hi."]), recall=Recall(), conscience=judge))
+    with client.websocket_connect("/ws/session?client=tray&mind=1") as ws:
+        _type(ws, "do I like tea")
+        lights = [m for kind, m in _read_turn(ws) if kind == "mind"]
+    assert (lights[0]["facts"], lights[0]["chats"], lights[0]["changed"]) == (facts, 0, False)
+    assert "I am Friday." in judge.judged[0][2]

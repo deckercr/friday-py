@@ -34,7 +34,10 @@ class SpeechToText:
         # loop failure mode, where it re-uses prior output as context and
         # spirals into repeating itself on longer or noisier clips.
         segments, _ = self._model.transcribe(
-            audio, vad_filter=True, condition_on_previous_text=False
+            audio, vad_filter=True, condition_on_previous_text=False,
+            # A name Whisper doesn't know. Not for a barge-in probe: a hint must
+            # never help a cough become words.
+            hotwords="Qwen Code" if max_no_speech_prob is None else None,
         )
         if max_no_speech_prob is not None:
             # Only barge-in probes pass a limit; log what each one heard so a

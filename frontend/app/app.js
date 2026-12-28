@@ -23,6 +23,7 @@ startChat(
     light: document.getElementById("light"),
     speaker: document.getElementById("speaker"),
     codeTab,
+    mind: startMind({ light: document.getElementById("light"), minds: document.getElementById("minds") }),
   },
   { port: new URLSearchParams(location.search).get("feed") || 8765 }
 );

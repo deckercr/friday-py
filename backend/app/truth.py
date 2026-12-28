@@ -165,6 +165,20 @@ _BACKED_BY = {"qwen:window": ("qwen:session", "open_qwen_code", "close_qwen_code
               "qwen:asked": ("ask_qwen_code",)}
 
 
+_SKY_RE = re.compile(
+    r"\b(?:sunny|sunshine|cloudy|clouds|overcast|rain(?:y|ing)?|showers|drizzl\w+|snow(?:y|ing)?|sleet|storm(?:y|s|ing)?|"
+    r"thunderstorms?|fog(?:gy)?|windy|breezy|humid|muggy|hot|warm|mild|cool|chilly|cold|freezing|icy|clear\s+skies|"
+    r"clear\s+(?:out|outside|today|tonight))\b", re.IGNORECASE)
+_SUPPOSED = re.compile(r"\b(?:if|whether|can't|couldn't|don't|didn't|let\s+me|I'll|check(?:ing)?)\b", re.IGNORECASE)
+_DAY_RE = re.compile(r"\b(?:Mon|Tues|Wednes|Thurs|Fri|Satur|Sun)day\b(?!\s*[,!?]\s*(?:here|at your))", re.IGNORECASE)
+_CLOCK_RE = re.compile(r"\b(1[0-2]|0?[1-9]|1[3-9]|2[0-3])(?::|\s+(?=[0-5]\d\b))([0-5]\d)\b")
+
+
+def _clock_times(text: str) -> set[tuple[int, int]]:
+    """The times of day in the text, on a 12-hour face."""
+    return {(int(h) % 12, int(m)) for h, m in _CLOCK_RE.findall(text)}
+
+
 def _round(x: float) -> int:
     return math.floor(x + 0.5)
 
@@ -181,11 +195,19 @@ class TruthCheck:
         self._ran: set[str] = set()
         self._tried: set[str] = set()
         self._backed: set[str] = set()
+        self.caught = 0  # sentences stopped so far
+        self.results: list[str] = []  # what the tools said, for her conscience
+        self.about_weather = False  # the user asked for the weather: "it's sunny" is a claim
+        self.about_time = False  # the user asked for the time or date
+        self._times: set[tuple[int, int]] = set()
+        self._days: set[str] = set()
+        self._forecast = False  # a source holds real weather
         self.about_work = False  # this turn is about Qwen Code: "the tests pass" is a claim
         for text in sources:
             self.add(text)
         for text in voice_sources:
             self._add_voice(text)
+            self._add_clock(text)
 
     def ran(self, tool_name: str) -> None:
         """A tool finished with status ok this turn."""
@@ -204,6 +226,12 @@ class TruthCheck:
         for found in _NUMBER_RE.findall(text):
             self._weather.add(_round(float(found)))
         self._add_voice(text)
+        self._add_clock(text)
+        self._forecast = self._forecast or bool(_WEATHER_RE.search(text) or _DEGREES_RE.search(text))
+
+    def _add_clock(self, text: str) -> None:
+        self._times.update(_clock_times(text))
+        self._days.update(d.lower() for d in _DAY_RE.findall(text))
 
     def _add_voice(self, text: str) -> None:
         text = words_to_digits(text)
@@ -214,11 +242,29 @@ class TruthCheck:
                 self._ints.add(_round(x * 100))
                 self._decimals.add(f"{x:.2f}")
 
+    def _live_kind(self, sentence: str) -> str | None:
+        """The weather or the time told without a source: no figure needed."""
+        if sentence.rstrip().endswith("?") or _SUPPOSED.search(sentence):
+            return None
+        if self.about_weather and not self._forecast and "weather" not in self._ran and _SKY_RE.search(sentence):
+            return "weather"
+        if self.about_time:
+            times = _clock_times(words_to_digits(sentence))
+            if times and not times & self._times:
+                return "time"
+            days = {d.lower() for d in _DAY_RE.findall(sentence)}
+            if days and self._days and not days & self._days:
+                return "time"
+        return None
+
     def check(self, sentence: str) -> str | None:
-        """"weather" or "voice" when the sentence holds a live figure that no
+        """"weather", "time" or "voice" when the sentence holds a live figure that no
         source backs, "claim" when it says a voice change happened that no tool
         did this turn, "work" when it says something of Qwen Code's work that no
         report backs, else None."""
+        live = self._live_kind(sentence)
+        if live is not None:
+            return live
         sentence = words_to_digits(sentence)
         kind = self._figure_kind(sentence)
         if kind is not None:

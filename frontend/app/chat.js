@@ -3,8 +3,8 @@ const NO_FEED_NOTE = "Voice, chat and settings need the Friday tray app running 
 const LIGHT_WORDS = ["idle", "listening", "thinking", "speaking", "muted", "nomic"];
 const LIGHT_TEXT = { nomic: "no mic" }; // shown instead of the state word; the CSS class stays the word
 
-function startChat({ chat, input, send, light, speaker, codeTab }, { port }) {
-  let ws = null;
+function startChat({ chat, input, send, light, speaker, codeTab, mind = null }, { port }) {
+  let ws = null, live = true;
   const listeners = new Map(); // type -> [fn]; "connection" gets a bool
   function emit(type, ev) { (listeners.get(type) || []).forEach((fn) => { try { fn(ev); } catch (e) { console.error(e); } }); }
   window.fridayTray = {
@@ -67,6 +67,7 @@ function startChat({ chat, input, send, light, speaker, codeTab }, { port }) {
       const state = LIGHT_WORDS.includes(ev.state) ? ev.state : "idle";
       light.className = "light " + state;
       light.querySelector(".word").textContent = LIGHT_TEXT[state] || state;
+      if (mind) mind.state(state);
     },
     speaker(ev) {
       // Under her light: who she hears. A too-short turn leaves the last line.
@@ -106,7 +107,9 @@ function startChat({ chat, input, send, light, speaker, codeTab }, { port }) {
       const node = replyBubble.firstChild; // her sentences arrive one at a time, without the space between them
       node.nodeValue += (node.nodeValue ? " " : "") + ev.text;
     },
+    mind(ev) { if (mind) mind.told(ev); },
     reply_end(ev) {
+      if (mind && live) mind.answered();
       const blocks = codeTab ? splitCode(ev.written) : [];
       if (blocks.length) {
         if (!replyBubble) replyBubble = bubble("friday", "");
@@ -173,11 +176,13 @@ function startChat({ chat, input, send, light, speaker, codeTab }, { port }) {
 
   function onMessage(ev) {
     if (["mic", "audio", "mic_status", "mic_level", "server", "server_saved", "server_found", "device_key", "qwen"].includes(ev.type)) return emit(ev.type, ev); // not chat: no bubbles, no scrolling
-    if (ev.type === "level") return apply(ev);  // no layout reads or scrolling
+    if (ev.type === "level" || ev.type === "mind") return apply(ev);  // no layout reads or scrolling
     const atBottom = chat.scrollHeight - chat.scrollTop - chat.clientHeight < 40;
     if (ev.type === "history") {
       clearChat();
+      live = false; // these answers are old: nothing to check
       ev.events.forEach(apply);
+      live = true;
     } else {
       apply(ev);
     }

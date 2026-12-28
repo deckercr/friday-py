@@ -48,6 +48,20 @@ class ResponseCompleteMessage:
 
 
 @dataclass
+class MindMessage:
+    """Server -> client, for the lights under her avatar: what she is doing,
+    what she took from her memory, and what her own checks stopped. turn is
+    the number her conscience answers under (GET /api/conscience)."""
+    turn: int
+    mode: str = ""  # "answering", "thinking" or "tool"
+    facts: int = 0
+    chats: int = 0
+    changed: bool = False  # her memory was changed
+    caught: int = 0  # sentences the truth check stopped
+    type: str = "mind"
+
+
+@dataclass
 class WindowMessage:
     """Server -> client: open, close or refresh the Qwen Code pane."""
     qwen: str

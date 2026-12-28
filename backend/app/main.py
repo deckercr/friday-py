@@ -1,4 +1,5 @@
 import os
+from dataclasses import replace
 from pathlib import Path
 
 import uvicorn
@@ -12,6 +13,7 @@ from app.logging_setup import configure_logging
 from app.memory import build_memory
 from app.memory.embedder import DEFAULT_EMBED_URL
 from app.pairing import Pairing, RequireKey, devices_router
+from app.conscience import Conscience, conscience_router
 from app.qwen import HoldBox, qwen_router
 from app.server import create_app
 from app.services import ServiceChecks, services_router
@@ -69,6 +71,7 @@ def build_app(pairing: Pairing | None = None):
             levels=memory.voicelevels.for_person if memory.voicelevels is not None else None,
         )
     people = PeopleCache(memory.store) if memory is not None else None
+    conscience = Conscience(llm)
     app = create_app(
         stt, tts, llm,
         archive=memory.archive if memory is not None else None,
@@ -79,7 +82,8 @@ def build_app(pairing: Pairing | None = None):
         voiceid=voiceid,
         voiceprints=memory.voiceprints if memory is not None else None,
         store=memory.store if memory is not None else None,
-        tools=ToolBox([
+        # Every tool is reasoned about before it is called: she fakes fewer of them that way.
+        tools=ToolBox([replace(tool, thinks=True) for tool in (
             *qwen_tools(work, people),
             current_time_tool(), weather_tool(settings, open_meteo),
             *(voice_tools(memory.voiceprints, memory.voicelevels, memory.voiceprints.person_name)
@@ -87,9 +91,11 @@ def build_app(pairing: Pairing | None = None):
               and memory.voicelevels is not None else []),
             *(people_tools(memory.store, memory.voiceprints, people)
               if memory is not None and people is not None else []),
-        ], work=work),
+        )], work=work),
         people=people,
+        conscience=conscience,
     )
+    app.include_router(conscience_router(conscience))
     app.include_router(status_router(SystemStatus()))
     app.include_router(settings_router(settings, places=open_meteo.search))
     app.include_router(services_router(ServiceChecks(
