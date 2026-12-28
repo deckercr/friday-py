@@ -168,8 +168,13 @@ def renew_key(host: str, port: int = PORT) -> None:
     new = replace(paired, key=key)
     pairing.parse(json.dumps(asdict(new)))  # whole and usable, or ValueError before anything is replaced
     pairing.save(new)
-    if not probe(host, port=port):  # its first use retires the old key
-        raise ValueError("The new key is saved, but Mindforge didn't answer to it yet")
+    if probe(host, port=port):  # its first use retires the old key
+        return
+    pairing.save(paired)
+    if probe(host, port=port):
+        raise ValueError("Mindforge couldn't switch to the new key, so this laptop keeps its old one")
+    pairing.save(new)  # nothing answers: the new key may already count
+    raise ValueError("The new key is saved, but Mindforge didn't answer to it yet")
 
 
 class ConnectionManager:

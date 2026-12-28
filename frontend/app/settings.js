@@ -382,6 +382,8 @@ function startSettings({ root, tray }) {
   }
   function paintDevices() {
     if (!devices) return;
+    // The rows are made again, so a keyboard user's place has to be put back.
+    const at = devList.contains(document.activeElement) ? document.activeElement.dataset.device : null;
     devList.textContent = "";
     devices.devices.forEach((d) => {
       const row = document.createElement("div");
@@ -394,6 +396,7 @@ function startSettings({ root, tray }) {
         span("when", d.connected ? "connected now" : d.last_seen ? "last seen " + ago(d.last_seen) : "never connected"));
       const btn = document.createElement("button");
       btn.type = "button";
+      btn.dataset.device = d.name;
       if (d.this) {
         btn.textContent = renewing ? "Changing…" : "New key";
         btn.disabled = renewing || !tray || !tray.connected();
@@ -408,6 +411,7 @@ function startSettings({ root, tray }) {
       }
       row.append(btn);
       devList.appendChild(row);
+      if (d.name === at) btn.focus({ preventScroll: true });
     });
     if (!devices.devices.length) devList.append(span("hint", "No device is paired."));
     const total = devices.refused.reduce((n, r) => n + r.count, 0);
@@ -423,13 +427,15 @@ function startSettings({ root, tray }) {
       refusedList.appendChild(row);
     });
   }
+  let devAsked = 0, devShown = 0;  // the newest list asked for, and the newest shown
   async function refreshDevices() {
+    const mine = ++devAsked;
     try {
       const r = await fetch("/api/devices");
-      if (!r.ok) return;
-      devices = await r.json();
-      paintDevices();
-    } catch (e) { /* keep what is shown */ }
+      const answer = r.ok ? await r.json() : null;
+      if (answer && mine > devShown) { devShown = mine; devices = answer; }
+    } catch (e) { /* keep the list that is shown */ }
+    paintDevices();  // also without an answer: the buttons may have changed
   }
   async function removeDevice(name) {
     clearTimeout(removeTimer);

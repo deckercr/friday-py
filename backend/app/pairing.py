@@ -19,6 +19,7 @@ import time
 from collections import Counter, deque
 from datetime import date
 from pathlib import Path
+from typing import NamedTuple
 
 from fastapi import APIRouter, HTTPException, Request
 
@@ -43,6 +44,12 @@ def _write_private(path: Path, text: str) -> None:
     os.replace(partial, path)
 
 
+class Device(NamedTuple):
+    """One pairing: pairing a name again makes another one."""
+    name: str
+    id: str
+
+
 class Pairing:
     def __init__(self, folder: Path = PAIRING_DIR):
         self.folder = Path(folder)
@@ -50,7 +57,7 @@ class Pairing:
         self.key = self.folder / "key.pem"
         self._devices = self.folder / "devices.json"
         self._read_as = None  # the file's state when _keys was read
-        self._keys: dict[str, str] = {}  # a key's hash -> its device
+        self._keys: dict[str, Device] = {}  # a key's hash -> its device
         self._new: set[str] = set()  # hashes of new keys not used yet
         self.activity = Activity(self.folder / "activity.json")
 
@@ -93,23 +100,26 @@ class Pairing:
             if not (self.cert.exists() and self.key.exists()):
                 self._make_certificate()
             key = secrets.token_urlsafe(32)
-            devices[name] = {"key_sha256": _digest(key), "added": date.today().isoformat()}
+            devices[name] = {"id": secrets.token_hex(8), "key_sha256": _digest(key), "added": date.today().isoformat()}
             _write_private(self._devices, json.dumps(devices, indent=2) + "\n")
             return {"device": name, "key": key, "certificate": self.cert.read_text()}
 
-    def new_key(self, name: str) -> str:
+    def new_key(self, device: Device) -> str:
         """Another key for a paired device. The old one works until the new
         one is first used, so losing the answer locks nobody out."""
         with self._changing():
             devices = self._load()
-            if name not in devices:
-                raise ValueError(f"no device called {name} is paired")
+            entry = devices.get(device.name)
+            if entry is None or entry.get("id", "") != device.id:
+                raise ValueError(f"{device.name} was removed or paired again")
             key = secrets.token_urlsafe(32)
-            devices[name]["next_sha256"] = _digest(key)
+            entry["next_sha256"] = _digest(key)
             _write_private(self._devices, json.dumps(devices, indent=2) + "\n")
             return key
 
     def _start_using(self, digest: str) -> None:
+        """The first use of a new key: the old one stops working. OSError or
+        ValueError if that can't be saved."""
         with self._changing():
             devices = self._load()
             for device in devices.values():
@@ -147,37 +157,43 @@ class Pairing:
                 return
             keys, new = {}, set()
             for name, device in self._load().items():
-                keys[device["key_sha256"]] = name
+                keys[device["key_sha256"]] = paired = Device(name, str(device.get("id", "")))
                 if isinstance(device.get("next_sha256"), str):
-                    keys[device["next_sha256"]] = name
+                    keys[device["next_sha256"]] = paired
                     new.add(device["next_sha256"])
             self._keys, self._new, self._read_as = keys, new, state
         except (OSError, ValueError):
             self._keys, self._new, self._read_as = {}, set(), None  # damaged: nobody, rather than anybody
 
-    def who(self, authorization: str) -> str | None:
+    def who(self, authorization: str) -> Device | None:
         """The paired device whose key an Authorization header carries, if any."""
         scheme, _, key = authorization.partition(" ")
         if scheme.lower() != "bearer" or not key:
             return None
         self._refresh()
         digest = _digest(key.strip())
-        matches = [name for known, name in self._keys.items() if hmac.compare_digest(digest.encode(), known.encode())]
+        matches = [device for known, device in self._keys.items() if hmac.compare_digest(digest.encode(), known.encode())]
         if not matches:
             return None
         if digest in self._new:
             try:
                 self._start_using(digest)
             except (OSError, ValueError) as exc:
-                print(f"Could not retire an old key ({exc})", flush=True)
+                # Letting it in would say the old key is dead when it isn't.
+                print(f"Could not retire an old key, so the new one is refused ({exc})", flush=True)
+                return None
+            self._refresh()
+            return self._keys.get(digest)  # None: removed in the meantime
         return matches[0]
 
     def allows(self, authorization: str) -> bool:
         return self.who(authorization) is not None
 
-    def paired(self, name: str) -> bool:
+    def still_paired(self, device: "Device") -> bool:
+        """Whether a connection this device opened may go on: a new key keeps
+        it, removing the device ends it even if the name is paired again."""
         self._refresh()
-        return name in self._keys.values()
+        return device in self._keys.values()
 
 
 class Activity:
@@ -241,20 +257,21 @@ class RequireKey:
             await self._app(scope, receive, send)
             return
         activity = self._pairing.activity
-        name = self._pairing.who(self._header(scope))
-        if name is None:
+        device = self._pairing.who(self._header(scope))
+        if device is None:
             activity.refuse((scope.get("client") or ("unknown",))[0], scope.get("path", ""))
             await self._refuse(scope, receive, send)
             return
+        name = device.name
         activity.seen(name)
-        scope = {**scope, "friday_device": name}
+        scope = {**scope, "friday_device": device}
         if scope["type"] != "websocket":
             await self._app(scope, receive, send)
             return
 
         async def receive_while_paired():
             message = await receive()
-            if message["type"] == "websocket.receive" and not self._pairing.paired(name):
+            if message["type"] == "websocket.receive" and not self._pairing.still_paired(device):
                 await send({"type": "websocket.close", "code": 1008})  # removed since it connected
                 return {"type": "websocket.disconnect", "code": 1008}
             return message
@@ -289,8 +306,12 @@ def devices_router(pairing: Pairing) -> APIRouter:
     except a new one, which goes to the device it is for."""
     router = APIRouter()
 
-    def own(request: Request) -> str | None:
+    def own(request: Request) -> Device | None:
         return request.scope.get("friday_device")
+
+    def is_own(request: Request, name: str) -> bool:
+        device = own(request)
+        return device is not None and device.name == name
 
     @router.get("/api/devices")
     def devices(request: Request) -> dict:
@@ -300,23 +321,23 @@ def devices_router(pairing: Pairing) -> APIRouter:
         except (OSError, ValueError):
             raise HTTPException(500, "The list of devices can't be read")
         return {"devices": [{"name": name, "added": added, "last_seen": activity.last_seen.get(name),
-                             "connected": activity.connections[name] > 0, "this": name == own(request)}
+                             "connected": activity.connections[name] > 0, "this": is_own(request, name)}
                             for name, added in names],
                 "refused": activity.refused()}
 
     @router.post("/api/devices/new-key")
     def new_key(request: Request) -> dict:
-        name = own(request)
-        if name is None:
+        device = own(request)
+        if device is None:
             raise HTTPException(409, "Only a paired device can ask for a new key")
         try:
-            return {"key": pairing.new_key(name)}
+            return {"key": pairing.new_key(device)}
         except (OSError, ValueError) as exc:
             raise HTTPException(500, f"Couldn't make a new key ({exc})")
 
     @router.post("/api/devices/{name}/remove")
     def remove(name: str, request: Request) -> dict:
-        if name == own(request):
+        if is_own(request, name):
             raise HTTPException(409, "That is the device you are using; give it a new key instead")
         try:
             removed = pairing.remove(name)

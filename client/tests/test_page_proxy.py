@@ -89,7 +89,8 @@ def test_a_taken_port_falls_back(proxy):
     other._server.server_close()
 
 
-@pytest.mark.parametrize("path", ["/api/devices/new-key", "/api/devices/new-key/", "/api/devices/new-key?x=1"])
+@pytest.mark.parametrize("path", ["/api/devices/new-key", "/api/devices/new-key/", "/api/devices/new-key?x=1",
+                                  "/api/devices/%6eew-key", "/api/devices%2Fnew-key", "/%61pi/devices/new-key"])
 def test_the_page_can_never_get_a_key(proxy, mindforge, path):
-    assert ask(proxy, path, "POST", b"", Origin=proxy.origin)[0].status == 403
+    assert ask(proxy, path, "POST", b"", Origin=proxy.origin)[0].status in (403, 404)
     assert mindforge.asked == []
