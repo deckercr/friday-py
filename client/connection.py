@@ -6,12 +6,11 @@ import json
 import os
 import queue
 import re
+import socket
 import threading
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from urllib.parse import urlsplit
-
-from ws_client import _ipv4_socket
 
 SETTINGS_PATH = Path.home() / ".config" / "friday" / "connection.json"
 PORT = 8000
@@ -19,6 +18,7 @@ MODES = ("auto", "local", "remote")
 SIDES = ("local", "remote")
 LABELS = {"local": "Local", "remote": "Remote (Tailscale)"}
 PROBE_TIMEOUT_SECONDS = 3.0
+LOOKUP_TIMEOUT_SECONDS = 3.0  # away from home the system takes ~8 s to give up on mindForge.local
 CHECK_SECONDS = 10.0   # between automatic checks
 RETRY_SECONDS = 0.5    # between tries of a switch that waits for her to be idle
 _NAME = re.compile(r"(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*")
@@ -93,17 +93,37 @@ def save_settings(path: Path, settings: ConnectionSettings) -> None:
     os.replace(partial, path)
 
 
+def resolve(host: str, timeout: float = LOOKUP_TIMEOUT_SECONDS) -> str | None:
+    """The host's IPv4 address, or None when it isn't found in time. The
+    system's lookup can't be cut short, so a slow one is left to a thread."""
+    try:
+        return str(ipaddress.IPv4Address(host))
+    except ValueError:
+        pass
+    answer = queue.Queue()
+
+    def look():
+        try:
+            answer.put(socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_STREAM)[0][4][0])
+        except (OSError, UnicodeError):
+            answer.put(None)
+
+    threading.Thread(target=look, daemon=True, name="friday-lookup").start()
+    try:
+        return answer.get(timeout=timeout)
+    except queue.Empty:
+        return None
+
+
 def probe(host: str, timeout: float = PROBE_TIMEOUT_SECONDS, port: int = PORT) -> bool:
     """True when Friday's backend answers at `host`; another device's web page doesn't count."""
     if not host:
         return False
-    connection = http.client.HTTPConnection(host, port, timeout=timeout)
+    address = resolve(host)
+    if address is None:
+        return False
+    connection = http.client.HTTPConnection(address, port, timeout=timeout)
     try:
-        sock = _ipv4_socket(host, port, timeout)
-        if sock is None:
-            return False
-        sock.settimeout(timeout)
-        connection.sock = sock
         connection.request("GET", "/api/status")
         response = connection.getresponse()
         status = json.loads(response.read(65536)) if response.status == 200 else None
@@ -121,14 +141,16 @@ class ConnectionManager:
     here and one worker thread does them in order.
 
     apply(url, quiet) moves the app over and returns False while she is busy;
-    `quiet` asks it to leave an open conversation alone too.
+    `quiet` asks it to leave an open conversation alone too. can_move(quiet)
+    tells whether apply would go ahead now.
     """
 
-    def __init__(self, path, apply, publish, notify=lambda text: None, probe=probe, finders=None,
+    def __init__(self, path, apply, publish, can_move=lambda quiet: True, notify=lambda text: None, probe=probe, finders=None,
                  check_seconds: float = CHECK_SECONDS):
         self._path = path
         self._apply = apply
         self._publish = publish
+        self._can_move = can_move
         self._notify = notify
         self._probe = probe
         self._finders = finders or {}
@@ -139,8 +161,10 @@ class ConnectionManager:
             other = "remote" if side == "local" else "local"
             side = other if self._address(other) else side
         self._side = side
-        self._host = self._address(side)
+        # Both blank: the usual name, so the tray can start and be put right.
+        self._host = self._address(side) or ConnectionSettings.local
         self._pending = None      # (side, host, quiet) waiting for her to be idle
+        self._undo_mode = None    # the mode to go back to if a chosen side stops answering while it waits
         self._candidate = None    # what the last automatic check wanted, if not where she is
         self._sure = True         # act on one check: at the start and after a failed turn
         self._answering = None    # did an address answer the last check? None: not checked
@@ -217,15 +241,14 @@ class ConnectionManager:
             self._report()
             return
         side = next((s for s in SIDES if self._address(s) and self._probe(self._address(s))), None)
-        if side is None and self._find_new_remote():
-            side = "remote"
+        if side is None:
+            side = self._find_new_address()
         self._answering = side is not None
         wanted = (side, self._address(side)) if side else None
         if wanted is None or wanted == (self._side, self._host):
-            self._candidate, self._sure = None, wanted is None
-            self._pending = None
+            self._candidate = self._pending = None
             if wanted:
-                self._error = ""
+                self._sure, self._error = False, ""
         elif self._sure or wanted == self._candidate:
             self._candidate, self._sure = None, False
             # Leave an open conversation alone only if it can still go on.
@@ -235,20 +258,38 @@ class ConnectionManager:
             self._candidate = wanted
         self._report()
 
-    def _find_new_remote(self) -> bool:
-        """No saved address answers: ask Tailscale for Mindforge's current one.
-        Away from home this can't wait for the Find button, because the
+    def _find_new_address(self) -> str | None:
+        """No saved address answers: try Mindforge's usual name, then ask
+        Tailscale for its current address. The side it saved a new address
+        for, or None. This can't wait for the Find button, because the
         Settings page comes from Mindforge too."""
+        usual = ConnectionSettings.local
+        if self._settings.local != usual and self._probe(usual):
+            return "local" if self._store(replace(self._settings, local=usual)) else None
         try:
             hosts = self._finders["remote"]()
         except (KeyError, ValueError, OSError):
-            return False
+            return None
         host = next((h for h in hosts if h != self._settings.remote and self._probe(h)), None)
-        return host is not None and self._store(replace(self._settings, remote=host))
+        if host is not None and self._store(replace(self._settings, remote=host)):
+            return "remote"
+        return None
 
     def retry(self) -> None:
-        if self._pending:
-            self._switch(*self._pending)
+        if not self._pending or not self._can_move(self._pending[2]):
+            return
+        side, host, quiet = self._pending
+        if self._probe(host):  # it may have gone while the switch waited
+            self._switch(side, host, quiet)
+            return
+        self._pending = None
+        if quiet:
+            self._report()  # an automatic switch: the next check decides again
+            return
+        undo, self._undo_mode = self._undo_mode, None
+        if undo is not None and not self._store(replace(self._settings, mode=undo)):
+            return
+        self._fail(f"{LABELS[side]} ({host}) stopped answering; still using {self._host}")
 
     def _do_recheck(self) -> None:
         self._sure = True
@@ -264,9 +305,11 @@ class ConnectionManager:
             if not self._probe(host):
                 self._fail(f"{LABELS[mode]} ({host}) isn't answering, so nothing was changed")
                 return
+        before = self._undo_mode or self._settings.mode
         if not self._store(replace(self._settings, mode=mode)):
             return
-        self._candidate = None
+        self._candidate = self._pending = None
+        self._undo_mode = before if mode != "auto" else None
         if mode == "auto":
             self._do_recheck()
         else:
@@ -284,6 +327,8 @@ class ConnectionManager:
         if not self._store(replace(self._settings, local=local, remote=remote)):
             return
         self._publish({"type": "server_saved", "local": local, "remote": remote})
+        if self._pending and self._address(self._pending[0]) != self._pending[1]:
+            self._pending = self._undo_mode = None  # it waited for an address that has been replaced
         self._candidate = None
         mode = self._settings.mode
         if mode == "auto":
@@ -324,7 +369,7 @@ class ConnectionManager:
             self._pending = (side, host, quiet)
             self._report()
             return
-        self._pending = None
+        self._pending = self._undo_mode = None
         self._side, self._host, self._error = side, host, ""
         if self._settings.last != side:
             self._store(replace(self._settings, last=side))

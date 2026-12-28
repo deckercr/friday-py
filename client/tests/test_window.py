@@ -1,4 +1,5 @@
 import json
+import subprocess
 
 import pytest
 
@@ -173,3 +174,27 @@ def test_the_window_uses_the_address_the_tray_passes():
     assert backend_url(["window.py", "ws://tray:8000/ws/session"], env) == "ws://tray:8000/ws/session"
     assert backend_url(["window.py"], env) == "ws://env:8000/ws/session"
     assert backend_url(["window.py"], {}) == "ws://mindForge.local:8000/ws/session"
+
+
+def test_reopen_replaces_a_window_that_ignores_being_asked_to_close():
+    class Stubborn:
+        killed = gone = False
+
+        def poll(self):
+            return 0 if self.gone else None
+
+        def terminate(self):
+            pass
+
+        def kill(self):
+            self.killed = True
+
+        def wait(self, timeout=None):
+            if not self.killed:
+                raise subprocess.TimeoutExpired("window", timeout)
+            self.gone = True
+
+    launcher, started = _launcher(Stubborn(), FakeProcess(None))
+    launcher.open()
+    launcher.reopen("ws://new:8000/ws/session")
+    assert len(started) == 2

@@ -1,5 +1,6 @@
 import json
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
@@ -90,7 +91,7 @@ class Rig:
         self.idle = idle
         self.applied, self.events, self.notes = [], [], []
         self.manager = ConnectionManager(
-            self.path, apply=self._apply, publish=self.events.append, notify=self.notes.append,
+            self.path, apply=self._apply, publish=self.events.append, can_move=lambda quiet: self.idle, notify=self.notes.append,
             probe=lambda host: host in self.up,
             finders={"local": lambda: ["10.0.0.4"], "remote": self._no_tailscale})
 
@@ -185,6 +186,76 @@ def test_an_address_tailscale_gives_that_does_not_answer_is_not_saved(tmp_path):
     rig.manager._finders["remote"] = lambda: ["100.64.0.2"]
     rig.manager.check()
     assert rig.applied == [] and load_settings(rig.path).remote == "away"
+
+
+def test_both_addresses_blank_still_starts(tmp_path):
+    rig = Rig(tmp_path, mode="auto", local="", remote="")
+    assert rig.manager.url == "ws://mindForge.local:8000/ws/session"
+
+
+def test_one_check_after_an_outage_is_not_enough(tmp_path):
+    rig = Rig(tmp_path, up={"home"}, mode="auto")
+    rig.manager.check()
+    rig.up = set()
+    rig.manager.check()
+    rig.up = {"away"}
+    rig.manager.check()
+    assert rig.applied == []
+    rig.manager.check()
+    assert rig.applied == [(AWAY, False)]
+
+
+def test_auto_tries_the_usual_name_when_the_saved_addresses_are_wrong(tmp_path):
+    rig = Rig(tmp_path, up={"mindForge.local"}, mode="auto")
+    rig.manager.check()
+    assert rig.applied == [("ws://mindForge.local:8000/ws/session", False)]
+    assert load_settings(rig.path).local == "mindForge.local"
+
+
+@pytest.mark.parametrize("before", ["local", "auto"])
+def test_a_waiting_choice_that_stops_answering_changes_nothing(tmp_path, before):
+    rig = Rig(tmp_path, up={"home", "away"}, mode=before, idle=False)
+    rig.manager.set_mode("remote")
+    rig.run()
+    rig.manager.set_mode("remote")  # asked twice: still goes back to where it began
+    rig.run()
+    rig.up = {"home"}
+    rig.idle = True
+    rig.manager.retry()
+    assert rig.applied == []
+    assert load_settings(rig.path).mode == before
+    assert "stopped answering" in rig.last["error"] and rig.last["waiting"] is False
+
+
+def test_a_waiting_switch_is_not_probed_until_she_is_idle(tmp_path):
+    rig = Rig(tmp_path, up={"home", "away"}, mode="local", idle=False)
+    rig.manager.set_mode("remote")
+    rig.run()
+    rig.up = set()
+    rig.manager.retry()
+    assert rig.last["waiting"] is True
+
+
+def test_replacing_the_address_cancels_a_waiting_switch_to_it(tmp_path):
+    rig = Rig(tmp_path, up={"home", "away"}, mode="local", idle=False)
+    rig.manager.set_mode("remote")
+    rig.run()
+    rig.manager.save_addresses("home", "dead")
+    rig.run()
+    rig.idle = True
+    rig.manager.retry()
+    assert rig.applied == [] and rig.last["waiting"] is False
+    assert "dead" in rig.last["error"]
+
+
+def test_a_slow_name_lookup_is_given_up(monkeypatch):
+    release = threading.Event()
+    monkeypatch.setattr(connection.socket, "getaddrinfo", lambda *a: release.wait(5))
+    start = time.monotonic()
+    assert connection.resolve("mindForge.local", timeout=0.1) is None
+    assert time.monotonic() - start < 2
+    release.set()
+    assert connection.resolve("10.0.0.4") == "10.0.0.4"  # an address needs no lookup
 
 
 def test_manual_mode_never_switches_by_itself(tmp_path):

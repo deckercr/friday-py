@@ -4,7 +4,6 @@ Run it: uv run python find_mindforge.py
 """
 import ipaddress
 import json
-import socket
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 
@@ -33,18 +32,11 @@ def local_networks(run=subprocess.run) -> list[tuple[ipaddress.IPv4Network, str]
     return found
 
 
-def _resolve(name: str) -> str | None:
-    try:
-        return socket.getaddrinfo(name, None, socket.AF_INET, socket.SOCK_STREAM)[0][4][0]
-    except OSError:
-        return None
-
-
 def _quick_probe(host: str) -> bool:
     return connection.probe(host, timeout=SCAN_TIMEOUT_SECONDS)
 
 
-def find_local(probe=_quick_probe, resolve=_resolve, run=subprocess.run) -> list[str]:
+def find_local(probe=_quick_probe, resolve=connection.resolve, run=subprocess.run) -> list[str]:
     """Addresses on this network where Friday answers."""
     named = resolve(LOCAL_NAME)
     if named and probe(named):

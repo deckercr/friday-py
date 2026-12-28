@@ -91,6 +91,10 @@ class WindowLauncher:
             self._process.wait(timeout=self.KILL_AFTER_SECONDS)
         except subprocess.TimeoutExpired:
             self._process.kill()
+            try:
+                self._process.wait(timeout=self.KILL_AFTER_SECONDS)  # so reopen sees it gone
+            except subprocess.TimeoutExpired:
+                print("The Friday window did not close")
 
 
 class FridayApp:
@@ -132,7 +136,8 @@ class FridayApp:
         self._connection = None
         if connection_path is not None:
             self._connection = ConnectionManager(
-                connection_path, apply=self._move_server, publish=self._publish, notify=self._notify,
+                connection_path, apply=self._move_server, publish=self._publish, can_move=self._can_move,
+                notify=self._notify,
                 finders={"local": find_local, "remote": find_remote})
             self._server_url = self._connection.url
             self._window.url = self._server_url
@@ -205,12 +210,13 @@ class FridayApp:
         except Exception as exc:  # noqa: BLE001 - only a message
             print(f"Could not show a notification ({exc!r}): {text}")
 
+    def _can_move(self, quiet: bool) -> bool:
+        return not self._speaking and self._listener_state in (("listening",) if quiet else ("listening", "conversation"))
+
     def _move_server(self, url: str, quiet: bool) -> bool:
         """Use the backend at `url` from now on. False while she is busy (or,
         when `quiet`, in a conversation). It starts a new conversation."""
-        if quiet and self._listener_state != "listening":
-            return False
-        if not self._listener.begin_typed_turn():
+        if not self._can_move(quiet) or not self._listener.begin_typed_turn():
             return False
         try:
             with self._reply_lock:

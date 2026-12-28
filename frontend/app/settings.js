@@ -276,6 +276,7 @@ function startSettings({ root, tray }) {
   const serverErr = root.querySelector("#server-error");
   let server = null;                                // the tray's latest server event
   const edited = { local: false, remote: false };   // typed in since the last save
+  let submitted = null;                             // what this page last asked to save
   const searching = { local: false, remote: false };
 
   function paintServer() {
@@ -303,7 +304,9 @@ function startSettings({ root, tray }) {
     serverStatus.textContent = "Checking…";
   }));
   serverSave.addEventListener("click", () => {
-    if (!tray || !tray.send({ type: "server_save", local: addr.local.value, remote: addr.remote.value })) return;
+    const values = { local: addr.local.value, remote: addr.remote.value };
+    if (!tray || !tray.send({ type: "server_save", local: values.local, remote: values.remote })) return;
+    submitted = values;
     serverSave.disabled = true;
     serverStatus.textContent = "Saving…";
   });
@@ -318,7 +321,10 @@ function startSettings({ root, tray }) {
     });
     tray.on("server", (ev) => { server = ev; paintServer(); });
     tray.on("server_saved", (ev) => {  // as the tray keeps them: a pasted link becomes its address
-      ["local", "remote"].forEach((side) => { edited[side] = false; addr[side].value = ev[side]; });
+      if (server) server = Object.assign({}, server, { local: ev.local, remote: ev.remote });
+      // Anything typed since, or typed in another window, isn't saved: keep it.
+      ["local", "remote"].forEach((side) => { if (submitted && addr[side].value === submitted[side]) edited[side] = false; });
+      submitted = null;
       paintServer();
     });
     tray.on("server_found", (ev) => {
