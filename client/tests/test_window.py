@@ -153,48 +153,16 @@ def test_start_options_keep_the_webview_cache(tmp_path):
     }
 
 
-def test_reopen_moves_an_open_window_to_the_new_address():
-    launcher, started = _launcher(FakeProcess(None), FakeProcess(None))
-    launcher.url = "ws://old:8000/ws/session"
-    launcher.open()
-    launcher.reopen("ws://new:8000/ws/session")
-    assert started == [["python", "window.py", "ws://old:8000/ws/session"], ["python", "window.py", "ws://new:8000/ws/session"]]
-
-
-def test_reopen_leaves_a_closed_window_closed():
-    launcher, started = _launcher(FakeProcess(None))
-    launcher.reopen("ws://new:8000/ws/session")
-    assert started == []
-    launcher.open()
-    assert started == [["python", "window.py", "ws://new:8000/ws/session"]]
-
-
 def test_the_window_uses_the_address_the_tray_passes():
     env = {"FRIDAY_SERVER_URL": "ws://env:8000/ws/session"}
     assert backend_url(["window.py", "ws://tray:8000/ws/session"], env) == "ws://tray:8000/ws/session"
     assert backend_url(["window.py"], env) == "ws://env:8000/ws/session"
-    assert backend_url(["window.py"], {}) == "ws://mindForge.local:8000/ws/session"
+    assert backend_url(["window.py"], {}) == "wss://mindForge.local:8000/ws/session"
 
 
-def test_reopen_replaces_a_window_that_ignores_being_asked_to_close():
-    class Stubborn:
-        killed = gone = False
-
-        def poll(self):
-            return 0 if self.gone else None
-
-        def terminate(self):
-            pass
-
-        def kill(self):
-            self.killed = True
-
-        def wait(self, timeout=None):
-            if not self.killed:
-                raise subprocess.TimeoutExpired("window", timeout)
-            self.gone = True
-
-    launcher, started = _launcher(Stubborn(), FakeProcess(None))
+def test_the_window_opens_the_page_the_tray_serves():
+    launcher, started = _launcher(FakeProcess(None))
+    launcher.url = "http://127.0.0.1:8766"
     launcher.open()
-    launcher.reopen("ws://new:8000/ws/session")
-    assert len(started) == 2
+    assert started == [["python", "window.py", "http://127.0.0.1:8766"]]
+    assert window_url("http://127.0.0.1:8766", "9000") == "http://127.0.0.1:8766/app/?feed=9000"

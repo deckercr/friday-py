@@ -7,17 +7,20 @@ import sys
 import threading
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pystray
 from PIL import Image, ImageDraw
 from websockets.exceptions import WebSocketException
 
+import pairing
 from audio import MicStalled, Player, listen_chunks
 from connection import SETTINGS_PATH, ConnectionManager
 from feed import FEED_PORT, LocalFeed, origin_of
 from find_mindforge import find_local, find_remote
 from mic_status import ECHO_CANCEL_SCRIPT, MicStatus
 from mic_tune import ChunkTap, MicTuner
+from page_proxy import NOT_PAIRED, PageProxy
 from turn_outbox import TurnOutbox
 from wake_listener import CHUNK_SAMPLES, SAMPLE_RATE, WakeWordListener
 from wake_word_model import OpenWakeWordModel
@@ -66,7 +69,7 @@ class WindowLauncher:
         self._command = command
         self._popen = popen
         self._process = None
-        self.url = None  # the backend's address for the window, when the tray sets one
+        self.url = None  # where the window finds its page, when the tray serves it
 
     def _running(self) -> bool:
         return self._process is not None and self._process.poll() is None
@@ -76,13 +79,6 @@ class WindowLauncher:
             return  # focusing it comes with the feed
         self._process = self._popen(self._command + ([self.url] if self.url else []))
 
-    def reopen(self, url: str) -> None:
-        """The backend moved: an open window loads its page from the new address."""
-        self.url = url
-        if self._running():
-            self.close()
-            self.open()
-
     def close(self) -> None:
         if not self._running():
             return
@@ -91,15 +87,11 @@ class WindowLauncher:
             self._process.wait(timeout=self.KILL_AFTER_SECONDS)
         except subprocess.TimeoutExpired:
             self._process.kill()
-            try:
-                self._process.wait(timeout=self.KILL_AFTER_SECONDS)  # so reopen sees it gone
-            except subprocess.TimeoutExpired:
-                print("The Friday window did not close")
 
 
 class FridayApp:
     def __init__(self, server_url: str, wake_models, window_launcher=None, feed=None, audio_runner=subprocess.run,
-                 on_mic_event=None, mic_status=None, mic_tuner=None, connection_path=None):
+                 on_mic_event=None, mic_status=None, mic_tuner=None, connection_path=None, page_proxy=None):
         self.on_mic_event = on_mic_event or (lambda kind: None)
         self._last_mic_event = None
         self._mic_status = mic_status or MicStatus()
@@ -127,7 +119,8 @@ class FridayApp:
         self._typed_next_id = 0
         self._listener_state = "listening"
         self._speaking = False
-        self._feed = feed if feed is not None else self._make_feed(server_url)
+        self._page = page_proxy  # goes with connection_path
+        self._feed = feed if feed is not None else self._make_feed(page_proxy.origin if page_proxy else server_url)
         self._window = window_launcher or WindowLauncher(
             [sys.executable, str(Path(__file__).with_name("window.py"))]
         )
@@ -140,8 +133,8 @@ class FridayApp:
                 notify=self._notify,
                 finders={"local": find_local, "remote": find_remote})
             self._server_url = self._connection.url
-            self._window.url = self._server_url
-            self._feed.set_allowed_origin(origin_of(self._server_url))
+            self._window.url = self._page.origin
+            self._page.target = lambda: urlsplit(self._server_url).hostname or ""
         self._client = None
         # One reply at a time, held until its playback (or barge-in drain) is
         # over, so the next turn's turn_start follows the "played" report; a
@@ -222,14 +215,9 @@ class FridayApp:
             with self._reply_lock:
                 self._discard_client(recheck=False)
                 self._server_url = url
-            self._feed.set_allowed_origin(origin_of(url))
         finally:
             self._listener.mark_sending_finished(answered=False)
             self._listener.end_conversation()
-        try:
-            self._window.reopen(url)
-        except OSError as exc:
-            print(f"Could not reopen the Friday window ({exc})")
         return True
 
     def _make_feed(self, server_url: str):
@@ -1062,6 +1050,9 @@ class FridayApp:
         threading.Thread(target=self._mic_check_loop, daemon=True, name="friday-mic-status").start()
         threading.Thread(target=self._mic_level_loop, daemon=True, name="friday-mic-level").start()
         if self._connection is not None:
+            if pairing.load() is None:
+                print(NOT_PAIRED)
+            self._page.start()
             self._connection.start()
         self._send_next_typed()
         self._icon.run()
@@ -1080,4 +1071,5 @@ if __name__ == "__main__":
         server_url=override or SERVER_URL,
         wake_models=wake_models,
         connection_path=None if override else SETTINGS_PATH,
+        page_proxy=None if override else PageProxy(),
     ).run()

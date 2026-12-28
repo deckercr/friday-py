@@ -102,7 +102,8 @@ uv run python -m app.main
 
 By default the backend listens on `127.0.0.1:8000`. To accept connections
 from other machines on the network, set `FRIDAY_HOST=0.0.0.0` before
-starting it.
+starting it and pair the other machine (see below); without a paired device it
+answers this machine only.
 
 ```bash
 # Native client (separate terminal)
@@ -115,11 +116,15 @@ uv sync
 uv run python app.py
 ```
 
-By default the native client connects to `ws://mindForge.local:8000/ws/session`
-(the GPU host on the LAN) and listens continuously for the wake word ("Hey Friday" or "Friday") — no
+By default the native client connects to `mindForge.local` (the GPU host on the
+LAN), encrypted and with this laptop's own key, so pair it first: in `client/`,
+`uv run python pair.py` (it asks the GPU host over SSH; add `--address` with the
+Tailscale address when away from home). Settings > Connection, or the tray menu,
+chooses between the local and the Tailscale address. The client listens continuously for the wake word ("Hey Friday" or "Friday") — no
 key to hold. To point it elsewhere (e.g. a backend running on the same
 machine), set `FRIDAY_SERVER_URL` before starting it, e.g.
-`FRIDAY_SERVER_URL=ws://localhost:8000/ws/session`. It expects trained
+`FRIDAY_SERVER_URL=ws://localhost:8000/ws/session` (for development; the window
+does not load this way from a paired backend). It expects trained
 wake-word models at `client/models/hey_friday.onnx` and
 `client/models/friday.onnx` — each is an ONNX external-data model, so its
 matching `client/models/hey_friday.onnx.data` / `friday.onnx.data` file
@@ -129,7 +134,8 @@ derives the WebSocket URL from whatever address loaded the page, since the
 backend serves that page itself.
 
 For the browser client, once the backend is running, open
-`http://localhost:8000/` (or the backend host's address) in a browser.
+`http://localhost:8000/` in a browser. This works only while no device is
+paired with that backend; after that it answers paired devices only.
 
 ### Tests
 

@@ -35,7 +35,7 @@ class TimingOutConnection:
 def test_default_server_url_is_mindforge():
     from ws_client import SERVER_URL
 
-    assert SERVER_URL == "ws://mindForge.local:8000/ws/session"
+    assert SERVER_URL == "wss://mindForge.local:8000/ws/session"
 
 
 # mindForge.local: systemd-resolved answers a general (AF_UNSPEC) mDNS lookup
@@ -117,9 +117,13 @@ def test_connect_uses_the_scheme_default_port(url, port):
     import ws_client
 
     opened = []
-    ws_client.connect_to_server(
-        url, open_ipv4=lambda h, p, t: opened.append(p), connector=lambda *a, **k: object()
-    )
+
+    def open_ipv4(host, port, timeout):
+        opened.append(port)
+        raise OSError("far enough")
+
+    with pytest.raises(OSError, match="far enough"):
+        ws_client.connect_to_server(url, open_ipv4=open_ipv4)
     assert opened == [port]
 
 

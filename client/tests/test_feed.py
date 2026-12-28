@@ -259,15 +259,6 @@ def test_feed_replays_last_speaker_on_connect(feed):
         assert recv_json(client) == first
 
 
-def test_the_allowed_origin_can_move(feed):
-    feed.set_allowed_origin("http://100.64.0.9:8000")
-    with open_client(feed, "http://100.64.0.9:8000") as client:
-        assert recv_json(client)["type"] == "history"
-    with open_client(feed, ORIGIN) as client:
-        with pytest.raises(ConnectionClosed):
-            client.recv(timeout=3)
-
-
 def test_a_new_window_gets_the_latest_connection(feed):
     feed.publish({"type": "server", "via": "local"})
     feed.publish({"type": "server", "via": "remote"})
@@ -286,15 +277,3 @@ def test_connection_commands_reach_on_command(feed):
             client.send(json.dumps(command))
         assert wait_for(lambda: len(feed.commands) == 3)
     assert feed.commands == commands
-
-
-def test_moving_the_origin_drops_pages_from_the_old_one(feed):
-    with open_client(feed, ORIGIN) as page, open_client(feed, None) as local:
-        for client in (page, local):
-            for _ in range(3):
-                recv_json(client)
-        feed.set_allowed_origin("http://100.64.0.9:8000")
-        with pytest.raises(ConnectionClosed):
-            page.recv(timeout=3)
-        feed.publish({"type": "reply", "text": "hi"})
-        assert recv_json(local)["text"] == "hi"
