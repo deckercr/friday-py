@@ -90,6 +90,24 @@
         <div class="row svc" data-svc="voiceid"><span class="sdot"></span><span class="grow">Voice ID</span><span class="detail" data-detail="voiceid">—</span></div>
         <div class="err" id="svc-error" hidden></div>
       </div>
+      <div class="group" id="connection">
+        <h3>Connection</h3>
+        <div class="row"><label><input type="radio" name="server-mode" value="auto" disabled> Automatic</label>
+          <label><input type="radio" name="server-mode" value="local" disabled> Local</label>
+          <label><input type="radio" name="server-mode" value="remote" disabled> Remote (Tailscale)</label></div>
+        <div class="row"><label for="server-local" class="addrlabel">Local</label>
+          <input type="text" id="server-local" class="grow" maxlength="253" placeholder="mindForge.local or an IP address" disabled>
+          <button type="button" id="find-local" disabled>Find</button></div>
+        <div class="places" id="found-local"></div>
+        <div class="row"><label for="server-remote" class="addrlabel">Remote</label>
+          <input type="text" id="server-remote" class="grow" maxlength="253" placeholder="Tailscale IP address" disabled>
+          <button type="button" id="find-remote" disabled>Find</button></div>
+        <div class="places" id="found-remote"></div>
+        <div class="row"><span class="grow" id="server-status">—</span>
+          <button type="button" id="server-save" disabled>Save</button></div>
+        <div class="hint">Automatic uses Local when it answers, otherwise Remote. A switch starts a new conversation and reopens this window.</div>
+        <div class="err" id="server-error" hidden></div>
+      </div>
       <div class="group">
         <h3>This laptop</h3>
         <div class="row" id="mic-row"><span class="mdot" id="mic-dot"></span>
