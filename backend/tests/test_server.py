@@ -1901,6 +1901,7 @@ def test_server_shutdown_mid_turn_still_closes_the_conversation():
 
     class ShutdownSocket:
         query_params = {"client": "tray", "played": "1"}
+        headers = {}
 
         def __init__(self):
             self._steps = [
@@ -6554,3 +6555,94 @@ def test_her_memory_light_counts_only_what_this_turn_looked_up(found, facts):
         lights = [m for kind, m in _read_turn(ws) if kind == "mind"]
     assert (lights[0]["facts"], lights[0]["chats"], lights[0]["changed"]) == (facts, 0, False)
     assert "I am Friday." in judge.judged[0][2]
+
+
+@pytest.mark.parametrize("words,last,tool", [
+    # Said by the user on 2026-12-28; half of these ran nothing when it was left to the model.
+    ("Hey Friday, open Qwen Code", "", "open_qwen_code"),
+    ("Can you can you open up Qwen Code and continue the session?", "", "open_qwen_code"),
+    ("A Friday, I don't actually see it. Can you please open up Qwen Code and continue the session?", "", "open_qwen_code"),
+    ("Hey Friday, can you close Qwen Code while it's still running?", "", "close_qwen_code"),
+    ("Hey Friday, close Qwen Code", "", "close_qwen_code"),
+    ("Hey Friday, you didn't close it. Can you please close it?", "Closing Qwen Code now.", "close_qwen_code"),
+    ("Friday. Can you tell me if Qwen Code is done?", "", "qwen_code_status"),
+    ("Stop Qwen Code.", "", "stop_qwen_code"),
+    ("Don't open Qwen Code.", "", None),
+    ("Is Qwen Code open?", "", None),
+    ("Why did you close Qwen Code?", "", None),
+    ("Close it.", "It's sunny.", None),
+    ("Open that website.", "Qwen Code found a website.", None),
+    ("What's Qwen Code?", "", None),
+    ("Ask Qwen Code to open the clock file.", "", None),
+])
+def test_plain_orders_about_qwen_code_are_not_left_to_the_model(words, last, tool):
+    from app.server import work_intent
+    assert work_intent(words, last) == tool
+
+
+def test_how_is_it_going_means_the_work_while_there_is_some():
+    from app.server import forced_tool, work_intent
+    assert work_intent("Hey Friday, how's it going?", working=True) == "qwen_code_status"
+    assert work_intent("Hey Friday, how's it going?") is None
+    assert work_intent("How are you?", working=True) is None
+    assert forced_tool("Open Qwen Code.", None) is None  # one who may not use it
+    assert forced_tool("Open Qwen Code.", None, work=True) == "open_qwen_code"
+
+
+def _pane(ran, name):
+    return Tool(name, "The pane.", {"type": "object", "properties": {}}, lambda args, ctx: ran.append(name) or "Done.",
+                changes_state=True, typed_ok=True)
+
+
+def test_she_is_held_to_what_she_says_she_is_doing():
+    from app.truth import PROMISE_NOTE
+    ran = []
+    llm = ScriptedToolLlm(["Closing Qwen Code now."], [[ToolCall("c", "close_qwen_code", "{}")]], ["It's closed."])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, tools=ToolBox([_pane(ran, "close_qwen_code")])))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _type(ws, "I'm finished with Qwen Code")
+        messages = _read_turn(ws)
+    assert ran == ["close_qwen_code"] and _texts_of(messages) == ["Closing Qwen Code now.", "It's closed."]
+    assert llm.choices[1] == {"type": "function", "function": {"name": "close_qwen_code"}}
+    assert llm.calls[1][0] == {"role": "system", "content": PROMISE_NOTE}
+
+
+def test_a_promise_kept_or_never_kept():
+    from app.truth import NOT_DONE_TEXT
+    ran = []
+    kept = ScriptedToolLlm(["Closing it now.", [ToolCall("c", "close_qwen_code", "{}")]], ["Done."])
+    broken = ScriptedToolLlm(["Handing that to Qwen Code now."], ["Handing that to Qwen Code now."])
+    for llm, words, last in ((kept, "I'm finished with Qwen Code", "Done."), (broken, "Qwen Code should add a test", NOT_DONE_TEXT)):
+        client = TestClient(create_app(FakeStt(), FakeTts(), llm, tools=ToolBox([_pane(ran, "close_qwen_code"), _pane(ran, "ask_qwen_code")])))
+        with client.websocket_connect("/ws/session?client=tray") as ws:
+            _type(ws, words)
+            assert _texts_of(_read_turn(ws))[-1] == last
+    assert ran == ["close_qwen_code"]
+
+
+def test_talk_of_the_work_stays_with_those_who_may_see_it():
+    from app.server import _Said, history_for
+    history = [_Said({"role": "user", "content": "a"}, speaker_id=1, work=True), _Said({"role": "user", "content": "b"}, speaker_id=1)]
+    assert [m["content"] for m in history_for(history, 2)] == ["b"]
+    assert [m["content"] for m in history_for(history, None)] == ["b"]
+    assert len(history_for(history, 1)) == len(history_for(history, None, work=True)) == 2
+
+
+def test_no_other_web_page_may_talk_to_her():
+    client = TestClient(create_app(FakeStt(), FakeTts(), FakeLlm(["Hi."])))
+    for origin in ("http://evil.example", "null"):
+        with pytest.raises(WebSocketDisconnect):
+            with client.websocket_connect("/ws/session", headers={"Origin": origin}):
+                pass
+    with client.websocket_connect("/ws/session", headers={"Origin": "http://testserver"}) as ws:
+        _type(ws, "hi")
+        assert _texts_of(_read_turn(ws)) == ["Hi."]
+
+
+def test_every_clients_turn_ends_the_judging_of_the_last_answer():
+    judge = _Judge()
+    client = TestClient(create_app(FakeStt(), FakeTts(), FakeLlm(["Hi."]), conscience=judge))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _type(ws, "hi")
+        _read_turn(ws)
+    assert judge.turns == 1 and judge.judged == []

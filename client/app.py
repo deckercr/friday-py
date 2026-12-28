@@ -9,6 +9,8 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
+os.environ.setdefault("ORT_DISABLE_TELEMETRY", "1")  # before onnxruntime (the wake word) loads: it reports its use to Microsoft
+
 import pystray
 from PIL import Image, ImageDraw
 from websockets.exceptions import WebSocketException

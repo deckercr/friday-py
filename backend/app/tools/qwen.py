@@ -6,6 +6,7 @@ import logging
 import re
 import threading
 import time
+from collections import deque
 from pathlib import Path
 
 import httpx
@@ -15,6 +16,11 @@ from app.qwen import SOCKET
 from app.tools import Tool, ToolContext, ToolFailed
 from app.tools.people import strong_speaker
 
+# Closing the pane leaves the work running, so only words like these end it.
+STOP_WORDS = re.compile(r"\b(?:(?:stop|cancel|abort|halt|quit|kill|paus|interrupt|terminat)\w*|end\s+(?:it|that|the)|enough|never\s*mind|shut\s+(?:it\s+)?down)\b",
+                        re.IGNORECASE)
+NOT_ASKED_TO_STOP = ("The user didn't ask for the work to be stopped, so it carries on. Closing the pane is close_qwen_code; "
+                     "if they may want it stopped, ask.")
 NOT_ALLOWED = "Only the admin's own voice, or a typed message, can use Qwen Code."
 FOLLOW_SECONDS = 5.0
 # It can read pages but has no search of its own.
@@ -39,8 +45,10 @@ class QwenWork:
         self._lock = threading.Lock()
         self._latest: tuple[float, dict] | None = None
         self._following = False
-        self._owed = False  # a job she passed on whose end nobody was told of
-        self._ended: dict | None = None
+        self._given = 0  # jobs passed on so far
+        self._pending: dict[str, str] = {}  # those whose end nobody was told of
+        self._ended: deque[dict] = deque(maxlen=20)
+        self._number = 0
 
     def _ask_gate(self, method: str, path: str, words: str = "") -> dict:
         return self._http.request(method, path, content=words.encode()).raise_for_status().json()
@@ -60,19 +68,27 @@ class QwenWork:
         return answer
 
     def report(self) -> dict:
+        with self._lock:
+            given, waiting = self._given, set(self._pending)
         report = self._answer("GET", "/report")
         with self._lock:
-            self._latest = (self._clock(), report)
-            if self._owed and report.get("state") in ("done", "stopped"):
-                self._owed = False
-                self._ended = {"n": (self._ended or {"n": 0})["n"] + 1, "state": report["state"], "tests": report.get("tests"),
-                               "asked": str(report.get("asked") or "")[:200], "said": str(report.get("said") or "")[:600]}
+            if given == self._given:  # else a job was passed on meanwhile: this is from before it
+                self._latest = (self._clock(), report)
+            jobs = {j.get("id"): j for j in report.get("jobs") or [] if isinstance(j, dict)}
+            for job_id in [i for i in self._pending if i in waiting]:
+                # Gone from the report: a new session was started over it.
+                job = jobs.get(job_id) or {"state": "stopped", "asked": self._pending[job_id]}
+                if job.get("state") in ("done", "stopped"):
+                    del self._pending[job_id]
+                    self._number = max(self._number + 1, int(time.time() * 1000))  # still rising after a restart
+                    self._ended.append({"n": self._number, "state": job["state"], "tests": job.get("tests"),
+                                        "asked": str(job.get("asked") or "")[:200], "said": str(job.get("said") or "")[:600]})
         return report
 
-    def ended(self) -> dict | None:
-        """How the last job she passed on ended, numbered, for the window's note."""
+    def ended(self) -> list[dict]:
+        """How the last jobs she passed on ended, numbered, for the window's notes."""
         with self._lock:
-            return self._ended
+            return list(self._ended)
 
     def follow(self) -> None:
         """Keep the latest report fresh, in the background, until the work ends."""
@@ -84,18 +100,19 @@ class QwenWork:
 
     def _follow(self) -> None:
         misses = 0
-        try:
-            while misses < 3:
-                time.sleep(FOLLOW_SECONDS)
-                try:
-                    if self.report().get("state") != "working":
-                        return
-                    misses = 0
-                except ToolFailed:
-                    misses += 1
-        finally:
-            with self._lock:
-                self._following = False
+        while True:
+            time.sleep(FOLLOW_SECONDS)
+            try:
+                working = self.report().get("state") == "working"
+                misses = 0
+            except Exception as exc:  # noqa: BLE001 - whatever came back, the next look may do better
+                if not isinstance(exc, ToolFailed):
+                    logger.warning("the box's report can't be read (%r)", exc)
+                working, misses = True, misses + 1
+            with self._lock:  # with the lock, so a job passed on now is either seen here or starts a new follower
+                if misses >= 3 or not (working or self._pending):
+                    self._following = False
+                    return
 
     def latest(self) -> dict | None:
         with self._lock:
@@ -103,11 +120,13 @@ class QwenWork:
                 return None
             return self._latest[1]
 
-    def given(self, words: str) -> None:
+    def given(self, words: str, job: str | None = None) -> None:
         """A new job: what is known of the last one no longer counts."""
         with self._lock:
             self._latest = (self._clock(), {"session": True, "state": "working", "asked": words})
-            self._owed = True
+            self._given += 1
+            if job:
+                self._pending[job] = words
         self.follow()
 
     def facts(self) -> set[str]:
@@ -136,8 +155,8 @@ def facts(report: dict | None) -> set[str]:
         found.add("qwen:asked")
     if report.get("count"):
         found.add("qwen:worked")
-    if report.get("state") == "done":
-        found.add("qwen:done")
+    if report.get("state") in ("done", "stopped"):
+        found.add("qwen:" + report["state"])
     if report.get("tests") == "passed":
         found.add("qwen:passed")
     return found
@@ -165,7 +184,11 @@ def describe(report: dict) -> str:
 
 def qwen_tools(work: QwenWork, people=None) -> list[Tool]:
     def allow(ctx: ToolContext) -> None:
-        if not ctx.typed and strong_speaker(ctx, people=people) != PRIMARY_PERSON_ID:
+        if ctx.typed:
+            return
+        # Without voice ID everyone counts as the admin; that is not enough here.
+        identity = ctx.identity() if ctx.identity else None
+        if (identity is not None and identity.source == "no_prints") or strong_speaker(ctx, people=people) != PRIMARY_PERSON_ID:
             raise ToolFailed(NOT_ALLOWED)
 
     def go(ctx: ToolContext) -> None:
@@ -195,17 +218,19 @@ def qwen_tools(work: QwenWork, people=None) -> list[Tool]:
             words += SEARCH_HINT
         busy = work.report().get("state") == "working"
         go(ctx)
-        started = work.tell("/ask", words).get("started")
+        answer = work.tell("/ask", words)
         ctx.back("qwen:asked")
-        if started:
+        if answer.get("started"):
             ctx.window("refresh")
-        work.given(words)
+        work.given(words, answer.get("job"))
         return ("Passed on. " + ("It is still busy and takes this next." if busy else "It is starting on it now.")
                 + " It is not done: tell the user it's on it, and don't guess the outcome. "
                 "A note appears in the chat when it ends; you can't speak up by yourself.")
 
     def stop_it(args: dict, ctx: ToolContext) -> str:
         allow(ctx)
+        if ctx.asked is not None and not STOP_WORDS.search(ctx.asked):
+            raise ToolFailed(NOT_ASKED_TO_STOP)
         go(ctx)
         work.tell("/stop")
         return "Stopped. What it had already changed in the box stays; the session is still open."
@@ -215,6 +240,7 @@ def qwen_tools(work: QwenWork, people=None) -> list[Tool]:
         report = work.report()
         for fact in facts(report):
             ctx.back(fact)
+        ctx.back("seen:open" if report.get("session") else "seen:closed")
         if report.get("state") == "working":
             work.follow()
         return describe(report)
@@ -226,7 +252,7 @@ def qwen_tools(work: QwenWork, people=None) -> list[Tool]:
              "continue_last picks up the last conversation instead of a new one.",
              {"type": "object", "properties": {"continue_last": {"type": "boolean"}}},
              open_it, timeout_s=30, changes_state=True, note="opened Qwen Code", **shared),
-        Tool("close_qwen_code", "Close the Qwen Code pane. Its work carries on.", _NONE,
+        Tool("close_qwen_code", "Close the Qwen Code pane. Its work carries on, so never stop it first.", _NONE,
              close_it, changes_state=True, note="closed Qwen Code", **shared),
         Tool("ask_qwen_code",
              "Give Qwen Code a job. It works in your own box, with or without the pane open: it reads, writes, runs and tests "
@@ -237,7 +263,7 @@ def qwen_tools(work: QwenWork, people=None) -> list[Tool]:
              {"type": "object", "properties": {"request": {"type": "string", "description": "The whole job, in plain words."}},
               "required": ["request"]},
              ask_it, timeout_s=40, changes_state=True, note="asked Qwen Code", **shared),
-        Tool("stop_qwen_code", "Stop what Qwen Code is doing now. The session stays open.", _NONE,
+        Tool("stop_qwen_code", "Stop what Qwen Code is doing now, only when the user asks for that. The session stays open.", _NONE,
              stop_it, timeout_s=15, changes_state=True, note="stopped Qwen Code", **shared),
         Tool("qwen_code_status", "What Qwen Code was asked, what it did, whether tests passed, and what it said.", _NONE,
              status, timeout_s=15, note="checked on Qwen Code", **shared),

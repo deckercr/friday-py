@@ -209,6 +209,9 @@ class ScreenGate:
         if (report.get("state") == "working" and report.get("now") is None and not self._working()
                 and isinstance(report.get("quiet"), int) and report["quiet"] > STUCK_SECONDS):
             report["state"] = "stopped"
+            for job in report.get("jobs") or []:
+                if job.get("state") == "working":
+                    job["state"] = "stopped"
         return report
 
     async def _screen(self, scope, receive, send) -> None:

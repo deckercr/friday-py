@@ -75,3 +75,25 @@ def test_the_time_must_be_the_real_one(text, kind):
 def test_weather_questions_load_the_skill():
     assert LIVE in skills_for("Will it rain today?", None)
     assert LIVE not in skills_for("Thanks!", "It's 41 with light rain.")
+
+
+@pytest.mark.parametrize("text,kind", [
+    ("It's one oh seven PM.", "time"), ("It's one oh six PM.", None), ("It's 1:06.", None), ("It's 1:06 AM.", "time"), ("It's 13:06.", None),
+    ("It's 1:06 here and 3:15 in London.", "time"), ("It's just after 1 PM.", None), ("It's 1 PM.", "time"), ("It's 12:45.", "time"),
+    ("It's 1:06, so your 3:30 call is a while off.", None), ("It's 3:30.", "time"),
+])
+def test_every_time_told_is_checked(text, kind):
+    check = TruthCheck(["what time is it, my call is at 3:30", "I'll call at 12:45"], ["Now: Monday, December 28, 2026, 1:06 PM (CST)."])
+    check.about_time = True
+    check.heard("what time is it, my call is at 3:30")
+    assert check.check(text) == kind
+
+
+@pytest.mark.parametrize("text,stays", [
+    ("Rick prefers an indoor temperature of 70 degrees.", True), ("Rick likes the house at 68 degrees.", True),
+    ("Rick wants his match level at 50%.", True), ("Dinner time is 6:30.", True), ("Rick's meeting is at 10:40 AM.", True),
+    ("The current time is 10:40 AM.", False), ("It was 55 degrees outside.", False), ("Today is Monday.", False),
+    ("The forecast was 60 degrees and likely rain.", False),
+])
+def test_lasting_facts_stay_and_readings_go(text, stays):
+    assert bool(without_live(RecallResult(core=[], facts=[fact(text)], snippets=[])).facts) is stays

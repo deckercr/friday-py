@@ -38,6 +38,7 @@ class LocalFeed:
         self._speaker: "dict | None" = None  # the last speaker event worth showing, for a new window
         self._mic_status: "dict | None" = None  # the latest mic_status event, for a new window
         self._server: "dict | None" = None  # the latest server event, for a new window
+        self._mind: "dict | None" = None  # the lights of the last answer, for a new window
         self._clients: dict = {}  # connection -> asyncio.Queue
         self._settings_windows: set = set()  # connections whose Settings pane is shown
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -154,7 +155,11 @@ class LocalFeed:
         if event.get("type") in HISTORY_TYPES:
             self._history.append(event)
             del self._history[: -self._history_limit]
-        if event.get("type") == "qwen":
+        if event.get("type") == "mind":
+            self._mind = {**event, "over": False}
+        if event.get("type") == "reply_end" and self._mind is not None:
+            self._mind = {**self._mind, "over": True}
+        if event.get("type") == "qwen" and event.get("show") != "refresh":  # that one changes nothing about being asked to open
             waits = event.get("show") == "open" and not self._clients
             self._qwen_asked = time.monotonic() if waits else None
         text = json.dumps(event)
@@ -179,6 +184,8 @@ class LocalFeed:
             queue.put_nowait(json.dumps(self._server))
         if self._speaker is not None:
             queue.put_nowait(json.dumps(self._speaker))
+        if self._mind is not None:
+            queue.put_nowait(json.dumps(self._mind))
         if self._qwen_asked is not None:
             if time.monotonic() - self._qwen_asked < _QWEN_OPEN_SECONDS:
                 queue.put_nowait(json.dumps({"type": "qwen", "show": "open"}))

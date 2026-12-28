@@ -29,7 +29,7 @@ ENV HTTP_PROXY=http://127.0.0.1:3128 HTTPS_PROXY=http://127.0.0.1:3128 NO_PROXY=
     FRIDAY_TEST_DATABASE_URL=postgresql://postgres:test@localhost:55432/postgres \
     TMPDIR=/home/friday/.tmp NPM_CONFIG_PREFIX=/home/friday/.npm-global \
     PATH=/home/friday/.local/bin:/home/friday/.npm-global/bin:/usr/local/bin:/usr/bin:/bin \
-    DISPLAY=:99 QWEN_CODE_SUPPRESS_YOLO_WARNING=1 LANG=C.UTF-8 QWEN_CODE_MODELS_DEV_REFRESH=off
+    DISPLAY=:99 QWEN_CODE_SUPPRESS_YOLO_WARNING=1 LANG=C.UTF-8 QWEN_CODE_MODELS_DEV_REFRESH=off ORT_DISABLE_TELEMETRY=1
 USER friday
 WORKDIR /home/friday
 CMD ["/opt/friday/start-inside.sh"]

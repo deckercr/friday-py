@@ -11,14 +11,18 @@ import fcntl
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 
 FOLDER = Path.home() / ".qwen" / "friday"
-EVENTS, WORDS = FOLDER / "events.jsonl", FOLDER / "words.jsonl"
+EVENTS, WORDS, JOBS = FOLDER / "events.jsonl", FOLDER / "words.jsonl", FOLDER / "jobs.jsonl"
 START_SECONDS = 20
+STOP_SECONDS = 6
+LOST_SECONDS = 60  # it takes new words within a second when it has nothing else to do
 READ_BYTES = 30_000_000  # the end of a long session is enough
 # Never a real event's own text: these fields come before any content.
 PIECE = re.compile(rb'^.{0,300}"type":"content_block_')
@@ -34,6 +38,13 @@ def tmux(*args: str) -> bool:
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
 
 
+def busy() -> bool:
+    """Its screen offers this only while it works. When a step was cut off, its events never say it stopped."""
+    shown = subprocess.run(["tmux", "-L", "friday", "capture-pane", "-p", "-t", "=qwen:"], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    return b"esc to cancel" in shown.stdout
+
+
 def there() -> bool:
     return tmux("has-session", "-t", "=qwen")
 
@@ -41,8 +52,9 @@ def there() -> bool:
 def begin(start: str = "new") -> dict:
     if there():
         return {"ok": True, "started": False}
-    subprocess.run(["/opt/friday/session.sh", "begin", start], stdin=subprocess.DEVNULL,
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if subprocess.run(["/opt/friday/session.sh", "begin", start], stdin=subprocess.DEVNULL,
+                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
+        return {"ok": False, "why": "Qwen Code didn't start."}  # the files are still the last session's
     deadline = time.monotonic() + START_SECONDS
     # Words written before its first event would be lost.
     while time.monotonic() < deadline:
@@ -57,6 +69,10 @@ def ask(text: str) -> dict:
         return {"ok": False, "why": "There was nothing to pass on."}
     begun = begin()
     if begun["ok"]:
+        job = {"id": uuid.uuid4().hex[:12], "text": text, "at": time.time()}
+        with JOBS.open("a") as given:
+            given.write(json.dumps(job) + "\n")
+        begun["job"] = job["id"]
         with WORDS.open("a") as words:
             words.write(json.dumps({"type": "submit", "text": text}) + "\n")
     return begun
@@ -67,11 +83,17 @@ def stop() -> dict:
         return {"ok": False, "why": "Qwen Code isn't open."}
     if report()["state"] != "working":
         return {"ok": False, "why": "Qwen Code wasn't doing anything."}
+    at = len(runs())
     tmux("send-keys", "-t", "=qwen:", "Escape")
     time.sleep(0.8)
     # It puts the stopped words back in its input line; the next ones would be added to them.
     tmux("send-keys", "-t", "=qwen:", "C-c")
-    return {"ok": True}
+    deadline = time.monotonic() + STOP_SECONDS
+    while time.monotonic() < deadline:
+        if len(runs()) > at or report()["state"] != "working" or not busy():
+            return {"ok": True}
+        time.sleep(0.4)
+    return {"ok": False, "why": "Qwen Code was told to stop, but still seems to be working."}
 
 
 def events():
@@ -108,24 +130,77 @@ def verdict(step: dict, output: str) -> str | None:
     return "passed" if PASSED.search(output) else "unclear"
 
 
-def report() -> dict:
-    state, asked, said, tests, steps, waiting = "idle", "", "", None, [], {}
-    worded = final = False
+# Commands that only look; anything else run after the tests may have changed the code they ran on.
+READS = frozenset("cat ls head tail less grep rg find which echo printf wc sort uniq cut tr nl diff cmp file stat du df pwd cd date "
+                  "true false test [ sleep jq ps pgrep env basename dirname realpath tree column".split())
+GIT_READS = frozenset("status diff log show rev-parse ls-files blame grep describe".split())
+
+
+def changes(command: str) -> bool:
+    """Could what this command does after its last test run have changed a file?"""
+    try:
+        words = shlex.shlex(command.replace("\n", " ; "), posix=True, punctuation_chars=True)
+        words.whitespace_split = True
+        words = list(words)
+    except ValueError:
+        return True
+    parts, part = [], []
+    for word in words:
+        if word in ("&&", "||", "|", ";", "&", "|&"):
+            parts.append(part)
+            part = []
+        else:
+            part.append(word)
+    parts.append(part)
+    tested = max((n for n, part in enumerate(parts) if TESTS.search(" ".join(part)) and not LOOKS.match(" ".join(part))), default=-1)
+    for part in parts[tested + 1:]:
+        for n, word in enumerate(part):
+            if word.startswith("<<") or (set(word) <= set("<>&|") and ">" in word
+                                         and not (part[n + 1:n + 2] or [""])[0].startswith(("/dev/", "1", "2"))):
+                return True
+        while part and re.match(r"^\w+=", part[0]):
+            part = part[1:]
+        if not part:
+            continue
+        name = part[0].rpartition("/")[2]
+        if name == "git":
+            if (part[1:2] or [""])[0] not in GIT_READS:
+                return True
+        elif name == "sed":
+            if any(word.startswith(("-i", "--in-place")) for word in part):
+                return True
+        elif name not in READS or (name == "find" and {"-delete", "-exec", "-execdir", "-ok"} & set(part)):
+            return True
+    return False
+
+
+def runs() -> list[dict]:
+    """What each prompt came to, oldest first."""
+    found, waiting, worded, final = [], {}, False, False
+    run = None
+
+    def begun(asked: str) -> dict:
+        found.append({"state": "working", "asked": asked, "said": "", "tests": None, "steps": [], "waiting": waiting})
+        return found[-1]
+
     for event in events():
         kind = event.get("type")
         if kind == "system" and event.get("subtype") == "session_end":
-            state = "stopped" if state == "working" else state
+            if run and run["state"] == "working":
+                run["state"] = "stopped"
         elif kind == "stream_event":
             what = event["event"].get("type")
             if what == "message_start":
-                state, worded, final = "working", False, False
-            elif what == "message_stop" and not waiting:
-                state = "done" if worded and final else "stopped"
+                run = run or begun("")
+                run["state"], worded, final = "working", False, False
+            elif what == "message_stop" and run and not waiting:
+                run["state"] = "done" if worded and final else "stopped"
         elif kind == "assistant":
+            run = run or begun("")
             message = event["message"]
             for part in message.get("content") or []:
                 if part.get("type") == "text" and part.get("text", "").strip():
-                    said, worded = part["text"].strip(), True
+                    run["said"], worded = part["text"].strip(), True
                 elif part.get("type") == "tool_use":
                     given = part.get("input") or {}
                     what = next((str(given[k]) for k in ("command", "file_path", "url", "skill", "query", "pattern", "description")
@@ -137,25 +212,71 @@ def report() -> dict:
             parts = event["message"].get("content")
             results = [p for p in parts if isinstance(p, dict) and p.get("type") == "tool_result"] if isinstance(parts, list) else []
             if not results:
-                state, asked, said, tests, steps, waiting = "working", told(parts), "", None, [], {}
+                if run and run["state"] == "working":
+                    run["state"] = "stopped"
+                waiting, worded, final = {}, False, False
+                run = begun(told(parts))
                 continue
             for part in results:
                 step = waiting.pop(part.get("tool_use_id"), None)
-                if step is None:
+                if step is None or run is None:
                     continue
                 output = told(part.get("content"))
                 step["ok"] = not part.get("is_error")
-                tests = verdict(step, output) or tests
-                if tests and step["tool"] in ("write_file", "edit", "replace"):
-                    tests = "changed since"  # what passed was the code before this
-                steps.append(step)
+                run["tests"] = verdict(step, output) or run["tests"]
+                if run["tests"] and (step["tool"] in ("write_file", "edit", "replace", "notebook_edit")
+                                     or (step["tool"] == "run_shell_command" and changes(step["what"]))):
+                    run["tests"] = "changed since"  # what passed was the code before this
+                run["steps"].append(step)
+    return found
+
+
+def jobs(found: list[dict]) -> list[dict]:
+    """How each job Friday passed on stands: its words are looked up among the prompts, in order."""
+    if not JOBS.exists():
+        return []
+    given = []
+    for line in JOBS.read_text().splitlines():
+        try:
+            given.append(json.loads(line))
+        except ValueError:
+            continue
+    told_of, at = [], 0
+    for job in given:
+        words = " ".join(job["text"].split())
+        match = next((n for n in range(at, len(found)) if words in " ".join(found[n]["asked"].split())), None)
+        if match is None and found and found[-1]["state"] != "working":
+            # Words that come while it works can be taken into that job, with no prompt of their own.
+            wrote, now = EVENTS.stat().st_mtime, time.time()
+            if now - wrote > 3 and wrote > job.get("at", now) + 1:
+                match = len(found) - 1
+            elif now - max(wrote, job.get("at", now)) > LOST_SECONDS:
+                told_of.append({"id": job["id"], "state": "stopped", "asked": job["text"][:200]})
+                continue
+        if match is None:
+            told_of.append({"id": job["id"], "state": "waiting", "asked": job["text"][:200]})
+            continue
+        # Several waiting jobs can reach it as one prompt, so the same one may match again.
+        at, run = match, found[match]
+        told_of.append({"id": job["id"], "state": run["state"], "asked": job["text"][:200], "said": run["said"][:600], "tests": run["tests"]})
+    return told_of[-20:]
+
+
+def report() -> dict:
+    found = runs()
     running = there()
-    if not running and state == "working":
-        state = "stopped"
-    return {"ok": True, "session": running, "state": state, "asked": asked[:600], "said": said[:3000], "tests": tests,
-            "steps": [{**s, "what": s["what"][:200]} for s in steps[-12:]], "count": len(steps),
-            "now": next(({**s, "what": s["what"][:200]} for s in waiting.values()), None) if state == "working" else None,
-            "quiet": round(time.time() - EVENTS.stat().st_mtime) if EVENTS.exists() else None}
+    if not running:
+        for run in found:
+            run["state"] = "stopped" if run["state"] == "working" else run["state"]
+    last = found[-1] if found else {"state": "idle", "asked": "", "said": "", "tests": None, "steps": [], "waiting": {}}
+    passed_on = jobs(found)
+    if not running:
+        for job in passed_on:
+            job["state"] = "stopped" if job["state"] == "waiting" else job["state"]
+    return {"ok": True, "session": running, "state": last["state"], "asked": last["asked"][:600], "said": last["said"][:3000],
+            "tests": last["tests"], "steps": [{**s, "what": s["what"][:200]} for s in last["steps"][-12:]], "count": len(last["steps"]),
+            "now": next(({**s, "what": s["what"][:200]} for s in last["waiting"].values()), None) if last["state"] == "working" else None,
+            "jobs": passed_on, "quiet": round(time.time() - EVENTS.stat().st_mtime) if EVENTS.exists() else None}
 
 
 def main(args: list[str]) -> dict:

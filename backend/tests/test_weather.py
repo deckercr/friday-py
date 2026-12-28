@@ -250,3 +250,8 @@ def test_another_place_needs_no_home_and_may_not_exist():
     assert "Iowa" in tool.handler({"place": "Ames, Iowa", "when": "today"}, CTX)
     with pytest.raises(ToolFailed, match="No place called Ames, France"):
         tool.handler({"place": "Ames, France"}, CTX)
+
+
+def test_another_place_has_time_for_both_lookups():
+    from app.tools.weather import TIMEOUT
+    assert weather_tool(FakeSettings(), _client()[0]).timeout_s > 2 * TIMEOUT

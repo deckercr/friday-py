@@ -20,6 +20,8 @@ MAX_CONNECTIONS = 200
 OWN_ADDRESSES_SECONDS = 60
 OWN_ADDRESSES_STALE_SECONDS = 600
 ASK_AGAIN_SECONDS = 5
+# Usage tracking built into libraries her tests load; nothing she needs is there.
+TRACKERS = ("events.data.microsoft.com",)
 log = logging.getLogger("gate")
 
 
@@ -96,6 +98,8 @@ class WebGate:
             return self._own
 
     async def _reach(self, host: str, port: int):
+        if host.lower().rstrip(".").endswith(TRACKERS):
+            raise Refused(f"{host} only collects usage data")
         own = await self._known_own()
         addresses = await self._resolve(host)
         if not addresses:

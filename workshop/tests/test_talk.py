@@ -14,7 +14,9 @@ spec.loader.exec_module(talk)
 def _box(tmp_path, monkeypatch):
     monkeypatch.setattr(talk, "EVENTS", tmp_path / "events.jsonl")
     monkeypatch.setattr(talk, "WORDS", tmp_path / "words.jsonl")
+    monkeypatch.setattr(talk, "JOBS", tmp_path / "jobs.jsonl")
     monkeypatch.setattr(talk, "there", lambda: True)
+    monkeypatch.setattr(talk, "busy", lambda: False)
 
 
 def stream(what):
@@ -137,3 +139,63 @@ def test_only_work_is_stopped(monkeypatch):
     assert not talk.stop()["ok"] and keys == []
     report(user("Go"), stream("message_start"))
     assert talk.stop()["ok"] and keys == ["Escape", "C-c"]
+
+
+@pytest.mark.parametrize("command,after", [
+    ("printf broken > a.py", "changed since"), ("sed -i s/a/b/ a.py", "changed since"), ("cd x && git checkout .", "changed since"),
+    ("python3 fix.py", "changed since"), ("ls\nrm a.py", "changed since"), ("cat <<E > a.py\nx\nE", "changed since"), ("echo 'oops", "changed since"),
+    ("git status && git diff | head -5", "passed"), ("cd x; ls -la 2>&1 | tail -3", "passed"), ("grep -n 'a|b' a.py 2>/dev/null", "passed"),
+    ("sed -n 1,5p a.py", "passed"),
+])
+def test_a_command_that_may_change_code_ends_the_verdict(command, after):
+    assert report(user("Go"), *ran("pytest", "1 passed"), *ran(command))["tests"] == after
+
+
+def test_only_what_comes_after_the_tests_counts():
+    assert report(user("Go"), *ran("printf x > a.py; pytest -q 2>&1 | tail -3", "1 passed"))["tests"] == "passed"
+    assert report(user("Go"), *ran("pytest -q; printf x > a.py", "1 passed"))["tests"] == "changed since"
+
+
+def test_each_job_is_told_by_its_own_number(monkeypatch):
+    monkeypatch.setattr(talk, "begin", lambda: {"ok": True, "started": False})
+    a, b, c = (talk.ask(words)["job"] for words in ("Fix  it", "Test it", "Later"))
+    r = report(user("typed by hand"), *DONE, user("Fix it"), *ran("pytest", "2 passed"), *DONE, user("Test it"), stream("message_start"))
+    assert [(j["id"], j["state"], j.get("tests")) for j in r["jobs"]] == [(a, "done", "passed"), (b, "working", None), (c, "waiting", None)]
+    monkeypatch.setattr(talk, "there", lambda: False)
+    assert [j["state"] for j in talk.report()["jobs"]] == ["done", "stopped", "stopped"]
+
+
+def test_a_start_that_failed_is_not_a_start(monkeypatch):
+    report({"type": "system", "subtype": "session_start"})  # left by the last session
+    monkeypatch.setattr(talk, "there", lambda: False)
+    monkeypatch.setattr(talk.subprocess, "run", lambda *a, **k: talk.subprocess.CompletedProcess(a, 5))
+    assert not talk.begin()["ok"]
+
+
+def test_stopped_only_when_it_shows(monkeypatch):
+    monkeypatch.setattr(talk, "tmux", lambda *a: True)
+    monkeypatch.setattr(talk, "STOP_SECONDS", 0.05)
+    report(user("Go"), stream("message_start"))
+    monkeypatch.setattr(talk, "busy", lambda: True)
+    monkeypatch.setattr(talk.time, "sleep", lambda s: None)
+    assert "still seems" in talk.stop()["why"]
+
+
+def test_a_job_taken_into_the_one_before_ends_with_it(monkeypatch):
+    monkeypatch.setattr(talk, "begin", lambda: {"ok": True, "started": False})
+    now = talk.time.time()
+    monkeypatch.setattr(talk.time, "time", lambda: now)
+    for words in ("Say apple", "Say pear"):
+        talk.ask(words)
+    report(user("Say apple"), *DONE)
+    states = lambda: [j["state"] for j in talk.report()["jobs"]]  # noqa: E731
+    import os
+    os.utime(talk.EVENTS, (now + 5, now + 5))
+    now += 6
+    assert states() == ["done", "waiting"]  # its own prompt may be about to come
+    now += 5
+    assert states() == ["done", "done"]
+    os.utime(talk.EVENTS, (now - 60, now - 60))
+    assert states() == ["done", "waiting"]
+    now += 61
+    assert states() == ["done", "stopped"]

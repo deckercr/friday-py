@@ -17,6 +17,11 @@ WORK_NOTE = (
     "You said something about Qwen Code or its work that nothing backs. Call the Qwen Code tool "
     "that does it or tells you now, and say only what its result says."
 )
+PROMISE_NOTE = (
+    "You said you were doing something with Qwen Code, but called no tool, so nothing happened. "
+    "Call that tool now, then say in a few words what its result says. Don't repeat yourself."
+)
+NOT_DONE_TEXT = "Actually, that hasn't happened yet."
 WORK_TEXT = "I'm not sure about that; I'd have to check on Qwen Code first."
 NOT_MADE_TEXT = "I haven't made that change."
 UNCHECKED_TEXT = "I couldn't check that just now."
@@ -149,20 +154,54 @@ _WORK_CLAIMS = (
     ("qwen:worked", re.compile(
         rf"\b(?:it|qwen(?:\s+code)?)(?:'s|\s+has)?\s+(?:just\s+|now\s+|already\s+|also\s+)*"
         r"(?:fixed|wrote|written|added|created|changed|updated|edited)\b", re.IGNORECASE), _QWEN),
+    # "I've asked it" is about now; an earlier job doesn't make it true.
+    ("ask_qwen_code", re.compile(
+        r"\b(?:I'?ve|I\s+have|I\s+just)\s+(?:just\s+|now\s+|already\s+)*(?:asked|told|passed|sent|handed|given|gave)\b", re.IGNORECASE), _QWEN),
     ("qwen:asked", re.compile(
         r"\b(?:I'?ve|I\s+have|I)\s+(?:just\s+|now\s+|already\s+)*(?:asked|told|passed|sent|handed|given|gave|started|had)\b"
         r"|\bqwen(?:\s+code)?(?:'s|\s+is)\s+(?:now\s+|already\s+|still\s+)*(?:working|on\s+it|running|starting|busy)\b",
         re.IGNORECASE), _QWEN),
-    ("qwen:window", re.compile(
-        r"\b(?:I'?ve|I\s+have|I)\s+(?:just\s+|now\s+)*(?:opened|closed|stopped)\b"
-        r"|\bqwen(?:\s+code)?(?:'s|\s+is)\s+(?:now\s+)?(?:open|closed|stopped)\b", re.IGNORECASE), _QWEN),
+    # Each needs its own tool this turn: that a session is there says nothing of the pane.
+    ("open_qwen_code", re.compile(
+        r"\b(?:I'?ve|I\s+have|I)\s+(?:just\s+|now\s+)*(?:re)?opened\b"
+        r"|\b(?:qwen(?:\s+code)?|it|the\s+(?:pane|window))(?:'s|\s+is)\s+(?:now\s+|back\s+|already\s+)*open\b(?!\s+(?:source|to\b))"
+        r"|^\W*(?:(?:okay|ok|sure|done|alright)\W+)?(?:now\s+)?opened\b", re.IGNORECASE), _ANY),
+    ("close_qwen_code", re.compile(
+        r"\b(?:I'?ve|I\s+have|I)\s+(?:just\s+|now\s+)*closed\b"
+        r"|\b(?:qwen(?:\s+code)?|it|the\s+(?:pane|window))(?:'s|\s+is)\s+(?:now\s+|already\s+)*closed\b"
+        r"|^\W*(?:(?:okay|ok|sure|done|alright)\W+)?(?:now\s+)?closed\b|\b(?:stopped\s+(?:it|qwen(?:\s+code)?)\s+and)\s+closed\b",
+        re.IGNORECASE), _ANY),
+    ("stop_qwen_code", re.compile(
+        r"\b(?:I'?ve|I\s+have|I)\s+(?:just\s+|now\s+)*(?:stopped|cancell?ed)\b"
+        r"|\b(?:qwen(?:\s+code)?|it)(?:'s|\s+is|\s+has|\s+was)\s+(?:now\s+|been\s+)*(?:stopped|cancell?ed)\b"
+        r"|^\W*(?:(?:okay|ok|sure|done|alright)\W+)?(?:now\s+)?stopped\b", re.IGNORECASE), _ANY),
 )
-# Not a claim: denied, supposed, planned or asked for.
+# Not a claim: denied, supposed, planned or asked for, in the same part of the sentence.
 _NOT_CLAIMED = re.compile(
-    r"\b(?:not|never|no|none|nothing|if|once|until|unless|when|whether|should|would|could|can|will|make\s+sure|to\s+see|"
-    r"before|after|haven't|hasn't|isn't|aren't|wasn't|weren't|didn't|doesn't|don't|won't|can't|couldn't|failed)\b|\b\w+'ll\b", re.IGNORECASE)
-_BACKED_BY = {"qwen:window": ("qwen:session", "open_qwen_code", "close_qwen_code", "stop_qwen_code"),
-              "qwen:asked": ("ask_qwen_code",)}
+    r"\b(?:not|never|no(?!\s+(?:worries|problem|doubt|question))|none|nothing|if|once|until|unless|when|whether|should|would|could|"
+    r"can(?!\s+(?:confirm|see|say|tell|report))|will|make\s+sure|to\s+see|before|after|haven't|hasn't|isn't|aren't|wasn't|weren't|"
+    r"didn't|doesn't|don't|won't|can't|couldn't|failed)\b|\b\w+'ll\b", re.IGNORECASE)
+_PART = re.compile(r"[,;:\u2014\u2013]|\s-\s|\bbut\b", re.IGNORECASE)
+_BACKED_BY = {"qwen:asked": ("ask_qwen_code",), "ask_qwen_code": ("qwen_code_status",), "stop_qwen_code": ("qwen:stopped",),
+              # Told by a look at it this turn, not remembered.
+              "open_qwen_code": ("seen:open",), "close_qwen_code": ("seen:closed",)}
+# What she says she is doing about Qwen Code, and the tool that does it. Fine
+# before the call; with no call by the end of the reply, nothing is happening.
+_ITS = r"(?:it|that|qwen(?:\s+code)?|the\s+(?:pane|window))"
+_I_AM = r"\b(?:I'll|I'm|I\s+will|I\s+am|let\s+me|going\s+to)\s+(?:just\s+|now\s+|go\s+ahead\s+and\s+)*"
+_BARE = r"(?:^|[.!,:\u2014]|\bthen\b|\band\b)\s*(?:(?:okay|ok|sure|now|alright)\W+)*"  # "Closing it now."
+
+
+def _doing(verb: str, ing: str, what: str) -> re.Pattern:
+    return re.compile(rf"(?:{_I_AM}(?:{verb}|{ing})|{_BARE}(?:{ing}))\s+{what}\b", re.IGNORECASE)
+
+
+_PROMISES = (
+    ("open_qwen_code", _doing("(?:re)?open(?:\\s+up)?", "(?:re)?opening(?:\\s+up)?", _ITS)),
+    ("close_qwen_code", _doing("close", "closing", _ITS)),
+    ("stop_qwen_code", _doing("stop", "stopping", _ITS)),
+    ("ask_qwen_code", _doing("(?:ask|hand|pass|give|tell|send|have|get)", "(?:asking|handing|passing|giving|telling|sending|getting)", r"[^.?!]*\bqwen")),
+)
 
 
 _SKY_RE = re.compile(
@@ -171,12 +210,31 @@ _SKY_RE = re.compile(
     r"clear\s+(?:out|outside|today|tonight))\b", re.IGNORECASE)
 _SUPPOSED = re.compile(r"\b(?:if|whether|can't|couldn't|don't|didn't|let\s+me|I'll|check(?:ing)?)\b", re.IGNORECASE)
 _DAY_RE = re.compile(r"\b(?:Mon|Tues|Wednes|Thurs|Fri|Satur|Sun)day\b(?!\s*[,!?]\s*(?:here|at your))", re.IGNORECASE)
-_CLOCK_RE = re.compile(r"\b(1[0-2]|0?[1-9]|1[3-9]|2[0-3])(?::|\s+(?=[0-5]\d\b))([0-5]\d)\b")
+_CLOCK_RE = re.compile(
+    r"\b(?:(1[0-2]|0?[1-9]|1[3-9]|2[0-3]|00)(?::|\s+(?=[0-5]\d\b))([0-5]\d)|(1[0-2]|0?[1-9])(?=\s*(?:o'?clock|[ap]\.?\s?m\b)))"
+    r"(?:\s*o'?clock)?(?:\s*([ap])\.?\s?m\b)?", re.IGNORECASE)
+_OH = re.compile(r"\boh[\s-]+(one|two|three|four|five|six|seven|eight|nine)\b", re.IGNORECASE)
+_ABOUT = re.compile(r"\b(?:about|around|almost|nearly|just\s+(?:after|past|before)|past|to|till|until)\s+$", re.IGNORECASE)
+_IT_IS = re.compile(r"\b(?:it'?s|it\s+is|time\s+is|time's)\b", re.IGNORECASE)
 
 
-def _clock_times(text: str) -> set[tuple[int, int]]:
-    """The times of day in the text, on a 12-hour face."""
-    return {(int(h) % 12, int(m)) for h, m in _CLOCK_RE.findall(text)}
+def _clock_times(text: str) -> set[tuple[int, bool]]:
+    """The exact times of day in the text: (minute of the day, whether morning
+    or afternoon was said). "one oh seven PM" is 1:07 PM."""
+    text = words_to_digits(_OH.sub(lambda m: "0" + _DIGIT_WORD[m.group(1).lower()], text))
+    found = set()
+    for m in _CLOCK_RE.finditer(text):
+        if _ABOUT.search(text[:m.start()]):
+            continue
+        hour, minute, half = int(m.group(1) or m.group(3)), int(m.group(2) or 0), (m.group(4) or "").lower()
+        if half and hour <= 12:
+            hour = hour % 12 + (12 if half == "p" else 0)
+        found.add((hour * 60 + minute, bool(half) or hour > 12 or hour == 0))
+    return found
+
+
+def _same_time(a: tuple[int, bool], b: tuple[int, bool]) -> bool:
+    return a[0] == b[0] if a[1] and b[1] else a[0] % 720 == b[0] % 720
 
 
 def _round(x: float) -> int:
@@ -199,15 +257,17 @@ class TruthCheck:
         self.results: list[str] = []  # what the tools said, for her conscience
         self.about_weather = False  # the user asked for the weather: "it's sunny" is a claim
         self.about_time = False  # the user asked for the time or date
-        self._times: set[tuple[int, int]] = set()
+        self._times: set[tuple[int, bool]] = set()  # the time now, and nothing older
         self._days: set[str] = set()
+        self._named_times: set[tuple[int, bool]] = set()  # times the user spoke of this turn
         self._forecast = False  # a source holds real weather
+        self.about_pane = False  # the user spoke of Qwen Code now: "it's open" is a claim
         self.about_work = False  # this turn is about Qwen Code: "the tests pass" is a claim
         for text in sources:
             self.add(text)
         for text in voice_sources:
             self._add_voice(text)
-            self._add_clock(text)
+            self.add_clock(text)
 
     def ran(self, tool_name: str) -> None:
         """A tool finished with status ok this turn."""
@@ -226,10 +286,14 @@ class TruthCheck:
         for found in _NUMBER_RE.findall(text):
             self._weather.add(_round(float(found)))
         self._add_voice(text)
-        self._add_clock(text)
         self._forecast = self._forecast or bool(_WEATHER_RE.search(text) or _DEGREES_RE.search(text))
 
-    def _add_clock(self, text: str) -> None:
+    def heard(self, text: str) -> None:
+        """The user's own words this turn: a time in them may be spoken of, not told as the time now."""
+        self._named_times = _clock_times(text)
+
+    def add_clock(self, text: str) -> None:
+        """The time and day right now, from the Now line or the clock tool."""
         self._times.update(_clock_times(text))
         self._days.update(d.lower() for d in _DAY_RE.findall(text))
 
@@ -249,8 +313,12 @@ class TruthCheck:
         if self.about_weather and not self._forecast and "weather" not in self._ran and _SKY_RE.search(sentence):
             return "weather"
         if self.about_time:
-            times = _clock_times(words_to_digits(sentence))
-            if times and not times & self._times:
+            times = _clock_times(sentence)
+            now = {t for t in times if any(_same_time(t, n) for n in self._times)}
+            other = times - now
+            if any(not any(_same_time(t, n) for n in self._named_times) for t in other):
+                return "time"
+            if other and not now and _IT_IS.search(sentence):
                 return "time"
             days = {d.lower() for d in _DAY_RE.findall(sentence)}
             if days and self._days and not days & self._days:
@@ -275,14 +343,32 @@ class TruthCheck:
             done = bool(self._tried) if tool == "tried:" else tool in self._ran
             if not done and pattern.search(sentence) and context.search(sentence):
                 return "claim"
-        if _NOT_CLAIMED.search(sentence):
+        if not (self.about_work or _QWEN.search(sentence)):
             return None
         for fact, pattern, context in _WORK_CLAIMS:
-            if not (self.about_work or _QWEN.search(sentence)):
-                break
-            if pattern.search(sentence) and context.search(sentence) and fact not in self._backed \
-                    and not any(also in self._ran or also in self._backed for also in _BACKED_BY.get(fact, ())):
-                return "work"
+            if any(known in self._ran or known in self._backed for known in (fact, *_BACKED_BY.get(fact, ()))) \
+                    or not context.search(sentence):
+                continue
+            if fact.endswith("_qwen_code") and not (self.about_pane or _QWEN.search(sentence)):
+                continue  # "it's open until nine"
+            for m in pattern.finditer(sentence):
+                starts = [p.end() for p in _PART.finditer(sentence, 0, m.start())]
+                ends = _PART.search(sentence, m.end())
+                if not _NOT_CLAIMED.search(sentence[starts[-1] if starts else 0:ends.start() if ends else len(sentence)]):
+                    return "work"
+        return None
+
+    def used_work(self) -> bool:
+        return any("qwen_code" in tool for tool in self._tried)
+
+    def promised(self, sentences: list[str]) -> str | None:
+        """The Qwen Code tool she said she is using, but never called this turn."""
+        for sentence in sentences:
+            if sentence.rstrip().endswith("?") or re.search(r"\b(?:if|when|once|unless|or)\b", sentence, re.IGNORECASE):
+                continue
+            for tool, pattern in _PROMISES:
+                if tool not in self._tried and pattern.search(sentence) and (self.about_pane or _QWEN.search(sentence)):
+                    return tool
         return None
 
     def _figure_kind(self, sentence: str) -> str | None:

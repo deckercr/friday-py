@@ -107,7 +107,11 @@ function startChat({ chat, input, send, light, speaker, codeTab, mind = null }, 
       const node = replyBubble.firstChild; // her sentences arrive one at a time, without the space between them
       node.nodeValue += (node.nodeValue ? " " : "") + ev.text;
     },
-    mind(ev) { if (mind) mind.told(ev); },
+    mind(ev) {
+      if (!mind) return;
+      mind.told(ev);
+      if (ev.over) mind.answered(); // the window opened after the answer
+    },
     reply_end(ev) {
       if (mind && live) mind.answered();
       const blocks = codeTab ? splitCode(ev.written) : [];

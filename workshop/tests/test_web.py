@@ -43,7 +43,7 @@ class Site:
         return await asyncio.open_connection("127.0.0.1", self.port)
 
 
-NAMES = {"site.example": ["93.184.215.14"], "home.example": ["192.168.2.1"], "both.example": ["93.184.215.14", "10.0.0.1"],
+NAMES = {"mobile.events.data.microsoft.com": ["93.184.215.14"], "site.example": ["93.184.215.14"], "home.example": ["192.168.2.1"], "both.example": ["93.184.215.14", "10.0.0.1"],
          "house.example": ["81.2.69.142"], "192.168.2.1": ["192.168.2.1"], "0x7f.1": ["127.0.0.1"]}
 
 
@@ -91,7 +91,7 @@ def test_a_plain_page_is_asked_for_afresh(tmp_path):
     "CONNECT 0x7f.1:443", "CONNECT nowhere.example:443", "CONNECT site.example:22", "CONNECT site.example:8000",
     "CONNECT site.example", "CONNECT :443", "CONNECT [::1]:443", "GET http://home.example/", "GET http://site.example:8000/",
     "GET https://site.example/", "GET /", "GET ftp://site.example/", "POST http://site.example/", "GET http://site.example:x/",
-    "nonsense"])
+    "nonsense", "CONNECT mobile.events.data.microsoft.com:443"])
 def test_everything_else_is_refused(tmp_path, request_line):
     answer, site = ask(tmp_path, f"{request_line} HTTP/1.1\r\nHost: site.example\r\n\r\n".encode())
     assert answer.startswith(b"HTTP/1.1 403") and site.reached == []

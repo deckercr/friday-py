@@ -22,6 +22,14 @@ VOICE = re.compile(
     r"\b(?:match|voice)\s+(?:score|percentage|level|match)s?\b|\bhow\s+(?:well|good|close)\b[^.?!]{0,30}\b(?:match|voice)\b"
     r"|\b(?:strong|in-between)\s+(?:match\s+)?level\b", _I)
 _FIGURE = re.compile(r"\d\s*(?:°|degrees?\b|mph\b|%|percent\b)", _I)
+_OUTSIDE = re.compile(r"\b(?:outside|outdoors|it\s+(?:is|was)|it's)\b", _I)
+_TOLD_TIME = re.compile(
+    r"\b(?:current|local)\s+(?:time|date)\s+(?:is|was)\b|^\W*(?:the\s+)?(?:time|date)\s+(?:is|was)\s"
+    r"|\bit(?:'s|\s+is|\s+was)\s+(?:now\s+)?\d{1,2}:\d\d\b|\btoday\s+(?:is|was)\s+(?:mon|tues|wednes|thurs|fri|satur|sun)day\b", _I)
+# A wish or a habit stays true: "likes the house at 70 degrees".
+_LASTING = re.compile(
+    r"\b(?:prefer(?:s|red)?|(?:dis)?likes?|loves?|hates?|wants?|enjoys?|favou?rite|comfortable|usual(?:ly)?|always|never|keeps?|sets?|"
+    r"thermostat|indoors?|house|room|oven|bakes?|grills?|allerg\w+)\b", _I)
 
 
 def asks_live(text: str) -> bool:
@@ -29,7 +37,10 @@ def asks_live(text: str) -> bool:
 
 
 def _live_fact(text: str) -> bool:
-    return bool(_FIGURE.search(text) and (WEATHER.search(text) or VOICE.search(text)))
+    if _LASTING.search(text):
+        return False
+    return bool(_TOLD_TIME.search(text)
+                or _FIGURE.search(text) and (WEATHER.search(text) or VOICE.search(text) or _OUTSIDE.search(text)))
 
 
 def without_live(result: RecallResult) -> RecallResult:

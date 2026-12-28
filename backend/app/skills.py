@@ -100,7 +100,8 @@ QWEN = Skill(
                r"|\b(?:search|look(?:ing)?\s+(?:it\s+|that\s+|this\s+)?up|find)\b[^.?!]*\b(?:web|online|internet)\b"
                r"|\b(?:web\s?site|web\s?page|url|https?)\b", _I),
     "working with Qwen Code, the coding program in your own box. 'Open' or 'close' it: call open_qwen_code or "
-    "close_qwen_code. Anything to build, fix, run, test, review or look up on the web: call ask_qwen_code with the whole "
+    "close_qwen_code; do it every time you are asked, even if you said it was done before, because only the tool does "
+    "it. Closing leaves its work running: never stop the work unless they ask for that. Anything to build, fix, run, test, review or look up on the web: call ask_qwen_code with the whole "
     "job in plain words, then say in one sentence that it's on it; a note appears in the chat when it ends, so never promise to speak up yourself. 'How is it going', 'is it done', 'what did it do': "
     "call qwen_code_status and answer in a sentence or two from the report. 'Stop it': call stop_qwen_code. The user's "
     "words come from speech recognition, so read 'Quinn code' or 'Queen code' as Qwen Code. Never say something was "

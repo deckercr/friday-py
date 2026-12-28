@@ -43,6 +43,8 @@ class ToolContext:
     may_write: Callable[[], bool] = lambda: True
     # Tells the window something ("open", "close" or "refresh" the Qwen Code pane).
     window: Callable[[str], None] = lambda what: None
+    # The user's words this turn; None = not known.
+    asked: str | None = None
     # A fact this turn may now state (see truth.py).
     back: Callable[[str], None] = lambda fact: None
 

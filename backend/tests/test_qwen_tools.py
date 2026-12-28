@@ -180,20 +180,136 @@ def test_names_whisper_gets_wrong():
         assert hear_names(text) == text
 
 
-def test_the_end_of_a_job_she_passed_on_is_told_once():
-    gate = Gate(DONE)
+class Jobs(Gate):
+    """Numbers what it is given, as the box does."""
+
+    def __init__(self):
+        super().__init__({**DONE, "jobs": []})
+
+    def __call__(self, method, path, words=""):
+        answer = super().__call__(method, path, words)
+        if path == "/ask":
+            self.report = {**self.report, "jobs": [*self.report["jobs"], {"id": f"j{len(self.seen)}", "state": "waiting", "asked": words}]}
+            return {**answer, "job": f"j{len(self.seen)}"}
+        return answer
+
+    def ends(self, n, state="done", **more):
+        jobs = [dict(j) for j in self.report["jobs"]]
+        jobs[n].update(state=state, **more)
+        self.report = {**self.report, "jobs": jobs}
+
+
+def test_each_job_she_passed_on_gets_its_own_note():
+    gate = Jobs()
     tools = box(gate)
     run(tools, "qwen_code_status")
-    assert tools.work.ended() is None  # work she didn't pass on
-    run(tools, "ask_qwen_code", request="Fix the clock")
-    assert tools.work.ended() is None
+    assert tools.work.ended() == []  # work she didn't pass on
+    run(tools, "ask_qwen_code", request="A")
+    run(tools, "ask_qwen_code", request="B")
     tools.work.report()
+    assert tools.work.ended() == []  # the report still tells of the job before
+    gate.ends(0, said="A is done.", tests="passed")
+    gate.ends(1, "stopped")
+    for _ in range(2):
+        tools.work.report()
+    first, second = tools.work.ended()
+    assert (first["asked"], first["said"], first["tests"], second["asked"], second["state"]) == ("A", "A is done.", "passed", "B", "stopped")
+    assert first["n"] < second["n"]
+    run(tools, "ask_qwen_code", request="C")
+    gate.report = {**gate.report, "jobs": []}  # a new session was started over it
     tools.work.report()
-    assert (tools.work.ended()["n"], tools.work.ended()["said"], tools.work.ended()["tests"]) == (1, "Fixed it.", "passed")
-    run(tools, "ask_qwen_code", request="More")
-    gate.report = {**DONE, "state": "stopped"}
-    tools.work.report()
-    assert (tools.work.ended()["n"], tools.work.ended()["state"]) == (2, "stopped")
+    assert (tools.work.ended()[-1]["asked"], tools.work.ended()[-1]["state"]) == ("C", "stopped")
+
+
+def test_a_report_from_before_a_new_job_changes_nothing():
+    work = QwenWork(request=lambda method, path, words="": (work.given("B", "b"), {**DONE, "jobs": []})[1])
+    work.follow = lambda: None
+    work.report()
+    assert "still working" in work.line() and work.ended() == []
+
+
+def test_a_job_given_as_the_last_one_ends_is_followed_too(monkeypatch):
+    monkeypatch.setattr("app.tools.qwen.FOLLOW_SECONDS", 0.01)
+    gate = Jobs()
+    work = QwenWork(request=gate)
+    for n in range(5):
+        work.given(str(n), work.tell("/ask", str(n))["job"])
+        gate.ends(n)
+        deadline = time.monotonic() + 3
+        while len(work.ended()) <= n and time.monotonic() < deadline:
+            time.sleep(0.002)
+    assert [j["asked"] for j in work.ended()] == list("01234")
+
+
+def test_everyone_counting_as_the_admin_is_not_enough():
+    gate = Gate()
+    nobody_enrolled = ToolContext(identity=lambda: TurnIdentity(1, STRONG, "x", True, "no_prints"))
+    assert run(box(gate), "ask_qwen_code", nobody_enrolled, request="x") == (NOT_ALLOWED, "error") and gate.seen == []
+
+
+@pytest.mark.parametrize("asked,stops", [
+    ("Can you close Qwen Code while it's still running?", False), ("The endpoint is broken", False),
+    ("Stop it.", True), ("Cancel that job", True), ("Never mind", True), ("end it", True), (None, True),
+])
+def test_work_is_stopped_only_when_asked(asked, stops):
+    gate = Gate()
+    status = run(box(gate), "stop_qwen_code", ToolContext(typed=True, asked=asked))[1]
+    assert (status == "ok") is stops and (gate.seen == [("/stop", "")]) is stops
+
+
+def pane(*ran, about=True):
+    truth = TruthCheck([])
+    truth.about_work = truth.about_pane = about
+    for tool in ran:
+        truth.tried(tool)
+        truth.ran(tool)
+    truth.back("qwen:session")
+    return truth
+
+
+@pytest.mark.parametrize("text,tool", [
+    ("It's open and continuing the same session.", "open_qwen_code"), ("Qwen Code is open now.", "open_qwen_code"),
+    ("Closed.", "close_qwen_code"), ("Done, Qwen Code is closed.", "close_qwen_code"), ("I've closed it.", "close_qwen_code"),
+    ("I've stopped Qwen Code.", "stop_qwen_code"), ("It's been stopped.", "stop_qwen_code"),
+])
+def test_what_happened_to_the_pane_needs_its_own_tool(text, tool):
+    assert pane().check(text) == "work"
+    assert pane(tool).check(text) is None
+    other = "close_qwen_code" if tool != "close_qwen_code" else "open_qwen_code"
+    assert pane(other).check(text) == "work"
+
+
+def test_an_earlier_job_does_not_make_a_new_one_asked():
+    truth = pane()
+    truth.back("qwen:asked")
+    assert truth.check("I've asked Qwen Code to add a test.") == "work"
+    assert truth.check("I asked Qwen Code to add a test earlier.") is None
+    assert pane("ask_qwen_code").check("I've asked Qwen Code to add a test.") is None
+
+
+def test_other_things_may_be_open():
+    assert pane(about=False).check("It's open until nine.") is None
+    looked = pane()
+    looked.back("seen:open")
+    assert looked.check("Qwen Code is open.") is None
+
+
+@pytest.mark.parametrize("text", ["I can confirm the tests pass.", "No worries, the tests pass.", "It didn't take long, and the job is done."])
+def test_a_word_elsewhere_excuses_no_claim(text):
+    assert pane().check(text) == ("work")
+
+
+@pytest.mark.parametrize("text,tool", [
+    ("Closing it now.", "close_qwen_code"), ("Opening Qwen Code now.", "open_qwen_code"), ("Opening it and picking up where it left off.", "open_qwen_code"),
+    ("Let me close it.", "close_qwen_code"), ("I'll hand that to Qwen Code.", "ask_qwen_code"), ("Stopping it first, then closing the pane.", "close_qwen_code"),
+    ("Want me to close it?", None), ("If you like, I'll open it.", None), ("Open it with the Qwen button.", None),
+    ("I'll tell you when Qwen Code is done.", None), ("What should it work on?", None),
+])
+def test_what_she_says_she_is_doing(text, tool):
+    assert pane().promised([text]) == tool
+    if tool:
+        assert pane(tool).promised([text]) != tool
+    assert pane(about=False).promised(["Closing it now."]) is None
 
 
 def test_a_job_for_the_web_is_told_how_to_search():

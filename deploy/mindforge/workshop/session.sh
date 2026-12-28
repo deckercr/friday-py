@@ -26,7 +26,7 @@ if [ "${1:-new}" != attach ]; then
     cd "$HOME/friday-py" || exit 4
     # How Friday talks to it: she adds words to one file and reads what it does from the other.
     talk="$HOME/.qwen/$server"
-    mkdir -p "$talk" && : > "$talk/words.jsonl" && : > "$talk/events.jsonl"
+    mkdir -p "$talk" && : > "$talk/words.jsonl" && : > "$talk/events.jsonl" && : > "$talk/jobs.jsonl" || exit 5
     command+=(--input-file "$talk/words.jsonl" --json-file "$talk/events.jsonl")
     mux new-session -d -x 82 -y 43 -s qwen "${command[@]}" || exit 5
   fi

@@ -162,5 +162,6 @@ def weather_tool(settings, client: OpenMeteo) -> Tool:
                            "place": {"type": "string", "description": "Only for somewhere other than home, as 'Town, State' or 'Town, Country'."}},
         },
         handler=handler,
+        timeout_s=2 * TIMEOUT + 2,  # another place takes two requests
         note="checked the weather",
     )

@@ -100,7 +100,7 @@ def qwen_router(socket: Path = SOCKET, work=None) -> APIRouter:
 
     @router.get("/api/qwen/state")
     async def state() -> dict:
-        ended = work.ended() if work is not None else None
+        ended = work.ended() if work is not None else []
         return {"working": await working(), **({"ended": ended} if ended else {})}
 
     async def working() -> bool:
