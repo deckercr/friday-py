@@ -14,12 +14,20 @@ import re
 import secrets
 import subprocess
 import sys
+import threading
+import time
+from collections import Counter, deque
 from datetime import date
 from pathlib import Path
+
+from fastapi import APIRouter, HTTPException, Request
 
 PAIRING_DIR = Path(os.environ.get("FRIDAY_PAIRING_DIR", "~/.config/friday/pairing")).expanduser()
 SERVER_NAME = "friday-mindforge"  # the name in the certificate; the client checks it
 CERT_DAYS = 20 * 365
+_SAVE_ACTIVITY_SECONDS = 30
+_REFUSED_KEPT = 200
+_DAY = 24 * 3600
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 
 
@@ -41,8 +49,10 @@ class Pairing:
         self.cert = self.folder / "cert.pem"
         self.key = self.folder / "key.pem"
         self._devices = self.folder / "devices.json"
-        self._read_as = None  # the file's state when _digests was read
-        self._digests: list[str] = []
+        self._read_as = None  # the file's state when _keys was read
+        self._keys: dict[str, str] = {}  # a key's hash -> its device
+        self._new: set[str] = set()  # hashes of new keys not used yet
+        self.activity = Activity(self.folder / "activity.json")
 
     @property
     def closed(self) -> bool:
@@ -87,6 +97,28 @@ class Pairing:
             _write_private(self._devices, json.dumps(devices, indent=2) + "\n")
             return {"device": name, "key": key, "certificate": self.cert.read_text()}
 
+    def new_key(self, name: str) -> str:
+        """Another key for a paired device. The old one works until the new
+        one is first used, so losing the answer locks nobody out."""
+        with self._changing():
+            devices = self._load()
+            if name not in devices:
+                raise ValueError(f"no device called {name} is paired")
+            key = secrets.token_urlsafe(32)
+            devices[name]["next_sha256"] = _digest(key)
+            _write_private(self._devices, json.dumps(devices, indent=2) + "\n")
+            return key
+
+    def _start_using(self, digest: str) -> None:
+        with self._changing():
+            devices = self._load()
+            for device in devices.values():
+                if device.get("next_sha256") == digest:
+                    device["key_sha256"] = device.pop("next_sha256")
+                    device["added"] = date.today().isoformat()
+                    _write_private(self._devices, json.dumps(devices, indent=2) + "\n")
+                    return
+
     def remove(self, name: str) -> bool:
         with self._changing():
             devices = self._load()
@@ -106,22 +138,95 @@ class Pairing:
         finally:
             os.umask(old_umask)
 
-    def allows(self, authorization: str) -> bool:
-        """Whether an Authorization header carries a paired device's key.
-        Reads the file again when it changes, so a removal counts at once."""
-        scheme, _, key = authorization.partition(" ")
-        if scheme.lower() != "bearer" or not key:
-            return False
+    def _refresh(self) -> None:
+        """Read the devices again if the file changed, so a removal counts at once."""
         try:
             stat = self._devices.stat()
             state = (stat.st_mtime_ns, stat.st_ino, stat.st_size)
-            if state != self._read_as:
-                self._digests = [d["key_sha256"] for d in self._load().values()]
-                self._read_as = state
+            if state == self._read_as:
+                return
+            keys, new = {}, set()
+            for name, device in self._load().items():
+                keys[device["key_sha256"]] = name
+                if isinstance(device.get("next_sha256"), str):
+                    keys[device["next_sha256"]] = name
+                    new.add(device["next_sha256"])
+            self._keys, self._new, self._read_as = keys, new, state
         except (OSError, ValueError):
-            self._digests, self._read_as = [], None  # damaged: nobody, rather than anybody
+            self._keys, self._new, self._read_as = {}, set(), None  # damaged: nobody, rather than anybody
+
+    def who(self, authorization: str) -> str | None:
+        """The paired device whose key an Authorization header carries, if any."""
+        scheme, _, key = authorization.partition(" ")
+        if scheme.lower() != "bearer" or not key:
+            return None
+        self._refresh()
         digest = _digest(key.strip())
-        return any([hmac.compare_digest(digest.encode(), known.encode()) for known in self._digests])
+        matches = [name for known, name in self._keys.items() if hmac.compare_digest(digest.encode(), known.encode())]
+        if not matches:
+            return None
+        if digest in self._new:
+            try:
+                self._start_using(digest)
+            except (OSError, ValueError) as exc:
+                print(f"Could not retire an old key ({exc})", flush=True)
+        return matches[0]
+
+    def allows(self, authorization: str) -> bool:
+        return self.who(authorization) is not None
+
+    def paired(self, name: str) -> bool:
+        self._refresh()
+        return name in self._keys.values()
+
+
+class Activity:
+    """When each device was last here, and who was refused. A record for the
+    Settings page: losing or failing to save it changes nobody's access."""
+
+    def __init__(self, path: Path, clock=time.time):
+        self._path = path
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._saved_at = 0.0
+        self.connections = Counter()  # open voice connections by device
+        self.last_seen: dict[str, float] = {}
+        self._refused: deque = deque(maxlen=_REFUSED_KEPT)  # (time, address, path)
+        try:
+            data = json.loads(path.read_text())
+            self.last_seen = {str(k): float(v) for k, v in data["last_seen"].items()}
+            self._refused.extend((float(t), str(a), str(p)) for t, a, p in data["refused"])
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            pass
+
+    def seen(self, name: str) -> None:
+        self.last_seen[name] = self._clock()
+        self._save()
+
+    def refuse(self, address: str, path: str) -> None:
+        self._refused.append((self._clock(), address, path[:80]))
+        self._save()
+
+    def refused(self) -> list[dict]:
+        """The last day's refusals by address, newest first."""
+        since = self._clock() - _DAY
+        found: dict[str, dict] = {}
+        for when, address, path in list(self._refused):
+            if when >= since:
+                entry = found.setdefault(address, {"address": address, "count": 0})
+                entry.update(count=entry["count"] + 1, last=when, path=path)
+        return sorted(found.values(), key=lambda e: -e["last"])
+
+    def _save(self) -> None:
+        with self._lock:
+            now = self._clock()
+            if now - self._saved_at < _SAVE_ACTIVITY_SECONDS:
+                return
+            self._saved_at = now
+            try:
+                _write_private(self._path, json.dumps({"last_seen": dict(self.last_seen), "refused": list(self._refused)}))
+            except OSError:
+                pass
 
 
 class RequireKey:
@@ -132,22 +237,96 @@ class RequireKey:
         self._pairing = pairing
 
     async def __call__(self, scope, receive, send) -> None:
-        if scope["type"] == "lifespan" or self._pairing.allows(self._header(scope)):
+        if scope["type"] == "lifespan":
             await self._app(scope, receive, send)
-        elif scope["type"] == "websocket":
+            return
+        activity = self._pairing.activity
+        name = self._pairing.who(self._header(scope))
+        if name is None:
+            activity.refuse((scope.get("client") or ("unknown",))[0], scope.get("path", ""))
+            await self._refuse(scope, receive, send)
+            return
+        activity.seen(name)
+        scope = {**scope, "friday_device": name}
+        if scope["type"] != "websocket":
+            await self._app(scope, receive, send)
+            return
+
+        async def receive_while_paired():
+            message = await receive()
+            if message["type"] == "websocket.receive" and not self._pairing.paired(name):
+                await send({"type": "websocket.close", "code": 1008})  # removed since it connected
+                return {"type": "websocket.disconnect", "code": 1008}
+            return message
+
+        activity.connections[name] += 1
+        try:
+            await self._app(scope, receive_while_paired, send)
+        finally:
+            activity.connections[name] -= 1
+            activity.seen(name)
+
+    @staticmethod
+    async def _refuse(scope, receive, send) -> None:
+        if scope["type"] == "websocket":
             await receive()
             await send({"type": "websocket.close", "code": 1008})  # before accepting: the client gets a 403
-        else:
-            body = b'{"detail":"This device is not paired with Friday"}'
-            await send({"type": "http.response.start", "status": 401, "headers": [
-                (b"content-type", b"application/json"), (b"content-length", str(len(body)).encode()),
-                (b"www-authenticate", b"Bearer")]})
-            await send({"type": "http.response.body", "body": body})
+            return
+        body = b'{"detail":"This device is not paired with Friday"}'
+        await send({"type": "http.response.start", "status": 401, "headers": [
+            (b"content-type", b"application/json"), (b"content-length", str(len(body)).encode()),
+            (b"www-authenticate", b"Bearer")]})
+        await send({"type": "http.response.body", "body": body})
 
     @staticmethod
     def _header(scope) -> str:
         values = [value for name, value in scope.get("headers", []) if name == b"authorization"]
         return values[0].decode("latin-1") if len(values) == 1 else ""
+
+
+def devices_router(pairing: Pairing) -> APIRouter:
+    """The paired devices, for the Settings page. Keys are only ever hashes here,
+    except a new one, which goes to the device it is for."""
+    router = APIRouter()
+
+    def own(request: Request) -> str | None:
+        return request.scope.get("friday_device")
+
+    @router.get("/api/devices")
+    def devices(request: Request) -> dict:
+        activity = pairing.activity
+        try:
+            names = pairing.names()
+        except (OSError, ValueError):
+            raise HTTPException(500, "The list of devices can't be read")
+        return {"devices": [{"name": name, "added": added, "last_seen": activity.last_seen.get(name),
+                             "connected": activity.connections[name] > 0, "this": name == own(request)}
+                            for name, added in names],
+                "refused": activity.refused()}
+
+    @router.post("/api/devices/new-key")
+    def new_key(request: Request) -> dict:
+        name = own(request)
+        if name is None:
+            raise HTTPException(409, "Only a paired device can ask for a new key")
+        try:
+            return {"key": pairing.new_key(name)}
+        except (OSError, ValueError) as exc:
+            raise HTTPException(500, f"Couldn't make a new key ({exc})")
+
+    @router.post("/api/devices/{name}/remove")
+    def remove(name: str, request: Request) -> dict:
+        if name == own(request):
+            raise HTTPException(409, "That is the device you are using; give it a new key instead")
+        try:
+            removed = pairing.remove(name)
+        except (OSError, ValueError) as exc:
+            raise HTTPException(500, f"Couldn't remove it ({exc})")
+        if not removed:
+            raise HTTPException(404, "No such device")
+        return {"ok": True}
+
+    return router
 
 
 def main(argv=None, pairing: Pairing | None = None) -> int:
@@ -165,8 +344,7 @@ def main(argv=None, pairing: Pairing | None = None) -> int:
             if not pairing.remove(args.name):
                 print(f"No device called {args.name} is paired", file=sys.stderr)
                 return 1
-            print(f"{args.name} can no longer connect. To cut a connection it has open: "
-                  "systemctl --user restart friday-backend")
+            print(f"{args.name} can no longer connect")
         else:
             for name, added in pairing.names():
                 print(f"{name}  (paired {added})")

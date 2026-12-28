@@ -66,6 +66,26 @@ def test_probe_with_a_key_mindforge_does_not_know(mindforge):
     assert probe("127.0.0.1", timeout=2, port=mindforge.port) is False
 
 
+def test_renewing_the_key(mindforge):
+    connection.renew_key("127.0.0.1", port=mindforge.port)
+    assert connection.pairing.load().key == "new-key"
+    assert mindforge.asked[-1][2]["Authorization"] == "Bearer new-key"  # used at once, which retires the old one
+
+
+@pytest.mark.parametrize("problem", ["no key", "refused", "impostor"])
+def test_a_failed_renewal_keeps_the_key(mindforge, impostor, problem):
+    before, port = connection.pairing.load(), mindforge.port
+    if problem == "no key":
+        mindforge.new_key = None
+    elif problem == "refused":
+        mindforge.key = "another"
+    else:
+        port = impostor.port
+    with pytest.raises((ValueError, OSError)):
+        connection.renew_key("127.0.0.1", port=port)
+    assert connection.pairing.load() == before
+
+
 def test_probe_when_not_paired(mindforge, monkeypatch, tmp_path):
     monkeypatch.setattr(connection.pairing, "PAIRING_PATH", tmp_path / "none.json")
     assert probe("127.0.0.1", timeout=2, port=mindforge.port) is False

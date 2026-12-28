@@ -117,3 +117,9 @@ body { background: #14161c; color: #dfe3ea; font: 13px system-ui, sans-serif; }
 .settings .places:empty { display: none; }
 .settings .places button { text-align: left; background: #262b36; }
 .settings .addrlabel { width: 52px; }
+.settings .devicelist { display: flex; flex-direction: column; gap: 4px; }
+.settings .devicelist[hidden] { display: none; }
+.settings .drow { display: flex; align-items: center; gap: 12px; font-size: 12px; }
+.settings .drow .grow { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.settings .drow .when { color: #9aa3b2; font-size: 11px; }
+.settings .drow button { padding: 2px 10px; font-size: 11px; }

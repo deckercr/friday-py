@@ -33,7 +33,7 @@ def server_context(folder):
 
 class Backend:
     def __init__(self, folder):
-        self.key, self.asked = KEY, []
+        self.key, self.asked, self.new_key = KEY, [], "new-key"
         self.body = json.dumps({"gpu": None, "ram": {}, "cpu": {}}).encode()
         backend = self
 
@@ -47,6 +47,10 @@ class Backend:
                 elif self.headers.get("If-None-Match") == '"v1"':
                     status = 304
                 body = backend.body if status == 200 else b""
+                if status == 200 and self.path == "/api/devices/new-key":
+                    body = json.dumps({"key": backend.new_key}).encode()
+                    if backend.new_key:
+                        backend.key = backend.new_key
                 self.send_response(status)
                 self.send_header("ETag", '"v1"')
                 self.send_header("Content-Type", "text/plain")

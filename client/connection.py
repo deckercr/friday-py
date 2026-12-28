@@ -141,6 +141,37 @@ def probe(host: str, timeout: float = PROBE_TIMEOUT_SECONDS, port: int = PORT) -
         connection.close()
 
 
+def renew_key(host: str, port: int = PORT) -> None:
+    """Replace this laptop's key. Mindforge keeps the old one valid until the
+    new one is used, so stopping halfway is harmless. ValueError or OSError if it fails."""
+    paired = pairing.load()
+    if paired is None:
+        raise ValueError("This laptop isn't paired")
+    address = resolve(host)
+    if address is None:
+        raise ValueError(f"{host} wasn't found on the network")
+    connection = http.client.HTTPConnection(address, port)
+    try:
+        connection.sock = paired.secure(
+            socket.create_connection((address, port), timeout=PROBE_TIMEOUT_SECONDS), PROBE_TIMEOUT_SECONDS)
+        connection.sock.settimeout(PROBE_TIMEOUT_SECONDS)
+        connection.request("POST", "/api/devices/new-key", headers=paired.headers)
+        response = connection.getresponse()
+        text = response.read(65536)
+        if response.status != 200:
+            raise ValueError(f"Mindforge refused ({response.status})")
+        key = json.loads(text).get("key")
+    except (http.client.HTTPException, AttributeError) as exc:
+        raise ValueError(f"Mindforge's answer made no sense ({exc})") from None
+    finally:
+        connection.close()
+    new = replace(paired, key=key)
+    pairing.parse(json.dumps(asdict(new)))  # whole and usable, or ValueError before anything is replaced
+    pairing.save(new)
+    if not probe(host, port=port):  # its first use retires the old key
+        raise ValueError("The new key is saved, but Mindforge didn't answer to it yet")
+
+
 class ConnectionManager:
     """Keeps the saved addresses and moves Friday between them.
 
