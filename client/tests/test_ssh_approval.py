@@ -239,3 +239,50 @@ def test_an_address_changed_meanwhile_is_the_one_approved():
     approval._remote = lambda: addresses.pop(0)
     approval.check()
     assert attempts.addresses == ["old", "new"]
+
+
+@pytest.mark.parametrize("name, act", [("_login", lambda a: a._look("a")), ("_login", lambda a: a._approve("a")), ("_question", lambda a: a._pressed("?"))])
+def test_quitting_just_as_something_starts_still_finds_it(name, act):
+    approval, said, _, _ = make(None)
+    starting, go_on, stopped = threading.Event(), threading.Event(), threading.Event()
+
+    class Started:
+        link = None
+
+        def answer(self, timeout):
+            stopped.wait(5)
+            return "failed"
+
+        def pressed(self):
+            return stopped.wait(5) and False
+
+        def stop(self):
+            stopped.set()
+
+    def slowly(_):
+        starting.set()
+        go_on.wait(5)
+        return Started()
+
+    approval._attempt = approval._ask = slowly
+    worker = threading.Thread(target=act, args=(approval,), daemon=True)
+    worker.start()
+    assert starting.wait(5)
+    quitting = threading.Thread(target=approval.stop, daemon=True)
+    quitting.start()
+    quitting.join(0.1)
+    assert quitting.is_alive()  # waits until it can see what started
+    go_on.set()
+    quitting.join(5)
+    assert stopped.is_set() and not quitting.is_alive()
+    worker.join(5)
+    assert said == [] and getattr(approval, name) is None
+
+
+def test_nothing_starts_once_friday_quits():
+    attempts = Attempts()
+    approval, said, asked, opened = make(attempts)
+    approval.stop()
+    approval.check()
+    approval._request()
+    assert attempts.addresses == asked == opened == said == []

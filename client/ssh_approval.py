@@ -169,32 +169,44 @@ class SshApproval:
         finally:
             self._busy.release()
 
-    def _keep(self, name: str, thing):
-        """Remember what is running, so stop() finds it; it may have come first."""
+    def _begin(self, name: str, make):
+        """Start something and remember it in one step, so stop() always finds
+        it; None once Friday quits."""
         with self._running_lock:
+            if self._stopped.is_set():
+                return None
+            thing = make()
             setattr(self, name, thing)
-        if thing is not None and self._stopped.is_set():
-            thing.stop()
-        return thing
+            return thing
+
+    def _over(self, name: str) -> None:
+        with self._running_lock:
+            setattr(self, name, None)
 
     def _pressed(self, text: str) -> bool:
-        question = self._keep("_question", self._ask(text))
+        question = self._begin("_question", lambda: self._ask(text))
+        if question is None:
+            return False
         try:
             return question.pressed() and not self._stopped.is_set()
         finally:
-            self._keep("_question", None)
+            self._over("_question")
 
     def _look(self, address: str) -> str:
-        attempt = self._keep("_login", self._attempt(address))
+        attempt = self._begin("_login", lambda: self._attempt(address))
+        if attempt is None:
+            return "stopped"
         try:
             return attempt.answer(ANSWER_SECONDS)
         finally:
-            self._keep("_login", None)
+            self._over("_login")
             attempt.stop()
 
     def _approve(self, address: str) -> bool:
         # A new login, so the link is fresh however long the question stood there.
-        attempt = self._keep("_login", self._attempt(address))
+        attempt = self._begin("_login", lambda: self._attempt(address))
+        if attempt is None:
+            return False
         try:
             answer = attempt.answer(ANSWER_SECONDS)
             if answer == "approve" and not self._stopped.is_set():
@@ -203,7 +215,7 @@ class SshApproval:
                 else:
                     answer = "no browser"
         finally:
-            self._keep("_login", None)
+            self._over("_login")
             attempt.stop()
         if self._stopped.is_set():
             return False
