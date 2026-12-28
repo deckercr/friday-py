@@ -7,11 +7,12 @@ address never changes."""
 import html
 import http.client
 import json
+import re
 import socket
 import threading
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import unquote
+from urllib.parse import parse_qs, unquote
 
 import pairing
 from connection import PORT, resolve
@@ -22,6 +23,9 @@ ANSWER_TIMEOUT_SECONDS = 300.0  # a backup or restore check takes a while
 MAX_BODY_BYTES = 1024 * 1024
 _REQUEST_HEADERS = ("Accept", "Content-Type", "If-None-Match", "If-Modified-Since")
 _ANSWER_HEADERS = ("Content-Type", "Content-Length", "ETag", "Last-Modified", "Cache-Control", "Allow")
+SCREEN_PATH = "/api/qwen/screen"  # Qwen Code's screen, the one WebSocket the page may open here
+SCREEN_STARTS = ("attach", "new", "continue")
+SCREEN_QUIET_SECONDS = 90.0  # the page and Mindforge both say they are there every 20 s
 NOT_PAIRED = "This laptop isn't paired with Mindforge yet. In the client folder, run: uv run python pair.py"
 
 _PROBLEM_PAGE = """<!DOCTYPE html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="3">
@@ -57,8 +61,8 @@ class PageProxy:
         self._server.shutdown()
         self._server.server_close()
 
-    def ask(self, method: str, path: str, headers: dict, body: bytes | None):
-        """(connection, response) from Mindforge. ValueError worded for the user, or OSError."""
+    def open(self):
+        """(address, socket, pairing) for Mindforge, checked and encrypted. ValueError worded for the user, or OSError."""
         paired = self._load_pairing()
         if paired is None:
             raise ValueError(NOT_PAIRED)
@@ -67,8 +71,13 @@ class PageProxy:
         if address is None:
             raise ValueError(f"{host or 'Mindforge'} wasn't found on the network.")
         sock = socket.create_connection((address, self._target_port), timeout=CONNECT_TIMEOUT_SECONDS)
+        return address, paired.secure(sock, CONNECT_TIMEOUT_SECONDS), paired
+
+    def ask(self, method: str, path: str, headers: dict, body: bytes | None):
+        """(connection, response) from Mindforge. Errors as in open()."""
+        address, sock, paired = self.open()
         connection = http.client.HTTPConnection(address, self._target_port)
-        connection.sock = paired.secure(sock, CONNECT_TIMEOUT_SECONDS)
+        connection.sock = sock
         connection.sock.settimeout(ANSWER_TIMEOUT_SECONDS)
         try:
             connection.request(method, path, body=body, headers={**headers, **paired.headers})
@@ -99,6 +108,9 @@ class _Handler(BaseHTTPRequestHandler):
         # here blindly: only Friday's page gets through.
         if self.headers.get("Host") != own.removeprefix("http://") or (changes and self.headers.get("Origin") != own):
             self._answer(403, "application/json", b'{"detail":"Only Friday\'s own window may do that"}')
+            return
+        if self.headers.get("Upgrade") is not None:
+            self._screen()
             return
         if not self.path.startswith(("/app/", "/api/")):
             self._answer(404, "application/json", b'{"detail":"Not Found"}')
@@ -140,6 +152,63 @@ class _Handler(BaseHTTPRequestHandler):
             print(f"The window's page was cut short ({exc!r})")
         finally:
             connection.close()
+
+    def _screen(self) -> None:
+        """Pass Qwen Code's screen through. What is typed there reaches a command
+        line, and any web page may open a WebSocket to 127.0.0.1, so here the
+        page must also say it is Friday's own (browsers always send Origin)."""
+        path, _, query = self.path.partition("?")
+        start = parse_qs(query).get("start", ["attach"])[0]
+        key = self.headers.get("Sec-WebSocket-Key") or ""
+        if self.command != "GET" or self.headers.get("Origin") != self.owner.origin or path != SCREEN_PATH \
+                or start not in SCREEN_STARTS or self.headers.get("Upgrade").lower() != "websocket" \
+                or self.headers.get("Sec-WebSocket-Version") != "13" or not re.fullmatch(r"[A-Za-z0-9+/]{22}==", key):
+            self._answer(403, "application/json", b'{"detail":"Only Friday\'s own window may do that"}')
+            return
+        try:
+            address, far, paired = self.owner.open()
+        except (OSError, ValueError) as exc:
+            self._problem(str(exc) if type(exc) is ValueError else f"Mindforge isn't answering ({exc}).")
+            return
+        try:
+            asked = {"Host": address, "Upgrade": "websocket", "Connection": "Upgrade", "Sec-WebSocket-Version": "13",
+                     "Sec-WebSocket-Key": key, **paired.headers}
+            far.sendall(f"GET {SCREEN_PATH}?start={start} HTTP/1.1\r\n".encode()
+                        + "".join(f"{name}: {value}\r\n" for name, value in asked.items()).encode() + b"\r\n")
+            head = b""
+            while b"\r\n\r\n" not in head and len(head) < 16384 and (piece := far.recv(4096)):
+                head += piece
+            head, _, early = head.partition(b"\r\n\r\n")
+            accept = re.search(rb"(?im)^sec-websocket-accept:[ \t]*([A-Za-z0-9+/=]+)[ \t]*\r?$", head)
+            if not re.match(rb"HTTP/1\.1 101\b", head) or accept is None:
+                self._problem("Mindforge didn't open Qwen Code's screen.")
+                return
+            self.wfile.write(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                             b"Sec-WebSocket-Accept: " + accept[1] + b"\r\n\r\n" + early)
+            far.settimeout(SCREEN_QUIET_SECONDS)
+            self.connection.settimeout(SCREEN_QUIET_SECONDS)
+            typed = threading.Thread(target=self._pass, args=(self.rfile.read1, far.sendall, far), daemon=True, name="friday-screen")
+            typed.start()
+            self._pass(far.recv, self.wfile.write, far)
+            typed.join(5)
+        except OSError as exc:
+            print(f"Qwen Code's screen was cut short ({exc!r})")
+        finally:
+            self.close_connection = True
+            far.close()
+
+    def _pass(self, read, write, far) -> None:
+        """One direction, until either end goes; then both are closed."""
+        try:
+            while piece := read(65536):
+                write(piece)
+        except (OSError, ValueError):
+            pass
+        for end in (far, self.connection):
+            try:
+                end.shutdown(socket.SHUT_RDWR)
+            except (OSError, ValueError):
+                pass
 
     def _problem(self, text: str) -> None:
         if self.path.startswith("/api/"):

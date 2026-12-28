@@ -20,3 +20,9 @@
   - https://cdn.jsdelivr.net/npm/@pixiv/three-vrm@3.6.1/lib/three-vrm.module.min.js
   - https://cdn.jsdelivr.net/npm/@pixiv/three-vrm@3.6.1/LICENSE
 - Imports only the bare specifier `three`; the page's import map points it at the vendored three.js.
+
+## xterm.js 6.0.0 and addon-fit 0.11.0
+
+- Files: `xterm/xterm.js`, `xterm/xterm.css`, `xterm/addon-fit.js`, `xterm/LICENSE` (MIT, the same for both).
+- Source: npm packages `@xterm/xterm@6.0.0` (`lib/xterm.js`, `css/xterm.css`) and `@xterm/addon-fit@0.11.0` (`lib/addon-fit.js`), with the source map line taken out.
+- No link or clipboard addon on purpose: what a program in Friday's box prints must not reach outside its screen.

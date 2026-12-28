@@ -58,15 +58,44 @@ class SizeTracker:
     def __init__(self, path: Path, size: tuple[int, int]):
         self._path = Path(path)
         self._size = size
+        self.extra = 0  # how much of the width is there only for the Qwen pane
 
     def resized(self, width: int, height: int) -> None:
         self._size = (width, height)
 
+    @property
+    def size(self) -> tuple[int, int]:
+        return self._size
+
     def closing(self) -> None:
         try:
-            save_size(self._path, *self._size)
+            width, height = self._size
+            save_size(self._path, max(width - self.extra, MIN_SIZE[0]) if self.extra else width, height)
         except Exception as exc:  # noqa: BLE001 - losing the size must never stop the close
             print(f"Could not save the window size ({exc})")
+
+
+class PaneRoom:
+    """The two things the page may ask of its window: be wider for the Qwen
+    pane, as far as the screen allows, and go back."""
+
+    def __init__(self, tracker: SizeTracker, resize, screen_width):
+        self._tracker, self._resize, self._screen_width = tracker, resize, screen_width
+
+    def pane_open(self, width) -> int:
+        if not self._tracker.extra and type(width) is int and 0 < width <= 2000:
+            now, height = self._tracker.size
+            extra = min(width, self._screen_width() - now)
+            if extra > 0:
+                self._tracker.extra = extra
+                self._resize(now + extra, height)
+        return self._tracker.extra
+
+    def pane_close(self) -> None:
+        extra, self._tracker.extra = self._tracker.extra, 0
+        if extra:
+            now, height = self._tracker.size
+            self._resize(max(now - extra, MIN_SIZE[0]), height)
 
 
 def start_options(storage_path: Path) -> dict:
@@ -81,6 +110,9 @@ def main() -> None:
     width, height = load_size(SIZE_PATH)
     window = webview.create_window("Friday", url, width=width, height=height, min_size=MIN_SIZE)
     tracker = SizeTracker(SIZE_PATH, (width, height))
+    # The narrowest screen: which one the window is on can't be told on Wayland.
+    room = PaneRoom(tracker, window.resize, lambda: min((s.width for s in webview.screens), default=0))
+    window.expose(room.pane_open, room.pane_close)
     window.events.resized += tracker.resized
     window.events.closing += tracker.closing
     STORAGE_PATH.mkdir(parents=True, exist_ok=True)

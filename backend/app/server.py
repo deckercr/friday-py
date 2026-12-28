@@ -646,6 +646,8 @@ class _Session:
                 or not isinstance(pre_roll_voiced, (int, float)) or pre_roll_voiced < 0:
             logger.warning("ignoring malformed turn_start: %r", parsed)
             return
+        if self._activity is not None:
+            self._activity.heard()
         if self._stream is not None:
             await self._end_stream("replaced")
         await self.wait_for_turn()

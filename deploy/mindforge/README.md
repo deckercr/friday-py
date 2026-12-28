@@ -69,7 +69,11 @@ systemctl --user enable --now friday-gate friday-workshop
 deploy/mindforge/workshop/test-workshop.sh  # tries to get out; add a laptop's address to try that too
 ```
 
-`workshop qwen` opens Qwen Code, `workshop shell` a prompt, `workshop status` shows its use and the work that
+`workshop qwen` opens Qwen Code: the same session as the pane in Friday's window, kept in tmux inside the box, so
+closing either leaves its work running. The gate offers that screen to the backend on a socket the box can't see
+(`$XDG_RUNTIME_DIR/friday-screen/`), and holds the box's next request to the model back while you talk to Friday.
+
+`workshop shell` opens a prompt, `workshop status` shows its use and the work that
 exists only there, `workshop reset` starts clean (it asks first). The system part is read-only: she can add node and
 Python packages herself, but system packages go in the `Containerfile`. Over 50 GB, or with
 less than 50 GB left on the disk, the gate stops the box; `status` and `reset` work then too.

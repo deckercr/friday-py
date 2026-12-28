@@ -4,6 +4,7 @@ A process of its own on purpose: nothing that comes out of the box is read
 inside Friday's backend, and if this stops, she carries on.
 """
 import asyncio
+import contextlib
 import logging
 import os
 import re
@@ -13,10 +14,14 @@ from pathlib import Path
 
 import uvicorn
 
+from gate.hold import Hold
 from gate.model import ModelGate
+from gate.screen import ScreenGate
 from gate.web import WebGate
 
 FOLDER = Path(os.environ.get("FRIDAY_GATE_DIR") or f"{os.environ.get('XDG_RUNTIME_DIR', '/run/user/1000')}/friday-gate")
+# Not in FOLDER: the box sees that one. This is for Friday's backend.
+SCREEN_FOLDER = Path(os.environ.get("FRIDAY_SCREEN_DIR") or f"{os.environ.get('XDG_RUNTIME_DIR', '/run/user/1000')}/friday-screen")
 UPSTREAM = os.environ.get("FRIDAY_LLM_URL", "http://127.0.0.1:8080")
 MODEL = os.environ.get("FRIDAY_LLM_MODEL", "qwen4-35b-a3b-balanced")
 VOLUME = "friday-workshop"
@@ -69,10 +74,18 @@ async def watch_size(measure=box_gb, free=free_gb, stop=stop_box, every: float =
         await asyncio.sleep(every)
 
 
-def fresh_socket(name: str) -> Path:
-    path = FOLDER / name
+def fresh_socket(name: str, folder: Path = FOLDER) -> Path:
+    path = folder / name
     path.unlink(missing_ok=True)
     return path
+
+
+class _Second(uvicorn.Server):
+    """The first server listens for the signal to stop; this one is told."""
+
+    @contextlib.contextmanager
+    def capture_signals(self):
+        yield
 
 
 async def main() -> None:
@@ -84,13 +97,22 @@ async def main() -> None:
     FOLDER.chmod(0o755)
     web = await WebGate().serve(fresh_socket("web.sock"))
     (FOLDER / "web.sock").chmod(0o666)
-    server = uvicorn.Server(uvicorn.Config(ModelGate(UPSTREAM, MODEL), uds=str(fresh_socket("model.sock")),
+    hold = Hold()
+    model = ModelGate(UPSTREAM, MODEL, hold=hold)
+    server = uvicorn.Server(uvicorn.Config(model, uds=str(fresh_socket("model.sock")),
                                            log_level="warning", access_log=False))  # uvicorn opens it to all itself
+    SCREEN_FOLDER.mkdir(parents=True, exist_ok=True)
+    SCREEN_FOLDER.chmod(0o700)
+    screen = _Second(uvicorn.Config(ScreenGate(hold, model.working), uds=str(fresh_socket("screen.sock", SCREEN_FOLDER)),
+                                    log_level="warning", access_log=False, ws="websockets-sansio", ws_max_size=1024 * 1024))
+    showing = asyncio.ensure_future(screen.serve())
     size = asyncio.ensure_future(watch_size())
     log.info("the gate is open in %s", FOLDER)
     try:
         await server.serve()
     finally:
+        screen.should_exit = screen.force_exit = True
+        await asyncio.gather(showing, return_exceptions=True)
         size.cancel()
         web.close()
 
