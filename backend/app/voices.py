@@ -51,6 +51,7 @@ class Piece:
     loud: float      # RMS of its loud chunks
     loud_seconds: float
     theirs: bool
+    unsure: bool = False  # voice ID couldn't say, so loudness decided
 
 
 def _unit(embedding) -> np.ndarray:
@@ -86,19 +87,23 @@ class Voices:
         with self._lock:
             self._last = self._clock()
 
-    def judge(self, pcm: bytes, start: int, limit: float, level: float | None, mic: str) -> Piece | None:
+    def judge(self, pcm: bytes, start: int, limit: float, level: float | None, mic: str, ask: bool = True) -> Piece | None:
         """How well a piece fits the followed voices. None when it holds too
-        little sound. When voice ID can't say, it counts as theirs."""
+        little sound. When voice ID can't say, or isn't to be asked, it counts
+        as theirs."""
         rms = loudness(pcm)
         loud = rms[rms >= limit]
         if len(loud) < MIN_LOUD_CHUNKS or not self._voices:
             return None
+        by_loudness = Piece(start, 1.0, float(loud.max()), len(loud) * CHUNK_SECONDS, True, unsure=True)
+        if not ask:
+            return by_loudness
         try:
             embedding = _unit(self._voiceid.embed(pcm))
             people = self._voiceid.scores(embedding, mic)
         except Exception as error:  # noqa: BLE001 - then loudness alone decides
             logger.warning("the voice can't be followed: %s", error)
-            return Piece(start, 1.0, float(loud.max()), len(loud) * CHUNK_SECONDS, True)
+            return by_loudness
         with self._lock:
             score = max((self._score(v, embedding, people) for v in self._voices), default=0.0)
         strength = float(np.sqrt((loud ** 2).mean()))
@@ -195,12 +200,31 @@ def keep(pcm: bytes, limit: float, pieces: list[Piece]) -> bytes:
     """The parts of a turn that are for her: in a noisy room only what is loud
     enough, with half a second either side; and nothing that clearly is someone
     else, more than a second away from a followed voice."""
+    kept = _less_others(_loud_parts(pcm, limit), limit, pieces)
+    if kept.all():
+        return pcm
+    return b"".join(pcm[i * CHUNK_BYTES:(i + 1) * CHUNK_BYTES] for i in np.flatnonzero(kept))
+
+
+def others(pcm: bytes, limit: float, pieces: list[Piece]) -> tuple:
+    """The chunks `keep` leaves out because of whose voice they hold, quiet
+    ones too. More silence at the end doesn't change it."""
+    loud = _loud_parts(pcm, limit)
+    return tuple(np.flatnonzero(loud & ~_less_others(loud, limit, pieces)).tolist())
+
+
+def _loud_parts(pcm: bytes, limit: float) -> np.ndarray:
     rms = loudness(pcm)
-    kept = np.ones(len(rms), dtype=bool)
-    if limit > TURN_SILENCE_RMS:
-        kept = np.zeros(len(rms), dtype=bool)
-        for i in np.flatnonzero(rms >= limit):
-            kept[max(0, i - STEP_CHUNKS):i + STEP_CHUNKS + 1] = True
+    if limit <= TURN_SILENCE_RMS:
+        return np.ones(len(rms), dtype=bool)
+    kept = np.zeros(len(rms), dtype=bool)
+    for i in np.flatnonzero(rms >= limit):
+        kept[max(0, i - STEP_CHUNKS):i + STEP_CHUNKS + 1] = True
+    return kept
+
+
+def _less_others(loud: np.ndarray, limit: float, pieces: list[Piece]) -> np.ndarray:
+    kept = loud.copy()
     theirs = [p for p in pieces if p.theirs]
     if theirs:
         last = max(p.start for p in theirs)
@@ -211,6 +235,4 @@ def keep(pcm: bytes, limit: float, pieces: list[Piece]) -> bytes:
             if piece.score < NOT_THEIRS and not piece.theirs \
                     and all(abs(piece.start - t.start) > 2 * PIECE_CHUNKS for t in theirs):
                 kept[piece.start:piece.start + PIECE_CHUNKS] = False
-    if kept.all():
-        return pcm
-    return b"".join(pcm[i * CHUNK_BYTES:(i + 1) * CHUNK_BYTES] for i in np.flatnonzero(kept))
+    return kept

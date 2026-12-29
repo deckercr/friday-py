@@ -192,6 +192,15 @@ def test_a_fresh_session_closes_the_old_one_but_never_one_at_work(monkeypatch):
     assert not talk.fresh()["ok"]
 
 
+def test_a_fresh_session_waits_for_words_just_passed_on(monkeypatch):
+    monkeypatch.setattr(talk, "begin", lambda: {"ok": True, "started": False})
+    told = []
+    monkeypatch.setattr(talk, "tmux", lambda *a: told.append(a[0]))
+    report(user("Go"), *DONE)
+    talk.ask("Say pear")
+    assert "just given" in talk.fresh()["why"] and not told
+
+
 def test_stopped_only_when_it_shows(monkeypatch):
     monkeypatch.setattr(talk, "tmux", lambda *a: True)
     monkeypatch.setattr(talk, "STOP_SECONDS", 0.05)

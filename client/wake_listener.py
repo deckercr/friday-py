@@ -129,6 +129,7 @@ class WakeWordListener:
         self._conversation_deadline = None  # set while a conversation window is open
         self._onset_seconds = 0.0
         self._playing = False       # her reply is audible: speech may be a barge-in
+        self._draining = False      # what is left of it still plays, but can't be stopped
         self._barge_in = False      # recording a barge-in that is not yet settled
         self._barge_in_sent = False  # that recording finished and went out before it was settled
         self._probe_sent = False
@@ -162,6 +163,12 @@ class WakeWordListener:
                 self._reset_wake_models()
             self._onset_seconds = 0.0
             self._pre_roll.clear()
+
+    def set_draining(self, draining: bool) -> None:
+        """The last of her reply plays on after its turn failed: until it ends,
+        what the mic hears says nothing about the room."""
+        with self._lock:
+            self._draining = draining
 
     @property
     def muted(self) -> bool:
@@ -303,7 +310,7 @@ class WakeWordListener:
             if self._state == SENDING:
                 if self._playing:
                     self._check_barge_in_onset(chunk)
-                else:  # what is left of her own voice is not the room
+                elif not self._draining:  # her own voice is not the room
                     self.room.hear(_rms(chunk))
                 return
             if self._state == CONVERSATION and self._clock() >= self._conversation_deadline:
@@ -358,7 +365,7 @@ class WakeWordListener:
             self._barge_in_count += 1
             self.barge_in_waits = self.room.noisy and not self.barge_in_called
             self._on_barge_in()
-            self._start_recording(follow_up=True)
+            self._start_recording(follow_up=True, called=self.barge_in_called)
             if self.barge_in_called:
                 self._name_in_follow_up()
 
@@ -383,7 +390,7 @@ class WakeWordListener:
             self._probe_sent = True
             self._on_probe_ready(b"".join(self._utterance_chunks))
 
-    def _start_recording(self, follow_up: bool) -> None:
+    def _start_recording(self, follow_up: bool, called: bool = False) -> None:
         self._turn_id += 1
         self._utterance_chunks = list(self._pre_roll)
         self._pre_roll.clear()
@@ -400,7 +407,7 @@ class WakeWordListener:
         self._loudness = []
         self._follow_up = follow_up
         self._fresh = not follow_up
-        if not follow_up:
+        if called or not follow_up:
             # Whoever said her name, and how loud: the room's limit goes by it.
             self.room.called([_rms(c) for c in self._utterance_chunks])
         self.turn_limit = self._limit(self._silence_rms_threshold)

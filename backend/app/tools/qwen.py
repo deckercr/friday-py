@@ -17,8 +17,11 @@ from app.tools import Tool, ToolContext, ToolFailed
 from app.tools.people import strong_speaker
 
 # Closing the pane leaves the work running, so only words like these end it.
-STOP_WORDS = re.compile(r"\b(?:(?:stop|cancel|abort|halt|quit|kill|paus|interrupt|terminat)\w*|end\s+(?:it|that|the)|enough|never\s*mind|shut\s+(?:it\s+)?down)\b",
+_STOP_VERBS = re.compile(r"\b(?:stop|cancel|abort|halt|quit|kill|pause|interrupt|terminate|end\s+(?:it|that|the)|enough|never\s*mind|shut\s+(?:it\s+)?down)\b",
                         re.IGNORECASE)
+# "Has it stopped?" asks, and stops nothing.
+_ABOUT_IT = re.compile(r"^\W*(?:(?:and|so|but|hey|okay|ok|well|friday)\W+)*(?:has|have|had|did|does|is|are|was|were|when|why|what|how|who)\b",
+                       re.IGNORECASE)
 NOT_ASKED_TO_STOP = ("The user didn't ask for the work to be stopped, so it carries on. Closing the pane is close_qwen_code; "
                      "if they may want it stopped, ask.")
 STILL_WORKING = ("Qwen Code is still working on {asked}, and a new session would end that. Nothing was changed. Ask the user: "
@@ -37,6 +40,11 @@ _NONE = {"type": "object", "properties": {}}
 _STATES = {"working": "still working", "done": "finished", "stopped": "stopped before it finished", "idle": "nothing asked yet"}
 
 
+def asks_to_stop(words: str) -> bool:
+    """Whether they plainly ask for the work to be ended."""
+    return any(_STOP_VERBS.search(part) and not _ABOUT_IT.search(part) for part in re.split(r"[.?!;]", words))
+
+
 class QwenWork:
     """The way to the session in the box, and the last that was heard of it."""
 
@@ -48,7 +56,7 @@ class QwenWork:
         self._lock = threading.Lock()
         self._latest: tuple[float, dict] | None = None
         self._following = False
-        self._given = 0  # jobs passed on so far
+        self._given = 0  # jobs passed on and sessions started so far
         self._pending: dict[str, str] = {}  # those whose end nobody was told of
         self._ended: deque[dict] = deque(maxlen=20)
         self._number = 0
@@ -138,6 +146,7 @@ class QwenWork:
         """A new session: the last one's work is no longer what "it" means."""
         with self._lock:
             self._latest = None
+            self._given += 1  # a report still on its way is of the session before
 
     def facts(self) -> set[str]:
         return facts(self.latest())
@@ -222,7 +231,8 @@ def qwen_tools(work: QwenWork, people=None) -> list[Tool]:
         report = work.report()
         if report.get("state") == "working":
             asked = ctx.asked or ""
-            if not STOP_WORDS.search(asked) or _REFUSED.search(asked):
+            # Her own question, which a "yes" answers, may hold a "not" too.
+            if not asks_to_stop(asked) or _REFUSED.search(asked if ctx.said is None else ctx.said):
                 for fact in facts(report):  # so she may say what it is doing
                     ctx.back(fact)
                 raise ToolFailed(STILL_WORKING.format(asked=_quote(report.get("asked"), 100)))
@@ -232,10 +242,12 @@ def qwen_tools(work: QwenWork, people=None) -> list[Tool]:
             except ToolFailed as exc:  # it may have just ended; if not, the box refuses the new session
                 logger.info("stopping before a new session: %s", exc)
         go(ctx)
-        work.tell("/begin/fresh")
+        started = work.tell("/begin/fresh").get("started")
         work.fresh()
         ctx.window("open")
         ctx.back("qwen:session")
+        if not started:  # the window brought the last one back meanwhile
+            return "Qwen Code is open in the window with the session it had, not a new one. Ask whether to try again."
         ctx.back("qwen:new")
         return "A new Qwen Code session is open in the window. The one before is closed; /resume in the pane brings it back."
 
@@ -265,7 +277,7 @@ def qwen_tools(work: QwenWork, people=None) -> list[Tool]:
 
     def stop_it(args: dict, ctx: ToolContext) -> str:
         allow(ctx)
-        if ctx.asked is not None and not STOP_WORDS.search(ctx.asked):
+        if ctx.asked is not None and not asks_to_stop(ctx.asked):
             raise ToolFailed(NOT_ASKED_TO_STOP)
         go(ctx)
         work.tell("/stop")

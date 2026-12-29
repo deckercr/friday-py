@@ -71,6 +71,8 @@ def fresh() -> dict:
     if there():
         if busy():
             return {"ok": False, "why": "Qwen Code is still working, so the session was left as it is."}
+        if any(job["state"] == "waiting" for job in jobs(runs())):
+            return {"ok": False, "why": "Qwen Code was just given something, so the session was left as it is."}
         tmux("kill-session", "-t", "=qwen")
         deadline = time.monotonic() + STOP_SECONDS
         while there():

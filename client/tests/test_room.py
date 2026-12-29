@@ -127,6 +127,33 @@ def test_her_own_voice_is_not_the_rooms_noise():
     assert listener.room.limit == 300
 
 
+def test_somebody_softer_who_says_her_name_over_her_reply_is_heard():
+    turns = TurnRecorder()
+    listener = _listener(turns, FakeWakeModel(trigger_on_call=3))
+    listener.room = _room(1000, 8000)
+    listener.begin_typed_turn()
+    listener.set_playing(True)
+    for _ in range(60):
+        listener.process_chunk(_chunk(1200))
+    assert turns.starts[0][1] is True and listener.turn_limit == 600
+    assert turns.ends == []  # it isn't cancelled as too quiet
+
+
+def test_the_last_of_a_failed_reply_is_not_the_rooms_noise():
+    listener = _listener(TurnRecorder(), FakeWakeModel())
+    listener.begin_typed_turn()
+    listener.set_playing(True)
+    listener.set_draining(True)
+    listener.set_playing(False)
+    for _ in range(100):
+        listener.process_chunk(_chunk(1000))
+    assert listener.room.limit == 300
+    listener.set_draining(False)
+    for _ in range(100):
+        listener.process_chunk(_chunk(1000))
+    assert listener.room.limit == 1500
+
+
 def test_called_goes_out_in_its_place_in_the_turn():
     from turn_outbox import CALLED, END, TurnOutbox
     outbox = TurnOutbox(3, True, 0, 0.3)

@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from app.turn_stream import CHUNK_BYTES
-from app.voices import FORGET_SECONDS, HER_NAME_FIRST, PIECE_CHUNKS, Piece, Voices, for_her, keep, only_stop, over_her, wants_quiet
+from app.voices import FORGET_SECONDS, HER_NAME_FIRST, PIECE_CHUNKS, Piece, Voices, for_her, keep, others, only_stop, over_her, wants_quiet
 
 ME, FRIEND, TV, STRANGER = 400, 700, 1500, 2200
 
@@ -166,6 +166,7 @@ def _stream(pcm, **about):
     from app.turn_stream import TurnStream
     stream = TurnStream(1, follow_up=True, limit=1500, level=4000, **about)
     stream.keep = lambda audio: keep(audio, stream.limit, stream.pieces)
+    stream.others = lambda audio: others(audio, stream.limit, stream.pieces)
     stream.feed(pcm)
     return stream
 
@@ -230,6 +231,97 @@ def test_the_answer_uses_only_what_is_left_once_all_is_judged():
     asyncio.run(go())
     (chunks, reused), = heard
     assert chunks <= 30 and reused is None  # of 42: the news is gone, and so is its transcript
+
+
+def test_quiet_words_of_someone_else_count_too():
+    stream = _stream(sound(ME, 4000, 12) + sound(TV, 250, 40))
+    stream.limit = 300
+    stream.pieces.append(Piece(0, .6, 4000, .96, True))
+    before = stream.words
+    stream.feed(sound(ME, 0, 3))
+    stream.pieces.append(Piece(1, .6, 4000, .96, True))
+    assert stream.words == before  # more silence, nothing taken away
+    stream.pieces.append(Piece(30, .05, 250, .1, False))
+    assert stream.words != before
+
+
+def test_a_turn_ended_by_the_cap_keeps_her_callers_last_words():
+    import asyncio
+    heard = []
+
+    async def go():
+        me = _session()
+        me._voices.join(sound(ME, 4000), "mic")
+        me.start_turn = lambda audio, **kw: heard.append(audio)
+        me._stream = stream = _stream(sound(ME, 4000, 18) + sound(TV, 4000, 36) + sound(ME, 4000, 11))
+        await me._end_stream("cap")
+        assert stream.pieces[-1].start == stream.chunks - PIECE_CHUNKS and stream.pieces[-1].theirs
+    asyncio.run(go())
+    assert heard[0].endswith(sound(ME, 4000, 11))
+
+
+def test_a_draft_the_client_ended_is_dropped_when_some_of_it_was_someone_else():
+    import asyncio
+    from app.server import _Draft
+    heard = []
+
+    async def go(pcm):
+        me = _session()
+        me._voices.join(sound(ME, 4000), "mic")
+        me.start_turn = lambda audio, **kw: heard.append(len(audio) // CHUNK_BYTES)
+        me._stream = stream = _stream(pcm)
+        stream.pieces.append(Piece(0, .6, 4000, .96, True))
+        me._draft = draft = _Draft(stream=stream, cancel=__import__("threading").Event(), text="x", confirmed=None, words=stream.words)
+        await me.end_stream_by_client(1, "client")
+        return me._draft is draft
+    assert asyncio.run(go(sound(ME, 4000, 24))) and heard == []
+    assert not asyncio.run(go(sound(ME, 4000, 12) + sound(TV, 4000, 36)))
+    assert len(heard) == 1 and heard[0] < 48
+
+
+def test_voice_id_is_asked_no_more_once_it_failed():
+    import asyncio
+    voiceid = ToneVoiceId()
+    asked = []
+
+    async def go():
+        me = _session(voiceid)
+        me._voices.join(sound(ME, 4000), "mic")
+        voiceid.broken = True
+        real = voiceid.embed
+        voiceid.embed = lambda pcm: (asked.append(1), real(pcm))[1]
+        stream = _stream(sound(ME, 4000, 120))
+        await me._judge_pieces(stream, act=False)
+        assert len(stream.pieces) > 15 and all(p.theirs for p in stream.pieces)
+    asyncio.run(go())
+    assert len(asked) == 1
+
+
+def test_more_after_stop_is_heard_without_voice_id():
+    import asyncio
+
+    async def go():
+        me = _session()
+        assert not len(me._voices)
+        me._stream = stream = _stream(sound(ME, 4000, 36) + sound(ME, 0, 13))
+        stream.interrupting = stream.stop_said = True
+        assert not await me._ended_with_stop(stream) and me._stream is stream
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("text,answered", [("Friday, stop.", False), ("Friday, stop. What about Sunday?", True)])
+def test_a_long_stop_over_her_reply_gets_no_answer(text, answered):
+    import asyncio
+    heard = []
+
+    async def go():
+        me = _session(heard=text)
+        me.start_turn = lambda audio, **kw: heard.append(kw["transcript"])
+        me._stream = stream = _stream(sound(ME, 4000, 24))
+        stream.interrupting = stream.called = True
+        await me._end_stream("client")
+    asyncio.run(go())
+    assert heard == ([text] if answered else [])
 
 
 def test_a_turns_noise_is_its_own():

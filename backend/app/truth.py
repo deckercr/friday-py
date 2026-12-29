@@ -158,11 +158,14 @@ _WORK_CLAIMS = (
     ("ask_qwen_code", re.compile(
         r"\b(?:I'?ve|I\s+have|I\s+just)\s+(?:just\s+|now\s+|already\s+)*(?:asked|told|passed|sent|handed|given|gave)\b", re.IGNORECASE), _QWEN),
     ("qwen:asked", re.compile(
-        r"\b(?:I'?ve|I\s+have|I)\s+(?:just\s+|now\s+|already\s+)*(?:asked|told|passed|sent|handed|given|gave|started|had)\b"
+        r"\b(?:I'?ve|I\s+have|I)\s+(?:just\s+|now\s+|already\s+)*"
+        # Starting a session is not starting a job; that has its own line below.
+        r"(?!\w+\s+(?:(?:a|an|the|you|it|qwen|code)\s+){0,4}(?:(?:new|fresh|clean|blank|empty)\s+(?:qwen\s+(?:code\s+)?)?(?:session|start|slate)|over|fresh)\b)"
+        r"(?:asked|told|passed|sent|handed|given|gave|started|had)\b"
         r"|\bqwen(?:\s+code)?(?:'s|\s+is)\s+(?:now\s+|already\s+|still\s+)*(?:working|on\s+it|running|starting|busy)\b",
         re.IGNORECASE), _QWEN),
     ("new_qwen_session", re.compile(
-        r"\b(?:started|opened|created|began|begun|launched|got|have|is|it's|that's)\s+(?:\w+\s+){0,3}?(?:new|fresh|clean|blank|empty)\s+(?:\w+\s+){0,3}?(?:session|start|slate)\b"
+        r"\b(?:started|opened|created|began|begun|launched|got|have|is|it's|that's)\s+(?:\w+\s+){0,3}?(?:new|fresh|clean|blank|empty)\s+(?:(?:new|fresh|clean|blank|empty|and|coding|qwen|code)\s+){0,3}?(?:session|start|slate)\b"
         r"|\b(?:new|fresh|clean)\s+(?:qwen(?:\s+code)?\s+)?session\s+(?:is|has\s+been|was)\b|\bstarted\s+(?:it\s+|qwen(?:\s+code)?\s+)?(?:fresh|over)\b"
         r"|\bstarting\s+(?:clean|fresh)\b", re.IGNORECASE), _ANY),
     # Each needs its own tool this turn: that a session is there says nothing of the pane.

@@ -818,6 +818,7 @@ class FridayApp:
             # A probe still waiting can't be answered now: carry on as if
             # it had no words, so the leftover audio isn't stuck paused.
             self._settle_barge_in("resume", from_backend=False)
+            self._listener.set_draining(True)
             self._set_playing(False)
             with self._barge_lock:
                 stopped = self._barge == "confirmed"
@@ -842,6 +843,7 @@ class FridayApp:
             except Exception as exc:  # noqa: BLE001 - a broken device mustn't block listening
                 print(f"Speaker error ({exc})")
                 speaker_failed = True
+            self._listener.set_draining(False)
         if answered or written:
             self._publish({"type": "reply_end", "cut_off": stopped, "written": written, "tools": tools})
         if self._client is client:

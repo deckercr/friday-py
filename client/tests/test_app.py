@@ -503,6 +503,9 @@ class FakeListener:
     def set_playing(self, playing):
         self.calls.append(("set_playing", playing))
 
+    def set_draining(self, draining):
+        self.calls.append(("set_draining", draining))
+
     def cancel_barge_in(self, barge_in_id=None):
         self.calls.append("cancel")
         return self.cancel_result
