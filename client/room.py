@@ -13,6 +13,7 @@ QUIET_NOISE = 200.0  # up to here the room is quiet
 NOISE_MARGIN = 1.5
 LEVEL_SHARE = 0.5
 PERSON_SHARE = 0.4   # with noise about, a sound this near the person's own level counts...
+QUIET_SHARE = 0.25    # over her own voice in a quiet room: her echo is not a person
 PERSON_LIMIT = 1800.0  # ...but a soft "yes" (2161) always does
 KEEP_CHUNKS = 375    # 30 s of the sound between turns
 MIN_CHUNKS = 25
@@ -47,6 +48,13 @@ class Room:
             limit = max(limit, min(PERSON_SHARE * self.level, PERSON_LIMIT))
             limit = min(limit, max(BASE_LIMIT, LEVEL_SHARE * self.level))
         return min(limit, MAX_LIMIT)
+
+    @property
+    def over_her(self) -> float:
+        """The limit while she talks: loud speakers leave some echo of her."""
+        if self.level is None:
+            return self.limit
+        return max(self.limit, min(QUIET_SHARE * self.level, PERSON_LIMIT))
 
     def called(self, loudness: list) -> None:
         """Her name was just said: its loudest part, not the room before it."""

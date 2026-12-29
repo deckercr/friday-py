@@ -888,7 +888,7 @@ def test_barge_in_end_to_end_with_the_real_listener(monkeypatch):
     _wait_for(lambda: listener._playing)
     for _ in range(13):                         # talk over her: 4-chunk onset, then 1.0 s for the probe
         listener.process_chunk(loud)
-    assert player.paused and listener.state == "recording"
+    assert not player.paused and listener.state == "recording"  # she talks on until the answer
     assert [m["type"] for m in client.sent] == ["turn_start", "maybe_interrupt"]
     client.control.put("interrupt_confirmed")
     reply.join(2)
@@ -1003,7 +1003,7 @@ def test_exit_while_a_timeout_settle_is_in_progress_does_not_hang(monkeypatch):
 
 def test_settle_and_a_new_onset_cannot_cancel_the_new_barge_in(monkeypatch):
     # Race: the "resume" for barge-in 1 is being applied when the mic thread
-    # starts barge-in 2. Barge-in 2 must survive and keep her paused.
+    # starts barge-in 2. Barge-in 2 must survive.
     from wake_listener import WakeWordListener
 
     loud = np.full(1280, 1000, dtype=np.int16).tobytes()
@@ -1043,7 +1043,6 @@ def test_settle_and_a_new_onset_cannot_cancel_the_new_barge_in(monkeypatch):
 
     assert listener.state == "recording"
     assert app._barge == "pending"
-    assert player.paused
 
 
 def test_normal_end_reports_sentences_that_started_playing(monkeypatch):
@@ -2444,3 +2443,13 @@ def test_her_lights_reach_the_window(monkeypatch):
     app._client = FakeClient([("transcript", "hi"), ("mind", told), ("response_text", "One."), ("sample_rate", 16000), ("audio", b"\x01")])
     _send(app)
     assert told in feed.events
+
+
+def test_a_connection_that_closed_meanwhile_is_replaced_before_the_turn(monkeypatch):
+    app, client, player, listener = _idle_app(monkeypatch)
+    old, new = FakeClient([]), FakeClient([])
+    old.closed, old.close, new.closed = True, lambda: None, False
+    app._client = old
+    monkeypatch.setattr("app.connect_to_server", lambda url: new)
+    assert app._connected_client() is new and app._client is new
+    assert app._connected_client() is new

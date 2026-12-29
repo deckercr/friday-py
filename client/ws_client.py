@@ -5,6 +5,7 @@ import threading
 from collections.abc import Iterator
 from urllib.parse import parse_qs, urlsplit
 
+from websockets.protocol import State
 from websockets.sync.client import connect
 
 import pairing
@@ -28,6 +29,10 @@ class FridayClient:
         # turn_start and playback reports, and the mic thread sends barge-in
         # probes; one lock keeps each frame whole.
         self._send_lock = threading.Lock()
+
+    @property
+    def closed(self) -> bool:
+        return self._connection.state is not State.OPEN
 
     def close(self) -> None:
         self._connection.close()

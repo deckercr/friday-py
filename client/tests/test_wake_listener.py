@@ -995,3 +995,18 @@ def test_mute_ends_an_open_conversation():
     assert listener.state == "conversation"
     listener.set_muted(True)
     assert listener.state == "listening"
+
+
+def test_echo_of_her_is_not_an_interruption_once_the_persons_loudness_is_known():
+    listener, _, calls = _playing_listener()
+    listener.room.level = 4000.0
+    _talk(listener, 1.0, amplitude=900)     # over 300, but far under how loud they talk
+    assert calls["barge_in"] == 0
+    _talk(listener, 0.24, amplitude=1100)
+    assert calls["barge_in"] == 1 and listener.turn_limit == 1000
+
+
+def test_in_a_quiet_room_too_she_talks_on_until_the_voice_is_known():
+    listener, _, calls = _playing_listener()
+    _talk(listener, 0.24, amplitude=1000)
+    assert calls["barge_in"] == 1 and not listener.room.noisy and listener.barge_in_waits

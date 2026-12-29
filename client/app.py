@@ -514,16 +514,23 @@ class FridayApp:
         self._publish({"type": "sent", "id": message_id})
         threading.Thread(target=self._run_text_turn, args=(message_id, text), daemon=True).start()
 
+    def _connected_client(self):
+        """The open connection, or a new one. One that closed while nobody
+        talked (the backend restarted) would lose the words sent on it."""
+        if getattr(self._client, "closed", False):
+            self._discard_client(recheck=False)
+        if self._client is None:
+            self._client = connect_to_server(self._server_url)
+            with self._barge_lock:
+                self._late_answers = 0
+        return self._client
+
     def _run_text_turn(self, message_id: int, text: str) -> None:
         answered = failed = stopped = False
         with self._reply_lock:
             try:
                 try:
-                    if self._client is None:
-                        self._client = connect_to_server(self._server_url)
-                        with self._barge_lock:
-                            self._late_answers = 0
-                    client = self._client
+                    client = self._connected_client()
                     events = client.text_turn(text)
                 except (OSError, WebSocketException, ValueError, KeyError) as exc:
                     print(f"Disconnected ({exc}); will reconnect on next utterance")
@@ -680,11 +687,7 @@ class FridayApp:
         answered = failed = stopped = speaker_failed = dropped = False
         try:
             try:
-                if self._client is None:
-                    self._client = connect_to_server(self._server_url)
-                    with self._barge_lock:
-                        self._late_answers = 0
-                client = self._client
+                client = self._connected_client()
                 events = client.stream_turn(outbox, mic=self._mic_status.current_mic() or "unknown")
                 kept = self._await_turn_end(events, outbox.turn_id)
             except (OSError, WebSocketException, ValueError, KeyError) as exc:
@@ -899,8 +902,8 @@ class FridayApp:
 
     def _on_barge_in(self) -> None:
         """The user started talking over her: pause until the backend says
-        whether it was words. With a TV on it is mostly the TV, so then she
-        talks on until the backend knows the voice."""
+        whether it was words. It is often a TV or her own echo, so unless
+        her name was said she talks on until the backend knows the voice."""
         with self._barge_lock:
             self._barge_seq += 1  # counts every call, to stay in step with the listener
             if self._player is None or self._barge == "confirmed":

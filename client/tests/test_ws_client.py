@@ -521,3 +521,20 @@ def test_read_reply_passes_on_her_lights():
     told = {"type": "mind", "turn": 3, "mode": "thinking", "facts": 2}
     connection = FakeConnection([json.dumps(told), json.dumps({"type": "response_complete"})])
     assert list(FridayClient(connection)._read_reply()) == [("mind", told)]
+
+
+def test_a_client_knows_its_connection_was_closed_by_the_backend():
+    import time
+    from websockets.sync.client import connect
+    from websockets.sync.server import serve
+    with serve(lambda ws: ws.recv(), "127.0.0.1", 0) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        client = FridayClient(connect(f"ws://127.0.0.1:{server.socket.getsockname()[1]}"))
+        assert not client.closed
+        client.send_message({})  # the handler returns, and the server closes
+        for _ in range(100):
+            if client.closed:
+                break
+            time.sleep(0.02)
+        assert client.closed
+        server.shutdown()

@@ -119,7 +119,7 @@ class WakeWordListener:
         self.room = Room()
         self.turn_limit = silence_rms_threshold  # this recording's; fixed when it starts
         self.barge_in_called = False
-        # Other sound in the room: she talks on until the backend knows the voice.
+        # She talks on until the backend knows the voice; only her name pauses her.
         self.barge_in_waits = False
         self._loudness = []  # this recording's chunks
         self._fresh = False
@@ -352,18 +352,20 @@ class WakeWordListener:
 
     def _check_barge_in_onset(self, chunk: bytes) -> None:
         self._pre_roll.append(chunk)
-        if _rms(chunk) >= self._limit(self._barge_in_rms_threshold):
+        rms, limit = _rms(chunk), max(self._barge_in_rms_threshold, self.room.over_her)
+        if rms >= limit:
             self._onset_seconds += self._chunk_seconds
         else:
             self._onset_seconds = 0.0
         self.barge_in_called = self._name_score(chunk) >= self._wake_threshold
         if self.barge_in_called or self._onset_seconds >= self._onset(self._barge_in_onset_seconds):
-            self._on_event("barge-in: her name over her reply" if self.barge_in_called else "barge-in: speech over her reply")
+            self._on_event(("barge-in: her name over her reply" if self.barge_in_called
+                            else "barge-in: speech over her reply") + f" (loudness {rms:.0f}, limit {limit:.0f})")
             self._barge_in = True
             self._barge_in_sent = False
             self._probe_sent = False
             self._barge_in_count += 1
-            self.barge_in_waits = self.room.noisy and not self.barge_in_called
+            self.barge_in_waits = not self.barge_in_called
             self._on_barge_in()
             self._start_recording(follow_up=True, called=self.barge_in_called)
             if self.barge_in_called:
@@ -410,7 +412,7 @@ class WakeWordListener:
         if called or not follow_up:
             # Whoever said her name, and how loud: the room's limit goes by it.
             self.room.called([_rms(c) for c in self._utterance_chunks])
-        self.turn_limit = self._limit(self._silence_rms_threshold)
+        self.turn_limit = max(self._limit(self._silence_rms_threshold), self.room.over_her if self._barge_in else 0.0)
         if follow_up:
             # The onset chunks (already in the pre-roll) were speech.
             self._voiced_seconds = self._onset_seconds
