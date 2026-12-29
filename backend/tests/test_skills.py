@@ -189,3 +189,23 @@ def test_the_answer_about_a_job_still_belongs_to_it():
     assert talk_skills("Say the wind in miles.", [asked]) == [QWEN]
     assert talk_skills("Thanks.", [(asked[0], "It's on it. A note will appear in the chat.")]) == []
     assert talk_skills("What time is it?", [("Open Qwen Code.", "It's open. Anything else?")]) == []
+
+
+@pytest.mark.parametrize("job", ["Qwen Code, fix the weather thing.", "Qwen Code should fix the weather thing.", "Ask Qwen Code to fix the app."])
+def test_a_job_is_known_in_either_order_and_keeps_its_answer(job):
+    asked = [(job, "What is going wrong?")]
+    assert talk_skills("Say the wind in miles.", asked) == [QWEN]
+    assert talk_skills("It keeps crashing when I sign in.", asked) == [QWEN]
+    assert talk_skills("Never mind, my car won't start.", asked) == [TROUBLE]
+    assert talk_skills("Help me plan a trip.", asked) == [PLAN]
+    assert talk_skills("Thanks.", asked) == []
+
+
+def test_thanks_ends_what_came_before():
+    car, trip = ("My car won't start.", "Does it click?"), ("Help me plan a trip.", "Where to?")
+    for bye in (("Thanks.", "Anytime."), ("Okay, thank you.", "Anytime. Anything else?")):
+        for start in (car, trip):
+            assert talk_skills("Tell me a joke.", [start, bye]) == []
+            assert talk_skills("My phone won't charge.", [start, bye]) == [TROUBLE]
+    assert talk_skills("To Rome.", [car, ("Thanks. Now help me plan a trip.", "Where to?")]) == [PLAN]
+    assert talk_skills("Thanks, but the printer won't print.", [car]) == [TROUBLE]

@@ -149,22 +149,33 @@ PLAN = Skill(
 WAYS_OF_TALKING = (TROUBLE, PLAN)
 CARRIED_TURNS = 6
 TROUBLE_TURNS = 3  # a check she gave is waited for even if she put it as no question
+_SOMETHING_ELSE = re.compile(r"\bhelp\s+(?:me|us)\b|\b(?:never\s*mind|forget\s+(?:it|that)|something\s+else|by\s+the\s+way)\b", _I)
 _THANKS = re.compile(r"^\W*(?:(?:okay|ok|great|perfect|cool|awesome)\W+)*(?:thanks|thank\s+you|that\s+(?:worked|fixed\s+it))\b", _I)
-_GIVES_A_JOB = re.compile(r"\b(?:ask|have|get|tell|let|want|send|give|hand)\b[^.?!]*\bq(?:wen|uinn|ueen)\b", _I)
+_GIVES_A_JOB = re.compile(
+    r"\b(?:ask|have|get|tell|let|want|send|give|hand)\b[^.?!]*\bq(?:wen|uinn|ueen)\b"
+    # "Qwen Code, fix the weather thing.", but not "Qwen Code, open".
+    r"|\bq(?:wen|uinn|ueen)(?:\s+code)?\s*[,:]?\s+(?:(?:please|can\s+you|could\s+you|should|needs?\s+to|has\s+to)\s+)*"
+    r"(?:fix|add|build|make|write|change|improve|update|run|test|review|check|look|find|create|remove|rename|clean|refactor)\b", _I)
 
 
 def talk_skills(transcript: str, earlier: list[tuple[str, str]]) -> list[Skill]:
     """How to go about a problem, a plan or a job she asked more about: from the turn that brings it up,
     and on while the user is answering her questions about it. earlier: the
     exchanges before this one, (user, her), the latest last."""
-    for skill in WAYS_OF_TALKING:
-        if skill.heard.search(transcript or ""):
-            return [skill]
-    # She asked what a job for Qwen Code should be: the answer completes it.
-    if earlier and _GIVES_A_JOB.search(earlier[-1][0] or "") and (earlier[-1][1] or "").rstrip().endswith("?"):
-        return [QWEN]
+    fresh = [skill for skill in WAYS_OF_TALKING if skill.heard.search(transcript or "")][:1]
     if _THANKS.search(transcript or ""):
-        return []
+        return fresh  # "thanks" ends what came before
+    for n, (said, _) in reversed(list(enumerate(earlier))):
+        if _THANKS.search(said or ""):
+            earlier = earlier[n:]  # that turn itself may have brought up something new
+            break
+    # She asked what a job for Qwen Code should be: the answer completes it, also
+    # when it tells of a fault. "Help me plan..." is something else.
+    if earlier and _GIVES_A_JOB.search(earlier[-1][0] or "") and (earlier[-1][1] or "").rstrip().endswith("?") \
+            and not _SOMETHING_ELSE.search(transcript or ""):
+        return [QWEN]
+    if fresh:
+        return fresh
     if any(TROUBLE.heard.search(said or "") for said, _ in earlier[-TROUBLE_TURNS:]):
         return [TROUBLE]
     for said, reply in reversed(earlier[-CARRIED_TURNS:]):
