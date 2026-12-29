@@ -1,3 +1,5 @@
+import pytest
+
 from voice_server.text import prepare
 
 
@@ -51,3 +53,16 @@ def test_capitalised_ally_is_read_as_the_name_allie():
 
 def test_lowercase_ally_stays_the_word():
     assert prepare("She is a strong ally, an ALLY.") == "She is a strong ally, an ALLY."
+
+
+@pytest.mark.parametrize("written, said", [
+    ("It's 10:26 PM.", "It's ten twenty six P M."),
+    ("Monday, December 28th, 10:32 pm", "Monday, December 28th, ten thirty two P M"),
+    ("At 9:05 a.m. we go.", "At nine oh five A M we go."),
+    ("It's 9:00 a.m.", "It's nine A M."),
+    ("It's 12:00 PM, or 9:00.", "It's twelve P M, or nine o'clock."),
+    ("The 15:40 train", "The fifteen forty train"),
+    ("It took 1:20:35, ratio 4:3", "It took 1:20:35, ratio 4:3"),
+])
+def test_times_are_written_out(written, said):
+    assert prepare(written) == said
