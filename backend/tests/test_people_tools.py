@@ -8,7 +8,7 @@ from app.llm import ToolCall
 from app.memory.store import PersonInfo
 from app.server import VoiceSession, level_intent
 from app.tools import ToolBox, ToolContext
-from app.tools.people import people_tools
+from app.tools.people import look_up_person_tool, people_tools
 from app.voiceid import VoiceMatch
 
 PEOPLE = {
@@ -275,3 +275,37 @@ def test_set_my_name_refusals(env):
 def test_set_my_name_never_renames_another_person(env):
     env.run("set_my_name", {"name": "Zoe"}, ident(3, GUEST, family=False))
     assert env.store.calls == [("name", 3, "Zoe")]
+
+
+class FakeRecall:
+    def __init__(self, *texts):
+        self.found, self.asked = [SimpleNamespace(text=t) for t in texts], []
+
+    def recall(self, vis, words, exclude):
+        self.asked.append((vis, words))
+        return SimpleNamespace(core=self.found[:1], facts=self.found, snippets=[SimpleNamespace(text="an old chat")])
+
+
+def _look_up(recall, identity):
+    return look_up_person_tool(recall).handler({"who": "his son"}, ToolContext(identity=lambda: identity))
+
+
+def test_look_up_person_gives_shared_facts_to_family_once_each():
+    for identity in (TurnIdentity(1, STRONG, "Rick", True, "scored"),
+                     TurnIdentity(1, BETWEEN, "Rick", True, "short", household_carry=True)):
+        recall = FakeRecall("Rick has a son named Sam.", "Sam likes trains.")
+        said = _look_up(recall, identity)
+        assert said.count("Rick has a son named Sam.") == 1 and "trains" in said and "old chat" not in said
+        assert recall.asked[0][0].person_ids == ()  # never a private fact
+
+
+@pytest.mark.parametrize("identity", [
+    None, TurnIdentity(None, UNKNOWN, None, False, "unknown_voice"), TurnIdentity(4, GUEST, "Pat", False, "scored"),
+    TurnIdentity(1, BETWEEN, "Rick", True, "short"), TurnIdentity(1, BETWEEN, "Rick", True, "scored")])
+def test_look_up_person_tells_nobody_else(identity):
+    recall = FakeRecall("Rick has a son named Sam.")
+    assert "Sam" not in _look_up(recall, identity) and recall.asked == []
+
+
+def test_look_up_person_says_when_nothing_is_saved():
+    assert "don't know" in _look_up(FakeRecall(), TurnIdentity(1, STRONG, "Rick", True, "scored"))

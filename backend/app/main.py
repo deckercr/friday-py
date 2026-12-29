@@ -23,7 +23,7 @@ from app.stt import SpeechToText
 from app.identity import PeopleCache
 from app.tools import ToolBox
 from app.tools.clock import current_time_tool
-from app.tools.people import people_tools
+from app.tools.people import look_up_person_tool, people_tools
 from app.tools.qwen import QwenWork, qwen_tools
 from app.tools.voice import voice_tools
 from app.tools.weather import OpenMeteo, weather_tool
@@ -89,6 +89,7 @@ def build_app(pairing: Pairing | None = None):
             *(voice_tools(memory.voiceprints, memory.voicelevels, memory.voiceprints.person_name)
               if memory is not None and memory.voiceprints is not None
               and memory.voicelevels is not None else []),
+            *([look_up_person_tool(memory.recall)] if memory is not None else []),
             *(people_tools(memory.store, memory.voiceprints, people)
               if memory is not None and people is not None else []),
         )], work=work),

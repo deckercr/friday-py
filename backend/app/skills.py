@@ -126,6 +126,16 @@ LIVE = Skill(
     user_only=True,
 )
 
+PEOPLE = Skill(
+    "people",
+    re.compile(r"\A(?=.*(?:\?|\b(?:who|what|when|where|which|how|tell\s+me|do\s+you\s+(?:know|remember))\b))"
+               r"(?=.*\b(?:my|our|his|her|their)\s+(?:\w+\s+)?(?:son|daughter|kid|child|children|wife|husband|partner|mom|mother|dad|father"
+               r"|parent|brother|sister|sibling|friend|family|cousin|aunt|uncle|grand\w+|niece|nephew)(?:'?s)?\b)", _I | re.DOTALL),
+    "a question about people they know. Give a name or detail only if it is in what you remember or was said in this talk. "
+    "If it isn't there, call look_up_person; if that doesn't have it either, say you don't know it and ask. Never guess.",
+    user_only=True,
+)
+
 TROUBLE = Skill(
     "finding the cause",
     re.compile(r"\btroubleshoot\b|\bhelp\b[^.?!]*\btroubleshooting\b|\bdiagnose\b|\bfigure\s+out\s+(?:why|what'?s\s+(?:wrong|causing))\b|\bwhat'?s\s+wrong\s+with\s+(?:my|the|this|our)\b|\bacting\s+up\b"
@@ -212,7 +222,7 @@ def is_check(transcript: str) -> bool:
     text = transcript or ""
     return bool(_IS_CHECK.search(text) or _ASKS.match(text))
 
-SKILLS = (NAME, IDENTITY, LEVELS, REMOVAL, ENROLMENT, LIVE, QWEN)
+SKILLS = (NAME, IDENTITY, LEVELS, REMOVAL, ENROLMENT, LIVE, PEOPLE, QWEN)
 
 
 def skills_for(transcript: str, last_reply: str | None, *, proposal_waits: bool = False,

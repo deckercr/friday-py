@@ -40,7 +40,7 @@ from app.llm import LlmInterrupted, LlmUnavailable, ToolCall
 from app.conscience import Conscience
 from app.live import CLOCK, WEATHER, without_live
 from app.identity import (
-    BETWEEN, GUEST, STRONG, UNKNOWN, IdentityCarry, PeopleCache, TurnIdentity, decide_identity,
+    BETWEEN, GUEST, STRONG, UNKNOWN, IdentityCarry, PeopleCache, TurnIdentity, decide_identity, sees_household,
     identity_line, writable_layers,
 )
 from app.memory.archive import PRIMARY_PERSON_ID, Archive, SessionInfo, client_type
@@ -2765,7 +2765,7 @@ async def _handle_utterance(
         block = MemoryBlock(None, False)
         if gate is not None:
             block = await gate.memory_block(
-                visible_layers(identity.speaker_id, identity.tier, identity.family), transcript,
+                visible_layers(identity.speaker_id, identity.tier, identity.family, identity.household_carry), transcript,
                 recorder.conversation_id if recorder is not None else None,
             )
 
@@ -2778,7 +2778,7 @@ async def _handle_utterance(
         # in-between turn or an unknown one sees none of them. Household facts
         # reach family at a strong match (and the speaker's own carried turns).
         own = history_speaker(identity)
-        seen = history_for(history, own, household=identity.tier == STRONG and identity.family,
+        seen = history_for(history, own, household=sees_household(identity),
                            work=may_see_work or (own == PRIMARY_PERSON_ID and identity.source in CARRIED_SOURCES))
         # A reply may repeat private or household things the model saw, or
         # person memories that must never be extracted: the turn carries the marks.
@@ -2967,7 +2967,7 @@ async def _handle_utterance(
             at=datetime.now(timezone.utc), identity=identity,
             private=block.private or seen_private
             or bool(voice_session and voice_session.private_used),
-            household=block.household or seen_household,
+            household=block.household or seen_household or any(name == "look_up_person" for name, *_ in used),
             work=seen_work or working is not None or truth.about_pane or truth.used_work() or bool(_QWEN_NAMED.search(written_response)),
             no_extract=seen_no_extract or bool(voice_session and voice_session.no_extract),
             identify=identify, filler_at=filler_at, calls=used,

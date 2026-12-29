@@ -242,3 +242,24 @@ def test_primary_user_without_a_name_is_you_not_someone():
         "Speaker this turn: probably you, the primary user (not confirmed): no private "
         "memories this turn, and memories can't be changed.")
     assert identity_line(t(2, STRONG, None, True, "scored")).startswith("Speaker this turn: someone")
+
+
+def test_a_short_turn_after_a_sure_family_voice_sees_household_facts_but_no_private_ones():
+    clock, carry, people = setup()
+    carry.note(decide(scored(), carry, people))
+    ident = decide(short(), carry, people)
+    assert ident.household_carry
+    assert visible_layers(ident.speaker_id, ident.tier, ident.family, ident.household_carry) == Visibility((), True, True)
+    clock.t = 130
+    assert not decide(short(), carry, people).household_carry
+
+
+def test_no_household_facts_after_a_doubtful_or_strange_voice():
+    _, carry, people = setup()
+    carry.note(decide(scored(), carry, people))
+    carry.note(decide(scored(None, 0.1, None), carry, people))  # nobody known spoke since
+    assert not decide(short(), carry, people).household_carry
+    carry.note(decide(scored(), carry, people))
+    assert decide(short(), carry, people).household_carry
+    carry.note(decide(scored(1, 0.4), carry, people))
+    assert decide(short(), carry, people).tier == BETWEEN and not decide(short(), carry, people).household_carry

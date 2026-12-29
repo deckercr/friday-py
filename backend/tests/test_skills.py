@@ -209,3 +209,13 @@ def test_thanks_ends_what_came_before():
             assert talk_skills("My phone won't charge.", [start, bye]) == [TROUBLE]
     assert talk_skills("To Rome.", [car, ("Thanks. Now help me plan a trip.", "Where to?")]) == [PLAN]
     assert talk_skills("Thanks, but the printer won't print.", [car]) == [TROUBLE]
+
+
+@pytest.mark.parametrize("asked", ["What about my son?", "Can you tell me who my daughter is?", "Do you remember my wife's name", "How old is my oldest brother?"])
+def test_a_question_about_family_loads_people(asked):
+    assert [s.name for s in skills_for(asked, None)] == ["people"]
+
+
+@pytest.mark.parametrize("said", ["My son is home.", "I made dinner with my wife tonight.", "What time is it?", "What's my voice match?"])
+def test_other_talk_does_not_load_people(said):
+    assert "people" not in [s.name for s in skills_for(said, "Your son's name is Sam. Anything else?")]

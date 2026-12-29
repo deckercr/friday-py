@@ -5264,6 +5264,7 @@ def test_an_unchecked_voice_refusal_is_a_claim():
 # ---- Privacy by voice, step A: recall, archive and history by identity
 
 NOTHING_PRIVATE = Visibility((), False, True)
+HOUSEHOLD_ONLY = Visibility((), True, True)  # a short turn soon after a family member's own
 
 
 class PrivateRecall(FakeRecall):
@@ -5620,7 +5621,7 @@ def test_short_yes_after_ricks_private_exchange_sees_that_exchange():
     llm = FakeLlm(["Hi there."])
     stt = ScriptedStt("what is my secret", "yes")
     _carry_turns(stt, SequenceVoiceId(RICK, SHORT), recall=recall, llm=llm)
-    assert [c[0] for c in recall.calls] == [visible_layers(1), NOTHING_PRIVATE]
+    assert [c[0] for c in recall.calls] == [visible_layers(1), HOUSEHOLD_ONLY]
     assert [m["content"] for m in llm.calls[1] if m["role"] != "system"] == [
         "what is my secret", "Hi there.", "yes"]
 
@@ -5630,7 +5631,7 @@ def test_carried_short_turn_sees_own_private_but_gets_no_private_recall():
     recall = PrivateRecall()
     pending, llm = _direct_turn(SHORT, history=history, recall=recall, carry=_rick_carry())
     assert (pending.identity.tier, pending.identity.source) == (BETWEEN, "short")
-    assert [c[0] for c in recall.calls] == [NOTHING_PRIVATE]
+    assert [c[0] for c in recall.calls] == [HOUSEHOLD_ONLY]
     assert [m["content"] for m in llm.calls[0] if m["role"] != "system"] == [
         "my secret?", "It's blue.", "hello."]
     assert pending.private is True  # it saw a private exchange
