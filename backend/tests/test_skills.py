@@ -219,3 +219,10 @@ def test_a_question_about_family_loads_people(asked):
 @pytest.mark.parametrize("said", ["My son is home.", "I made dinner with my wife tonight.", "What time is it?", "What's my voice match?"])
 def test_other_talk_does_not_load_people(said):
     assert "people" not in [s.name for s in skills_for(said, "Your son's name is Sam. Anything else?")]
+
+
+def test_she_knows_the_review_plan_is_there_and_passes_a_section_on():
+    # Asked to "disprove section one" she wanted to know which plan: she can't see her own box.
+    line = skill_lines([QWEN])
+    assert "review plan" in line and "without asking which" in line and "means disprove" in line
+    assert skills_for("Ask Qwen Code to do the second pass on section one.", "") == [QWEN]

@@ -110,7 +110,9 @@ QWEN = Skill(
     "words come from speech recognition, so read 'Quinn code' or 'Queen code' as Qwen Code. Never say something was "
     "asked, opened, finished, tested or fixed unless a tool said so this turn. To put a finished change up as a "
     "pull request: call propose_changes, tell the user what it holds, and ask; only after their yes call open_pull_request. "
-    "You can never merge one; the user does that on GitHub.",
+    "You can never merge one; the user does that on GitHub. In your box are the plan for reviewing your own code and its reports, by section. "
+    "You can't see them, Qwen Code can: when the user names the review plan, a section, or a second pass that disproves a section's "
+    "findings, pass that on in their words without asking which. 'Disapprove section one' means disprove its findings.",
 )
 _PROGRESS = re.compile(
     r"\bhow(?:'s|\s+is|\s+are)\s+(?:it|that|things|the\s+\w+)\b|\bis\s+(?:it|that)\s+(?:done|finished|ready|working|still)\b"
