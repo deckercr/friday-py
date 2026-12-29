@@ -191,6 +191,17 @@ def test_ways_to_agree(words):
     assert agrees_to_pull(words, "Should I open the pull request?")
 
 
+@pytest.mark.parametrize("hers", [
+    "Want me to open the pull request, and should I leave notes.txt out of it?", "Should I open the pull request or keep it for now?",
+    "Should I take the notes out before I open the pull request?"])
+def test_a_yes_to_two_things_is_not_clear(hers):
+    assert not agrees_to_pull("Yes.", hers) and agrees_to_pull("Open the pull request.", hers)
+
+
+def test_a_file_named_beforehand_leaves_the_yes_clear():
+    assert agrees_to_pull("Yes.", "It also changes notes.txt, which Qwen Code can take out first. Should I open the pull request?")
+
+
 def test_an_old_offer_and_unfinished_work_open_nothing():
     now = [0.0]
     gate = PullGate()

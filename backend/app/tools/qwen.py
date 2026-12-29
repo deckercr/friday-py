@@ -60,6 +60,11 @@ def asks_to_stop(words: str) -> bool:
     return any(_STOP_VERBS.search(part) and not _ABOUT_IT.search(part) for part in re.split(r"[.?!;]", words))
 
 
+# "Open it, and leave the notes out?": a yes to that asks for a change that isn't made.
+_TWO_THINGS = re.compile(r"\b(?:or|leav(?:e|ing)|tak(?:e|ing)|drop(?:ping)?|remov(?:e|ing)|exclud(?:e|ing)|without|first|instead|also|chang(?:e|ing)|fix(?:ing)?)\b(?:[^.?!]|\.(?=\S))*\?",
+                         re.IGNORECASE)
+
+
 def agrees_to_pull(words: str, hers: str | None) -> bool:
     """The words plainly say to open the pull request: they name it, or are
     nothing but a yes to her speaking of it (hers: what she said last)."""
@@ -69,7 +74,7 @@ def agrees_to_pull(words: str, hers: str | None) -> bool:
     if _OPEN_PULL.search(words):
         return True
     return bool(_AGREED.search(words)) and set(re.findall(r"[\w']+", words.lower())) <= _YES_WORDS \
-        and (hers is None or bool(_PULL.search(hers)))
+        and (hers is None or bool(_PULL.search(hers)) and not _TWO_THINGS.search(hers))
 
 
 def wants_it_stopped(ctx: ToolContext) -> bool:
@@ -252,8 +257,9 @@ def describe_offer(seen: dict) -> str:
     if not seen.get("account", True):
         lines.append("You have no GitHub account set up yet, so it can't be opened. Tell the user that instead of asking.")
     else:
-        lines.append("The repository is public. Say in a sentence or two what it changes, name anything that doesn't belong to the job, "
-                     "then ask: should I open the pull request?")
+        lines.append("It holds exactly these files; you can't leave any out. If one doesn't belong to the job, say so, and that Qwen Code can "
+                     "take it out first if they want that. The repository is public. Say in a sentence or two what it changes, "
+                     "then ask only this one question: should I open the pull request?")
     return "\n".join(lines)
 
 
@@ -379,7 +385,7 @@ def qwen_tools(work: QwenWork, people=None, clock=time.monotonic) -> list[Tool]:
         ctx.session.pending_pull = None
         ctx.back("qwen:pr")
         return (f"Pull request {done['number']} " + ("has the new changes added." if done.get("updated") else "is open on GitHub.")
-                + f" It is at {done['url']} . Nothing is merged: the user reviews it and merges it there. Say its number, not the address.")
+                + f" It holds every file you were shown. It is at {done['url']} . Nothing is merged: the user reviews it and merges it there. Say its number, not the address.")
 
     shared = {"typed_ok": True, "thinks": True, "backs_figures": False}
     return [
