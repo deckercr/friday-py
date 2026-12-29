@@ -28,6 +28,9 @@ STILL_WORKING = ("Qwen Code is still working on {asked}, and a new session would
                  "should I stop it and start a new session?")
 _AGREED = re.compile(r"\b(?:yes|yeah|yep|yup|sure|ok(?:ay)?|go\s+ahead|do\s+it|please\s+do|confirm(?:ed)?|(?:open|send|submit|create)\s+(?:it|the|a|that))\b", re.IGNORECASE)
 _REFUSED = re.compile(r"\b(?:no|not|don'?t|never|nope|without)\b", re.IGNORECASE)
+# "Never mind that job. Start a new one." lets the job go; "Never mind." alone, or after the order, takes it back.
+_LET_IT_GO = re.compile(r"\bnever\s*mind\b(?=.*\b(?:start|open|begin|make|create|launch|give\s+me|want|need|like)\b.*\b(?:new|fresh|clean|another|over)\b)",
+                        re.IGNORECASE | re.DOTALL)
 NOT_ALLOWED = "Only the admin's own voice, or a typed message, can use Qwen Code."
 GATE_SECONDS, PULL_SECONDS = 35, 150
 OFFER_SECONDS = 600.0  # how long her offer of a pull request waits for a yes
@@ -264,7 +267,7 @@ def qwen_tools(work: QwenWork, people=None, clock=time.monotonic) -> list[Tool]:
         if report.get("state") == "working":
             asked = ctx.asked or ""
             # Her own question, which a "yes" answers, may hold a "not" too.
-            if not wants_it_stopped(ctx) or _REFUSED.search(asked if ctx.said is None else ctx.said):
+            if not wants_it_stopped(ctx) or _REFUSED.search(asked if ctx.said is None else _LET_IT_GO.sub("", ctx.said)):
                 for fact in facts(report):  # so she may say what it is doing
                     ctx.back(fact)
                 raise ToolFailed(STILL_WORKING.format(asked=_quote(report.get("asked"), 100)))
@@ -368,7 +371,7 @@ def qwen_tools(work: QwenWork, people=None, clock=time.monotonic) -> list[Tool]:
         Tool("new_qwen_session",
              "Close the Qwen Code session and start a new, empty one. Only when the user asks for a new or fresh session. "
              "If it is still working, this says so and changes nothing until the user agrees.", _NONE,
-             fresh, timeout_s=60, changes_state=True, note="started a new Qwen Code session", **shared),
+             fresh, timeout_s=60, changes_state=True, note="asked for a new Qwen Code session", **shared),
         Tool("close_qwen_code", "Close the Qwen Code pane. Its work carries on, so never stop it first.", _NONE,
              close_it, changes_state=True, note="closed Qwen Code", **shared),
         Tool("ask_qwen_code",

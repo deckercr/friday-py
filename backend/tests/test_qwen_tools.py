@@ -95,10 +95,22 @@ def test_a_new_session_never_ends_work_unasked(asked, ended):
 
 
 def test_a_session_that_came_back_meanwhile_is_not_called_new():
-    backed = []
-    ctx = ToolContext(typed=True, back=backed.append, asked="Start a new session")
-    text, status = run(box(Gate(DONE)), "new_qwen_session", ctx)
-    assert status == "ok" and "not a new one" in text and "qwen:new" not in backed
+    for started in (False, True):
+        truth, tools = pane("new_qwen_session"), box(Gate(DONE, {"ok": True, "started": started}))
+        text, status = run(tools, "new_qwen_session", ToolContext(typed=True, back=truth.back, asked="Start a new session"))
+        assert status == "ok" and ("not a new one" in text) is not started
+        assert truth.check("I've started a new session.") == (None if started else "work")
+        assert "started" not in tools.get("new_qwen_session").note  # shown either way
+
+
+def test_never_mind_lets_the_job_go_only_before_an_order():
+    hers = "It's still working. Should I stop it and start a new session?"
+    for said, ended in (("Never mind that job. Start a new Qwen Code session.", True), ("Never mind that, start over with a new one", True),
+                        ("Never mind.", False), ("Start a new session. Never mind.", False), ("Never mind, don't start a new one.", False),
+                        ("Never stop it. Start a new session.", False)):
+        gate = Gate(WORKING, {"ok": True, "started": True})
+        status = run(box(gate), "new_qwen_session", ToolContext(typed=True, said=said, asked=f"{said} {hers}"))[1]
+        assert (status, bool(gate.seen)) == (("ok", True) if ended else ("error", False)), said
 
 
 def test_her_own_not_refuses_nothing():
@@ -225,11 +237,17 @@ def test_an_old_session_is_not_called_new():
     assert "qwen:new" in backed
 
 
+def began():
+    truth = pane("new_qwen_session")
+    truth.back("qwen:new")
+    return truth
+
+
 @pytest.mark.parametrize("text", [
     "I've started a new session.", "I've opened a fresh Qwen Code session.", "It's a clean slate.", "The new session is ready.", "You're starting fresh."])
 def test_a_new_session_is_claimed_only_when_there_is_one(text):
     assert pane("open_qwen_code").check(text) == "work"
-    assert pane("new_qwen_session").check(text) is None
+    assert began().check(text) is None and pane("new_qwen_session").check(text) == "work"
     assert pane("open_qwen_code").check("It's the same session, not a new one.") is None
     assert pane("new_qwen_session").check("Qwen Code is open.") is None
 
@@ -238,7 +256,7 @@ def test_a_new_file_in_the_session_is_not_a_new_session():
     truth = pane()
     truth.back("qwen:worked")
     assert truth.check("Qwen Code created a new file in the session.") is None
-    assert pane("new_qwen_session").check("I've started a new Qwen Code session.") is None
+    assert began().check("I've started a new Qwen Code session.") is None
     assert pane("new_qwen_session").check("I've started a new job in Qwen Code.") == "work"
 
 

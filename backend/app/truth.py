@@ -167,7 +167,8 @@ _WORK_CLAIMS = (
         r"(?:asked|told|passed|sent|handed|given|gave|started|had)\b"
         r"|\bqwen(?:\s+code)?(?:'s|\s+is)\s+(?:now\s+|already\s+|still\s+)*(?:working|on\s+it|running|starting|busy)\b",
         re.IGNORECASE), _QWEN),
-    ("new_qwen_session", re.compile(
+    # Only once one really began: the tool may bring the last one back.
+    ("qwen:new", re.compile(
         r"\b(?:started|opened|created|began|begun|launched|got|have|is|it's|that's)\s+(?:\w+\s+){0,3}?(?:new|fresh|clean|blank|empty)\s+(?:(?:new|fresh|clean|blank|empty|and|coding|qwen|code)\s+){0,3}?(?:session|start|slate)\b"
         r"|\b(?:new|fresh|clean)\s+(?:qwen(?:\s+code)?\s+)?session\s+(?:is|has\s+been|was)\b|\bstarted\s+(?:it\s+|qwen(?:\s+code)?\s+)?(?:fresh|over)\b"
         r"|\bstarting\s+(?:clean|fresh)\b", re.IGNORECASE), _ANY),
@@ -194,7 +195,7 @@ _NOT_CLAIMED = re.compile(
 _PART = re.compile(r"[,;:\u2014\u2013]|\s-\s|\bbut\b", re.IGNORECASE)
 _BACKED_BY = {"qwen:asked": ("ask_qwen_code",), "ask_qwen_code": ("qwen_code_status",), "stop_qwen_code": ("qwen:stopped",),
               # Told by a look at it this turn, not remembered.
-              "open_qwen_code": ("seen:open", "new_qwen_session"), "new_qwen_session": ("qwen:new",), "close_qwen_code": ("seen:closed",)}
+              "open_qwen_code": ("seen:open", "new_qwen_session"), "close_qwen_code": ("seen:closed",)}
 # What she says she is doing about Qwen Code, and the tool that does it. Fine
 # before the call; with no call by the end of the reply, nothing is happening.
 _ITS = r"(?:it|that|qwen(?:\s+code)?|the\s+(?:pane|window))"

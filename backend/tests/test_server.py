@@ -6567,6 +6567,10 @@ def test_her_memory_light_counts_only_what_this_turn_looked_up(found, facts):
     # Said by the user on 2026-12-28; half of these ran nothing when it was left to the model.
     ("Hey Friday, open Qwen Code", "", "open_qwen_code"),
     ("Can you start a new session in Qwen Code?", "", "new_qwen_session"),
+    ("Should I start a new session in Qwen Code?", "", None), ("Do I need to start a new session in Qwen Code?", "", None),
+    ("Do you think I need a new Qwen Code session?", "", None), ("Would it help to open a fresh session?", "Qwen Code is open.", None),
+    ("Should we open Qwen Code?", "", None), ("Would you start a new session in Qwen Code?", "", "new_qwen_session"),
+    ("Never mind that job. Start a new Qwen Code session.", "", "new_qwen_session"),
     ("Open a fresh Qwen Code session.", "", "new_qwen_session"),
     ("Give me a clean new session in Qwen Code.", "", "new_qwen_session"),
     ("Start another one.", "Qwen Code is open.", "new_qwen_session"),
