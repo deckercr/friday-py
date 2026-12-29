@@ -244,12 +244,20 @@ def began():
 
 
 @pytest.mark.parametrize("text", [
-    "I've started a new session.", "I've opened a fresh Qwen Code session.", "It's a clean slate.", "The new session is ready.", "You're starting fresh."])
+    "I've started a new session.", "I've opened a fresh Qwen Code session.", "It's a clean slate.", "The new session is ready.", "You're starting fresh.",
+    "New session, clean slate.", "Done — fresh session.", "Clean slate.", "Okay, new Qwen Code session's open."])
 def test_a_new_session_is_claimed_only_when_there_is_one(text):
     assert pane("open_qwen_code").check(text) == "work"
     assert began().check(text) is None and pane("new_qwen_session").check(text) == "work"
     assert pane("open_qwen_code").check("It's the same session, not a new one.") is None
     assert pane("new_qwen_session").check("Qwen Code is open.") is None
+
+
+@pytest.mark.parametrize("text", [
+    "A new session is a good idea.", "Want me to start a fresh one?", "New sessions start empty.", "A clean slate would help.",
+    "New session, or keep this one?", "If you want a clean slate, say so."])
+def test_speaking_of_a_new_session_claims_none(text):
+    assert pane("qwen_code_status").check(text) is None
 
 
 def test_a_new_file_in_the_session_is_not_a_new_session():
