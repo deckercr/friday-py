@@ -101,8 +101,11 @@ QWEN = Skill(
                r"|\b(?:web\s?site|web\s?page|url|https?)\b", _I),
     "working with Qwen Code, the coding program in your own box. 'Open' or 'close' it: call open_qwen_code or "
     "close_qwen_code; do it every time you are asked, even if you said it was done before, because only the tool does "
-    "it. Opening brings back the session as it was left; 'start a new session' or 'a fresh one': call new_qwen_session, and if it says work is still running, ask before stopping it. Closing leaves its work running: never stop the work unless they ask for that. Anything to build, fix, run, test, review or look up on the web: call ask_qwen_code with the whole "
-    "job in plain words, then say in one sentence that it's on it; a note appears in the chat when it ends, so never promise to speak up yourself. 'How is it going', 'is it done', 'what did it do': "
+    "it. Opening brings back the session as it was left; 'start a new session' or 'a fresh one': call new_qwen_session, and if it says work is still running, ask before stopping it. Closing leaves its work running: never stop the work unless they ask for that. Anything to build, fix, run, test, review or look up on the web: call ask_qwen_code with the "
+    "goal, everything the user told you about it, and how to tell it's done. Only if you can't tell what should be different "
+    "afterwards, ask one short question instead of calling it; when the job is clear, call it without asking. After calling it, say in one sentence "
+    "that it's on it and that a note will appear in the chat; you can't speak up later, so never say you'll let them know. The code in its "
+    "folder is a copy of your own, so making you better or quicker at something is such a job too. 'How is it going', 'is it done', 'what did it do': "
     "call qwen_code_status and answer in a sentence or two from the report. 'Stop it': call stop_qwen_code. The user's "
     "words come from speech recognition, so read 'Quinn code' or 'Queen code' as Qwen Code. Never say something was "
     "asked, opened, finished, tested or fixed unless a tool said so this turn. To put a finished change up as a "
@@ -122,6 +125,56 @@ LIVE = Skill(
     "before: earlier answers are out of date. If it fails, say you couldn't check; never answer from memory.",
     user_only=True,
 )
+
+TROUBLE = Skill(
+    "finding the cause",
+    re.compile(r"\btroubleshoot\b|\bhelp\b[^.?!]*\btroubleshooting\b|\bdiagnose\b|\bfigure\s+out\s+(?:why|what'?s\s+(?:wrong|causing))\b|\bwhat'?s\s+wrong\s+with\s+(?:my|the|this|our)\b|\bacting\s+up\b"
+               r"|\b(?:stopped|quit)\s+(?:working|charging|printing|connecting|responding|loading|heating|cooling|starting|turning|spinning|draining|syncing)\b"
+               r"|(?<!\bi'm )(?<!\bi am )(?<!\bwe're )(?<!\bhe's )(?<!\bshe's )(?<!\bthey're )\b(?:won't|will\s+not|isn't|is\s+not|not|doesn't|does\s+not|can't\s+get\s+\w+(?:\s+\w+)?\s+to)\s+(?:work|turn(?:ing)?\s+on|start(?:ing)?(?:\s+up)?|boot|connect|charg|load|print|respond|heat|cool|sync)(?:ing|e)?\b(?!\s+(?:days?|hours?|out|today|tomorrow|tonight)\b)"
+               r"|\bkeeps?\s+(?:crash|freez|disconnect|dropping|restart|shutting|cutting\s+out|beep|buffer|overheat|leak)\w*", _I),
+    "helping with a problem (if they have moved on to something else, just answer that). Find the cause before offering fixes. Use what they told you, never ask for it again. If the cause "
+    "isn't clear yet, name the likeliest one in a few words and give the one quick check, or ask the one question, that would "
+    "best tell, in under forty words; then ask what they find and stop. One step at a time, never a list of things to try. Once the answers point "
+    "to a cause, say what it is and how to fix it. If it could be dangerous, such as gas, smoke or sparks, say what to do about that first.",
+)
+PLAN = Skill(
+    "planning",
+    re.compile(r"\bhelp\s+(?:me|us)\s+(?:to\s+)?(?:plan|decide|choose|pick|think\s+through|brainstorm|come\s+up\s+with|figure\s+out\s+(?:what|which|how\s+to))\b"
+               r"|\bbrainstorm|\b(?:any|some|give\s+me|need)\s+ideas\b|\bideas\s+for\b|\b(?:can't|cannot)\s+decide\b|\bshould\s+(?:i|we)\s+get\b"
+               r"|\b(?:thinking\s+(?:about|of)|planning|want\s+to\s+plan)\s+(?:on\s+)?(?:a|an|to|my|our|building|buying|making|getting|starting|doing)\b", _I),
+    "helping to plan or decide something. If you don't know yet what matters most to them here, ask that, one short question, "
+    "and nothing else. Once you know, offer two or three real options, a few spoken words on each, then the one you'd pick and "
+    "why in one sentence, and ask which they like: under seventy words in all, without headings, bold or numbers. Never more than one question at a time, and don't ask what they already told you.",
+)
+WAYS_OF_TALKING = (TROUBLE, PLAN)
+CARRIED_TURNS = 6
+TROUBLE_TURNS = 3  # a check she gave is waited for even if she put it as no question
+_THANKS = re.compile(r"^\W*(?:(?:okay|ok|great|perfect|cool|awesome)\W+)*(?:thanks|thank\s+you|that\s+(?:worked|fixed\s+it))\b", _I)
+_GIVES_A_JOB = re.compile(r"\b(?:ask|have|get|tell|let|want|send|give|hand)\b[^.?!]*\bq(?:wen|uinn|ueen)\b", _I)
+
+
+def talk_skills(transcript: str, earlier: list[tuple[str, str]]) -> list[Skill]:
+    """How to go about a problem, a plan or a job she asked more about: from the turn that brings it up,
+    and on while the user is answering her questions about it. earlier: the
+    exchanges before this one, (user, her), the latest last."""
+    for skill in WAYS_OF_TALKING:
+        if skill.heard.search(transcript or ""):
+            return [skill]
+    # She asked what a job for Qwen Code should be: the answer completes it.
+    if earlier and _GIVES_A_JOB.search(earlier[-1][0] or "") and (earlier[-1][1] or "").rstrip().endswith("?"):
+        return [QWEN]
+    if _THANKS.search(transcript or ""):
+        return []
+    if any(TROUBLE.heard.search(said or "") for said, _ in earlier[-TROUBLE_TURNS:]):
+        return [TROUBLE]
+    for said, reply in reversed(earlier[-CARRIED_TURNS:]):
+        if "?" not in (reply or "")[-250:]:  # she asked nothing: that was the end of it
+            break
+        for skill in WAYS_OF_TALKING:
+            if skill.heard.search(said or ""):
+                return [skill]
+    return []
+
 
 _CHECK = r"\b(?:check|verify|confirm|make\s+sure|double[\s-]check|see\s+if)\b"
 IDENTITY = Skill(

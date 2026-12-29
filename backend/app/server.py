@@ -56,7 +56,7 @@ from app.memory.recall import RecallResult
 from app.memory.store import PersonInfo
 from app.memory.visibility import Visibility, visible_layers
 from app.sentence_chunker import SentenceChunker
-from app.skills import is_check, skill_lines, skills_for
+from app.skills import WAYS_OF_TALKING, is_check, skill_lines, skills_for, talk_skills
 from app.speech import FenceFilter, ToolCallFilter, strip_tool_calls, to_speech
 from app.enrolment import STOPPED_TEXT, Enrolment, parse_command
 from app.tools import ToolBox, ToolContext
@@ -2027,6 +2027,12 @@ async def _voice_details(tools: ToolBox | None, match: VoiceMatch | None,
         return None
 
 
+def _exchanges(messages) -> list[tuple[str, str]]:
+    """(what the user said, what she answered), oldest first."""
+    return [(m["content"], reply["content"]) for m, reply in zip(messages, messages[1:])
+            if m.get("role") == "user" and reply.get("role") == "assistant"]
+
+
 def pending_line(proposal, clock: Callable[[], float] = time.monotonic) -> str | None:
     """A line for her instructions while a level proposal waits: tool results
     stay within one turn, so without it she cannot confirm on the next turn."""
@@ -2805,6 +2811,9 @@ async def _handle_utterance(
         proposal_waits, undoable = level_state(voice_session)
         skills = skills_for(transcript, last_reply, proposal_waits=proposal_waits,
                             undoable=undoable, work=working is not None)
+        skills = skills or talk_skills(transcript, _exchanges(seen))
+        # How to go about a problem or a plan needs no wait for thinking.
+        thinks = any(sk not in WAYS_OF_TALKING for sk in skills)
         if skills:
             now += "\n" + skill_lines(skills)
             logger.info("skills loaded: %s", ", ".join(sk.name for sk in skills))
@@ -2862,7 +2871,7 @@ async def _handle_utterance(
                 args=(llm, tts, messages, result_queue, cancel, tools, ctx, commit_gate, truth,
                       forced_tool(transcript, voice_session, last_reply=last_reply, work=work is not None,
                                   working=(work.latest() or {}).get("state") == "working" if work is not None else False),
-                      bool(skills),
+                      thinks,
                       None if is_closing(transcript) else speech_ended_at, mind is not None),
                 daemon=True,
             )
