@@ -5,6 +5,7 @@ from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 from fastapi.testclient import TestClient
 
+from app.pages import FreshPages
 from app.status import status_router
 
 FRONTEND = Path(__file__).resolve().parents[2] / "frontend"
@@ -22,7 +23,7 @@ class FakeStatus:
 def make_client():
     app = FastAPI()
     app.include_router(status_router(FakeStatus()))
-    app.mount("/app", StaticFiles(directory=str(FRONTEND / "app"), html=True), name="app")
+    app.mount("/app", FreshPages(directory=str(FRONTEND / "app"), html=True), name="app")
     app.mount("/", StaticFiles(directory=str(FRONTEND), html=True), name="frontend")
     return TestClient(app)
 
@@ -195,3 +196,13 @@ def test_page_has_her_lights():
     assert 'data-mind="memory"' in html and 'data-mind="conscience"' in html
     assert html.index('src="mind.js"') < html.index('src="chat.js"') < html.index('src="app.js"')
     assert "innerHTML" not in make_client().get("/app/mind.js").text
+
+
+def test_window_asks_about_page_files_each_time_it_opens():
+    c = make_client()
+    for path in ("/app/", "/app/status.js", "/app/app.css"):
+        first = c.get(path)
+        assert first.headers["cache-control"] == "no-cache", path
+        again = c.get(path, headers={"If-None-Match": first.headers["etag"]})
+        assert (again.status_code, again.content) == (304, b""), path
+        assert again.headers["cache-control"] == "no-cache", path

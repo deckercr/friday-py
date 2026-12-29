@@ -13,6 +13,7 @@ from app.llm import DEFAULT_MODEL, DEFAULT_URL, StrataChat
 from app.logging_setup import configure_logging
 from app.memory import build_memory
 from app.memory.embedder import DEFAULT_EMBED_URL
+from app.pages import FreshPages
 from app.pairing import Pairing, RequireKey, devices_router
 from app.conscience import Conscience, conscience_router
 from app.qwen import HoldBox, qwen_router
@@ -119,7 +120,7 @@ def build_app(pairing: Pairing | None = None):
     app.include_router(avatar_router(AVATAR_PATH))
     app.include_router(devices_router(pairing or Pairing()))
     app.include_router(qwen_router(work=work))
-    app.mount("/app", StaticFiles(directory=str(BASE_DIR.parent / "frontend" / "app"), html=True), name="app")
+    app.mount("/app", FreshPages(directory=str(BASE_DIR.parent / "frontend" / "app"), html=True), name="app")
     app.mount("/", StaticFiles(directory=str(BASE_DIR.parent / "frontend"), html=True), name="frontend")
     return app
 
