@@ -45,12 +45,12 @@ class IdentityCarry:
         self._clock = clock
         self._scored: tuple[TurnIdentity, float] | None = None
         self._strong: tuple[TurnIdentity, float] | None = None
-        self.stranger = False  # the last voice heard was nobody known
+        self.stranger = False  # the last voice heard was nobody known, or never told
 
     def note(self, identity: TurnIdentity) -> None:
         """Only a turn's own voice moves the carry: a scored match, or no_prints
         (nobody enrolled, so everyone is the admin at strong)."""
-        if identity.source == "unknown_voice":
+        if identity.source in ("unknown_voice", "unfinished", "unavailable"):
             self.stranger = True
         if identity.source not in ("scored", "no_prints"):
             return

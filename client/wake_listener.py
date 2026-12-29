@@ -232,6 +232,7 @@ class WakeWordListener:
             self._playing = False
             if self._barge_in:
                 self._barge_in = False
+                self.turn_limit = self._limit(self._silence_rms_threshold)
                 self._conversation_deadline = self._clock() + self._conversation_window_seconds
                 self._on_event("barge-in confirmed; recording continues as a follow-up")
             elif self._barge_in_sent:

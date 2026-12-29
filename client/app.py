@@ -620,6 +620,9 @@ class FridayApp:
         outbox = self._outbox(turn_id)
         if outbox is not None:
             outbox.put_called()  # in its place among the audio: a barge-in's turn goes out later
+        with self._barge_lock:
+            if self._barge == "pending" and self._player is not None:
+                self._player.pause()  # "Wait, Friday": her name stops her at once
 
     def _on_turn_end_local(self, turn_id: int, send: bool) -> None:
         outbox = self._outbox(turn_id)
@@ -994,6 +997,9 @@ class FridayApp:
                 self._played_unsent = heard
         self._set_playing(False)
         self._listener.confirm_barge_in()
+        with self._outboxes_lock:
+            for outbox in self._outboxes.values():  # the words over her haven't gone out yet
+                outbox.limit = self._listener.turn_limit  # no echo of her to rise above any more
         print(f"Interrupted after {heard} sentence(s)" + (" (late confirm)" if late_confirm else ""))
         if confirmed_by_backend:
             try:

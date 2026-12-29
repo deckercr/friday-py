@@ -24,7 +24,7 @@ _MODEL = re.compile(r"\bQwen[ -]?(\d+(?:\.\d+)?)(?:-\d+B)?(?:-A\d+B)?(?![\w-])",
 # The library drops hyphens: "4-35B" would be "fourthirty five B".
 _HYPHEN_BY_NUMBER = re.compile(r"(?<=\w)-(?=\d)|(?<=\d)-(?=\w)")
 # The library turns "10:26 PM" into "ten twentysix a.m. P M", so times are written out here.
-_TIME = re.compile(r"(?<![\d:.])([01]?\d|2[0-3]):([0-5]\d)(?![\d:])(?:\s*([ap])(?:m\b|\.m\b(?:\.(?=\s*\S))?))?", re.IGNORECASE)
+_TIME = re.compile(r"(?<![\d:.])([01]?\d|2[0-3]):([0-5]\d)(?![\d:])(?:\s*([ap])(?:m\b|\.m\b(?:\.(?=\s*(?-i:[^\sA-Z])))?))?", re.IGNORECASE)
 _ONES = ("zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen "
          "sixteen seventeen eighteen nineteen").split()
 _TENS = {2: "twenty", 3: "thirty", 4: "forty", 5: "fifty"}

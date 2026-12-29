@@ -263,3 +263,12 @@ def test_no_household_facts_after_a_doubtful_or_strange_voice():
     assert decide(short(), carry, people).household_carry
     carry.note(decide(scored(1, 0.4), carry, people))
     assert decide(short(), carry, people).tier == BETWEEN and not decide(short(), carry, people).household_carry
+
+
+def test_no_household_facts_after_a_voice_that_was_never_told():
+    for missing in (dict(match=None, finished=False), dict(match=VoiceMatch("unavailable", 3.0, "mic-a"), finished=True)):
+        _, carry, people = setup()
+        carry.note(decide(scored(), carry, people))
+        carry.note(decide_identity(missing["match"], typed=False, finished=missing["finished"], carry=carry, people=people))
+        ident = decide(short(), carry, people)
+        assert ident.tier == BETWEEN and not ident.household_carry

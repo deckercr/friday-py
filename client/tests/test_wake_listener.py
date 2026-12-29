@@ -1010,3 +1010,12 @@ def test_in_a_quiet_room_too_she_talks_on_until_the_voice_is_known():
     listener, _, calls = _playing_listener()
     _talk(listener, 0.24, amplitude=1000)
     assert calls["barge_in"] == 1 and not listener.room.noisy and listener.barge_in_waits
+
+
+def test_soft_words_count_again_once_she_stopped():
+    listener, _, calls = _playing_listener()
+    listener.room.level = 4000.0
+    _talk(listener, 0.24, amplitude=1100)
+    assert listener.turn_limit == 1000
+    listener.confirm_barge_in()
+    assert listener.turn_limit == 300

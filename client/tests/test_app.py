@@ -2453,3 +2453,23 @@ def test_a_connection_that_closed_meanwhile_is_replaced_before_the_turn(monkeypa
     monkeypatch.setattr("app.connect_to_server", lambda url: new)
     assert app._connected_client() is new and app._client is new
     assert app._connected_client() is new
+
+
+def test_her_name_after_other_words_stops_her_at_once(monkeypatch):
+    listener = FakeListener()
+    listener.barge_in_waits = True
+    app, client, player, listener = _idle_app(monkeypatch, listener=listener)
+    app._on_called(1)
+    assert "pause" not in player.history  # nobody is talking over her
+    app._on_barge_in()
+    assert "pause" not in player.history
+    app._on_called(1)
+    assert "pause" in player.history
+
+
+def test_the_words_over_her_go_out_with_the_ordinary_limit_once_she_stopped(monkeypatch):
+    app, client, player, listener = _idle_app(monkeypatch)
+    waiting = app._outboxes[2] = TurnOutbox(2, True, 0, 0.0, limit=1000.0)
+    app._on_barge_in()
+    app._settle_barge_in("interrupt_confirmed")
+    assert waiting.limit == 300.0
