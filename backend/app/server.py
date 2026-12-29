@@ -26,6 +26,7 @@ from app.protocol import (
     ResponseCompleteMessage,
     ResumeMessage,
     MindMessage,
+    MuteMessage,
     WindowMessage,
     SAMPLE_RATE,
     ResponseTextMessage,
@@ -56,7 +57,7 @@ from app.memory.recall import RecallResult
 from app.memory.store import PersonInfo
 from app.memory.visibility import Visibility, visible_layers
 from app.sentence_chunker import SentenceChunker
-from app.skills import WAYS_OF_TALKING, is_check, skill_lines, skills_for, talk_skills
+from app.skills import MUTE_ORDER, MUTING, WAYS_OF_TALKING, is_check, skill_lines, skills_for, talk_skills
 from app.speech import FenceFilter, ToolCallFilter, strip_tool_calls, to_speech
 from app.enrolment import STOPPED_TEXT, Enrolment, parse_command
 from app.tools import ToolBox, ToolContext
@@ -195,9 +196,9 @@ class RecallGate:
 
         def run():
             result = without_live(self._recall.recall(vis, utterance, exclude_conversation_id))
-            # An old "close Qwen Code" only teaches her to say it's closed.
+            # An old "close Qwen Code" or "mute the mic" only teaches her to say it's done.
             result = replace(result, snippets=[
-                s for s in result.snippets if work_intent(s.user_text, "Qwen Code") not in _PANE_TOOLS])
+                s for s in result.snippets if work_intent(s.user_text, "Qwen Code") not in _PANE_TOOLS and mute_intent(s.user_text) is None])
             return result, format_memory_block(result, date.today())
 
         try:
@@ -1593,7 +1594,9 @@ def create_app(stt, tts, llm, archive: Archive | None = None, recall=None,
             partial_stt=partial_stt, voiceid=voiceid,
             enrolment=Enrolment(voiceprints, store, model=lambda: getattr(voiceid, "model", None) or "")
             if voiceprints is not None and store is not None else None,
-            tools=tools, store=store, voiceprints=voiceprints, people=people,
+            # Only a client that has the mute switches is offered them.
+            tools=tools if tools is None or websocket.query_params.get("mutes") == "1" else tools.without("set_mute"),
+            store=store, voiceprints=voiceprints, people=people,
             # Every client's turn ends the judging of the last answer; only some show the lights.
             conscience=conscience, lights=websocket.query_params.get("mind") == "1",
         )
@@ -1993,6 +1996,14 @@ def work_intent(transcript: str, last_reply: str = "", working: bool = False) ->
     return None
 
 
+def mute_intent(transcript: str) -> str | None:
+    """set_mute when the user plainly orders her voice or the mic on or off."""
+    for part in re.split(r"[.?!,;]|\bbut\b", transcript):
+        if MUTE_ORDER.search(part) and not _NOT_AN_ORDER.search(part):
+            return "set_mute"
+    return None
+
+
 def forced_tool(transcript: str, session, last_reply: str = "",
                 clock: Callable[[], float] = time.monotonic, work: bool = False, working: bool = False) -> str | None:
     """The tool the user's words plainly ask for (a level step, their name, or
@@ -2001,7 +2012,7 @@ def forced_tool(transcript: str, session, last_reply: str = "",
     if level is not None:
         return level
     # Asked plainly for the time she would often guess first, and be caught.
-    return name_intent(transcript) or (pull_intent(transcript, session, last_reply, clock)
+    return name_intent(transcript) or mute_intent(transcript) or (pull_intent(transcript, session, last_reply, clock)
                                        or work_intent(transcript, last_reply, working) if work else None) \
         or ("current_time" if _TIME_NOW.search(transcript) else None)
 
@@ -2189,6 +2200,7 @@ def _generate_and_synthesize(
     cancel = cancel if cancel is not None else threading.Event()
     ctx = ctx if ctx is not None else ToolContext()
     ctx = replace(ctx, window=lambda what: result_queue.put(("window", what, None)),
+                  mute=lambda what, muted: result_queue.put(("mute", (what, muted), None)),
                   back=truth.back if truth is not None else ctx.back)
     schemas = (tools.schemas(ctx.typed) or None) if tools is not None else None
     fences = FenceFilter()
@@ -2462,7 +2474,8 @@ def _generate_and_synthesize(
             spoken_before_round = spoken_before
             # A request forced to a named tool needs no reasoning (seen live:
             # ~250 reasoning tokens, a few seconds, for the same call).
-            thinking = think and not isinstance(choice, dict)
+            # Muting is the exception: it must work out what to mute, and which way.
+            thinking = think and (not isinstance(choice, dict) or choice["function"]["name"] == "set_mute")
             only_tool_call, calls = run(messages, offer, choice, thinking)
             if cancel.is_set():
                 break
@@ -2817,6 +2830,8 @@ async def _handle_utterance(
         proposal_waits, undoable = level_state(voice_session)
         skills = skills_for(transcript, last_reply, proposal_waits=proposal_waits,
                             undoable=undoable, work=working is not None)
+        if tools is None or tools.get("set_mute") is None:
+            skills = [sk for sk in skills if sk is not MUTING]  # this client can't
         skills = skills or talk_skills(transcript, _exchanges(seen))
         # How to go about a problem or a plan needs no wait for thinking.
         thinks = any(sk not in WAYS_OF_TALKING for sk in skills)
@@ -2852,6 +2867,7 @@ async def _handle_utterance(
         # "Put that window away" right after they spoke of it is about it too.
         truth.about_pane = any(sk.name == "qwen code" for sk in skills) or (
             work is not None and bool(_QWEN_NAMED.search(last_reply) or re.search(r"\b(?:window|pane)\b", transcript, re.IGNORECASE)))
+        truth.about_mute = MUTING.matches(transcript, last_reply)
         truth.about_work = working is not None or truth.about_pane
         tool_notes: list[str] = []
         used: list[tuple[str, str, str]] = []
@@ -2929,6 +2945,9 @@ async def _handle_utterance(
                     elif kind == "window":
                         if committed:
                             await websocket.send_text(encode(WindowMessage(qwen=payload)))
+                    elif kind == "mute":
+                        if committed:
+                            await websocket.send_text(encode(MuteMessage(what=payload[0], muted=payload[1])))
                     elif kind == "await_commit":
                         # A draft reached a state-changing tool: it runs only
                         # once the turn is committed.

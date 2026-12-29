@@ -10,7 +10,7 @@ TRUTH_NOTE = (
     "Call the right tool now and answer from its result."
 )
 CLAIM_NOTE = (
-    "You said a change happened (to voice ID or a name), but no tool made it. "
+    "You said a change happened (to voice ID, a name or a mute), but no tool made it. "
     "Call the tool that makes the change now, or say plainly that it hasn't happened."
 )
 WORK_NOTE = (
@@ -132,6 +132,14 @@ _CLAIMS = (
     ("forget_learned_voice", re.compile(
         rf"\b(?:I'?ve|I have|I|has been|have been|was)\s+(?:forgot(?:ten)?|removed|deleted)\b", re.IGNORECASE), _SAMPLE_RE),
 )
+
+# On a turn about muting: "I've muted the mic", "Muted.", "your voice is off now".
+_MUTE_CLAIM = re.compile(
+    r"\b(?:I'?ve|I have|I just|I|has been|have been|(?:is|are) now|now)\s+(?:now\s+|just\s+)?(?:(?:un-?)?muted|turned\s+(?:back\s+)?(?:off|on))\b"
+    r"|(?:^|[.,!:]\s*)(?:(?:okay|ok|done|sure|now)\W+)*(?:un-?)?mut(?:ed|ing)\b"
+    r"|\bI(?:'m|\s+am|'ll|\s+will)\s+(?:now\s+)?(?:un-?)?mut(?:e|ing)\b"
+    r"|\b(?:voice|mic(?:rophone)?)\s+(?:is|will\s+be)\s+(?:now\s+)?(?:(?:un-?)?muted|(?:back\s+)?(?:off|on))\b", re.IGNORECASE)
+_MUTE_UNSURE = re.compile(r"\b(?:if|whether|when|once|can't|cannot|haven't|not|never)\b", re.IGNORECASE)
 
 # Claims about Qwen Code's work, and the fact (tools/qwen.py) that makes each true.
 _QWEN = re.compile(r"\bqwen\b", re.IGNORECASE)
@@ -282,6 +290,7 @@ class TruthCheck:
         self._named_times: set[tuple[int, bool]] = set()  # times the user spoke of this turn
         self._forecast = False  # a source holds real weather
         self.about_pane = False  # the user spoke of Qwen Code now: "it's open" is a claim
+        self.about_mute = False  # the user spoke of muting her voice or the mic
         self.about_work = False  # this turn is about Qwen Code: "the tests pass" is a claim
         for text in sources:
             self.add(text)
@@ -368,6 +377,9 @@ class TruthCheck:
             done = bool(self._tried) if tool == "tried:" else tool in self._ran
             if not done and pattern.search(sentence) and context.search(sentence):
                 return "claim"
+        if self.about_mute and "set_mute" not in self._ran and _MUTE_CLAIM.search(sentence) \
+                and not _MUTE_UNSURE.search(sentence):
+            return "claim"
         if not (self.about_work or _QWEN.search(sentence)):
             return None
         # After a look at the job, "it's done" is about the job.

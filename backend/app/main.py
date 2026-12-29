@@ -9,6 +9,7 @@ from fastapi.staticfiles import StaticFiles
 from app.activity import TurnActivity
 from app.avatar import AVATAR_PATH, avatar_router
 from app.backups import Backups, backups_router, default_backup_dir
+from app.heat import heat_router
 from app.llm import DEFAULT_MODEL, DEFAULT_URL, StrataChat
 from app.logging_setup import configure_logging
 from app.memory import build_memory
@@ -25,6 +26,7 @@ from app.stt import SpeechToText
 from app.identity import PeopleCache
 from app.tools import ToolBox
 from app.tools.clock import current_time_tool
+from app.tools.mute import mute_tool
 from app.tools.people import look_up_person_tool, people_tools
 from app.tools.qwen import QwenWork, qwen_tools
 from app.tools.voice import voice_tools
@@ -87,7 +89,7 @@ def build_app(pairing: Pairing | None = None):
         # Every tool is reasoned about before it is called: she fakes fewer of them that way.
         tools=ToolBox([replace(tool, thinks=True) for tool in (
             *qwen_tools(work, people),
-            current_time_tool(), weather_tool(settings, open_meteo),
+            mute_tool(), current_time_tool(), weather_tool(settings, open_meteo),
             *(voice_tools(memory.voiceprints, memory.voicelevels, memory.voiceprints.person_name)
               if memory is not None and memory.voiceprints is not None
               and memory.voicelevels is not None else []),
@@ -100,6 +102,7 @@ def build_app(pairing: Pairing | None = None):
     )
     app.include_router(conscience_router(conscience))
     app.include_router(status_router(SystemStatus()))
+    app.include_router(heat_router(tts))
     app.include_router(settings_router(settings, places=open_meteo.search))
     app.include_router(services_router(ServiceChecks(
         os.environ.get("FRIDAY_LLM_URL", DEFAULT_URL),

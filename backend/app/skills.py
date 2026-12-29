@@ -138,6 +138,26 @@ PEOPLE = Skill(
     user_only=True,
 )
 
+# Her own voice and microphone; a TV or a phone is not hers to mute.
+MUTE_WHAT = (r"(?:(?:your|the|my|both(?:\s+of)?)\s+)*(?:voice|mic(?:rophone)?|mike)\b(?!\s+(?:on|of|in|from)\s+(?:the|my|a|his|her)\b)"
+             r"|yourself\b|both(?:\s+of\s+(?:them|those))?(?=\W*(?:$|(?:now|please|again|for)\b))")
+MUTE_VERB = r"\b(?:un-?\s?)?mut(?:e|ed|ing)\b"
+_SWITCH = r"\b(?:turn|switch|shut)(?:ed|ing|ning)?\b"
+MUTE_ORDER = re.compile(
+    rf"\b(?:un-?\s?)?mute\s+(?:{MUTE_WHAT})|^\W*(?:(?:friday|please|ok(?:ay)?|and)\W+)*(?:un-?\s?)?mute(?:\W+(?:now|please|again|friday))*\W*$"
+    rf"|{_SWITCH}\s+(?:back\s+)?(?:on|off)\s+(?:{MUTE_WHAT})|{_SWITCH}\s+(?:{MUTE_WHAT})\s+(?:back\s+)?(?:on|off)\b", _I)
+MUTING = Skill(
+    "muting",
+    re.compile(rf"{MUTE_ORDER.pattern}|{MUTE_VERB}[^.?!]*\b(?:you(?:r|rself)?|voice|mic(?:rophone)?)\b(?!\s+(?:on|of|in|from)\s+(?:the|a)\b)"
+               rf"|\b(?:you|voice|mic(?:rophone)?)\b[^.?!]*{MUTE_VERB}", _I),
+    "muting your own voice or the microphone. To mute or unmute, call set_mute every time you are asked, even if it was "
+    "done before: only the tool does it. 'voice' is you speaking, 'mic' is you hearing the user, 'both' is the two. If you "
+    "can't tell which they mean, ask. Never say something is muted or unmuted unless the tool returned ok this turn. "
+    "You can't see whether anything is muted right now: if asked, say the tray menu and Settings show it. "
+    "'Be quiet' or 'stop' is not a mute, and you can't mute a TV or a phone.",
+    offered=re.compile(rf"{MUTE_VERB}[^.?!]*\?\W*$", _I),
+)
+
 TROUBLE = Skill(
     "finding the cause",
     re.compile(r"\btroubleshoot\b|\bhelp\b[^.?!]*\btroubleshooting\b|\bdiagnose\b|\bfigure\s+out\s+(?:why|what'?s\s+(?:wrong|causing))\b|\bwhat'?s\s+wrong\s+with\s+(?:my|the|this|our)\b|\bacting\s+up\b"
@@ -224,7 +244,7 @@ def is_check(transcript: str) -> bool:
     text = transcript or ""
     return bool(_IS_CHECK.search(text) or _ASKS.match(text))
 
-SKILLS = (NAME, IDENTITY, LEVELS, REMOVAL, ENROLMENT, LIVE, PEOPLE, QWEN)
+SKILLS = (NAME, IDENTITY, LEVELS, REMOVAL, ENROLMENT, LIVE, PEOPLE, MUTING, QWEN)
 
 
 def skills_for(transcript: str, last_reply: str | None, *, proposal_waits: bool = False,
