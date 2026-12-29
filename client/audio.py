@@ -197,7 +197,8 @@ class Player:
         self._log_dry_spells()
         with self._lock:
             self._segments.append(_Segment(index, sample_rate))
-            need_open = self._stream is None and not self._reopening
+            self._pass_over()
+            need_open = self._stream is None and not self._reopening and not self.silent
         if need_open:
             self._reopen(sample_rate)
 
@@ -207,10 +208,25 @@ class Player:
             if not self._segments:
                 self._segments.append(_Segment(0, self._rate or SAMPLE_RATE))
             self._segments[-1].data += pcm
-            need_open = self._stream is None and not self._reopening
+            self._pass_over()
+            need_open = self._stream is None and not self._reopening and not self.silent
             rate = self._segments[0].rate
         if need_open:
             self._reopen(rate)
+
+    def _pass_over(self) -> None:
+        """While her voice is muted: what is queued counts as said. No output
+        device is needed for that. Called under the lock."""
+        if not self.silent or self._paused:
+            return
+        for seg in self._segments:
+            if seg.data and not seg.started:
+                seg.started = True
+                self._started += 1
+            seg.data.clear()
+        while len(self._segments) > 1:
+            self._segments.popleft()
+        self._playing = False
 
     def pause(self) -> None:
         with self._lock:
@@ -219,6 +235,7 @@ class Player:
     def resume(self) -> None:
         with self._lock:
             self._paused = False
+            self._pass_over()
 
     def drop(self) -> int:
         """Discard everything queued; returns how many sentences had started
@@ -347,14 +364,7 @@ class Player:
         reopen_rate = None
         with self._lock:
             if self.silent and not self._paused:
-                for seg in self._segments:
-                    if seg.data and not seg.started:
-                        seg.started = True
-                        self._started += 1
-                    seg.data.clear()
-                while len(self._segments) > 1:
-                    self._segments.popleft()
-                self._playing = False
+                self._pass_over()
             elif not self._paused:
                 while len(out) < want and self._segments:
                     seg = self._segments[0]

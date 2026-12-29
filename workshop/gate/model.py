@@ -26,9 +26,9 @@ REMINDER = {"role": "user", "content": (
 log = logging.getLogger("gate")
 
 
-def _thinks(stream: bytes) -> bool | None:
-    """Does this start of a streamed reply open with a thought? None: too early to tell."""
-    for line in stream.split(b"\n")[:-1]:  # the last one may be half a line
+def _thinks(lines: list[bytes]) -> bool | None:
+    """Do these lines of a streamed reply's start open with a thought? None: too early to tell."""
+    for line in lines:
         if not line.startswith(b"data:"):
             continue
         try:
@@ -163,10 +163,10 @@ class ModelGate:
             self._chats += 1
         try:
             async with place:
-                if method != "GET":
-                    await self._hold.wait()  # while the user talks to Friday
                 tries = self._tries(body)
                 for n, request in enumerate(tries, 1):
+                    if method != "GET":
+                        await self._hold.wait()  # while the user talks to Friday
                     async with self._http.stream(method, path, content=request or None,
                                                  headers={"content-type": "application/json"}) as answer:
                         if not started:
@@ -175,11 +175,12 @@ class ModelGate:
                             started = True
                         elif answer.status_code != 200:
                             raise httpx.HTTPError(f"asking again got {answer.status_code}")
-                        held, thinks = b"", None if len(tries) > 1 and answer.status_code == 200 else True
+                        held, rest, thinks = b"", b"", None if len(tries) > 1 and answer.status_code == 200 else True
                         async for piece in answer.aiter_bytes():
                             if thinks is None:
                                 held += piece
-                                thinks = _thinks(held)
+                                *lines, rest = (rest + piece).split(b"\n")  # the last may be half a line
+                                thinks = _thinks(lines)
                                 if thinks is None:
                                     continue
                                 if not thinks and n < len(tries):

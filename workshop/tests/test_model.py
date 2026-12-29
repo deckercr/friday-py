@@ -243,6 +243,10 @@ def thinking(replies, stream=True, wants=True):
         await asyncio.wait([call.task])
         return call
     call = asyncio.run(asyncio.wait_for(go(), 5))
+    if call.task.exception() is None:
+        assert not call.sent[-1].get("more_body")  # ended properly
+    else:
+        assert 500 in replies, call.task.exception()
     return call, asked
 
 
@@ -273,3 +277,23 @@ def test_an_error_when_asking_again_does_not_pass_for_an_answer():
     call, _ = thinking([WORD, 500])
     assert isinstance(call.task.exception(), httpx.HTTPError)
     assert call.sent[-1]["type"] == "http.response.start"  # cut short, not ended
+
+
+def test_asking_again_waits_too_while_she_is_talked_to():
+    async def go():
+        hold, asked = Hold(), []
+
+        async def answer(request):
+            asked.append(1)
+            if len(asked) == 1:
+                hold.hold()  # the user starts talking during the first try
+            return httpx.Response(200, content=WORD if len(asked) == 1 else THOUGHT)
+        body = {"stream": True, "messages": [], "chat_template_kwargs": {"enable_thinking": True}}
+        call = Call(ModelGate("http://strata", "qwen", transport=httpx.MockTransport(answer), hold=hold),
+                    body=json.dumps(body).encode())
+        await asyncio.sleep(0.05)
+        assert len(asked) == 1 and not call.task.done()
+        hold.release()
+        await asyncio.wait_for(call.task, 2)
+        assert len(asked) == 2 and call.body == THOUGHT
+    asyncio.run(go())

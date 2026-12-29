@@ -6776,3 +6776,35 @@ async def _identify_once(voiceid):
     await cls._identify(me, b"\0\0" * 100, "mic", 7)
     if me._pieces_task is not None:
         await me._pieces_task
+
+
+@pytest.mark.parametrize("slow", [False, True])
+def test_a_strangers_refused_introduction_ends_the_household_carry(slow, monkeypatch):
+    import app.server as server
+    from app.enrolment import Enrolment
+    from app.identity import IdentityCarry, STRONG, TurnIdentity
+    monkeypatch.setattr(server, "ENROL_WAIT_SECONDS", 0.02)
+    sent = []
+
+    class Socket:
+        async def send_text(self, text): sent.append(json.loads(text))
+        async def send_bytes(self, data): pass
+
+    async def go():
+        carry = IdentityCarry()
+        carry.note(TurnIdentity(1, STRONG, "Rick", True, "scored"))
+
+        async def identify():
+            await asyncio.sleep(0.5 if slow else 0)
+            return VoiceMatch("scored", 3.0, "mic-a", best_person_id=1, best_score=0.05, scores={1: 0.05},
+                              embedding=[0.5] * 4)
+        task = asyncio.create_task(identify())
+        task.add_done_callback(lambda t: None if t.cancelled() else carry.heard(t.result()))
+        llm = FakeLlm(["no"])
+        await server._handle_utterance(
+            Socket(), _pcm(1000, 1.0), ScriptedStt("Friday, learn my voice."), FakeTts(), llm, asyncio.Lock(), [],
+            identify=task, enrolment=Enrolment(EnrolPrints(), EnrolStore()), identity_carry=carry)
+        task.cancel()
+        assert carry.stranger and llm.calls == []
+        assert any(m["type"] == "response_text" for m in sent)
+    asyncio.run(go())

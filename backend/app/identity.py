@@ -61,6 +61,14 @@ class IdentityCarry:
         if identity.tier == STRONG:
             self._strong = (identity, now)
 
+    def heard(self, match: VoiceMatch | None) -> None:
+        """A voice check finished, also for a turn that never got as far as
+        `note` (a fixed reply, no words, an error): a stranger still counts."""
+        if match is None or match.reason == "unavailable" or match.reason == "scored" and (
+                match.best_score is None or match.best_score < (match.between_level or DEFAULT_BETWEEN_LEVEL)
+                or self._scored is None or match.best_person_id != self._scored[0].speaker_id):
+            self.stranger = True  # `note` comes after this and knows better, when it comes
+
     def _recent(self, entry, within):
         if entry is None:
             return None

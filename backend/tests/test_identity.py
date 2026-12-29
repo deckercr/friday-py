@@ -272,3 +272,14 @@ def test_no_household_facts_after_a_voice_that_was_never_told():
         carry.note(decide_identity(missing["match"], typed=False, finished=missing["finished"], carry=carry, people=people))
         ident = decide(short(), carry, people)
         assert ident.tier == BETWEEN and not ident.household_carry
+
+
+def test_a_voice_that_never_got_a_turn_of_its_own_still_ends_the_household_carry():
+    _, carry, people = setup()
+    for stranger in (None, scored(None, 0.1, None), scored(1, 0.1), scored(2, 0.9), VoiceMatch("unavailable", 0.0, "mic")):
+        carry.note(decide(scored(), carry, people))
+        carry.heard(scored())  # the same voice again changes nothing
+        carry.heard(short())
+        assert decide(short(), carry, people).household_carry
+        carry.heard(stranger)
+        assert not decide(short(), carry, people).household_carry

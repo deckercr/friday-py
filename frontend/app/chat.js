@@ -211,6 +211,7 @@ function startChat({ chat, input, send, light, speaker, codeTab, mind = null }, 
       if (ws === socket) ws = null;
       setEnabled(false);
       emit("connection", false);
+      light.querySelector(".hush").hidden = true;
       handlers.state({ state: "idle" });
       showNote();
       setTimeout(connect, 2000);

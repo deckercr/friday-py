@@ -672,6 +672,8 @@ class _Session:
         confirmation. Never raises."""
         try:
             match = _finished_voice(task)
+            if not task.cancelled():
+                self._identity_carry.heard(match)
             self._voice_session.note_voice(match)
             if self._voices is not None:
                 self._voices.learn(match, noisy)
@@ -1485,6 +1487,8 @@ class _Session:
             self._voices.talked()
         await self.socket.send_text(encode(TurnEndMessage(turn_id=stream.turn_id, dropped=dropped)))
         if dropped:
+            if reason == "others":
+                self._identity_carry.stranger = True  # ignored, but somebody else is there
             await self.socket.send_text(encode(ResponseCompleteMessage()))
         else:
             def log_first_audio() -> None:
@@ -2720,6 +2724,8 @@ async def _handle_utterance(
             if not await commit():
                 return None
             reply = await _enrol_reply(enrolment, transcript, identify)
+            if identity_carry is not None and identify is not None and not identify.done():
+                identity_carry.stranger = True  # nobody will learn whose voice that was
             if people is not None:
                 people.invalidate()  # the enrolment may have just saved someone
             if reply is not None:
