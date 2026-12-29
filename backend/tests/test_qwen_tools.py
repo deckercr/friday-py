@@ -10,7 +10,7 @@ from app.skills import QWEN, skills_for
 from app.server import VoiceSession, awaits_yes, forced_tool
 from app.stt import hear_names
 from app.tools import ToolBox, ToolContext
-from app.tools.qwen import NOT_ALLOWED, QwenWork, describe, describe_offer, facts, qwen_tools
+from app.tools.qwen import NOT_ALLOWED, QwenWork, agrees_to_pull, describe, describe_offer, facts, qwen_tools
 from app.truth import TruthCheck
 
 WORKING = {"ok": True, "session": True, "state": "working", "asked": "Fix the clock", "said": "", "tests": None, "steps": [], "count": 0, "now": None}
@@ -167,13 +167,28 @@ def test_a_pull_request_is_opened_only_after_a_yes_on_a_later_turn():
     text, status = call("propose_changes", said="Yes, open a pull request.", title="Say it once", summary="It said it twice.")
     assert status == "ok" and "Nothing is sent yet" in text and "clock.py (changed, 2 lines added, 1 removed)" in text and "should I open" in text
     assert call("open_pull_request")[1] == "error"  # the same turn
-    for words in ("No.", "What does it change?", "Don't open it", ""):
+    for words in ("No.", "What does it change?", "Don't open it", "", "Okay, cancel it.", "Yes, but wait.", "Yes, if the tests pass.", "Okay, later.",
+                  "Yes, open Qwen Code.", "Open a new Qwen Code session.", "Send my mom a note.", "Okay, take out notes.txt.", "Sure, open it when it's done."):
         assert call("open_pull_request", said=words, turn=2)[1] == "error"
     assert [path for path, _ in gate.seen] == ["/pull/look"] and truth.check("I've opened the pull request.") == "work"
     text, status = call("open_pull_request", turn=3)
     assert status == "ok" and "Pull request 40 is open" in text and json.loads(gate.seen[-1][1]) == {"offer": "abc"}
     assert truth.check("I've opened the pull request.") is None and truth.check("It has been merged.") == "work"
     assert call("open_pull_request", turn=4)[1] == "error"  # once
+
+
+def test_a_yes_to_something_else_opens_nothing():
+    gate = PullGate()
+    call = offer(gate, hers="It may rain. Should I set a reminder?")[0]
+    call("propose_changes", title="t", summary="s")
+    assert call("open_pull_request", turn=2)[1] == "error"
+    assert call("open_pull_request", said="Open the pull request.", turn=3)[1] == "ok"
+
+
+@pytest.mark.parametrize("words", ["Yes.", "Yeah, go ahead.", "Okay, open it please.", "Sure, that sounds good.", "Yes, Friday, do it.", "Looks good, send it.",
+                                   "Can you open the pull request?", "Yes, submit the PR and tell me the number."])
+def test_ways_to_agree(words):
+    assert agrees_to_pull(words, "Should I open the pull request?")
 
 
 def test_an_old_offer_and_unfinished_work_open_nothing():
@@ -212,7 +227,8 @@ def test_what_the_user_must_know_before_agreeing():
     ("Yes.", "It changes one file. Should I open the pull request?", True), ("Go ahead.", "Should I open the pull request?", True),
     ("Open the pull request.", "It's sunny.", True), ("Yes, open it.", "Should I open the pull request?", True),
     ("Yes.", "Is it warm there?", False), ("No, don't open it.", "Should I open the pull request?", False),
-    ("What's in the pull request?", "Should I open the pull request?", False), ("Why open a pull request?", "", False),
+    ("Open a new Qwen Code session.", "Should I open the pull request?", False), ("Open Qwen Code.", "Should I open the pull request?", False),
+    ("Send my mom a note.", "Should I open the pull request?", False), ("What's in the pull request?", "Should I open the pull request?", False), ("Why open a pull request?", "", False),
 ])
 def test_a_plain_yes_opens_it_and_nothing_else_does(said, last, forced):
     session = VoiceSession()
@@ -225,6 +241,10 @@ def test_a_plain_yes_opens_it_and_nothing_else_does(said, last, forced):
 def test_opening_one_is_said_only_when_it_happens():
     truth = pane(about=False)
     assert truth.check("I'm opening the pull request now.") is None  # it may be about to
+    assert pane().check("Opened the pull request.") == "work"
+    done = pane()
+    done.back("qwen:pr")
+    assert done.check("Opened the pull request.") is None and done.check("Done. Opened.") == "work"
     truth.tried("open_pull_request")
     assert truth.check("Should I open the pull request?") is None
 

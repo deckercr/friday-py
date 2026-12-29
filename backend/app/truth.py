@@ -143,6 +143,7 @@ _WORK_CLAIMS = (
         r"|\b(?:has|have|been|was|were|is|are)\s+(?:now\s+|just\s+)?(?:merged|deployed)\b", re.IGNORECASE), _ANY),
     ("qwen:pr", re.compile(
         rf"\b{_BY}pushed\b"
+        r"|^\W*(?:(?:okay|ok|sure|done|alright)\W+)*(?:now\s+)?(?:opened|created|submitted|sent)\s+(?:a|the|your)\s+(?:new\s+)?(?:pull|PR)\b"
         rf"|\b{_BY}(?:opened|created|submitted|made)\s+(?:a|the|your)\s+(?:new\s+)?(?:pull\s+request|PR)\b"
         r"|\b(?:has|have|been|was|were|is|are)\s+(?:now\s+|just\s+)?pushed\b"
         r"|\b(?:pull\s+request|PR)\s+(?:is|was|has\s+been)\s+(?:now\s+)?(?:open(?:ed)?|created|submitted|ready|up)\b",
@@ -179,7 +180,7 @@ _WORK_CLAIMS = (
     ("open_qwen_code", re.compile(
         r"\b(?:I'?ve|I\s+have|I)\s+(?:just\s+|now\s+)*(?:re)?opened\b(?!\s+(?:a|the|your)\s+(?:new\s+)?(?:pull|PR)\b)"
         r"|\b(?:qwen(?:\s+code)?|it|the\s+(?:pane|window))(?:'s|\s+is)\s+(?:now\s+|back\s+|already\s+)*open\b(?!\s+(?:source|to\b))"
-        r"|^\W*(?:(?:okay|ok|sure|done|alright)\W+)?(?:now\s+)?opened\b", re.IGNORECASE), _ANY),
+        r"|^\W*(?:(?:okay|ok|sure|done|alright)\W+)?(?:now\s+)?opened\b(?!\s+(?:a|the|your)\s+(?:new\s+)?(?:pull|PR)\b)", re.IGNORECASE), _ANY),
     ("close_qwen_code", re.compile(
         r"\b(?:I'?ve|I\s+have|I)\s+(?:just\s+|now\s+)*closed\b"
         r"|\b(?:qwen(?:\s+code)?|it|the\s+(?:pane|window))(?:'s|\s+is)\s+(?:now\s+|already\s+)*closed\b"

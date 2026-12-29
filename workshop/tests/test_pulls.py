@@ -140,6 +140,19 @@ def test_what_may_never_be_sent(world, name, text, why):
     assert not told["ok"] and why in told["why"] and not (world.places.store / "offer.json").exists()
 
 
+def test_a_branch_name_is_looked_at_too(world):
+    git(world.box, "checkout", "-q", "-b", "friday/ghp_" + "b2" * 20)
+    world.write("app.py", "one\n")
+    assert "branch name looks like it holds an access token" in world.look()["why"]
+
+
+def test_a_huge_file_is_refused_unread(world, monkeypatch):
+    world.write("big.txt", "x" * (pulls.MAX_BYTES + 1) + "\n")
+    ran, real = [], pulls.Git.run
+    monkeypatch.setattr(pulls.Git, "run", lambda self, *args, **kw: (ran.append(args), real(self, *args, **kw))[1])
+    assert "too big" in world.look()["why"] and not any("-p" in a or "--numstat" in a for a in ran)
+
+
 def test_what_only_looks_like_a_secret_is_fine(world):
     world.write("k.py", "password = os.environ['X']\nurl = 'postgresql://postgres:test@localhost/x'\nx@example.com\ntoken = 'ghp_...'\n@app.get\n")
     assert world.look()["ok"]

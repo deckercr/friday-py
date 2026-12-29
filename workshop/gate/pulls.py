@@ -30,6 +30,7 @@ import httpx
 MAX_BUNDLE = 20 * 1024 * 1024
 MAX_FILES = 300
 MAX_LINES = 20_000
+MAX_BYTES = 4 * 1024 * 1024  # of all the changed files, unpacked
 OFFER_SECONDS = 900
 FORK_SECONDS = 40
 TITLE_CHARS, SUMMARY_CHARS = 100, 4000
@@ -83,6 +84,8 @@ class Git:
 
     def run(self, *args: str, token: str = "", env: dict | None = None, words: str | None = None) -> subprocess.CompletedProcess:
         settings = ["-c", "core.hooksPath=/dev/null", "-c", "transfer.fsckObjects=true", "-c", "gc.auto=0",
+                    # Kept packed and read in pieces: a small bundle can unpack to a huge file.
+                    "-c", "fetch.unpackLimit=1", "-c", "core.bigFileThreshold=2m",
                     "-c", "http.followRedirects=false", "-c", "credential.helper="]
         if token:  # by way of the environment: a command line can be seen by others
             settings += ["-c", 'credential.helper=!f() { [ "$1" != get ] || printf "username=x-access-token\\npassword=%s\\n" "$FRIDAY_GITHUB_TOKEN"; }; f']
@@ -128,20 +131,25 @@ def from_box(command: list[str], base: str, into: Path) -> None:
 def changed(git: Git, base: str, tree: str) -> list[dict]:
     """The files that differ, checked. Refused with the reason if any may not be sent."""
     raw = git("diff-tree", "-r", "-z", "--raw", "--no-renames", base, tree).split("\0")
-    files = []
+    files, blobs = [], []
     for about, path in zip(raw[0::2], raw[1::2]):
-        _, mode, _, _, status = about.split()
+        _, mode, _, blob, status = about.split()
         if not path.isprintable() or len(path) > 300:
             raise Refused("One of the file names can't be sent.")
         if _BARRED.search(path):
             raise Refused(f"{path} is not mine to change or publish. Take it out of the change first.")
         if mode not in ("100644", "100755", "000000"):
             raise Refused(f"{path} is a link or another repository, which I may not send.")
+        if status != "D":
+            blobs.append(blob)
         files.append({"path": path, "what": {"A": "new", "D": "removed"}.get(status, "changed")})
     if not files:
         raise Refused("Nothing has been changed in my copy of the code.")
     if len(files) > MAX_FILES:
         raise Refused(f"The change touches {len(files)} files, which is too many for one pull request.")
+    sizes = git("cat-file", "--batch-check=%(objectsize)", words="".join(f"{b}\n" for b in blobs)).split() if blobs else []
+    if sum(map(int, sizes)) > MAX_BYTES:  # before any of it is read
+        raise Refused("The change is too big for one pull request.")
     counts = git("diff-tree", "-r", "-z", "--numstat", "--no-renames", base, tree).split("\0")
     for file, count in zip(files, counts):
         added, removed, _ = count.split("\t", 2)
@@ -177,6 +185,7 @@ def tidy(text, most: int) -> str:
 
 
 def branch_for(told: str, title: str) -> str:
+    refuse_secrets(told, "The branch name")
     if BRANCH.fullmatch(told) and told != "friday/unnamed":
         return told
     return "friday/" + (re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:50].strip("-") or "change")

@@ -26,7 +26,16 @@ NOT_ASKED_TO_STOP = ("The user didn't ask for the work to be stopped, so it carr
                      "if they may want it stopped, ask.")
 STILL_WORKING = ("Qwen Code is still working on {asked}, and a new session would end that. Nothing was changed. Ask the user: "
                  "should I stop it and start a new session?")
-_AGREED = re.compile(r"\b(?:yes|yeah|yep|yup|sure|ok(?:ay)?|go\s+ahead|do\s+it|please\s+do|confirm(?:ed)?|(?:open|send|submit|create)\s+(?:it|the|a|that))\b", re.IGNORECASE)
+_PULL = re.compile(r"\bpull\s+request\b|\bPR\b", re.IGNORECASE)
+_OPEN_PULL = re.compile(r"\b(?:open|send|submit|create|make)\b[^.?!;]*(?:\bpull\s+request\b|\bPR\b)", re.IGNORECASE)
+_AGREED = re.compile(r"\b(?:yes|yeah|yep|yup|sure|ok(?:ay)?|go\s+ahead|do\s+it|please\s+do|confirm(?:ed)?|approved?|(?:open|send|submit|create)\s+(?:it|that))\b", re.IGNORECASE)
+# All a plain yes may hold. Anything else in it may be a condition or another request.
+_YES_WORDS = frozenset("""yes yeah yep yup sure ok okay go ahead do it please friday confirm confirmed approve approved that that's this is
+    looks sounds fine good great perfect right correct absolutely definitely now i'm i am ready happy with thanks thank you and then
+    open send submit create up""".split())
+_HOLDS_BACK = re.compile(
+    r"\b(?:no|not|\w+n'?t|never|nope|without|cancel|wait|stop|hold|later|unless|if|but|until|till|after|before|once|when|first|instead|except|leave|remove|"
+    r"forget|actually|why|what|how|which|who|should|another|new|different|tomorrow)\b", re.IGNORECASE)
 _REFUSED = re.compile(r"\b(?:no|not|don'?t|never|nope|without)\b", re.IGNORECASE)
 # "Never mind that job. Start a new one." lets the job go; "Never mind." alone, or after the order, takes it back.
 _LET_IT_GO = re.compile(r"\bnever\s*mind\b(?=.*\b(?:start|open|begin|make|create|launch|give\s+me|want|need|like)\b.*\b(?:new|fresh|clean|another|over)\b)",
@@ -49,6 +58,18 @@ _STATES = {"working": "still working", "done": "finished", "stopped": "stopped b
 def asks_to_stop(words: str) -> bool:
     """Whether they plainly ask for the work to be ended."""
     return any(_STOP_VERBS.search(part) and not _ABOUT_IT.search(part) for part in re.split(r"[.?!;]", words))
+
+
+def agrees_to_pull(words: str, hers: str | None) -> bool:
+    """The words plainly say to open the pull request: they name it, or are
+    nothing but a yes to her speaking of it (hers: what she said last)."""
+    words = words.replace("\u2019", "'")
+    if _HOLDS_BACK.search(words):
+        return False
+    if _OPEN_PULL.search(words):
+        return True
+    return bool(_AGREED.search(words)) and set(re.findall(r"[\w']+", words.lower())) <= _YES_WORDS \
+        and (hers is None or bool(_PULL.search(hers)))
 
 
 def wants_it_stopped(ctx: ToolContext) -> bool:
@@ -351,7 +372,7 @@ def qwen_tools(work: QwenWork, people=None, clock=time.monotonic) -> list[Tool]:
             ctx.session.pending_pull = None
             raise ToolFailed("That was too long ago. Call propose_changes again, so the user sees what it holds now.")
         words = ctx.said if ctx.said is not None else ctx.asked or ""
-        if ctx.session.turn_no <= turn_no or not _AGREED.search(words) or _REFUSED.search(words):
+        if ctx.session.turn_no <= turn_no or not agrees_to_pull(words, ctx.hers):
             raise ToolFailed("Nothing was sent: the user hasn't agreed to it yet. Ask: should I open the pull request?")
         go(ctx)
         done = work.tell("/pull/open", json.dumps({"offer": offer}))
