@@ -2465,7 +2465,7 @@ def _generate_and_synthesize(
                 # The user plainly said yes (or undo) to a voice level change:
                 # make the call, rather than trust her to (she often says "Done").
                 choice = {"type": "function", "function": {"name": first_tool}}
-            if held_to in ("open_qwen_code", "close_qwen_code", "new_qwen_session") and offer is not None and truth.promised(spoken) == held_to:
+            if held_to in ("open_qwen_code", "close_qwen_code", "new_qwen_session", "set_mute") and offer is not None and truth.promised(spoken) == held_to:
                 choice = {"type": "function", "function": {"name": held_to}}
             if force_tool and offer is not None and read_only:
                 offer, choice = read_only, "required"

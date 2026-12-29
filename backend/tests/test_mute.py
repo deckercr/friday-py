@@ -98,7 +98,7 @@ def test_a_mute_she_only_claims_is_not_spoken():
     assert _texts_of(messages) == ["The mic is off now."]
 
 
-@pytest.mark.parametrize("sentence", ["I've muted my voice.", "Your mic is now muted.", "Muting the mic now.", "Muted.",
+@pytest.mark.parametrize("sentence", ["I've muted my voice.", "Your mic is now muted.", "Muted.",
                                       "Done, I unmuted both.", "The microphone has been turned off."])
 def test_the_truth_check_catches_a_claimed_mute(sentence):
     truth = TruthCheck([], [])
@@ -115,3 +115,28 @@ def test_the_truth_check_lets_other_mute_talk_through(sentence):
     truth = TruthCheck([], [])
     truth.about_mute = True
     assert truth.check(sentence) is None
+
+
+@pytest.mark.parametrize("sentence", ["Muting the mic now.", "I'm muting my voice.", "I'll mute both now.", "Unmuting your mic."])
+def test_saying_she_is_doing_it_is_judged_once_she_is_done(sentence):
+    truth = TruthCheck([], [])
+    truth.about_mute = True
+    assert truth.check(sentence) is None
+    assert truth.promised([sentence]) == "set_mute"
+    truth.tried("set_mute")
+    assert truth.promised([sentence]) is None
+
+
+def test_she_may_say_so_and_call_in_one_breath():
+    llm = ScriptedToolLlm(["Muting the mic now.", _call()], ["You won't be heard now."])
+    messages = _session(llm, "I'd like the mic muted while I'm on a call.")
+    assert [m["muted"] for kind, m in messages if kind == "mute"] == [True]
+    assert _texts_of(messages) == ["Muting the mic now.", "You won't be heard now."]
+    assert len(llm.calls) == 2
+
+
+def test_saying_so_without_the_call_makes_the_call():
+    llm = ScriptedToolLlm(["Muting the mic now."], [_call()], ["You won't be heard now."])
+    messages = _session(llm, "I'd like the mic muted while I'm on a call.")
+    assert [m["muted"] for kind, m in messages if kind == "mute"] == [True]
+    assert llm.choices[1] == {"type": "function", "function": {"name": "set_mute"}} and llm.thinks[1] is True

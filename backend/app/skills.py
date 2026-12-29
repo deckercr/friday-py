@@ -154,7 +154,7 @@ MUTING = Skill(
     "done before: only the tool does it. 'voice' is you speaking, 'mic' is you hearing the user, 'both' is the two. If you "
     "can't tell which they mean, ask. Never say something is muted or unmuted unless the tool returned ok this turn. "
     "You can't see whether anything is muted right now: if asked, say the tray menu and Settings show it. "
-    "'Be quiet' or 'stop' is not a mute, and you can't mute a TV or a phone.",
+    "Asked not to mute, change nothing. 'Be quiet' or 'stop' is not a mute, and you can't mute a TV or a phone.",
     offered=re.compile(rf"{MUTE_VERB}[^.?!]*\?\W*$", _I),
 )
 

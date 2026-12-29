@@ -18,7 +18,7 @@ WORK_NOTE = (
     "that does it or tells you now, and say only what its result says."
 )
 PROMISE_NOTE = (
-    "You said you were doing something with Qwen Code, but called no tool, so nothing happened. "
+    "You said you were doing something, but called no tool, so nothing happened. "
     "Call that tool now, then say in a few words what its result says. Don't repeat yourself."
 )
 NOT_DONE_TEXT = "Actually, that hasn't happened yet."
@@ -136,8 +136,7 @@ _CLAIMS = (
 # On a turn about muting: "I've muted the mic", "Muted.", "your voice is off now".
 _MUTE_CLAIM = re.compile(
     r"\b(?:I'?ve|I have|I just|I|has been|have been|(?:is|are) now|now)\s+(?:now\s+|just\s+)?(?:(?:un-?)?muted|turned\s+(?:back\s+)?(?:off|on))\b"
-    r"|(?:^|[.,!:]\s*)(?:(?:okay|ok|done|sure|now)\W+)*(?:un-?)?mut(?:ed|ing)\b"
-    r"|\bI(?:'m|\s+am|'ll|\s+will)\s+(?:now\s+)?(?:un-?)?mut(?:e|ing)\b"
+    r"|(?:^|[.,!:]\s*)(?:(?:okay|ok|done|sure|now)\W+)*(?:un-?)?muted\b"
     r"|\b(?:voice|mic(?:rophone)?)\s+(?:is|will\s+be)\s+(?:now\s+)?(?:(?:un-?)?muted|(?:back\s+)?(?:off|on))\b", re.IGNORECASE)
 _MUTE_UNSURE = re.compile(r"\b(?:if|whether|when|once|can't|cannot|haven't|not|never)\b", re.IGNORECASE)
 
@@ -220,6 +219,7 @@ def _doing(verb: str, ing: str, what: str) -> re.Pattern:
 
 
 _PROMISES = (
+    ("set_mute", _doing("(?:un-?)?mute", "(?:un-?)?muting", r"(?:(?:my|your|the)\s+)?(?:voice|mic(?:rophone)?|both|myself)")),
     ("new_qwen_session", _doing("(?:start|open|begin|create)", "(?:starting|opening|beginning|creating)", r"(?:a|the|your)\s+(?:brand\s+)?(?:new|fresh|clean)\s+(?:qwen(?:\s+code)?\s+)?session")),
     ("open_pull_request", _doing("(?:open|submit|create|send)", "(?:opening|submitting|creating|sending)", r"(?:a|the|your)\s+(?:new\s+)?(?:pull\s+request|PR)")),
     ("open_qwen_code", _doing("(?:re)?open(?:\\s+up)?", "(?:re)?opening(?:\\s+up)?", _ITS)),
@@ -401,7 +401,7 @@ class TruthCheck:
         return any("qwen_code" in tool or tool in ("propose_changes", "open_pull_request") for tool in self._tried)
 
     def promised(self, sentences: list[str]) -> str | None:
-        """The Qwen Code tool she said she is using, but never called this turn."""
+        """The tool she said she is using, but never called this turn."""
         for sentence in sentences:
             if sentence.rstrip().endswith("?") or re.search(r"\b(?:if|when|once|unless|or)\b", sentence, re.IGNORECASE):
                 continue
@@ -409,7 +409,7 @@ class TruthCheck:
                 if tool == "open_qwen_code" and "new_qwen_session" in self._tried:
                     continue  # that opened it
                 if tool not in self._tried and pattern.search(sentence) and (
-                        self.about_pane or tool == "open_pull_request" or _QWEN.search(sentence)):
+                        self.about_pane or tool == "open_pull_request" or (tool == "set_mute" and self.about_mute) or _QWEN.search(sentence)):
                     return tool
         return None
 
