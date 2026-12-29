@@ -1,4 +1,5 @@
 import base64
+import json
 
 import numpy as np
 import pytest
@@ -277,6 +278,40 @@ def test_a_draft_the_client_ended_is_dropped_when_some_of_it_was_someone_else():
     assert asyncio.run(go(sound(ME, 4000, 24))) and heard == []
     assert not asyncio.run(go(sound(ME, 4000, 12) + sound(TV, 4000, 36)))
     assert len(heard) == 1 and heard[0] < 48
+
+
+@pytest.mark.parametrize("others_too", [False, True])
+def test_a_draft_ready_to_commit_waits_for_the_judging(others_too):
+    import asyncio
+    sent = []
+
+    async def go():
+        me = _session(heard="What time is it?")
+
+        async def send_text(data):
+            sent.append(json.loads(data))
+        me.socket.send_text = send_text
+        me._voices.join(sound(ME, 4000), "mic")
+        me._stream = stream = _stream(sound(ME, 4000, 12) + (sound(TV, 4000, 36) if others_too else sound(ME, 4000, 36)) + sound(ME, 0, 8))
+        stream.pieces.append(Piece(0, .6, 4000, .96, True))
+        stream.next_piece = 6
+        me._accurate_result = (stream, stream.words, "What time is it?")
+        real, going = me._judge_pieces, asyncio.Event()
+
+        async def slowly(*args, **kw):
+            going.set()
+            await asyncio.sleep(0.3)  # long enough for a draft that needn't wait
+            assert not any(m["type"] == "turn_end" for m in sent)
+            await real(*args, **kw)
+        me._judge_pieces = slowly
+        me._maybe_draft(stream)
+        draft = me._draft
+        assert draft is not None
+        await me.end_stream_by_client(1, "client")
+        assert going.is_set() and draft.cancel.is_set() is others_too
+        await me.wait_for_turn()
+    asyncio.run(go())
+    assert [m["dropped"] for m in sent if m["type"] == "turn_end"] == [False]
 
 
 def test_voice_id_is_asked_no_more_once_it_failed():

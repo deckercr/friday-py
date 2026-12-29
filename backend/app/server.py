@@ -391,6 +391,7 @@ class _Draft:
     confirmed: asyncio.Future | None = None
     words: object = None  # what of the stream it answers
     held: bool = False  # the client ended the turn: speech no longer cancels the draft
+    judged: asyncio.Event | None = None  # while the rest of the turn is judged, it may not commit
 
     @property
     def awaiting_confirmation(self) -> bool:
@@ -1263,7 +1264,10 @@ class _Session:
 
         async def confirm() -> str | None:
             # The accurate text once it agrees; None once the draft is cancelled.
-            return await confirmed
+            said = text if confirmed is None else await confirmed
+            if draft.judged is not None:
+                await draft.judged.wait()
+            return said
 
         async def on_commit(_transcript: str) -> None:
             # Runs in the same event-loop step as the draft's cancel check, so
@@ -1283,7 +1287,7 @@ class _Session:
 
         cancel = self.start_turn(
             stream.audio(), follow_up=stream.follow_up, transcript=text, on_commit=on_commit,
-            confirm=confirm if confirmed is not None else None,
+            confirm=confirm,
             turn_id=stream.turn_id, mic=self._mic, speech_ended_at=self._last_voice_at,
         )
         draft = self._draft = _Draft(stream=stream, cancel=cancel, text=text, confirmed=confirmed, words=stream.words)
@@ -1342,10 +1346,16 @@ class _Session:
             logger.info("turn %d ended by the client while drafting; keeping the draft",
                         turn_id)
             if self._voices is not None:
-                await self._judge_rest(stream)
-            if self._draft is not draft or draft.words == stream.words:
+                draft.judged = asyncio.Event()
+                try:
+                    await self._judge_rest(stream)
+                    if self._draft is draft and draft.words != stream.words:
+                        self._cancel_draft("some of it was someone else")
+                finally:
+                    draft.judged.set()
+            if self._draft is not None or self._stream is not stream:
                 return
-            # Some of what it answers was someone else's: answer what is left.
+            # Some of what it would have answered was someone else's: answer what is left.
         await self._end_stream(reason)
 
     async def _judge_rest(self, stream: TurnStream) -> None:

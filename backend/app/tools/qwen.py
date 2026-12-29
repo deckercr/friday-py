@@ -20,7 +20,7 @@ from app.tools.people import strong_speaker
 _STOP_VERBS = re.compile(r"\b(?:stop|cancel|abort|halt|quit|kill|pause|interrupt|terminate|end\s+(?:it|that|the)|enough|never\s*mind|shut\s+(?:it\s+)?down)\b",
                         re.IGNORECASE)
 # "Has it stopped?" asks, and stops nothing.
-_ABOUT_IT = re.compile(r"^\W*(?:(?:and|so|but|hey|okay|ok|well|friday)\W+)*(?:has|have|had|did|does|is|are|was|were|when|why|what|how|who)\b",
+_ABOUT_IT = re.compile(r"^\W*(?:(?:and|so|but|hey|okay|ok|well|friday)\W+)*(?:has|have|had|did|does|is|are|was|were|when|why|what|how|who|should|shall)\b",
                        re.IGNORECASE)
 NOT_ASKED_TO_STOP = ("The user didn't ask for the work to be stopped, so it carries on. Closing the pane is close_qwen_code; "
                      "if they may want it stopped, ask.")
@@ -43,6 +43,15 @@ _STATES = {"working": "still working", "done": "finished", "stopped": "stopped b
 def asks_to_stop(words: str) -> bool:
     """Whether they plainly ask for the work to be ended."""
     return any(_STOP_VERBS.search(part) and not _ABOUT_IT.search(part) for part in re.split(r"[.?!;]", words))
+
+
+def wants_it_stopped(ctx: ToolContext) -> bool:
+    """They ask for it themselves, or say yes to her asking whether to."""
+    asked = ctx.asked or ""
+    if ctx.said is None:
+        return asks_to_stop(asked)
+    hers = asked.removeprefix(ctx.said)
+    return asks_to_stop(ctx.said) or bool(_STOP_VERBS.search(hers))
 
 
 class QwenWork:
@@ -232,7 +241,7 @@ def qwen_tools(work: QwenWork, people=None) -> list[Tool]:
         if report.get("state") == "working":
             asked = ctx.asked or ""
             # Her own question, which a "yes" answers, may hold a "not" too.
-            if not asks_to_stop(asked) or _REFUSED.search(asked if ctx.said is None else ctx.said):
+            if not wants_it_stopped(ctx) or _REFUSED.search(asked if ctx.said is None else ctx.said):
                 for fact in facts(report):  # so she may say what it is doing
                     ctx.back(fact)
                 raise ToolFailed(STILL_WORKING.format(asked=_quote(report.get("asked"), 100)))
@@ -277,7 +286,7 @@ def qwen_tools(work: QwenWork, people=None) -> list[Tool]:
 
     def stop_it(args: dict, ctx: ToolContext) -> str:
         allow(ctx)
-        if ctx.asked is not None and not asks_to_stop(ctx.asked):
+        if ctx.asked is not None and not wants_it_stopped(ctx):
             raise ToolFailed(NOT_ASKED_TO_STOP)
         go(ctx)
         work.tell("/stop")

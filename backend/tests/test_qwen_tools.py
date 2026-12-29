@@ -80,7 +80,7 @@ def test_a_new_session_closes_the_old_one():
 @pytest.mark.parametrize("asked,ended", [
     ("Start a new session", False), ("No, don't stop it", False), (None, False),
     ("Has it stopped? Start a new session.", False), ("Did you stop it? Start a new one.", False),
-    ("Stop it and start a new one", True), ("Yes. It's still working. Should I stop it and start a new session?", True),
+    ("Stop it and start a new one", True), ("Should I stop it? Start a new session.", False),
 ])
 def test_a_new_session_never_ends_work_unasked(asked, ended):
     gate, truth = Gate(WORKING), pane()
@@ -105,6 +105,13 @@ def test_her_own_not_refuses_nothing():
     hers = "Qwen Code has not finished. Should I stop it and start a new session?"
     assert run(box(gate), "new_qwen_session", ToolContext(typed=True, said="Yes.", asked="Yes. " + hers))[1] == "ok"
     assert run(box(gate), "new_qwen_session", ToolContext(typed=True, said="No.", asked="No. " + hers))[1] == "error"
+
+
+def test_a_yes_to_her_question_stops_it():
+    gate = Gate()
+    hers = "Should I stop it?"
+    assert run(box(gate), "stop_qwen_code", ToolContext(typed=True, said="Yes.", asked="Yes. " + hers))[1] == "ok"
+    assert run(box(gate), "stop_qwen_code", ToolContext(typed=True, said=hers, asked=hers))[1] == "error"
 
 
 def test_a_report_from_the_session_before_is_not_kept():
