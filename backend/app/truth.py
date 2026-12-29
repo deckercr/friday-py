@@ -139,9 +139,12 @@ _ANY = re.compile(r"")
 _BY = r"(?:I|we|it|qwen(?:\s+code)?)(?:'?ve|'s|\s+have|\s+has)?\s+(?:just\s+|now\s+|already\s+|also\s+|successfully\s+)*"
 _WORK_CLAIMS = (
     ("qwen:pushed", re.compile(
-        rf"\b{_BY}(?:pushed|merged|deployed)\b"
+        rf"\b{_BY}(?:merged|deployed)\b"
+        r"|\b(?:has|have|been|was|were|is|are)\s+(?:now\s+|just\s+)?(?:merged|deployed)\b", re.IGNORECASE), _ANY),
+    ("qwen:pr", re.compile(
+        rf"\b{_BY}pushed\b"
         rf"|\b{_BY}(?:opened|created|submitted|made)\s+(?:a|the|your)\s+(?:new\s+)?(?:pull\s+request|PR)\b"
-        r"|\b(?:has|have|been|was|were|is|are)\s+(?:now\s+|just\s+)?(?:pushed|merged|deployed)\b"
+        r"|\b(?:has|have|been|was|were|is|are)\s+(?:now\s+|just\s+)?pushed\b"
         r"|\b(?:pull\s+request|PR)\s+(?:is|was|has\s+been)\s+(?:now\s+)?(?:open(?:ed)?|created|submitted|ready|up)\b",
         re.IGNORECASE), _ANY),
     ("qwen:passed", re.compile(
@@ -170,7 +173,7 @@ _WORK_CLAIMS = (
         r"|\bstarting\s+(?:clean|fresh)\b", re.IGNORECASE), _ANY),
     # Each needs its own tool this turn: that a session is there says nothing of the pane.
     ("open_qwen_code", re.compile(
-        r"\b(?:I'?ve|I\s+have|I)\s+(?:just\s+|now\s+)*(?:re)?opened\b"
+        r"\b(?:I'?ve|I\s+have|I)\s+(?:just\s+|now\s+)*(?:re)?opened\b(?!\s+(?:a|the|your)\s+(?:new\s+)?(?:pull|PR)\b)"
         r"|\b(?:qwen(?:\s+code)?|it|the\s+(?:pane|window))(?:'s|\s+is)\s+(?:now\s+|back\s+|already\s+)*open\b(?!\s+(?:source|to\b))"
         r"|^\W*(?:(?:okay|ok|sure|done|alright)\W+)?(?:now\s+)?opened\b", re.IGNORECASE), _ANY),
     ("close_qwen_code", re.compile(
@@ -205,6 +208,7 @@ def _doing(verb: str, ing: str, what: str) -> re.Pattern:
 
 _PROMISES = (
     ("new_qwen_session", _doing("(?:start|open|begin|create)", "(?:starting|opening|beginning|creating)", r"(?:a|the|your)\s+(?:brand\s+)?(?:new|fresh|clean)\s+(?:qwen(?:\s+code)?\s+)?session")),
+    ("open_pull_request", _doing("(?:open|submit|create|send)", "(?:opening|submitting|creating|sending)", r"(?:a|the|your)\s+(?:new\s+)?(?:pull\s+request|PR)")),
     ("open_qwen_code", _doing("(?:re)?open(?:\\s+up)?", "(?:re)?opening(?:\\s+up)?", _ITS)),
     ("close_qwen_code", _doing("close", "closing", _ITS)),
     ("stop_qwen_code", _doing("stop", "stopping", _ITS)),
@@ -377,7 +381,7 @@ class TruthCheck:
         return None
 
     def used_work(self) -> bool:
-        return any("qwen_code" in tool for tool in self._tried)
+        return any("qwen_code" in tool or tool in ("propose_changes", "open_pull_request") for tool in self._tried)
 
     def promised(self, sentences: list[str]) -> str | None:
         """The Qwen Code tool she said she is using, but never called this turn."""
@@ -387,7 +391,8 @@ class TruthCheck:
             for tool, pattern in _PROMISES:
                 if tool == "open_qwen_code" and "new_qwen_session" in self._tried:
                     continue  # that opened it
-                if tool not in self._tried and pattern.search(sentence) and (self.about_pane or _QWEN.search(sentence)):
+                if tool not in self._tried and pattern.search(sentence) and (
+                        self.about_pane or tool == "open_pull_request" or _QWEN.search(sentence)):
                     return tool
         return None
 

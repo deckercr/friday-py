@@ -26,8 +26,11 @@ NOT_ASKED_TO_STOP = ("The user didn't ask for the work to be stopped, so it carr
                      "if they may want it stopped, ask.")
 STILL_WORKING = ("Qwen Code is still working on {asked}, and a new session would end that. Nothing was changed. Ask the user: "
                  "should I stop it and start a new session?")
+_AGREED = re.compile(r"\b(?:yes|yeah|yep|yup|sure|ok(?:ay)?|go\s+ahead|do\s+it|please\s+do|confirm(?:ed)?|(?:open|send|submit|create)\s+(?:it|the|a|that))\b", re.IGNORECASE)
 _REFUSED = re.compile(r"\b(?:no|not|don'?t|never|nope|without)\b", re.IGNORECASE)
 NOT_ALLOWED = "Only the admin's own voice, or a typed message, can use Qwen Code."
+GATE_SECONDS, PULL_SECONDS = 35, 150
+OFFER_SECONDS = 600.0  # how long her offer of a pull request waits for a yes
 FOLLOW_SECONDS = 5.0
 # It can read pages but has no search of its own.
 _WEB = re.compile(r"\b(?:web|online|internet|search|look(?:ing)?\s+up|find\s+out|news|latest)\b", re.IGNORECASE)
@@ -59,7 +62,7 @@ class QwenWork:
 
     def __init__(self, socket: Path = SOCKET, request=None, clock=time.monotonic):
         self._http = None if request else httpx.Client(
-            transport=httpx.HTTPTransport(uds=str(socket)), base_url="http://gate", timeout=35)
+            transport=httpx.HTTPTransport(uds=str(socket)), base_url="http://gate", timeout=GATE_SECONDS)
         self._request = request or self._ask_gate
         self._clock = clock
         self._lock = threading.Lock()
@@ -71,7 +74,8 @@ class QwenWork:
         self._number = 0
 
     def _ask_gate(self, method: str, path: str, words: str = "") -> dict:
-        return self._http.request(method, path, content=words.encode()).raise_for_status().json()
+        return self._http.request(method, path, content=words.encode(),
+                                  timeout=PULL_SECONDS if path.startswith("/pull/") else GATE_SECONDS).raise_for_status().json()
 
     def tell(self, path: str, words: str = "") -> dict:
         """Ask the box to do something; ToolFailed with its reason if it didn't."""
@@ -210,7 +214,26 @@ def describe(report: dict) -> str:
     return "\n".join(lines)
 
 
-def qwen_tools(work: QwenWork, people=None) -> list[Tool]:
+def describe_offer(seen: dict) -> str:
+    """What a pull request would hold, for her to tell before it is agreed to."""
+    files = seen["files"]
+    lines = [f"Nothing is sent yet. The pull request \"{seen['title']}\" would change {len(files)} file{'s' if len(files) != 1 else ''}:"]
+    lines += [f"- {f['path']} ({f['what']}, {f['added']} lines added, {f['removed']} removed)" for f in files[:20]]
+    if len(files) > 20:
+        lines.append(f"- and {len(files) - 20} more")
+    if seen.get("walls"):
+        lines.append("Warn the user: it changes what keeps your box closed or your connection safe: " + ", ".join(seen["walls"][:5]) + ".")
+    if not seen.get("fits", True):
+        lines.append("Tell the user: it conflicts with newer changes, which have to be settled before it can be merged.")
+    if not seen.get("account", True):
+        lines.append("You have no GitHub account set up yet, so it can't be opened. Tell the user that instead of asking.")
+    else:
+        lines.append("The repository is public. Say in a sentence or two what it changes, name anything that doesn't belong to the job, "
+                     "then ask: should I open the pull request?")
+    return "\n".join(lines)
+
+
+def qwen_tools(work: QwenWork, people=None, clock=time.monotonic) -> list[Tool]:
     def allow(ctx: ToolContext) -> None:
         if ctx.typed:
             return
@@ -302,6 +325,38 @@ def qwen_tools(work: QwenWork, people=None) -> list[Tool]:
             work.follow()
         return describe(report)
 
+    def propose(args: dict, ctx: ToolContext) -> str:
+        allow(ctx)
+        if ctx.session is None:
+            raise ToolFailed("A pull request can't be offered here.")
+        if work.report().get("state") == "working":
+            raise ToolFailed("Qwen Code is still working, so the change isn't finished. Nothing was looked at.")
+        go(ctx)
+        seen = work.tell("/pull/look", json.dumps({"title": args["title"], "summary": args["summary"]}))
+        # A draft that hasn't committed yet will own the next turn number.
+        pending = ctx.draft and not getattr(ctx.session, "committed_this_turn", True)
+        ctx.session.pending_pull = (seen["offer"], ctx.session.turn_no + (1 if pending else 0), clock())
+        return describe_offer(seen)
+
+    def open_pull(args: dict, ctx: ToolContext) -> str:
+        allow(ctx)
+        waiting = getattr(ctx.session, "pending_pull", None)
+        if waiting is None:
+            raise ToolFailed("No pull request is waiting. Call propose_changes first, then ask the user.")
+        offer, turn_no, at = waiting
+        if clock() - at > OFFER_SECONDS:
+            ctx.session.pending_pull = None
+            raise ToolFailed("That was too long ago. Call propose_changes again, so the user sees what it holds now.")
+        words = ctx.said if ctx.said is not None else ctx.asked or ""
+        if ctx.session.turn_no <= turn_no or not _AGREED.search(words) or _REFUSED.search(words):
+            raise ToolFailed("Nothing was sent: the user hasn't agreed to it yet. Ask: should I open the pull request?")
+        go(ctx)
+        done = work.tell("/pull/open", json.dumps({"offer": offer}))
+        ctx.session.pending_pull = None
+        ctx.back("qwen:pr")
+        return (f"Pull request {done['number']} " + ("has the new changes added." if done.get("updated") else "is open on GitHub.")
+                + f" It is at {done['url']} . Nothing is merged: the user reviews it and merges it there. Say its number, not the address.")
+
     shared = {"typed_ok": True, "thinks": True, "backs_figures": False}
     return [
         Tool("open_qwen_code",
@@ -320,7 +375,7 @@ def qwen_tools(work: QwenWork, people=None) -> list[Tool]:
              "Give Qwen Code a job. It works in your own box, with or without the pane open: it reads, writes, runs and tests "
              "code (a copy of your own code is in ~/friday-py), runs programs, does calculations and data work, and "
              "looks things up on public web pages. It has skills called by name at the start of the request: /review, "
-             "/simplify, /dataviz, /loop. It can't reach the home network or the user's files, and can't push. Write the "
+             "/simplify, /dataviz, /loop. It can't reach the home network or the user's files, and can't push; propose_changes does that. Write the "
              "request in full: it hears nothing of this conversation. It takes a while; the result comes later.",
              {"type": "object", "properties": {"request": {"type": "string", "description": "The whole job, in plain words."}},
               "required": ["request"]},
@@ -329,4 +384,15 @@ def qwen_tools(work: QwenWork, people=None) -> list[Tool]:
              stop_it, timeout_s=15, changes_state=True, note="stopped Qwen Code", **shared),
         Tool("qwen_code_status", "What Qwen Code was asked, what it did, whether tests passed, and what it said.", _NONE,
              status, timeout_s=15, note="checked on Qwen Code", **shared),
+        Tool("propose_changes",
+             "Look at what was changed in your copy of the code, to offer it to the user as a pull request. Sends nothing. "
+             "Call qwen_code_status first if you don't know what was done. Then tell the user what it holds and ask.",
+             {"type": "object", "properties": {
+                 "title": {"type": "string", "description": "What the change does, in under ten words."},
+                 "summary": {"type": "string", "description": "What was changed and why, and how it was tested, for the reviewer."}},
+              "required": ["title", "summary"]},
+             propose, timeout_s=PULL_SECONDS + 10, changes_state=True, note="looked at the changes", **shared),
+        Tool("open_pull_request",
+             "Open the pull request that propose_changes looked at, only after the user said yes to it. You can't merge it.", _NONE,
+             open_pull, timeout_s=PULL_SECONDS + 10, changes_state=True, note="opened a pull request", **shared),
     ]

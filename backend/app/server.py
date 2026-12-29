@@ -65,6 +65,7 @@ from app.truth import (
 )
 from app.tools.clock import now_line
 from app.tools.levels import EXPIRES_SECONDS, Proposal
+from app.tools.qwen import OFFER_SECONDS
 from app.memory.voicelevels import DEFAULT_BETWEEN
 from app.voices import (
     HER_NAME_FIRST, LEVEL_SHARE, NOT_THEIRS, PIECE_CHUNKS, STEP_CHUNKS, THEIRS, Piece, Voices, for_her, keep, only_stop,
@@ -463,6 +464,8 @@ class VoiceSession:
         self.no_extract = False
         # (person_id, turn_no, at) while a removal waits for a yes.
         self.pending_removal: tuple[int, int, float] | None = None
+        # (offer, turn_no, at) while a pull request waits for a yes.
+        self.pending_pull: tuple[str, int, float] | None = None
         # The latest guest heard or made this session (the admin may name them).
         self.last_guest_id: int | None = None
 
@@ -1822,9 +1825,30 @@ def awaits_yes(session, clock: Callable[[], float] = time.monotonic) -> str | No
     removal = getattr(session, "pending_removal", None)
     if removal is not None and clock() - removal[2] <= EXPIRES_SECONDS:
         return "yes"
+    if pull_waits(session, clock):
+        return "yes"
     changed = getattr(session, "level_changed_at", None)
     if changed is not None and clock() - changed <= LEVEL_UNDO_WINDOW_SECONDS:
         return "undo"
+    return None
+
+
+def pull_waits(session, clock: Callable[[], float] = time.monotonic) -> bool:
+    waiting = getattr(session, "pending_pull", None)
+    return waiting is not None and clock() - waiting[2] <= OFFER_SECONDS
+
+
+_PULL = re.compile(r"\bpull\s+request\b|\bPR\b", re.IGNORECASE)
+_SEND_IT = re.compile(r"\b(?:open|send|submit|create)\b", re.IGNORECASE)
+
+
+def pull_intent(transcript: str, session, last_reply: str = "", clock: Callable[[], float] = time.monotonic) -> str | None:
+    """open_pull_request when one waits and the words plainly agree to it."""
+    if not pull_waits(session, clock) or _NEGATE.search(transcript) or _NOT_AN_ORDER.search(transcript):
+        return None
+    if _PULL.search(last_reply) and (_plain_yes(transcript) or _SEND_IT.search(transcript)) \
+            or _PULL.search(transcript) and _SEND_IT.search(transcript):
+        return "open_pull_request"
     return None
 
 
@@ -1971,7 +1995,8 @@ def forced_tool(transcript: str, session, last_reply: str = "",
     if level is not None:
         return level
     # Asked plainly for the time she would often guess first, and be caught.
-    return name_intent(transcript) or (work_intent(transcript, last_reply, working) if work else None) \
+    return name_intent(transcript) or (pull_intent(transcript, session, last_reply, clock)
+                                       or work_intent(transcript, last_reply, working) if work else None) \
         or ("current_time" if _TIME_NOW.search(transcript) else None)
 
 

@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import struct
+import sys
 import termios
 from collections.abc import Callable
 from pathlib import Path
@@ -25,6 +26,7 @@ TALK_SECONDS = 30.0    # starting Qwen Code takes a few of them
 TALK_BYTES = 64 * 1024 # the most the box may answer
 ASK_BYTES = 32 * 1024  # the most that is passed on
 STUCK_SECONDS = 20     # a step came back, the model isn't asked, nothing more happens
+PULL_SECONDS = 140     # fetching, and on GitHub's side making the fork
 LEAVE = b"\x1b[9999~"  # tmux.conf: this viewer goes, the session stays
 LEAVE_SECONDS = 3.0
 SIZE_SECONDS = 5.0     # how long to wait for the viewer's first size
@@ -80,6 +82,25 @@ async def talk_to_box(*what: str, words: bytes = b"") -> dict:
                 process.kill()
             await process.wait()
     return {"ok": False, "why": "My box isn't running." if process.returncode in (125, 126, 127) else "My box didn't answer."}
+
+
+async def pull(what: str, words: bytes) -> dict:
+    """The gatekeeper (pulls.py), in a process of its own: only that one ever holds her token."""
+    process = await asyncio.create_subprocess_exec(
+        sys.executable, "-m", "gate.pulls", what, cwd=Path(__file__).resolve().parents[1], start_new_session=True,
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
+    try:
+        told, _ = await asyncio.wait_for(process.communicate(words), PULL_SECONDS)
+        return json.loads(told)
+    except TimeoutError:
+        return {"ok": False, "why": "The pull request took too long. Look on GitHub before trying again."}
+    except ValueError:
+        return {"ok": False, "why": "Something went wrong with the pull request."}
+    finally:
+        if process.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, 9)
+            await process.wait()
 
 
 def view(start: str) -> list[str]:
@@ -164,8 +185,8 @@ class Terminal:
 
 class ScreenGate:
     def __init__(self, hold: Hold, working: Callable[[], bool] = lambda: False, ask=ask_box, command=view,
-                 talk=talk_to_box):
-        self._hold, self._working, self._ask, self._command, self._talk = hold, working, ask, command, talk
+                 talk=talk_to_box, pull=pull):
+        self._hold, self._working, self._ask, self._command, self._talk, self._pull = hold, working, ask, command, talk, pull
 
     async def __call__(self, scope, receive, send) -> None:
         if scope["type"] == "lifespan":
@@ -197,6 +218,12 @@ class ScreenGate:
                 status = 413
             else:
                 status, body = 200, json.dumps(await self._talk("ask", words=words)).encode()
+        elif what in (("POST", "/pull/look"), ("POST", "/pull/open")):
+            words = await _body(receive)
+            if words is None:
+                status = 413
+            else:
+                status, body = 200, json.dumps(await self._pull(scope["path"].rpartition("/")[2], words)).encode()
         else:
             status = 404
         await send({"type": "http.response.start", "status": status, "headers": [

@@ -37,6 +37,7 @@ case "${1:-}" in
   qwen)  need_running; need_code; shift
     [ $# -gt 0 ] || exec "$0" session
     exec "$ENGINE" exec -it -e TERM="${TERM:-xterm-256color}" -e COLORTERM="${COLORTERM:-truecolor}" -w "$CODE" "$NAME" qwen "$@" ;;
+  token) cd "$HERE/../../../workshop" && exec uv run --frozen python -m gate.pulls token ;;  # Friday's GitHub account
   status)
     if running; then
       echo "running"
@@ -57,5 +58,5 @@ case "${1:-}" in
     [ "$ENGINE" != podman ] || systemctl --user stop friday-workshop
     "$ENGINE" volume rm "$NAME"
     [ "$ENGINE" != podman ] || systemctl --user start friday-workshop ;;
-  *) echo "usage: workshop build | start | stop | shell | qwen [options] | session [new|continue|attach] | status | reset" >&2; exit 2 ;;
+  *) echo "usage: workshop build | start | stop | shell | qwen [options] | session [new|continue|attach] | token | status | reset" >&2; exit 2 ;;
 esac

@@ -214,6 +214,22 @@ def test_friday_talks_to_the_box():
     assert said == [("begin", "new", b""), ("begin", "continue", b""), ("stop", b""), ("begin", "fresh", b""), ("ask", "Größe".encode())]
 
 
+def test_pull_requests_go_through_the_gatekeeper(tmp_path, monkeypatch):
+    seen = []
+
+    async def pull(what, words):
+        seen.append((what, words))
+        return {"ok": True}
+    gate = ScreenGate(Hold(), ask=None, pull=pull)
+    answers = ask_gate(gate, ("POST", "/pull/look", b"{}"), ("POST", "/pull/open", b"{}"), ("POST", "/pull/token", b""), ("GET", "/pull/open", b""))
+    assert [a.status_code for a in answers] == [200, 200, 404, 404] and seen == [("look", b"{}"), ("open", b"{}")]
+    # The real one, as a process of its own.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert asyncio.run(screen.pull("look", b"{}")) == {"ok": False, "why": "It needs a title and a summary."}
+    monkeypatch.setattr(screen, "PULL_SECONDS", 0)
+    assert "took too long" in asyncio.run(screen.pull("look", b"{}"))["why"]
+
+
 @pytest.mark.parametrize("report,busy,state", [
     ({"state": "working", "now": None, "quiet": 60}, False, "stopped"),
     ({"state": "working", "now": None, "quiet": 60}, True, "working"),

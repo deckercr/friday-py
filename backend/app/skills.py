@@ -105,8 +105,9 @@ QWEN = Skill(
     "job in plain words, then say in one sentence that it's on it; a note appears in the chat when it ends, so never promise to speak up yourself. 'How is it going', 'is it done', 'what did it do': "
     "call qwen_code_status and answer in a sentence or two from the report. 'Stop it': call stop_qwen_code. The user's "
     "words come from speech recognition, so read 'Quinn code' or 'Queen code' as Qwen Code. Never say something was "
-    "asked, opened, finished, tested or fixed unless a tool said so this turn. You can't push code or open pull "
-    "requests yet; if asked, say so.",
+    "asked, opened, finished, tested or fixed unless a tool said so this turn. To put a finished change up as a "
+    "pull request: call propose_changes, tell the user what it holds, and ask; only after their yes call open_pull_request. "
+    "You can never merge one; the user does that on GitHub.",
 )
 _PROGRESS = re.compile(
     r"\bhow(?:'s|\s+is|\s+are)\s+(?:it|that|things|the\s+\w+)\b|\bis\s+(?:it|that)\s+(?:done|finished|ready|working|still)\b"
