@@ -38,8 +38,18 @@ def test_leaves_uppercase_runs():
 
 
 def test_separates_a_number_after_letters():
-    # "Qwen4" otherwise becomes one unknown word, "Qwenfour".
-    assert prepare("I run on Qwen4 and pg18.") == "I run on Qwen 4 and pg 18."
+    assert prepare("It has pg18.") == "It has pg 18."
+
+
+@pytest.mark.parametrize("written, said", [
+    ("I run on Qwen4-35B-A3B, served by Strata.", "I run on Qwen... 4, served by Strata."),
+    ("My model is Qwen4.", "My model is Qwen... 4."),
+    ("Qwen 4 and Qwen3.5 are models.", "Qwen... 4 and Qwen... 3.5 are models."),
+    ("Qwen Code is open.", "Qwen Code is open."),
+    ("Pages 4-35, a 24-hour RTX-3090 test", "Pages 4 35, a 24 hour RTX 3090 test"),
+])
+def test_her_model_and_numbers_do_not_run_together(written, said):
+    assert prepare(written) == said
 
 
 def test_leaves_ordinals_and_decades():
