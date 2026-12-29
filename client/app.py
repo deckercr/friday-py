@@ -1,11 +1,14 @@
 import base64
 import collections
+import io
+import json
 import math
 import os
 import subprocess
 import sys
 import threading
 import time
+import wave
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -20,6 +23,7 @@ from audio import MicStalled, Player, listen_chunks
 from connection import SETTINGS_PATH, ConnectionManager, renew_key
 from feed import FEED_PORT, LocalFeed, origin_of
 from find_mindforge import find_local, find_remote
+from heat import CHECK_SECONDS, COOL_C, HeatWatch, warning_text
 from mic_status import ECHO_CANCEL_SCRIPT, MicStatus
 from mic_tune import ChunkTap, MicTuner
 from page_proxy import NOT_PAIRED, PageProxy
@@ -29,6 +33,8 @@ from wake_listener import CHUNK_SAMPLES, SAMPLE_RATE, WakeWordListener
 from wake_word_model import OpenWakeWordModel
 from ws_client import SERVER_URL, connect_to_server
 
+# To try the heat warning without heating the card: a file holding a temperature.
+PRETEND_TEMP_PATH = Path.home() / ".local" / "state" / "friday" / "pretend-temp"
 MAX_TYPED_CHARS = 4000  # the backend ignores longer typed messages
 MODELS_DIR = os.path.join(os.path.dirname(__file__), "models")
 # A barge-in probe the backend never answers (e.g. the connection dropped)
@@ -112,6 +118,10 @@ class FridayApp:
         self._mic_tuner = mic_tuner
         self._muted = False
         self._voice_muted = False
+        self._mutes_asked: set[str] = set()  # "voice" and "mic", to mute once she has said so
+        self._heat = HeatWatch()
+        self._heat_temp: "int | None" = None  # the last reading that came through
+        self._heat_to_say = False
         # An audio job (restart, or switching the canceller's mic or speakers)
         # asked for while she was busy or another job ran; only the latest is kept.
         self._restart_lock = threading.Lock()
@@ -370,6 +380,31 @@ class FridayApp:
         except Exception as exc:  # noqa: BLE001 - the menu refreshes on its next open anyway
             print(f"Tray menu refresh failed ({exc})")
 
+    def _ask_mute(self, what, muted) -> None:
+        """She was asked to mute or unmute. Unmuting counts at once, so she is
+        heard saying so; muting waits until she has said it."""
+        whats = {"voice": {"voice"}, "mic": {"mic"}, "both": {"voice", "mic"}}.get(what) if isinstance(what, str) else None
+        if whats is None or not isinstance(muted, bool):
+            return
+        if muted:
+            self._mutes_asked |= whats
+            return
+        self._mutes_asked -= whats
+        if "voice" in whats:
+            self._set_voice_muted(False)
+        if "mic" in whats:
+            self._set_muted(False)
+
+    def _apply_mutes(self, stopped: bool) -> None:
+        """Her reply is over. When the user stopped her, the mic stays on until
+        their words are answered: muting it now would throw them away."""
+        if "voice" in self._mutes_asked:
+            self._mutes_asked.discard("voice")
+            self._set_voice_muted(True)
+        if "mic" in self._mutes_asked and not stopped:
+            self._mutes_asked.discard("mic")
+            self._set_muted(True)
+
     def _toggle_mute(self, icon=None, item=None) -> None:
         self._set_muted(not self._muted)
 
@@ -564,6 +599,7 @@ class FridayApp:
                 self._discard_client()
                 failed = True
             finally:
+                self._apply_mutes(stopped)
                 if failed and not answered and not stopped:
                     self._publish({"type": "failed", "id": message_id})
                 if not stopped:
@@ -747,6 +783,7 @@ class FridayApp:
 
             answered, failed, stopped, speaker_failed = self._play_reply(client, events)
         finally:
+            self._apply_mutes(stopped)
             # After a confirmed barge-in the listener has already moved on to
             # the user's new words; resetting it would throw them away.
             # A turn the listener cancelled is over for it already (it may be
@@ -801,6 +838,9 @@ class FridayApp:
                     continue
                 if kind == "window":
                     self._show_qwen(payload)
+                    continue
+                if kind == "mute":
+                    self._ask_mute(*payload)
                     continue
                 if self._barge_state() == "confirmed":
                     continue  # she stopped: drain the rest of the reply unplayed
@@ -1134,6 +1174,85 @@ class FridayApp:
                 time.sleep(backoff_seconds)
                 backoff_seconds = min(backoff_seconds * 2, 2.0)
 
+    # -- the heat warning. Its thread only looks and tells; the card and what
+    # runs on it are the user's to decide about.
+
+    def _check_heat(self, now: float) -> None:
+        temp = self._read_heat()
+        if temp is None:
+            return
+        self._heat_temp = temp
+        if temp < COOL_C:
+            self._heat_to_say = False
+        if self._heat.reading(temp, now):
+            text = warning_text(temp)
+            print(f"Heat warning: {temp} °C")
+            self._heat_to_say = True
+            self._publish({"type": "warning", "text": text})
+            self._notify(text)
+
+    def _read_heat(self) -> "int | None":
+        try:
+            return int(PRETEND_TEMP_PATH.read_text())
+        except (OSError, ValueError):
+            pass
+        try:
+            temp = json.loads(self._page.fetch("GET", "/api/status"))["gpu"]["temp_c"]
+        except Exception:  # noqa: BLE001 - out of reach or an odd answer: nothing is known
+            return None
+        return temp if isinstance(temp, int) else None
+
+    def _say_heat(self) -> None:
+        """Say the warning that waits, unless someone is talking (then later)."""
+        if not self._heat_to_say:
+            return
+        if self._voice_muted:
+            self._heat_to_say = False
+            return
+        if not self._listener.begin_typed_turn():
+            return
+        self._heat_to_say = False
+        try:
+            sound = self._page.fetch("POST", "/api/heat-warning", {"temp_c": self._heat_temp}, timeout=30)
+            with wave.open(io.BytesIO(sound)) as said:
+                rate, pcm = said.getframerate(), said.readframes(said.getnframes())
+            with self._reply_lock:
+                self._play_alone(rate, pcm)
+        except Exception as exc:  # noqa: BLE001 - it is in the chat and the notification already
+            print(f"Could not say the heat warning ({exc!r})")
+        finally:
+            self._listener.mark_sending_finished(answered=False)
+
+    def _play_alone(self, rate: int, pcm: bytes) -> None:
+        """Play something that is no reply. The listener isn't told she is
+        playing: there is no turn a voice over it could stop."""
+        player = Player()
+        self._listener.set_draining(True)
+        self._speaking = True
+        self._set_light()
+        try:
+            player.start_sentence(0, rate)
+            player.write(pcm)
+            player.wait_done(None)
+        finally:
+            self._speaking = False
+            self._set_light()
+            player.close()
+            self._listener.set_draining(False)
+
+    def _heat_loop(self) -> None:
+        checked = -CHECK_SECONDS
+        while True:
+            try:
+                now = time.monotonic()
+                if now - checked >= CHECK_SECONDS:
+                    checked = now
+                    self._check_heat(now)
+                self._say_heat()
+            except Exception as exc:  # noqa: BLE001 - keep watching
+                print(f"Heat check failed ({exc!r})")
+            time.sleep(1.0)
+
     def run(self) -> None:
         try:
             self._feed.start()
@@ -1146,6 +1265,7 @@ class FridayApp:
             if pairing.load() is None:
                 print(NOT_PAIRED)
             self._page.start()
+            threading.Thread(target=self._heat_loop, daemon=True, name="friday-heat").start()
             self._connection.start()
             self._ssh.start()
         self._send_next_typed()

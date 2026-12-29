@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 from websockets.asyncio.server import serve
 
 FEED_PORT = 8765
-HISTORY_TYPES = {"user", "reply", "reply_end", "dropped", "conversation_end", "pending", "sent", "failed"}
+HISTORY_TYPES = {"user", "reply", "reply_end", "dropped", "conversation_end", "pending", "sent", "failed", "warning"}
 COMMAND_TYPES = {"say", "end_conversation", "mute", "mute_voice", "restart_audio", "set_mic", "set_speakers", "set_mic_volume", "set_speakers_volume", "settings_open",
                  "server_mode", "server_save", "server_find", "new_key"}
 _QWEN_OPEN_SECONDS = 60  # a window still starting hears that the pane was asked for

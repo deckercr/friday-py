@@ -143,6 +143,12 @@ function startChat({ chat, input, send, light, speaker, codeTab, mind = null }, 
       if (partialBubble) partialBubble.remove();
       partialBubble = null;
     },
+    warning(ev) {
+      const el = document.createElement("div");
+      el.className = "note warning";
+      el.textContent = ev.text;
+      chat.appendChild(el);
+    },
     conversation_end() {
       replyBubble = null;
       const el = document.createElement("div");

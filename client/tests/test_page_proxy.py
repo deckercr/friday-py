@@ -95,3 +95,11 @@ def test_a_taken_port_falls_back(proxy):
 def test_the_page_can_never_get_a_key(proxy, mindforge, path):
     assert ask(proxy, path, "POST", b"", Origin=proxy.origin)[0].status in (403, 404)
     assert mindforge.asked == []
+
+
+def test_the_tray_asks_for_itself(proxy, mindforge):
+    assert proxy.fetch("POST", "/api/heat-warning", {"temp_c": 88}) == mindforge.body
+    assert mindforge.asked[0][:2] == ("POST", "/api/heat-warning") and mindforge.asked[0][3] == b'{"temp_c": 88}'
+    mindforge.key = "another"
+    with pytest.raises(ValueError):
+        proxy.fetch("GET", "/api/status")
