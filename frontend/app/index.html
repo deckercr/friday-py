@@ -137,6 +137,8 @@
           <span id="speakers-volume-val">—</span></div>
         <div class="row"><span class="grow">Mute mic</span>
           <button type="button" id="mute-switch" class="switch" role="switch" aria-checked="false" aria-label="Mute mic" disabled><span class="knob"></span></button></div>
+        <div class="row"><span class="grow">Mute voice <span class="hint">(replies are only written)</span></span>
+          <button type="button" id="voice-switch" class="switch" role="switch" aria-checked="false" aria-label="Mute voice" disabled><span class="knob"></span></button></div>
         <div class="row"><span class="grow" id="audio-status"></span>
           <button type="button" id="restart-audio" disabled>Restart audio</button></div>
         <div class="hint" id="tray-note" hidden>This needs the tray app.</div>
@@ -176,7 +178,7 @@
       <canvas id="avatar"></canvas>
       <div class="avatar-loading" id="avatar-loading"><div class="label">Loading Friday…</div><div class="bar"><div class="fill" id="avatar-fill"></div></div><div class="pct" id="avatar-pct"></div></div>
     </div>
-    <div class="light" id="light"><span class="dot"></span><span class="word">idle</span></div>
+    <div class="light" id="light"><span class="dot"></span><span class="word">idle</span><span class="hush" hidden>voice muted</span></div>
     <div class="speaker" id="speaker"></div>
     <div class="minds" id="minds" aria-live="off">
       <div class="mind" data-mind="memory" title="Whether she took anything from her memory for this answer"><span class="dot"></span><b>Memory</b><span class="word">not used</span></div>

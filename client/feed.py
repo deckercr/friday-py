@@ -12,7 +12,7 @@ from websockets.asyncio.server import serve
 
 FEED_PORT = 8765
 HISTORY_TYPES = {"user", "reply", "reply_end", "dropped", "conversation_end", "pending", "sent", "failed"}
-COMMAND_TYPES = {"say", "end_conversation", "mute", "restart_audio", "set_mic", "set_speakers", "set_mic_volume", "set_speakers_volume", "settings_open",
+COMMAND_TYPES = {"say", "end_conversation", "mute", "mute_voice", "restart_audio", "set_mic", "set_speakers", "set_mic_volume", "set_speakers_volume", "settings_open",
                  "server_mode", "server_save", "server_find", "new_key"}
 _QWEN_OPEN_SECONDS = 60  # a window still starting hears that the pane was asked for
 _CLIENT_QUEUE_LIMIT = 1000  # a client this far behind is dropped
@@ -35,6 +35,7 @@ class LocalFeed:
         self._qwen_asked: float | None = None
         self._state = "idle"
         self._muted = False
+        self._voice: dict | None = None
         self._speaker: "dict | None" = None  # the last speaker event worth showing, for a new window
         self._mic_status: "dict | None" = None  # the latest mic_status event, for a new window
         self._server: "dict | None" = None  # the latest server event, for a new window
@@ -150,6 +151,8 @@ class LocalFeed:
     def _broadcast(self, event: dict) -> None:
         if event.get("type") == "speaker" and event.get("reason") != "too_short":
             self._speaker = event  # a too-short turn leaves the last line as it was
+        if event.get("type") == "voice":
+            self._voice = event
         if event.get("type") == "server":
             self._server = event
         if event.get("type") in HISTORY_TYPES:
@@ -178,6 +181,8 @@ class LocalFeed:
         queue.put_nowait(json.dumps({"type": "history", "events": list(self._history)}))
         queue.put_nowait(json.dumps({"type": "state", "state": self._state}))
         queue.put_nowait(json.dumps({"type": "mic", "muted": self._muted}))
+        if self._voice is not None:
+            queue.put_nowait(json.dumps(self._voice))
         if self._mic_status is not None:
             queue.put_nowait(json.dumps(self._mic_status))
         if self._server is not None:

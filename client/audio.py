@@ -183,6 +183,7 @@ class Player:
         self._reopening = False
         self._closed = False
         self._started = 0
+        self.silent = False  # her voice is muted: what is queued counts as said, unheard and at once
 
     # -- producer side (any thread except the audio callback) --
 
@@ -345,9 +346,21 @@ class Player:
         out = bytearray()
         reopen_rate = None
         with self._lock:
-            if not self._paused:
+            if self.silent and not self._paused:
+                for seg in self._segments:
+                    if seg.data and not seg.started:
+                        seg.started = True
+                        self._started += 1
+                    seg.data.clear()
+                while len(self._segments) > 1:
+                    self._segments.popleft()
+                self._playing = False
+            elif not self._paused:
                 while len(out) < want and self._segments:
                     seg = self._segments[0]
+                    if not seg.data and len(self._segments) > 1:
+                        self._segments.popleft()
+                        continue
                     if seg.rate != self._rate:
                         # Old-rate audio has fully drained; swap streams off
                         # this thread.
@@ -355,9 +368,6 @@ class Player:
                             reopen_rate = seg.rate
                         break
                     if not seg.data:
-                        if len(self._segments) > 1:
-                            self._segments.popleft()
-                            continue
                         break
                     take = seg.data[: want - len(out)]
                     del seg.data[: len(take)]

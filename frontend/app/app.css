@@ -77,6 +77,8 @@ body { background: #14161c; color: #dfe3ea; font: 13px system-ui, sans-serif; }
 .codecard pre code.hljs { background: #171a21; font: 12px ui-monospace, monospace; white-space: pre; }
 .bubble .toolnote { color: #8a93a3; font-size: 11px; margin-top: 4px; }
 .viewcode { display: block; margin-top: 6px; background: #2f4a7a; color: #fff; border: 0; border-radius: 6px; padding: 3px 10px; font: 11px system-ui, sans-serif; cursor: pointer; }
+.light .hush { color: #e5a07b; }
+.light .hush[hidden] { display: none; }
 .light.muted .dot { background: #5c7a99; }
 .light.nomic .dot { background: #e06c75; }
 .light.nomic .word { color: #e5a07b; }

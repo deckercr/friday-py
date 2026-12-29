@@ -1356,7 +1356,7 @@ def test_tray_menu_has_open_friday_first():
     launcher = _FakeLauncher()
     app = FridayApp(server_url="ws://test", wake_models=[], window_launcher=launcher)
     items = list(app._icon.menu.items)
-    assert [item.text for item in items] == ["Open Friday", "Mute mic", "End conversation", "Quit Friday"]
+    assert [item.text for item in items] == ["Open Friday", "Mute mic", "Mute voice", "End conversation", "Quit Friday"]
     assert items[0].default
     items[0](app._icon)
     assert launcher.events == ["open"]
@@ -2473,3 +2473,22 @@ def test_the_words_over_her_go_out_with_the_ordinary_limit_once_she_stopped(monk
     app._on_barge_in()
     app._settle_barge_in("interrupt_confirmed")
     assert waiting.limit == 300.0
+
+
+def test_mute_voice_reaches_the_reply_she_is_in_and_the_next(monkeypatch):
+    app, client, player, listener = _idle_app(monkeypatch)
+    feed = app._feed = FakeFeed()
+    app._on_feed_command({"type": "mute_voice", "on": True})
+    assert player.silent is True and _menu_item(app, "Mute voice").checked is True
+    assert {"type": "voice", "muted": True} in feed.events
+    _menu_item(app, "Mute voice")(app._icon)
+    assert player.silent is False and feed.events[-1] == {"type": "voice", "muted": False}
+
+
+def test_a_typed_message_is_answered_with_her_voice_muted(monkeypatch):
+    client = TextClient(_ANSWER)
+    app, feed = _typed_app(monkeypatch, client, state="listening")
+    app._on_feed_command({"type": "mute_voice", "on": True})
+    app._on_feed_command({"type": "say", "text": "hello there"})
+    _wait_for(lambda: feed.types()[-1:] == ["reply_end"])
+    assert "reply" in feed.types()

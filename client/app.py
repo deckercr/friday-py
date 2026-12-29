@@ -111,6 +111,7 @@ class FridayApp:
             mic_tuner = MicTuner(self._mic_tap)
         self._mic_tuner = mic_tuner
         self._muted = False
+        self._voice_muted = False
         # An audio job (restart, or switching the canceller's mic or speakers)
         # asked for while she was busy or another job ran; only the latest is kept.
         self._restart_lock = threading.Lock()
@@ -174,6 +175,7 @@ class FridayApp:
             menu=pystray.Menu(
                 pystray.MenuItem("Open Friday", self._open_window, default=True),
                 pystray.MenuItem("Mute mic", self._toggle_mute, checked=lambda item: self._muted),
+                pystray.MenuItem("Mute voice", self._toggle_voice, checked=lambda item: self._voice_muted),
                 pystray.MenuItem("End conversation", self._end_conversation),
                 *self._connection_menu(),
                 pystray.MenuItem("Quit Friday", self._quit),
@@ -316,6 +318,8 @@ class FridayApp:
             self._end_conversation()
         elif kind == "mute":
             self._set_muted(command.get("on") is True)
+        elif kind == "mute_voice":
+            self._set_voice_muted(command.get("on") is True)
         elif kind == "restart_audio":
             self._request_audio_restart()
         elif kind in DEVICE_COMMANDS:
@@ -348,6 +352,23 @@ class FridayApp:
                 self._publish({"type": "failed", "id": message_id})
                 return
             self._send_next_typed()
+
+    def _toggle_voice(self, icon=None, item=None) -> None:
+        self._set_voice_muted(not self._voice_muted)
+
+    def _set_voice_muted(self, muted: bool) -> None:
+        """Her replies are only written, also the one she is in the middle of."""
+        if muted == self._voice_muted:
+            return
+        with self._barge_lock:
+            self._voice_muted = muted
+            if self._player is not None:
+                self._player.silent = muted
+        self._publish({"type": "voice", "muted": muted})
+        try:
+            self._icon.update_menu()
+        except Exception as exc:  # noqa: BLE001 - the menu refreshes on its next open anyway
+            print(f"Tray menu refresh failed ({exc})")
 
     def _toggle_mute(self, icon=None, item=None) -> None:
         self._set_muted(not self._muted)
@@ -749,6 +770,7 @@ class FridayApp:
         answered = failed = stopped = speaker_failed = False
         player = Player()
         with self._barge_lock:
+            player.silent = self._voice_muted
             self._player, self._barge, self._played_unsent = player, None, None
             # An answer still owed to the last reply's timed-out probe
             # arrives before anything of this one (the backend reads one
