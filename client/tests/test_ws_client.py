@@ -60,7 +60,7 @@ def test_connect_uses_an_ipv4_socket_when_the_name_has_one():
 
     assert seen["target"] == ("mindforge.local", 8000)  # host names are case-insensitive
     assert seen["url"] == "ws://mindForge.local:8000/ws/session?client=tray&played=1&mind=1"
-    assert seen["kwargs"] == {"sock": sentinel, "max_queue": None}
+    assert seen["kwargs"] == {"sock": sentinel, "max_queue": None, "close_timeout": 2.0}
 
 
 def test_connect_falls_back_to_plain_connect_without_ipv4():
@@ -74,7 +74,7 @@ def test_connect_falls_back_to_plain_connect_without_ipv4():
 
     ws_client.connect_to_server("ws://[::1]:8000/ws/session", open_ipv4=lambda h, p, t: None, connector=connector)
 
-    assert seen["kwargs"] == {"max_queue": None}
+    assert seen["kwargs"] == {"max_queue": None, "close_timeout": 2.0}
 
 
 def test_ipv4_socket_is_none_when_the_name_has_no_ipv4_address(monkeypatch):

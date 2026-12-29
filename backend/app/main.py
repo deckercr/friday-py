@@ -1,4 +1,5 @@
 import os
+import ssl
 from dataclasses import replace
 from pathlib import Path
 
@@ -129,6 +130,13 @@ def serve(app, pairing: Pairing | None = None, run=uvicorn.run) -> None:
     machine itself is answered, without a key."""
     pairing = pairing or Pairing()
     if pairing.closed:
+        try:
+            ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(pairing.cert, pairing.key)
+        except OSError as problem:
+            # Still locked: losing a file never opens the door.
+            raise SystemExit(
+                f"Friday stays closed: her certificate can't be used ({problem}). Delete cert.pem and key.pem in "
+                f"{pairing.folder} if they are there, then run client/pair.py on the laptop to make new ones.") from None
         run(RequireKey(app, pairing), host=os.environ.get("FRIDAY_HOST", "127.0.0.1"), port=8000,
             ssl_certfile=str(pairing.cert), ssl_keyfile=str(pairing.key))
         return
