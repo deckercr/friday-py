@@ -30,7 +30,7 @@ import httpx
 MAX_BUNDLE = 20 * 1024 * 1024
 MAX_FILES = 300
 MAX_LINES = 20_000
-MAX_BYTES = 4 * 1024 * 1024  # of all the changed files, unpacked
+MAX_BYTES = 4 * 1024 * 1024  # of all the changed files, unpacked, before and after
 OFFER_SECONDS = 900
 FORK_SECONDS = 40
 TITLE_CHARS, SUMMARY_CHARS = 100, 4000
@@ -133,15 +133,14 @@ def changed(git: Git, base: str, tree: str) -> list[dict]:
     raw = git("diff-tree", "-r", "-z", "--raw", "--no-renames", base, tree).split("\0")
     files, blobs = [], []
     for about, path in zip(raw[0::2], raw[1::2]):
-        _, mode, _, blob, status = about.split()
+        _, mode, old, new, status = about.split()
         if not path.isprintable() or len(path) > 300:
             raise Refused("One of the file names can't be sent.")
         if _BARRED.search(path):
             raise Refused(f"{path} is not mine to change or publish. Take it out of the change first.")
         if mode not in ("100644", "100755", "000000"):
             raise Refused(f"{path} is a link or another repository, which I may not send.")
-        if status != "D":
-            blobs.append(blob)
+        blobs += [blob for blob in (old, new) if blob.strip("0")]  # both sides are in the patch
         files.append({"path": path, "what": {"A": "new", "D": "removed"}.get(status, "changed")})
     if not files:
         raise Refused("Nothing has been changed in my copy of the code.")

@@ -153,6 +153,15 @@ def test_a_huge_file_is_refused_unread(world, monkeypatch):
     assert "too big" in world.look()["why"] and not any("-p" in a or "--numstat" in a for a in ran)
 
 
+def test_removing_a_huge_file_is_refused_unread(world):
+    world.write("big.txt", "x" * (pulls.MAX_BYTES + 1) + "\n")
+    git(world.box, "add", "-A"), git(world.box, "commit", "-qm", "big"), git(world.box, "push", "-q", "origin", BASE)
+    (world.box / "big.txt").unlink()
+    assert "too big" in world.look()["why"]
+    world.write("big.txt", "small\n")
+    assert "too big" in world.look()["why"]
+
+
 def test_what_only_looks_like_a_secret_is_fine(world):
     world.write("k.py", "password = os.environ['X']\nurl = 'postgresql://postgres:test@localhost/x'\nx@example.com\ntoken = 'ghp_...'\n@app.get\n")
     assert world.look()["ok"]
