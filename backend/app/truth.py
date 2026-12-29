@@ -167,8 +167,11 @@ _WORK_CLAIMS = (
     # Only once one really began: the tool may bring the last one back.
     ("qwen:new", re.compile(
         r"\b(?:started|opened|created|began|begun|launched|got|have|is|it's|that's)\s+(?:\w+\s+){0,3}?(?:new|fresh|clean|blank|empty)\s+(?:(?:new|fresh|clean|blank|empty|and|coding|qwen|code)\s+){0,3}?(?:session|start|slate)\b"
-        r"|\b(?:new|fresh|clean)\s+(?:qwen(?:\s+code)?\s+)?session\s+(?:is|has\s+been|was)\b|\bstarted\s+(?:it\s+|qwen(?:\s+code)?\s+)?(?:fresh|over)\b"
-        r"|\bstarting\s+(?:clean|fresh)\b", re.IGNORECASE), _ANY),
+        r"|\b(?:new|fresh|clean)\s+(?:qwen(?:\s+code)?\s+)?session\s+(?:is\s+(?:now\s+|all\s+)*(?:ready|open|up|running|started|here|going|set|live)|(?:has\s+(?:now\s+)?(?:been\s+)?|was\s+)(?:started|opened|created|begun))\b|\bstarted\s+(?:it\s+|qwen(?:\s+code)?\s+)?(?:fresh|over)\b"
+        r"|\bstarting\s+(?:clean|fresh)\b"
+        # "Done. New session, clean slate."
+        r"|^\W*(?:(?:okay|ok|sure|done|alright|yes)\W+)*(?:(?:a|your)\s+)?(?:brand\s+)?(?:(?:new|fresh|clean)\s+(?:qwen\s+(?:code\s+)?)?session|(?:clean|blank|fresh)\s+slate)"
+        r"(?:'s)?\s*(?:$|[.,!;:\u2014\u2013-]|(?:started|opened|open|ready|up|coming|for\s+you|it\s+is)\b)", re.IGNORECASE), _ANY),
     # Each needs its own tool this turn: that a session is there says nothing of the pane.
     ("open_qwen_code", re.compile(
         r"\b(?:I'?ve|I\s+have|I)\s+(?:just\s+|now\s+)*(?:re)?opened\b"

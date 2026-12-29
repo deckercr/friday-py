@@ -1929,6 +1929,11 @@ _NEW_SESSION = re.compile(
     r"(?:(?:new|fresh|clean|empty|blank|coding|and|qwen(?:\s+code)?)\s+)*(?:session|one|qwen(?:\s+code)?)\b"
     r"(?!\s+(?:code\s+)?(?:file|folder|director|class|function|test|script|module|page|project|branch|id|key|token)\w*)|\bstart\s+(?:qwen(?:\s+code)?\s+)?(?:over|fresh)\b", re.IGNORECASE)
 _OFFERED_NEW = re.compile(r"\bstop\b[^?]*\b(?:new|fresh)\b[^?]*\?\W*$", re.IGNORECASE)
+# She just spoke of a new session, so "start a new one" is that, though Qwen Code wasn't named.
+_SPOKE_OF_NEW = re.compile(r"\b(?:new|fresh|clean)\s+(?:qwen(?:\s+code)?\s+)?session\b|\b(?:clean|blank)\s+slate\b|\bstart(?:ing)?\s+(?:over|fresh)\b", re.IGNORECASE)
+_OFFERED_ONE = re.compile(
+    r"\b(?:start|open|begin)\s+(?:(?:one|over|fresh)\b|(?:a|the)\s+(?:new|fresh|clean)\s+(?:qwen(?:\s+code)?\s+)?(?:one|session)\b)"
+    r"(?:(?!\bor\b)[^?.!])*\?\W*$", re.IGNORECASE)
 _TIME_NOW = re.compile(
     r"\bwhat(?:'s|\s+is)?\s+(?:the\s+)?(?:current\s+|exact\s+)?time(?:\s+is\s+it|\s+it\s+is)?(?:\s+(?:right\s+)?now|\s+please|\s+friday)*\W*$"
     r"|\b(?:tell|give)\s+me\s+the\s+time(?:\s+(?:right\s+)?now|\s+please)*\W*$|\b(?:do\s+you\s+have|have\s+you\s+got)\s+the\s+time\W*$",
@@ -1947,10 +1952,12 @@ def work_intent(transcript: str, last_reply: str = "", working: bool = False) ->
     named = bool(_QWEN_NAMED.search(transcript))
     # "it" is Qwen Code when she or the user just spoke of it.
     meant = named or bool(_QWEN_NAMED.search(last_reply))
-    if meant and _plain_yes(transcript) and not _NEGATE.search(transcript) and _OFFERED_NEW.search(last_reply):
+    new = bool(_SPOKE_OF_NEW.search(last_reply))
+    if _plain_yes(transcript) and not _NEGATE.search(transcript) \
+            and (meant and _OFFERED_NEW.search(last_reply) or new and _OFFERED_ONE.search(last_reply)):
         return "new_qwen_session"
     for part in re.split(r"[.?!,;]", transcript):
-        if (meant or "session" in part.lower()) and _NEW_SESSION.search(part) and not _NOT_AN_ORDER.search(part):
+        if (meant or new or "session" in part.lower()) and _NEW_SESSION.search(part) and not _NOT_AN_ORDER.search(part):
             return "new_qwen_session"
     for part in re.split(r"[.?!,;]|\bbut\b|\bwhile\b|\band\b", transcript):
         if _NOT_AN_ORDER.search(part):
