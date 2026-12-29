@@ -1916,7 +1916,9 @@ _PANE = r"(?:the\s+)?(?:qwen(?:\s+code)?(?!['\u2019]s)|pane)\b"
 _IT = r"(?:it|that|this)(?=\W*(?:$|(?:now|please|again|up|back|for\s+me|too|then|friday)\b))"
 # Said of the past, supposed or refused: "why did you close it", "don't open it", "is it open".
 _NOT_AN_ORDER = re.compile(
-    r"\b(?:don'?t|do\s+not|didn'?t|did|never|why|how|if|when|after|before|unless|is|was|are|were|leave|keep|without|instead)\b", re.IGNORECASE)
+    r"\b(?:don'?t|do\s+not|didn'?t|did|never|why|how|if|when|after|before|unless|is|was|are|were|leave|keep|without|instead)\b"
+    # Asked for advice: "should I start a new one?", "do I need to?", "would it help to?"
+    r"|\b(?:should|shall|must|do|does|would)\s+(?:i|we|it|qwen)\b|\bdo\s+you\s+(?:think|need|want)\b", re.IGNORECASE)
 _OPEN_IT, _CLOSE_IT = (
     (re.compile(rf"\b{verb}\s+{_PANE}", re.IGNORECASE), re.compile(rf"\b{verb}\s+{_IT}", re.IGNORECASE))
     for verb in (r"(?:(?:re)?open(?:\s+up)?|bring\s+up|pull\s+up|launch)", r"(?:close(?:\s+(?:up|out|down))?|hide|minimi[sz]e)"))
