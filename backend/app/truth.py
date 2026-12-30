@@ -431,6 +431,8 @@ class TruthCheck:
             for tool, pattern in _PROMISES:
                 if tool == "open_qwen_code" and "new_qwen_session" in self._tried:
                     continue  # that opened it
+                if tool == "new_qwen_session" and "qwen:new" in self._backed:
+                    continue  # a review pass got one with its job
                 if tool not in self._tried and pattern.search(sentence) and (
                         self.about_pane or tool == "open_pull_request" or (tool == "set_mute" and self.about_mute) or _QWEN.search(sentence)):
                     return tool

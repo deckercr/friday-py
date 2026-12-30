@@ -98,6 +98,8 @@ ENROLMENT = Skill(
 QWEN = Skill(
     "qwen code",
     re.compile(r"\bqwen\b|\b(?:new|fresh)\s+(?:coding\s+)?session\b|\byour\s+(?:own\s+)?(?:box|workshop|code|source)\b|\bpull\s+request\b"
+               # A pass of the review plan, which only Qwen Code does.
+               r"|\b(?:first|initial|second)\s+(?:review\s+)?pass\b|\breview\s+plan\b|\b(?:review|dis(?:prove|approve))\b[^.?!]*\bsection\b"
                r"|\b(?:search|look(?:ing)?\s+(?:it\s+|that\s+|this\s+)?up|find)\b[^.?!]*\b(?:web|online|internet)\b"
                r"|\b(?:web\s?site|web\s?page|url|https?)\b", _I),
     "working with Qwen Code, the coding program in your own box. 'Open' or 'close' it: call open_qwen_code or "
@@ -112,8 +114,8 @@ QWEN = Skill(
     "asked, opened, finished, tested or fixed unless a tool said so this turn. To put a finished change up as a "
     "pull request: call propose_changes, tell the user what it holds, and ask; only after their yes call open_pull_request. "
     "You can never merge one; the user does that on GitHub. In your box are the plan for reviewing your own code and its reports, by section. "
-    "You can't see them, Qwen Code can: when the user names the review plan, a section, or a second pass that disproves a section's "
-    "findings, pass that on in their words without asking which. 'Disapprove section one' means disprove its findings.",
+    "You can't see them, Qwen Code can: when the user names the review plan, a section, a first (initial) pass that reviews one, or a second pass that disproves its "
+    "findings, pass that on in their words without asking which. Such a pass gets a new session by itself, so never call new_qwen_session for it; say it's on it 'in a new session' when the tool says so. 'Disapprove section one' means disprove its findings.",
 )
 _PROGRESS = re.compile(
     r"\bhow(?:'s|\s+is|\s+are)\s+(?:it|that|things|the\s+\w+)\b|\bis\s+(?:it|that)\s+(?:done|finished|ready|working|still)\b"

@@ -583,3 +583,78 @@ def test_a_job_for_the_web_is_told_how_to_search():
     run(box(gate), "ask_qwen_code", request="Search the web for the newest Python")
     run(box(gate), "ask_qwen_code", request="Fix the clock")
     assert "duckduckgo.com" in gate.seen[0][1] and gate.seen[1][1] == "Fix the clock"
+
+
+USED = {**DONE, "asked": "Review section 4"}
+UNUSED = {**DONE, "state": "idle", "asked": "", "said": "", "steps": [], "count": 0, "tests": None}
+CLOSED = {**USED, "session": False}
+PASS = "Follow the review plan and do the second pass that disproves the findings of section 5."
+
+
+@pytest.mark.parametrize("report,seen,says", [
+    (USED, [("/begin/fresh", ""), ("/ask", PASS)], "in a new session"),
+    (UNUSED, [("/ask", PASS)], "still unused"),
+    (CLOSED, [("/ask", PASS)], "in a new session")])
+def test_a_review_pass_gets_a_session_nothing_was_asked_in(report, seen, says):
+    gate, shown, truth = Gate(report, {"ok": True, "started": report is not UNUSED}), [], pane("ask_qwen_code")
+    text, status = run(box(gate), "ask_qwen_code", ToolContext(typed=True, window=shown.append, back=truth.back), request=PASS)
+    assert status == "ok" and gate.seen == seen and says in text
+    assert shown == ([] if report is UNUSED else ["refresh"])
+    assert truth.check("I've started a new session.") == ("work" if report is UNUSED else None)
+
+
+@pytest.mark.parametrize("request_,said,new", [
+    ("Start a code review of section 5 of the review plan.", None, True),
+    ("Review section five.", None, True),
+    ("Follow the review plan in your folder and do the next section.", None, True),
+    ("Check the instructions in the folder and run a second pass that disproves the findings of section 4. Don't fix anything.", None, True),
+    ("Disprove section 5.", "Friday, disapprove section five", True),
+    # Her words left it out, the user's hold it.
+    ("Check the folder's instructions and start on it.", "Start the initial pass on section five", True),
+    ("Fix the findings from the second pass on section 5.", None, False),
+    ("Tell me what the second pass on section 5 found.", None, False),
+    ("Summarise the review of section 4.", None, False),
+    ("Continue the second pass on section 5.", None, False),
+    ("Do the second pass on section 5.", "Do the second pass on section five in the same session", False),
+    ("Make a second pass over the function you just wrote.", None, False),
+    ("Add a test for the clock section of the page.", None, False),
+    ("Review what you just changed.", None, False)])
+def test_which_jobs_are_review_passes(request_, said, new):
+    gate = Gate(USED, {"ok": True, "started": True})
+    run(box(gate), "ask_qwen_code", ToolContext(typed=True, said=said, asked=said), request=request_)
+    assert (("/begin/fresh", "") in gate.seen) is new and gate.seen[-1] == ("/ask", request_)
+
+
+def test_a_review_pass_never_ends_work_unasked():
+    gate, truth = Gate(WORKING, {"ok": True, "started": True}), pane("ask_qwen_code")
+    text, status = run(box(gate), "ask_qwen_code", ToolContext(typed=True, asked="Start the second pass", back=truth.back), request=PASS)
+    assert status == "error" and gate.seen == [] and "Fix the clock" in text and "Nothing was passed on" in text
+    assert truth.check("Qwen Code is still working on the clock.") is None
+    asked = "Stop it and start the second pass"
+    assert run(box(gate), "ask_qwen_code", ToolContext(typed=True, said=asked, asked=asked), request=PASS)[1] == "ok"
+    assert gate.seen == [("/stop", ""), ("/begin/fresh", ""), ("/ask", PASS)]
+
+
+def test_a_pass_that_did_not_get_its_new_session_is_not_passed_on():
+    gate = Gate(USED, {"ok": True, "started": False})
+    text, status = run(box(gate), "ask_qwen_code", request=PASS)
+    assert status == "error" and gate.seen == [("/begin/fresh", "")] and "Nothing was passed on" in text
+
+
+def test_the_skill_leaves_the_new_session_to_the_tool():
+    assert "gets a new session by itself" in QWEN.how_to
+
+
+def test_saying_she_starts_a_new_session_for_a_pass_asks_for_no_other_tool():
+    truth = pane("ask_qwen_code")
+    truth.back("qwen:new")
+    assert truth.promised(["I'm starting a new session for it."]) != "new_qwen_session"
+    assert pane("ask_qwen_code").promised(["I'm starting a new session for it."]) == "new_qwen_session"
+
+
+@pytest.mark.parametrize("words,loads", [
+    ("Start the second pass on section five", True), ("Friday, start the initial pass on section 5.", True), ("Review section six", True),
+    ("Disapprove section one", True), ("Do the next section of the review plan", True), ("Start the second pass", True),
+    ("What's in the produce section?", False), ("I'll pass on dessert", False), ("Give me a review of that movie", False)])
+def test_the_skill_loads_for_a_review_pass_without_qwen_named(words, loads):
+    assert (QWEN in skills_for(words, None)) is loads
