@@ -198,6 +198,34 @@ def test_a_muted_voice_only_writes_it(monkeypatch):
     assert player.writes == [] and len(feed.events) == 1
 
 
+def test_it_is_not_said_after_a_long_time_without_readings(monkeypatch):
+    page = Page()
+    app, _, player = _heat_app(monkeypatch, page, idle=False)
+    _heat_up(app)
+    page.broken = True
+    app._check_heat(60)
+    assert app._heat_to_say == "hot"  # a short gap changes nothing
+    app._check_heat(100)
+    page.broken, app._listener.idle = False, True
+    app._say_heat()
+    assert player.writes == []
+
+
+def test_muting_her_voice_silences_the_warning_too(monkeypatch):
+    page = Page()
+    app, _, player = _heat_app(monkeypatch, page)
+    seen = []
+    player.write = lambda pcm: (seen.append(player.silent), app._set_voice_muted(not app._voice_muted), seen.append(player.silent))
+    _heat_up(app)
+    app._say_heat()
+    assert seen == [False, True]
+    fetch = page.fetch
+    page.fetch = lambda *a, **k: (app._set_voice_muted(True), fetch(*a, **k))[1]  # while its sound is fetched
+    app._voice_muted, app._heat_to_say = False, "hot"
+    app._say_heat()
+    assert seen[2] is True
+
+
 @pytest.mark.parametrize("sound", [b"not a wav", b""])
 def test_no_sound_still_leaves_the_other_two(monkeypatch, sound):
     app, feed, player = _heat_app(monkeypatch, Page(sound=sound))

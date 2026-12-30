@@ -23,7 +23,7 @@ from audio import MicStalled, Player, listen_chunks
 from connection import SETTINGS_PATH, ConnectionManager, renew_key
 from feed import FEED_PORT, LocalFeed, origin_of
 from find_mindforge import find_local, find_remote
-from heat import CHECK_SECONDS, COOL_C, HeatWatch, all_clear_text, warning_text
+from heat import CHECK_SECONDS, COOL_C, GAP_SECONDS, HeatWatch, all_clear_text, warning_text
 from mic_status import ECHO_CANCEL_SCRIPT, MicStatus
 from mic_tune import ChunkTap, MicTuner
 from page_proxy import NOT_PAIRED, PageProxy
@@ -121,7 +121,9 @@ class FridayApp:
         self._mutes_asked: set[str] = set()  # "voice" and "mic", to mute once she has said so
         self._heat = HeatWatch()
         self._heat_temp: "int | None" = None  # the last reading that came through
+        self._heat_read_at = 0.0
         self._heat_to_say: "str | None" = None  # "hot" or "cool"
+        self._heat_player: "Player | None" = None  # while she says it
         # An audio job (restart, or switching the canceller's mic or speakers)
         # asked for while she was busy or another job ran; only the latest is kept.
         self._restart_lock = threading.Lock()
@@ -372,8 +374,9 @@ class FridayApp:
             return
         with self._barge_lock:
             self._voice_muted = muted
-            if self._player is not None:
-                self._player.silent = muted
+            for player in (self._player, self._heat_player):
+                if player is not None:
+                    player.silent = muted
         self._publish({"type": "voice", "muted": muted})
         try:
             self._icon.update_menu()
@@ -1180,8 +1183,10 @@ class FridayApp:
     def _check_heat(self, now: float) -> None:
         temp = self._read_heat()
         if temp is None:
+            if now - self._heat_read_at > GAP_SECONDS:
+                self._heat_to_say = None  # nobody knows whether it still holds
             return
-        self._heat_temp = temp
+        self._heat_temp, self._heat_read_at = temp, now
         if self._heat_to_say == ("hot" if temp < COOL_C else "cool"):
             self._heat_to_say = None  # it waited too long and no longer holds
         news = self._heat.reading(temp, now)
@@ -1233,6 +1238,8 @@ class FridayApp:
         """Play something that is no reply. The listener isn't told she is
         playing: there is no turn a voice over it could stop."""
         player = Player()
+        with self._barge_lock:
+            self._heat_player, player.silent = player, self._voice_muted
         self._listener.set_draining(True)
         self._speaking = True
         self._set_light()
@@ -1241,6 +1248,8 @@ class FridayApp:
             player.write(pcm)
             player.wait_done(None)
         finally:
+            with self._barge_lock:
+                self._heat_player = None
             self._speaking = False
             self._set_light()
             player.close()
