@@ -13,12 +13,16 @@ from tests.test_server import FakeStt, FakeTts, ScriptedToolLlm, _read_turn, _te
 
 ORDERS = ["Mute your voice.", "Friday, mute the mic.", "mute both", "Unmute yourself.", "Turn your mic back on.",
           "Can you mute your voice, please?", "Turn off the microphone", "Mute your voice and the mic.", "Don't worry, mute the mic.",
-          "Un-mute the mic", "Mute both of them", "Switch your voice off", "It's late, so mute your voice", "I said mute the mic"]
+          "Un-mute the mic", "Mute both of them", "Switch your voice off", "It's late, so mute your voice", "I said mute the mic",
+          "I just said mute the mic", "Friday, I already told you to mute the mic", "That's what Mom said. Mute the mic.",
+          "Mom said hi, mute the mic"]
 BARE = ["Mute.", "unmute", "Friday, unmute please.", "Mute now"]
 NOT_ORDERS = ["Be quiet.", "Stop talking.", "Mute the TV.", "Are you muted?", "Don't mute the mic.", "Is the mic on?",
               "Why did you mute your voice?", "Should I mute the mic?", "How do I mute the mic on my phone?",
               "Mute both TVs", "Turn off the lights", "Your voice is nice", "Mute the mic on the TV", "He is a deaf mute",
-              "Never, ever mute the mic.", "Do not, mute the mic", "He said 'mute the mic'.", "She told me, mute your voice.", "Allie's teacher, she said to mute the mic"]
+              "Never, ever mute the mic.", "Do not, mute the mic", "He said 'mute the mic'.", "She told me, mute your voice.", "Allie's teacher, she said to mute the mic",
+              "Mom said mute the mic", "Mom said to mute the mic", "The doctor said, mute your voice", "Dad told me to mute the mic",
+              "Rick just said mute the mic", "My wife wants me to mute the mic", "Allie has asked you to mute your voice"]
 
 
 @pytest.mark.parametrize("text", ORDERS)

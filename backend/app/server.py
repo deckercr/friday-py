@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 
 import numpy as np
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from starlette.websockets import WebSocketState
 
 from app.activity import TurnActivity
 from app.protocol import (
@@ -358,26 +359,42 @@ class PendingTurn:
 class _LockedSocket:
     """Serializes every send of a session: the turn task and probe replies share
     one socket. A send given `unless` is skipped once that event is set, checked
-    under the lock, so nothing of a reply goes out after interrupt_confirmed."""
+    under the lock, so nothing of a reply goes out after interrupt_confirmed.
+    Once the client has gone nothing is sent any more, and `gone` says so; the
+    session itself ends when it next listens."""
 
     def __init__(self, websocket):
         self._ws = websocket
         self._lock = asyncio.Lock()
+        self.gone = False
+
+    async def _send(self, send, data) -> bool:
+        if self.gone:
+            return False
+        try:
+            await send(data)
+        except (WebSocketDisconnect, RuntimeError) as exc:
+            # Which one depends on who noticed first; any other failure is an error.
+            if not isinstance(exc, WebSocketDisconnect) and WebSocketState.DISCONNECTED not in (
+                    getattr(self._ws, "client_state", None), getattr(self._ws, "application_state", None)):
+                raise
+            logger.info("the client has gone")
+            self.gone = True
+            return False
+        return True
 
     async def send_text(self, data: str, unless: threading.Event | None = None) -> bool:
         """Send, unless `unless` is set; True when it was sent."""
         async with self._lock:
             if unless is not None and unless.is_set():
                 return False
-            await self._ws.send_text(data)
-            return True
+            return await self._send(self._ws.send_text, data)
 
     async def send_bytes(self, data: bytes, unless: threading.Event | None = None) -> bool:
         async with self._lock:
             if unless is not None and unless.is_set():
                 return False
-            await self._ws.send_bytes(data)
-            return True
+            return await self._send(self._ws.send_bytes, data)
 
 
 @dataclass
@@ -1993,6 +2010,29 @@ _HOW_IS_QWEN = re.compile(
     r"\bhow(?:'s|\s+is|\s+are)\b[^.?!]*\bqwen\b|\bqwen(?:\s+code)?(?:'s|\s+is)?\s+(?:done|finished|ready|doing|still\s+\w+ing)\b", re.IGNORECASE)
 
 
+_SAID = re.compile(
+    r"\b(?:said|says|told|tells|asked|asks|wants|wrote|texted)\b(?:[^\w.?!]+(?:(?:me|us|you|him|her|them|friday)\b|\w+(?=\s+to\b)))?(?:\s+to)?[^\w.?!]*$",
+    re.IGNORECASE)
+_BY_THE_SPEAKER = re.compile(
+    r"(?:^|\b(?:i|we|you)(?:['\u2019]\w+)?(?:\s+(?:already|just|also|only|really|clearly|have|had))*)\W*$", re.IGNORECASE)
+
+
+def _someone_elses(before: str) -> bool:
+    """Do the words before an order make it another person's ("Mom told me to")?
+    "I said" keeps it the speaker's own."""
+    said = _SAID.search(before)
+    return bool(said) and not _BY_THE_SPEAKER.search(before[:said.start()])
+
+
+def _parts(pattern: str, text: str):
+    """The pieces of text between the matches of pattern, each with where it starts."""
+    at = 0
+    for gap in re.finditer(pattern, text):
+        yield at, text[at:gap.start()]
+        at = gap.end()
+    yield at, text[at:]
+
+
 def work_intent(transcript: str, last_reply: str = "", working: bool = False) -> str | None:
     """The Qwen Code tool the user's words plainly ask for. Left to herself she
     often says "Closing it now" and calls nothing (half the times, seen live)."""
@@ -2003,16 +2043,20 @@ def work_intent(transcript: str, last_reply: str = "", working: bool = False) ->
     if _plain_yes(transcript) and not _NEGATE.search(transcript) \
             and (meant and _OFFERED_NEW.search(last_reply) or new and _OFFERED_ONE.search(last_reply)):
         return "new_qwen_session"
-    for part in re.split(r"[.?!,;]", transcript):
-        if (meant or new or "session" in part.lower()) and _NEW_SESSION.search(part) and not _NOT_AN_ORDER.search(part):
+
+    def ordered(order: re.Match | None, at: int) -> bool:
+        return order is not None and not _someone_elses(transcript[:at + order.start()])
+
+    for at, part in _parts(r"[.?!,;]", transcript):
+        if (meant or new or "session" in part.lower()) and ordered(_NEW_SESSION.search(part), at) and not _NOT_AN_ORDER.search(part):
             return "new_qwen_session"
-    for part in re.split(r"[.?!,;]|\bbut\b|\bwhile\b|\band\b", transcript):
+    for at, part in _parts(r"[.?!,;]|\bbut\b|\bwhile\b|\band\b", transcript):
         if _NOT_AN_ORDER.search(part):
             continue
-        if _STOP_IT.search(part):
+        if ordered(_STOP_IT.search(part), at):
             return "stop_qwen_code"
         for tool, (pane, it) in (("close_qwen_code", _CLOSE_IT), ("open_qwen_code", _OPEN_IT)):
-            if pane.search(part) or (meant and it.search(part)):
+            if ordered(pane.search(part), at) or (meant and ordered(it.search(part), at)):
                 return tool
     if _HOW_IS_QWEN.search(transcript) or (working and _HOW_IS_IT.search(transcript)):
         return "qwen_code_status"
@@ -2033,7 +2077,8 @@ def mute_intent(transcript: str, last_reply: str = "") -> str | None:
     for part in re.split(r"([.?!,;]|\bbut\b)", transcript):
         order = MUTE_ORDER.search(part)
         if order and not MUTE_BARE.search(part) and not _NOT_AN_ORDER.search(part) \
-                and not _NOT_HERS_TO_DO.search(transcript[:at + order.start()]):
+                and not _NOT_HERS_TO_DO.search(transcript[:at + order.start()]) \
+                and not _someone_elses(transcript[:at + order.start()]):
             return "set_mute"
         at += len(part)
     return None
@@ -3030,7 +3075,7 @@ async def _handle_utterance(
         )
         return PendingTurn(
             transcript=transcript, sentences=sentences, written=written_response,
-            leave_no_trace=leave_no_trace, interrupted=cancel.is_set(),
+            leave_no_trace=leave_no_trace, interrupted=cancel.is_set() or websocket.gone,
             at=datetime.now(timezone.utc), identity=identity,
             private=block.private or seen_private
             or bool(voice_session and voice_session.private_used),

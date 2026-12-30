@@ -1870,6 +1870,58 @@ def test_disconnect_mid_reply_cancels_generation():
     assert not llm.finished
 
 
+def _leaves_mid_reply(app, query, leave_when):
+    """A session whose client goes away once `leave_when(sent)` is true: from then
+    on every send fails, as on the real server."""
+    async def go():
+        inbox, sent, gone = asyncio.Queue(), [], asyncio.Event()
+        for message in ({"type": "websocket.connect"},
+                        {"type": "websocket.receive", "bytes": b"\x00\x00" * 100},
+                        {"type": "websocket.receive", "text": json.dumps({"type": "end_utterance"})}):
+            inbox.put_nowait(message)
+
+        async def send(message):
+            if gone.is_set():
+                raise OSError("the client has gone")
+            sent.append(message)
+            if leave_when(sent):
+                gone.set()
+                inbox.put_nowait({"type": "websocket.disconnect", "code": 1006})
+
+        scope = {"type": "websocket", "path": "/ws/session", "raw_path": b"/ws/session", "root_path": "",
+                 "query_string": query.encode(), "headers": [], "subprotocols": [], "scheme": "ws",
+                 "client": ("test", 1), "server": ("test", 80), "state": {}}
+        await asyncio.wait_for(app(scope, inbox.get, send), 10)
+    asyncio.run(go())
+
+
+def _sent_a(kind):
+    return lambda sent: any(json.loads(m["text"])["type"] == kind for m in sent if m.get("text"))
+
+
+@pytest.mark.parametrize("query", ["client=tray&played=1", "client=browser"])
+def test_a_client_that_leaves_mid_reply_keeps_the_exchange_as_cut_off(query):
+    archive, llm = FlagArchive(), GatedLlm()
+    _leaves_mid_reply(create_app(FakeStt(), FakeTts(), llm, archive), query, _sent_a("response_text"))
+    assert archive.calls == [("record", "hello world", "One two three four.", False, True), ("end",)]
+    assert not llm.finished
+
+
+def test_a_client_that_leaves_before_the_reply_keeps_what_was_said():
+    archive = FlagArchive()
+    _leaves_mid_reply(create_app(FakeStt(), FakeTts(), GatedLlm(), archive), "client=tray&played=1", _sent_a("transcript"))
+    assert archive.calls == [("record", "hello world", "", False, True), ("end",)]
+
+
+def test_a_forget_leaves_no_trace_when_the_client_leaves_too():
+    corrector = FakeCorrector(_outcome(forgot_facts=1, forget_requested=True, terms=("tea",)))
+    archive = FlagArchive()
+    app = _correction_app(ScriptedStt("forget the tea"), GatedLlm(), corrector, archive).app
+    _leaves_mid_reply(app, "client=tray&played=1", _sent_a("response_text"))
+    (record,) = _records(archive)
+    assert record[1] == "forget the tea" and record[3] is True
+
+
 def test_late_played_for_the_previous_turn_is_ignored():
     archive = FlagArchive()
     llm = GatedLlm()
@@ -6695,6 +6747,13 @@ def test_her_memory_light_counts_only_what_this_turn_looked_up(found, facts):
     ("Open that website.", "Qwen Code found a website.", None),
     ("What's Qwen Code?", "", None),
     ("Ask Qwen Code to open the clock file.", "", None),
+    # Somebody else's words, told to her.
+    ("He said close Qwen Code.", "", None), ("Mom said, close Qwen Code.", "", None),
+    ("Rick told me to open Qwen Code.", "", None), ("My wife wants me to stop Qwen Code.", "", None),
+    ("Allie asked me to start a new session in Qwen Code.", "", None), ("Mom said close it.", "Qwen Code is open.", None),
+    ("I said close Qwen Code.", "", "close_qwen_code"), ("I just said, open Qwen Code.", "", "open_qwen_code"),
+    ("I told you to stop Qwen Code.", "", "stop_qwen_code"), ("That's what Mom said. Close Qwen Code.", "", "close_qwen_code"),
+    ("Mom said hi and close Qwen Code.", "", "close_qwen_code"),
 ])
 def test_plain_orders_about_qwen_code_are_not_left_to_the_model(words, last, tool):
     from app.server import work_intent
