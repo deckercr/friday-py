@@ -119,21 +119,21 @@ def test_a_hot_card_is_told_three_ways(monkeypatch):
     assert app.told == [SPOKEN] == [warning_text(88)]
     assert feed.events == [{"type": "warning", "text": SPOKEN}]
     assert player.writes == []  # until its turn comes
-    app._say_heat()
+    app._say_heat(60)
     assert player.writes == [b"\x01\x00\x02\x00"] and player.closed
     assert ("POST", "/api/heat-warning", {"temp_c": 88}) in page.asked
     assert app._listener.calls[-1] == ("finished", False)  # keeps the window it had, opens none
-    app._say_heat()
+    app._say_heat(60)
     assert len(player.writes) == 1  # once
 
 
 def test_it_waits_while_someone_talks(monkeypatch):
     app, _, player = _heat_app(monkeypatch, Page(), idle=False)
     _heat_up(app)
-    app._say_heat()
+    app._say_heat(60)
     assert player.writes == []
     app._listener.idle = True
-    app._say_heat()
+    app._say_heat(60)
     assert len(player.writes) == 1
 
 
@@ -143,7 +143,7 @@ def test_it_is_not_said_once_the_card_cooled(monkeypatch):
     _heat_up(app)
     page.temp, app._listener.idle = 79, True
     app._check_heat(40)
-    app._say_heat()
+    app._say_heat(60)
     assert player.writes == [] and app.told == [SPOKEN]
 
 
@@ -157,12 +157,12 @@ def test_the_all_clear_is_told_three_ways_too(monkeypatch):
     page = Page()
     app, feed, player = _heat_app(monkeypatch, page)
     _heat_up(app)
-    app._say_heat()
+    app._say_heat(60)
     _cool_down(app, page)
     assert app.told == [SPOKEN, COOLED] and all_clear_text(72) == COOLED
     assert feed.events == [{"type": "warning", "text": SPOKEN}, {"type": "all_clear", "text": COOLED}]
-    app._say_heat()
-    app._say_heat()
+    app._say_heat(60)
+    app._say_heat(60)
     assert len(player.writes) == 2
     assert page.asked[-1] == ("POST", "/api/heat-warning", {"temp_c": 72, "cooled": True})
 
@@ -174,7 +174,7 @@ def test_an_all_clear_that_no_longer_holds_is_not_said(monkeypatch):
     _cool_down(app, page)
     page.temp, app._listener.idle = 84, True
     app._check_heat(80)
-    app._say_heat()
+    app._say_heat(60)
     assert player.writes == []
 
 
@@ -184,7 +184,7 @@ def test_a_muted_voice_only_writes_the_all_clear(monkeypatch):
     app._voice_muted = True
     _heat_up(app)
     _cool_down(app, page)
-    app._say_heat()
+    app._say_heat(60)
     assert player.writes == [] and app.told == [SPOKEN, COOLED] and len(feed.events) == 2
 
 
@@ -192,9 +192,9 @@ def test_a_muted_voice_only_writes_it(monkeypatch):
     app, feed, player = _heat_app(monkeypatch, Page())
     app._voice_muted = True
     _heat_up(app)
-    app._say_heat()
+    app._say_heat(60)
     app._voice_muted = False
-    app._say_heat()
+    app._say_heat(60)
     assert player.writes == [] and len(feed.events) == 1
 
 
@@ -207,8 +207,22 @@ def test_it_is_not_said_after_a_long_time_without_readings(monkeypatch):
     assert app._heat_to_say == "hot"  # a short gap changes nothing
     app._check_heat(100)
     page.broken, app._listener.idle = False, True
-    app._say_heat()
+    app._say_heat(60)
     assert player.writes == []
+
+
+@pytest.mark.parametrize("late, said", [(60, True), (61, False)])
+def test_the_age_of_the_reading_counts_when_she_speaks(monkeypatch, late, said):
+    page = Page()
+    app, _, player = _heat_app(monkeypatch, page, idle=False)
+    _heat_up(app)
+    page.broken = True
+    read_at = app._heat_read_at
+    app._check_heat(read_at + 60)  # the next look is ten seconds away
+    app._listener.idle, page.broken = True, False
+    app._say_heat(read_at + late)
+    assert bool(player.writes) is said
+    assert app._heat_to_say is None
 
 
 def test_muting_her_voice_silences_the_warning_too(monkeypatch):
@@ -217,12 +231,12 @@ def test_muting_her_voice_silences_the_warning_too(monkeypatch):
     seen = []
     player.write = lambda pcm: (seen.append(player.silent), app._set_voice_muted(not app._voice_muted), seen.append(player.silent))
     _heat_up(app)
-    app._say_heat()
+    app._say_heat(60)
     assert seen == [False, True]
     fetch = page.fetch
     page.fetch = lambda *a, **k: (app._set_voice_muted(True), fetch(*a, **k))[1]  # while its sound is fetched
     app._voice_muted, app._heat_to_say = False, "hot"
-    app._say_heat()
+    app._say_heat(60)
     assert seen[2] is True
 
 
@@ -230,7 +244,7 @@ def test_muting_her_voice_silences_the_warning_too(monkeypatch):
 def test_no_sound_still_leaves_the_other_two(monkeypatch, sound):
     app, feed, player = _heat_app(monkeypatch, Page(sound=sound))
     _heat_up(app)
-    app._say_heat()
+    app._say_heat(60)
     assert app.told and feed.events and player.writes == []
     assert app._listener.calls == [] or app._listener.calls[-1] == ("finished", False)
 
@@ -353,6 +367,6 @@ def test_talking_over_the_warning_starts_nothing(monkeypatch):
 
     player.write = write
     _heat_up(app)
-    app._say_heat()
+    app._say_heat(60)
     assert states == ["sending"] and app._listener._state == "listening"
     assert lights == [True, False]

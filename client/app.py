@@ -1210,11 +1210,11 @@ class FridayApp:
             return None
         return temp if isinstance(temp, int) else None
 
-    def _say_heat(self) -> None:
+    def _say_heat(self, now: float) -> None:
         """Say the warning or the all clear that waits, unless someone is talking (then later)."""
         if not self._heat_to_say:
             return
-        if self._voice_muted:
+        if self._voice_muted or now - self._heat_read_at > GAP_SECONDS:
             self._heat_to_say = None
             return
         if not self._listener.begin_typed_turn():
@@ -1263,7 +1263,7 @@ class FridayApp:
                 if now - checked >= CHECK_SECONDS:
                     checked = now
                     self._check_heat(now)
-                self._say_heat()
+                self._say_heat(time.monotonic())  # the look itself can take seconds
             except Exception as exc:  # noqa: BLE001 - keep watching
                 print(f"Heat check failed ({exc!r})")
             time.sleep(1.0)
