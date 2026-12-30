@@ -1406,6 +1406,8 @@ class _Session:
         reuse = reuse_speculation or reason == "silence"
         speculation = self._current_speculation(stream) if reuse else None
         covered = self._speculation_words
+        # When the speculation itself ends the turn: the text it has just made.
+        held = self._accurate_result[2] if self._accurate_result is not None and speculation is asyncio.current_task() else None
         self._cancel_draft(reason)
         self._close_stream()
         if reason not in UNANSWERED and self._voices is not None:
@@ -1433,9 +1435,7 @@ class _Session:
             # otherwise the turn is transcribed.
             try:
                 if speculation is asyncio.current_task():
-                    # This speculation is ending the turn itself: use its text.
-                    result = self._accurate_result
-                    named = result[2] if result is not None and result[0] is stream else None
+                    named = held
                 elif speculation is not None and not check_follow_up:
                     named = await speculation
                 if named == "" and stream.follow_up and not check_follow_up:
@@ -1468,7 +1468,9 @@ class _Session:
         if stream.interrupting and not dropped and named is None:
             # Said over her reply, it may be a long "Friday, stop."
             try:
-                if speculation is not None and speculation is not asyncio.current_task():
+                if speculation is asyncio.current_task():
+                    named = held
+                elif speculation is not None:
                     named = await speculation
                 if named is None:
                     named = await asyncio.to_thread(self._stt.transcribe, pcm16_bytes_to_float32(stream.audio()))
@@ -1618,7 +1620,14 @@ def create_app(stt, tts, llm, archive: Archive | None = None, recall=None,
                         buffer.extend(chunk)
                     continue
                 if message.get("text") is not None:
-                    parsed = decode(message["text"])
+                    try:
+                        parsed = decode(message["text"])
+                    except ValueError:
+                        parsed = None
+                    if not isinstance(parsed, dict):
+                        # Its length only: it may hold what somebody said.
+                        logger.warning("ignoring a frame of %d characters that is no message", len(message["text"]))
+                        continue
                     kind = parsed.get("type")
                     if kind == "turn_start":
                         # Audio that reached the old buffer since the last turn

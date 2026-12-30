@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 
 from app.identity import BETWEEN, STRONG, IdentityCarry, TurnIdentity
 from app.memory.visibility import Visibility, visible_layers
+from app.server import _Session
 from app.server import MAX_HISTORY_MESSAGES, MAX_UTTERANCE_BYTES, _handle_utterance, create_app
 
 
@@ -2338,6 +2339,55 @@ def test_new_turn_start_drops_the_open_stream():
         assert _next_message(ws) == {"type": "turn_end", "turn_id": 2, "dropped": False}
         _drain_reply(ws)
     assert stt.seconds == [1.0 + SILENCE_TO_END]
+
+
+def _turn_ended_by_its_late_transcript(stt, fast, voiced=0.4, **start):
+    """A turn whose accurate transcript arrives only after silence has
+    ended the turn, and does not agree with the draft made from the fast one."""
+    llm = FakeLlm(["Hi there."])
+    with _quick_app(stt, llm, partial_stt=FixedPartialStt(fast)).websocket_connect("/ws/session") as ws:
+        _stream_start(ws, 1, **start)
+        ws.send_bytes(_pcm(1000, voiced))
+        for _ in range(20):
+            ws.send_bytes(_pcm(0, 0.08))
+            time.sleep(0.03)
+        assert _wait_until(lambda: len(llm.calls) == 1)
+        assert stt.calls == 1 and stt.returned == 0
+        stt.release.set()
+        turn_end = _next_message(ws)
+        transcript, _ = _drain_reply(ws)
+    return turn_end, transcript
+
+
+def test_a_late_transcript_that_ends_its_own_short_turn_is_not_made_again():
+    stt = GatedStt("Friday, yep?")
+    turn_end, transcript = _turn_ended_by_its_late_transcript(stt, "Friday, yes?")
+    assert turn_end["dropped"] is False and transcript["text"] == "Friday, yep?"
+    assert stt.calls == 1
+
+
+def test_a_late_transcript_that_ends_an_interruption_is_not_made_again(monkeypatch):
+    real = _Session.open_stream
+
+    async def after_a_stop(self, parsed):
+        self._stopped_at = time.monotonic()
+        await real(self, parsed)
+
+    monkeypatch.setattr(_Session, "open_stream", after_a_stop)
+    stt = GatedStt("What day is it?")
+    turn_end, transcript = _turn_ended_by_its_late_transcript(stt, "What time is it?", voiced=VOICED, follow_up=True)
+    assert turn_end["dropped"] is False and transcript["text"] == "What day is it?"
+    assert stt.calls == 1
+
+
+@pytest.mark.parametrize("frame", ["this is not json", "[1, 2]", '"a string"', "42", "null"])
+def test_a_frame_that_is_no_message_is_ignored(frame, caplog):
+    with TestClient(_streaming_app()).websocket_connect("/ws/session") as ws:
+        ws.send_text(frame)
+        ws.send_text(json.dumps({"type": "text_turn", "text": "hi"}))
+        assert _next_message(ws)["type"] == "transcript"
+    assert any("no message" in r.getMessage() for r in caplog.records)
+    assert not any("a string" in r.getMessage() for r in caplog.records)  # it may hold what was said
 
 
 def test_malformed_turn_start_is_ignored(caplog):
