@@ -343,3 +343,9 @@ def test_a_two_letter_name_can_be_forgotten_and_is_matched_exactly(store, pool):
 def test_two_letter_words_that_are_no_names_blank_nothing(store, pool):
     add_exchange(store, pool, "It is OK. He said no to us. AI and TV, ab")
     assert store.forget(1, VIS, [], ["It", "OK", "Ok", "He", "No", "is", "AI", "ab", "J.", "4U"], T0, 0.75).message_ids == []
+
+
+def test_a_word_nearly_every_exchange_holds_blanks_nothing(store, pool):
+    _, u, _ = add_exchange(store, pool, "Friday, what do you think of the garden")
+    assert store.forget(1, VIS, [], ["the", "Friday", "you"], T0, 0.75).message_ids == []
+    assert message(pool, u)[0] is not None

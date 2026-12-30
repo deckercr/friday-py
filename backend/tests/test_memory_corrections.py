@@ -399,3 +399,12 @@ def test_describe_says_what_was_not_changed():
     only = describe(CorrectionOutcome(True, skipped=["B."]))
     assert only.startswith("No change was made") and only.endswith("B.")
     assert not CorrectionOutcome(True, skipped=["B."]).changed
+
+
+def test_words_nearly_every_exchange_holds_are_no_terms():
+    terms = ["the", "Friday", "you", "The user", "and that", "what I said", "The Hague", "new job", "Theo"]
+    (op,) = parse_correction(reply({"op": "forget", "ids": [], "terms": terms}), OFFERED)
+    assert op.terms == ("The Hague", "new job", "Theo")
+    h = [{"role": "user", "content": "Friday, what's the time"}, {"role": "assistant", "content": "Noon."}]
+    drop_exchanges_mentioning(h, ("the", "Friday"))
+    assert len(h) == 2

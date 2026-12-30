@@ -16,7 +16,7 @@ from app.memory.extraction import (
     resolve_add,
 )
 from app.memory.prompt import strip_code
-from app.memory.store import Fact, FactUpdate, Move, NewFact, Person, is_short_name
+from app.memory.store import Fact, FactUpdate, Move, NewFact, Person, is_short_name, is_usable_term
 
 logger = logging.getLogger(__name__)
 
@@ -24,7 +24,6 @@ CORRECTION_MAX_TOKENS = 600
 RECENT_MESSAGE_MAX_CHARS = 600
 MAX_OPERATIONS = 10
 MAX_TERMS = 10
-TERM_MIN_CHARS = 3
 TERM_MAX_CHARS = 60
 
 _TRIGGERS = re.compile(
@@ -166,7 +165,7 @@ def _parse_forget(raw: dict, offered: dict[int, Fact]) -> ForgetOp | str:
         if not isinstance(t, str):
             continue
         t = _clean(t)
-        if (TERM_MIN_CHARS <= len(t) <= TERM_MAX_CHARS or is_short_name(t)) and t.lower() not in (
+        if len(t) <= TERM_MAX_CHARS and is_usable_term(t) and t.lower() not in (
             x.lower() for x in terms
         ):
             terms.append(t)
@@ -366,7 +365,7 @@ def describe(outcome: CorrectionOutcome) -> str | None:
 
 def _term_regex(term: str) -> re.Pattern | None:
     term = term.strip()
-    if len(term) < TERM_MIN_CHARS and not is_short_name(term):
+    if not is_usable_term(term):
         return None
     start = r"(?<!\w)" if re.match(r"\w", term[0]) else ""
     end = r"(?!\w)" if re.match(r"\w", term[-1]) else ""

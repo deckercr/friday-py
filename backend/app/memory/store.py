@@ -862,6 +862,26 @@ _SMALL_WORDS = frozenset(
     " pc so to tv uh um up us vs we".split())
 
 
+# Words nearly every exchange holds, her name among them: as a term, one would
+# blank almost everything, and that can't be undone.
+_COMMON_WORDS = _SMALL_WORDS | frozenset(
+    "a i about after again all also and any anything are because been before but can could did does doing don't"
+    " every everything exchange find for forget friday from get give got had has have her here hers hey him his how i'm"
+    " i've into it's its just know last let let's like make more much need not now okay one only other our out"
+    " over please really remember said say see she should some something such sure talk tell than thank thanks"
+    " that that's the their them then there these they thing things think this those too use user very want was"
+    " well were what what's when where which who why will with would yeah yes you your yours".split())
+
+
+def is_usable_term(term: str) -> bool:
+    """Whether a forget may blank every exchange holding this word or phrase: three
+    characters or a short name, and not made of common words alone."""
+    if is_short_name(term):
+        return True
+    words = re.findall(r"[\w'\u2019]+", term.lower().replace("\u2019", "'"))
+    return len(term) >= 3 and not (words and all(w in _COMMON_WORDS for w in words))
+
+
 def is_short_name(term: str) -> bool:
     """A two-letter name such as "Jo". It is matched with its capital, or "Al" and
     "Ed" would match too much."""
@@ -870,12 +890,12 @@ def is_short_name(term: str) -> bool:
 
 
 def _term_pattern(term: str) -> str | None:
-    """A Postgres regex matching `term` as a whole word or phrase; None if too short.
+    """A Postgres regex matching `term` as a whole word or phrase; None if too short or common.
     Every character that is not a letter, digit, underscore or space is escaped, and
     the word anchors \\m / \\M are used only where the term starts / ends with a word
     character (an anchor next to punctuation would never match)."""
     term = term.strip()
-    if len(term) < 3 and not is_short_name(term):
+    if not is_usable_term(term):
         return None
     body = re.sub(r"[^\w\s]", lambda m: "\\" + m.group(0), term)
     start = r"\m" if re.match(r"\w", term[0]) else ""
