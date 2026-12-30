@@ -49,7 +49,9 @@ _SECRETS = (
     ("a password or key", re.compile(r"(?i)\b\w*(?:password|passwd|secret|api_?key|access_?token|auth_?token)\w*[\"']?\s*[:=]\s*[\"'](?=[^\"']*\d)[^\"'\s{}<>$]{16,}[\"']")),
     ("a password in an address", re.compile(r"\b[a-z][a-z0-9+.-]*://[^/\s:@\"'{}<>$]+:(?!test@|postgres@|password@)[^/\s:@\"'{}<>$]+@", re.IGNORECASE)),
     ("a Tailscale address", re.compile(r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b")),
-    ("an email address", re.compile(r"\b[\w.+-]+@(?!(?:[\w-]+\.)*(?:example\.(?:com|org|net)|noreply\.github\.com)\b)[\w-]+(?:\.[\w-]+)*\.(?:com|org|net|edu|gov|io|me|dev|us|uk)\b", re.IGNORECASE)),
+    # Any ending counts, but for names no one can have mail at, GitHub's no-reply ones, and systemd's units (user@1000.service).
+    ("an email address", re.compile(r"(?<![\w.+-])[\w.+-]+@(?!(?:[\w-]+\.)*(?:example\.(?:com|org|net)|noreply\.github\.com|[\w-]+\.(?:example|test|invalid|local|service|timer|socket))(?![\w-]|\.\w))"
+                                    r"(?:[\w-]+\.)+(?:[^\W\d_]{2,}|xn--[a-z0-9-]+)\b", re.IGNORECASE)),
 )
 _TRAILER = re.compile(r"^\s*(?:co-authored-by|signed-off-by|generated (?:with|by))\b.*$", re.IGNORECASE | re.MULTILINE)
 
