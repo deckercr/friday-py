@@ -1002,9 +1002,12 @@ class _Session:
             return False  # nobody can say whose words follow, so the transcript decides
         after = [p for p in stream.pieces if p.start >= PIECE_CHUNKS]
         if self._said_more(stream):
+        judging = _running(self._judging) and self._judging is not asyncio.current_task()
+        behind = judging or stream.chunks >= stream.next_piece + PIECE_CHUNKS
             stream.stop_said = False  # "Stop. What about Sunday?"
             return False
-        if stream.silence_seconds < QUIET_AFTER_STOP_SECONDS and len(after) < 2:
+        # Quiet says nothing while some of what came before it is still unjudged.
+        if (behind or stream.silence_seconds < QUIET_AFTER_STOP_SECONDS) and len(after) < 2:
             return False
         await self._end_stream("stopped")
         return True

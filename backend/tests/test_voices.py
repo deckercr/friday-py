@@ -530,3 +530,21 @@ def test_every_finished_voice_check_reaches_the_carry():
         me._note_voice(task)
         return me._identity_carry.stranger
     assert asyncio.run(go(2, 0.05))
+
+
+@pytest.mark.parametrize("more,verdict", [(True, "answered"), (False, "dropped")], ids=["more", "only stop"])
+def test_a_late_voice_check_loses_nothing_said_after_stop(monkeypatch, more, verdict):
+    import time
+    real = Voices.judge
+
+    def slow(self, pcm, start, *args, **kw):
+        if start >= 6:
+            time.sleep(0.1)  # the quiet after it has long been heard by then
+        return real(self, pcm, start, *args, **kw)
+
+    monkeypatch.setattr(Voices, "judge", slow)
+    stop = sound(ME, 4000, 8) + sound(TV, 1000, 4)
+    then = (sound(ME, 4000, 24) if more else b"") + sound(TV, 1000, 40)
+    assert _turns(monkeypatch, [
+        (False, sound(ME, 4000, 24) + sound(TV, 1000, 40), None), (True, stop + then, None),
+    ], transcript=lambda audio: "Stop." if len(audio) < 26 * 1280 else "Stop. What about Sunday?", over=stop) == ["answered", verdict]
