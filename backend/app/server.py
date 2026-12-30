@@ -1822,6 +1822,14 @@ def _plain_yes(text: str) -> bool:
     return bool(_AFFIRM.search(text)) and not _HEDGE.search(text) and len(text.split()) <= 6
 
 
+# "Yes, remove Allie and all her memories": the longer yes she asks for, so the
+# voice can be known. Nothing else may be in it.
+_REMOVAL_YES = re.compile(
+    r"^\W*(?:friday\W+)?(?:yes|yeah|yep|yup|sure|ok(?:ay)?|confirm)\W+(?:friday\W+)?(?:please\W+)?(?:go\s+ahead\s+and\s+)?"
+    r"(?:remove|delete)\s+(?:(?:that|the)\s+)?[\w'-]+"
+    r"(?:\W+(?:and|with|all|everything|of|the|his|her|hers|their|theirs|messages|memories|please|friday))*\W*$", re.IGNORECASE)
+
+
 def awaits_yes(session, clock: Callable[[], float] = time.monotonic) -> str | None:
     """What the session waits for: "yes" while a level proposal or a removal
     waits, "undo" while only a level change is still undoable, else None."""
@@ -1887,7 +1895,7 @@ def level_intent(transcript: str, session, clock: Callable[[], float] = time.mon
         return "confirm_match_level"
     removal = getattr(session, "pending_removal", None)
     if removal is not None and clock() - removal[2] <= EXPIRES_SECONDS \
-            and _plain_yes(transcript):
+            and (_plain_yes(transcript) or (_REMOVAL_YES.search(transcript) and "?" not in transcript)):
         return "confirm_remove_person"
     # "Confirm" right after she talked about a level change, with nothing
     # waiting: the confirm tool says so honestly instead of her inventing why.

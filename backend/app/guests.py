@@ -9,7 +9,7 @@ GUEST_SAME_VOICE = 0.5  # cosine; every member of a cluster must be this close
 Turn = tuple[datetime, list[float], float]
 
 
-def _cosine(a: list[float], b: list[float]) -> float:
+def cosine(a: list[float], b: list[float]) -> float:
     na, nb = math.sqrt(sum(x * x for x in a)), math.sqrt(sum(x * x for x in b))
     if na == 0 or nb == 0:
         return 0.0
@@ -32,7 +32,7 @@ class GuestTracker:
         turn = (at, embedding, seconds)
         for cluster in self._clusters:
             if cluster[0][1] == mic and all(
-                _cosine(embedding, member[0][1]) >= GUEST_SAME_VOICE for member in cluster
+                cosine(embedding, member[0][1]) >= GUEST_SAME_VOICE for member in cluster
             ):
                 cluster.append((turn, mic))
                 break

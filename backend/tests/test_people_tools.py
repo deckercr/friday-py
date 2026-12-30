@@ -73,12 +73,12 @@ def ident(pid, tier, source="scored", family=True):
 @pytest.fixture
 def env():
     store, people, clock = FakeStore(), FakePeople(), Clock()
-    box = ToolBox(people_tools(store, None, people, clock))
+    box = ToolBox(people_tools(store, people, clock))
     session = VoiceSession()
     session.turn_no = 1
 
-    def run(name, args, identity, match=None):
-        ctx = ToolContext(session=session, identity=lambda: identity, speaker=lambda: match)
+    def run(name, args, identity, match=None, said=None):
+        ctx = ToolContext(session=session, identity=lambda: identity, speaker=lambda: match, said=said)
         return box.run_with_status(ToolCall("c", name, json.dumps(args)), ctx)
 
     return SimpleNamespace(store=store, people=people, clock=clock, session=session, run=run)
@@ -142,16 +142,67 @@ def test_between_speaker_is_refused_by_admin_tools(env):
     assert env.store.calls == []
 
 
-def test_short_turn_uses_previous_voice_for_admin_tools(env):
+def sure_before(env, pid=1):
     env.session.previous_voice = lambda within: VoiceMatch(
-        "scored", 3.0, "m", best_person_id=1, best_score=0.8, strong_level=0.5, between_level=0.35)
-    _, status = env.run("recall_person_memories", {"person": "Allie"},
-                        ident(1, BETWEEN, source="short"))
+        "scored", 3.0, "m", best_person_id=pid, best_score=0.8, strong_level=0.5, between_level=0.35)
+
+
+def test_a_short_turn_may_still_set_a_name_by_the_voice_before_it(env):
+    sure_before(env)
+    _, status = env.run("set_my_name", {"name": "Ricky"}, ident(1, BETWEEN, source="short"))
     assert status == "ok"
     env.session.previous_voice = lambda within: None
-    _, status = env.run("recall_person_memories", {"person": "Allie"},
-                        ident(1, BETWEEN, source="short"))
+    _, status = env.run("set_my_name", {"name": "Ricky"}, ident(1, BETWEEN, source="short"))
     assert status == "error"
+
+
+@pytest.mark.parametrize("name,args", [
+    ("recall_person_memories", {"person": "Allie"}), ("merge_guest", {"guest": "Sam", "into": "Allie"}),
+    ("remove_person", {"person": "Allie"}), ("set_admin_can_see", {"person": "Allie", "on": False}),
+    ("set_admin_can_see", {"person": "me", "on": False})])
+def test_a_short_turn_never_borrows_a_voice_for_private_or_lasting_things(env, name, args):
+    sure_before(env)
+    text, status = env.run(name, args, ident(1, BETWEEN, source="short"))
+    assert status == "error" and "longer sentence" in text and "tea" not in text
+    assert env.store.calls == [] and env.session.pending_removal is None
+
+
+def test_a_short_yes_removes_nobody_and_asks_for_the_longer_sentence(env):
+    sure_before(env)
+    text, status = env.run("remove_person", {"person": "Allie"}, ident(1, STRONG))
+    assert status == "ok" and '"Yes, remove Allie and all their memories."' in text
+    env.session.turn_no = 2
+    text, status = env.run("confirm_remove_person", {}, ident(1, BETWEEN, source="short"))
+    assert status == "error" and '"Yes, remove Allie and all their memories."' in text
+    assert env.store.calls == []
+    # The removal still waits, for the same person's longer yes.
+    env.session.turn_no = 3
+    _, status = env.run("confirm_remove_person", {}, ident(1, STRONG))
+    assert status == "ok" and env.store.calls == [("remove", 2)]
+
+
+def test_a_yes_that_names_someone_else_removes_nobody(env):
+    env.run("remove_person", {"person": "Allie"}, ident(1, STRONG))
+    env.session.turn_no = 2
+    text, status = env.run("confirm_remove_person", {}, ident(1, STRONG), said="Yes, remove Sam and all his memories.")
+    assert status == "error" and "Allie" in text and env.store.calls == []
+    _, status = env.run("confirm_remove_person", {}, ident(1, STRONG), said="Yes, remove Allie and all her memories.")
+    assert status == "ok" and env.store.calls == [("remove", 2)]
+
+
+@pytest.mark.parametrize("words,forced", [
+    ("Yes, remove Allie and all her memories.", True),
+    ("Yes, remove Allie and all their memories.", True),
+    ("Friday, yes, please delete Allie with all of her messages and memories.", True),
+    ("Yes, go ahead and remove that guest and all their memories.", True),
+    ("Yes, remove Allie and all her memories, but keep the messages.", False),
+    ("Yes, remove Allie and all her memories tomorrow when I'm home.", False),
+    ("Yes, don't remove Allie and all her memories.", False),
+    ("Remove Allie and all her memories.", False),
+    ("Yes, remove Allie and all her memories?", False)])
+def test_the_longer_yes_forces_the_removal(words, forced):
+    s = SimpleNamespace(pending=None, pending_removal=(2, 1, 100.0), level_changed_at=None)
+    assert (level_intent(words, s, lambda: 150.0) == "confirm_remove_person") is forced
 
 
 def test_guest_names_itself_but_not_a_family_name(env):
@@ -188,7 +239,7 @@ def test_merge_only_folds_guests_and_never_a_private_guest_into_the_admin(env):
 
 
 def test_removal_without_a_session_fails_plainly():
-    box = ToolBox(people_tools(FakeStore(), None, FakePeople()))
+    box = ToolBox(people_tools(FakeStore(), FakePeople()))
     ctx = ToolContext(identity=lambda: ident(1, STRONG))
     for name, args in [("remove_person", {"person": "Sam"}), ("confirm_remove_person", {})]:
         text, status = box.run_with_status(ToolCall("c", name, json.dumps(args)), ctx)
@@ -196,7 +247,7 @@ def test_removal_without_a_session_fails_plainly():
 
 
 def test_a_draft_cannot_record_a_pending_removal(env):
-    tool = ToolBox(people_tools(env.store, None, env.people)).get("remove_person")
+    tool = ToolBox(people_tools(env.store, env.people)).get("remove_person")
     assert tool.changes_state
 
 

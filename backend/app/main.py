@@ -94,7 +94,7 @@ def build_app(pairing: Pairing | None = None):
               if memory is not None and memory.voiceprints is not None
               and memory.voicelevels is not None else []),
             *([look_up_person_tool(memory.recall)] if memory is not None else []),
-            *(people_tools(memory.store, memory.voiceprints, people)
+            *(people_tools(memory.store, people)
               if memory is not None and people is not None else []),
         )], work=work),
         people=people,

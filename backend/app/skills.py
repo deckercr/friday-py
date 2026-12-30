@@ -82,7 +82,8 @@ REMOVAL = Skill(
     re.compile(r"\b(?:remove|delete)\b[^.?!]*\b(?:person|people|guests?|someone|somebody|name|"
                r"him|her|them)\b|\b(?:person|guest|someone)\b[^.?!]*\b(?:remove|delete)d?\b", _I),
     "removing a person. remove_person only proposes it; ask them to confirm, and call "
-    "confirm_remove_person only after a plain yes. Never say someone was removed unless the "
+    "confirm_remove_person only after a plain yes. A bare yes is too short to know the voice by, "
+    "so ask for the sentence remove_person gives you. Never say someone was removed unless the "
     "tool returned ok.",
 )
 
