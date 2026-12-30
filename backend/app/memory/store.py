@@ -1,7 +1,7 @@
 import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import re
 from datetime import datetime
 
@@ -73,11 +73,13 @@ class Person:
 
 @dataclass
 class ForgetResult:
-    """Every memories row deleted and every messages row blanked, ids ascending."""
+    """Every memories row deleted and every messages row blanked, ids ascending,
+    and when each blanked turn ended."""
 
     fact_ids: list[int]
     message_ids: list[int]
     last_exchange_blanked: bool = False
+    turns: list[datetime] = field(default_factory=list)
 
 
 @dataclass
@@ -102,10 +104,12 @@ class Move:
 
 
 @dataclass
-class CorrectionCounts:
+class CorrectionResult:
+    """How many facts were added, and the fixes and moves that were really made."""
+
     added: int
-    fixed: int
-    moved: int
+    fixed: list[FactUpdate]
+    moved: list[Move]
 
 
 # How many times forget re-resolves its facts when one is replaced while it waits.
@@ -330,20 +334,20 @@ class Store:
                 if latest is not None:
                     last_id = latest[0]
                     hit_ids.append(last_id)
-            message_ids = []
+            blanked = []
             if hit_ids:
-                message_ids = sorted(
-                    r[0]
-                    for r in conn.execute(
+                blanked = sorted(
+                    conn.execute(
                         "UPDATE messages SET content = NULL, embedding = NULL, "
                         "embedding_model = NULL, forgotten_at = %(at)s "
                         "WHERE forgotten_at IS NULL AND (id = ANY(%(hits)s) OR ("
                         "  (conversation_id, created_at) IN ("
                         "    SELECT conversation_id, created_at FROM messages "
-                        "    WHERE id = ANY(%(hits)s)))) RETURNING id",
+                        "    WHERE id = ANY(%(hits)s)))) RETURNING id, created_at",
                         {"at": at, "hits": hit_ids},
                     )
                 )
+            message_ids = [r[0] for r in blanked]
             if doomed:
                 conn.execute("DELETE FROM memories WHERE id = ANY(%s)", (doomed,))
             with conn.cursor() as cur:
@@ -360,6 +364,7 @@ class Store:
         return ForgetResult(
             fact_ids=doomed, message_ids=message_ids,
             last_exchange_blanked=last_id is not None and last_id in message_ids,
+            turns=sorted({r[1] for r in blanked}),
         )
 
     def end_conversation(self, conversation_id: int) -> None:
@@ -761,19 +766,17 @@ class Store:
         adds: list[NewFact],
         fixes: list[FactUpdate],
         moves: list[Move],
-    ) -> CorrectionCounts:
+    ) -> CorrectionResult:
         """Apply what the speaker asked Friday to change in one transaction: moves,
         then fixes (a fix works like an extraction update), then adds. Anything
-        that fails rolls the whole call back."""
-        moved = fixed = 0
+        that fails rolls the whole call back. A fact replaced or deleted meanwhile
+        is skipped, and missing from the result."""
         with self._pool.connection() as conn, conn.transaction():
-            for move in moves:
-                moved += self._move_fact(conn, speaker_id, move)
-            for fix in fixes:
-                fixed += _replace_fact(conn, fix, conversation_id)
+            moved = [m for m in moves if self._move_fact(conn, speaker_id, m)]
+            fixed = [f for f in fixes if _replace_fact(conn, f, conversation_id)]
             for fact in adds:
                 _insert_fact(conn, fact, conversation_id)
-        return CorrectionCounts(added=len(adds), fixed=fixed, moved=moved)
+        return CorrectionResult(added=len(adds), fixed=fixed, moved=moved)
 
     @staticmethod
     def _move_fact(conn: psycopg.Connection, speaker_id: int, move: Move) -> int:
@@ -853,15 +856,29 @@ def _visibility_params(vis: Visibility, **extra) -> dict:
     }
 
 
+# Two-letter words that are no name, however they are capitalised.
+_SMALL_WORDS = frozenset(
+    "ah am an as at be by do dr eh go ha he hi hm if in is it me mr ms my no of oh ok on or"
+    " pc so to tv uh um up us vs we".split())
+
+
+def is_short_name(term: str) -> bool:
+    """A two-letter name such as "Jo". It is matched with its capital, or "Al" and
+    "Ed" would match too much."""
+    return (len(term) == 2 and term.isalpha() and term[0].isupper() and term[1].islower()
+            and term.lower() not in _SMALL_WORDS)
+
+
 def _term_pattern(term: str) -> str | None:
     """A Postgres regex matching `term` as a whole word or phrase; None if too short.
     Every character that is not a letter, digit, underscore or space is escaped, and
     the word anchors \\m / \\M are used only where the term starts / ends with a word
     character (an anchor next to punctuation would never match)."""
     term = term.strip()
-    if len(term) < 3:
+    if len(term) < 3 and not is_short_name(term):
         return None
     body = re.sub(r"[^\w\s]", lambda m: "\\" + m.group(0), term)
     start = r"\m" if re.match(r"\w", term[0]) else ""
     end = r"\M" if re.match(r"\w", term[-1]) else ""
-    return start + body + end
+    # (?c): matched as written, though the query ignores case.
+    return ("(?c)" if is_short_name(term) else "") + start + body + end

@@ -151,19 +151,22 @@ class Corrector:
             outcome.forgot_last_exchange = result.last_exchange_blanked
             outcome.forget_requested = True
             outcome.terms = plan.forget.terms
+            outcome.blanked_turns = result.turns
             outcome.forgot_facts = len(result.fact_ids)
             outcome.forgot_messages = len(result.message_ids)
             outcome.forgot_exchanges = (len(result.message_ids) + 1) // 2
         if plan.adds or plan.fixes or plan.moves:
-            counts = self._store.apply_correction(
+            done = self._store.apply_correction(
                 speaker_id, conversation_id, plan.adds, plan.fixes, plan.moves
             )
-            outcome.fixed = [f.text for f in plan.fixes][: counts.fixed]
+            outcome.fixed = [f.text for f in done.fixed]
             outcome.moved = [
                 (offered[m.fact_id].text, "household" if m.to_layer == "household" else "private")
-                for m in plan.moves
-            ][: counts.moved]
-            outcome.remembered = [a.text for a in plan.adds][: counts.added]
+                for m in done.moved
+            ]
+            outcome.skipped = [f.text for f in plan.fixes if f not in done.fixed] \
+                + [offered[m.fact_id].text for m in plan.moves if m not in done.moved]
+            outcome.remembered = [a.text for a in plan.adds][: done.added]
         logger.info(
             "correction: forgot %d facts, %d messages; fixed %d; moved %d; saved %d in %d ms",
             outcome.forgot_facts, outcome.forgot_messages, len(outcome.fixed),

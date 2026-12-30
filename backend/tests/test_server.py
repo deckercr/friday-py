@@ -1262,6 +1262,34 @@ def test_forget_purges_session_history():
     assert "Forgotten: 1 saved facts" in _notes(llm.calls[1])[0]
 
 
+def test_an_exchange_the_archive_blanked_leaves_the_session_history_too():
+    """Blanked for being like the forgotten fact, with none of the terms in it."""
+    from app.memory.corrections import CorrectionOutcome
+
+    class Timed(FormArchive):
+        ats = []
+
+        def record_turn(self, session, identity, user_text, assistant_text, forgotten=False,
+                        interrupted=False, at=None, no_extract=False):
+            super().record_turn(session, identity, user_text, assistant_text, forgotten, interrupted)
+            self.ats.append(at)
+
+    archive = Timed()
+
+    class Forgets(FakeCorrector):
+        def correct(self, *a, **k):
+            return CorrectionOutcome(attempted=True, forget_requested=True, forgot_facts=1,
+                                     forgot_exchanges=1, blanked_turns=archive.ats[:1])
+
+    llm = FakeLlm(["Okay."])
+    stt = ScriptedStt("I start working on Monday", "what's for dinner", "forget the new job", "what's up")
+    with _correction_app(stt, llm, Forgets(), archive).websocket_connect("/ws/session?client=tray") as ws:
+        for _ in range(4):
+            _one_turn(ws)
+    last = [m["content"] for m in llm.calls[3] if m["role"] != "system"]
+    assert last == ["what's for dinner", "Okay.", "what's up"]
+
+
 def test_forget_turn_is_archived_as_a_forgotten_stub():
     corrector = FakeCorrector(_outcome(forgot_facts=1, forget_requested=True, terms=("tea",)))
     archive = FormArchive()

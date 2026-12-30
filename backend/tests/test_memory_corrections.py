@@ -374,3 +374,28 @@ def test_prompt_treats_a_plain_statement_about_the_user_as_memory():
 
     assert "my favorite snack is chocolate" in p
     assert "replaces a remembered fact" in p
+
+
+def test_two_letter_names_are_kept_as_terms_but_no_other_short_words():
+    terms = ["Jo", "Al", "It", "He", "OK", "Ok", "ab", "jo", "J.", "4U"]
+    (op,) = parse_correction(reply({"op": "forget", "ids": [], "terms": terms}), OFFERED)
+    assert op.terms == ("Jo", "Al")
+
+
+def test_drop_exchanges_mentioning_matches_a_two_letter_name_exactly():
+    h = [
+        {"role": "user", "content": "Jo came to dinner"},
+        {"role": "assistant", "content": "lovely"},
+        {"role": "user", "content": "jo jo is a toy, and Joseph"},
+        {"role": "assistant", "content": "ok"},
+    ]
+    drop_exchanges_mentioning(h, ("Jo",))
+    assert [m["content"] for m in h] == ["jo jo is a toy, and Joseph", "ok"]
+
+
+def test_describe_says_what_was_not_changed():
+    text = describe(CorrectionOutcome(True, fixed=["A."], skipped=["B."]))
+    assert "- Corrected: A." in text and "- Not changed" in text and text.endswith("B.")
+    only = describe(CorrectionOutcome(True, skipped=["B."]))
+    assert only.startswith("No change was made") and only.endswith("B.")
+    assert not CorrectionOutcome(True, skipped=["B."]).changed

@@ -1549,7 +1549,8 @@ class _Session:
             self._score(turn.identify, turn)
             return
         who = {"speaker_id": turn.identity.speaker_id, "private": turn.private,
-               "no_extract": turn.no_extract, "household": turn.household, "work": turn.work}
+               "no_extract": turn.no_extract, "household": turn.household, "work": turn.work,
+               "at": turn.at}
         self._history.append(_Said({"role": "user", "content": turn.transcript}, **who))
         self._history.append(_Said({"role": "assistant", "content": said}, calls=turn.calls, **who))
         _trim_history(self._history)
@@ -1688,7 +1689,7 @@ class _Said(dict):
 
     def __init__(self, *args, speaker_id: int | None = None, private: bool = False,
                  no_extract: bool = False, household: bool = False, work: bool = False,
-                 calls: list | None = None, **kwargs):
+                 calls: list | None = None, at: datetime | None = None, **kwargs):
         super().__init__(*args, **kwargs)
         self.speaker_id = speaker_id
         self.private = private
@@ -1696,6 +1697,7 @@ class _Said(dict):
         self.household = household
         self.work = work  # it told of the admin's work in Qwen Code
         self.calls = calls or []  # the tools her reply used
+        self.at = at  # when the turn ended, as in the archive
 
 
 def with_calls(history: list) -> list[dict]:
@@ -2795,7 +2797,7 @@ async def _handle_utterance(
                             and history[own[-1]].get("role") == "assistant" \
                             and history[own[-2]].get("role") == "user":
                         del history[own[-2]:own[-1] + 1]
-                drop_exchanges_mentioning(history, outcome.terms)
+                drop_exchanges_mentioning(history, outcome.terms, outcome.blanked_turns)
         # A turn that deleted something, or whose correction failed (it may have
         # been a forget, and a timed-out one may still finish), leaves no trace:
         # not in the history and only a stub in the archive.

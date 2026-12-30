@@ -1,6 +1,6 @@
 import json
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from pgvector.psycopg import register_vector
@@ -8,7 +8,7 @@ from psycopg_pool import ConnectionPool
 
 from app.llm import LlmUnavailable
 from app.memory.corrector import Corrector
-from app.memory.store import Store
+from app.memory.store import FactUpdate, Store
 from app.memory.visibility import visible_layers
 
 NOW = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
@@ -323,3 +323,37 @@ def test_family_member_cannot_forget_a_friday_layer_fact(store, pool):
     assert outcome.forgot_facts == 1
     assert fact_row(pool, fid)[0] == "friday"
     assert fact_row(pool, mine) is None
+
+
+def test_only_the_fixes_and_moves_that_were_made_are_reported(store, pool):
+    cat, tea = add_fact(pool, "The cat is called Momo."), add_fact(pool, "The user likes tea.")
+    dinner, bed = add_fact(pool, "Dinner is at six."), add_fact(pool, "Bedtime is at nine.")
+
+    class Racing(FakeLlm):
+        """Another session changes the first fact of each kind while the model thinks."""
+
+        def complete(self, *args, **kw):
+            store.apply_correction(1, None, [], [FactUpdate(cat, "The cat is called Mimi."),
+                                                 FactUpdate(dinner, "Dinner is at seven.")], [])
+            return super().complete(*args, **kw)
+
+    llm = Racing(ops({"op": "fix", "id": cat, "text": "The cat is called Momo Junior."},
+                     {"op": "fix", "id": tea, "text": "The user likes green tea."},
+                     {"op": "move", "id": dinner, "to": "household"},
+                     {"op": "move", "id": bed, "to": "household"}))
+    outcome = corrector(store, llm).correct(1, None, "that's wrong, fix them", [])
+    assert outcome.fixed == ["The user likes green tea."]
+    assert outcome.moved == [("Bedtime is at nine.", "household")]
+    assert outcome.skipped == ["The cat is called Momo Junior.", "Dinner is at six."]
+
+
+def test_a_forget_names_the_turns_it_blanked(store, pool):
+    fid = add_fact(pool, "The user's new job is at Acme.")
+    cid = store.start_conversation(1, "tray", NOW)
+    later = NOW + timedelta(seconds=30)
+    alike, _ = store.add_turn(cid, 1, "I start working on Monday", "Good luck!", NOW)
+    store.add_turn(cid, 1, "what's for dinner", "Soup.", later)
+    store.set_embeddings([(alike, VECTOR)], "m")
+    llm = FakeLlm(ops({"op": "forget", "ids": [fid], "terms": []}))
+    outcome = corrector(store, llm).correct(1, cid, "forget my new job", [])
+    assert outcome.forgot_facts == 1 and outcome.blanked_turns == [NOW]

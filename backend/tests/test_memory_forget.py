@@ -331,3 +331,15 @@ def test_forget_blanks_only_the_speakers_exchanges_in_a_shared_conversation(stor
     assert mine in result.message_ids and theirs not in result.message_ids
     assert message(pool, mine)[0] is None
     assert message(pool, theirs)[0] == "my new job is exciting"
+
+
+def test_a_two_letter_name_can_be_forgotten_and_is_matched_exactly(store, pool):
+    _, u, a = add_exchange(store, pool, "Jo's garden is lovely")
+    _, other, _ = add_exchange(store, pool, "jo jo is a toy, John and MOJO too")
+    assert store.forget(1, VIS, [], ["Jo"], T0, 0.75).message_ids == sorted([u, a])
+    assert message(pool, other)[0] is not None
+
+
+def test_two_letter_words_that_are_no_names_blank_nothing(store, pool):
+    add_exchange(store, pool, "It is OK. He said no to us. AI and TV, ab")
+    assert store.forget(1, VIS, [], ["It", "OK", "Ok", "He", "No", "is", "AI", "ab", "J.", "4U"], T0, 0.75).message_ids == []

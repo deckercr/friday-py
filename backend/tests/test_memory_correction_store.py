@@ -5,7 +5,7 @@ import pytest
 from pgvector.psycopg import register_vector
 from psycopg_pool import ConnectionPool
 
-from app.memory.store import CorrectionCounts, FactUpdate, Move, NewFact, Store
+from app.memory.store import CorrectionResult, FactUpdate, Move, NewFact, Store
 
 T0 = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
 
@@ -49,7 +49,7 @@ def test_fix_keeps_history(store, pool):
     cid = store.start_conversation(1, "tray", T0)
     old = add_fact(pool, "likes tea")
     counts = store.apply_correction(1, cid, [], [FactUpdate(old, "likes coffee")], [])
-    assert counts == CorrectionCounts(added=0, fixed=1, moved=0)
+    assert counts == CorrectionResult(0, [FactUpdate(old, "likes coffee")], [])
     text, layer, owner, replaced_by, source = row(pool, old)
     assert text == "likes tea" and replaced_by is not None
     assert row(pool, replaced_by) == ("likes coffee", "person", 1, None, cid)
@@ -60,7 +60,7 @@ def test_fix_of_replaced_fact_is_skipped(store, pool):
     old = add_fact(pool, "likes tea", replaced_by=newer)
     before = count(pool)
     counts = store.apply_correction(1, None, [], [FactUpdate(old, "likes cocoa")], [])
-    assert counts == CorrectionCounts(0, 0, 0)
+    assert counts == CorrectionResult(0, [], [])
     assert count(pool) == before
 
 
@@ -69,7 +69,7 @@ def test_move_private_to_household_moves_whole_history(store, pool):
     middle = add_fact(pool, "likes coffee", replaced_by=newest)
     oldest = add_fact(pool, "likes tea", replaced_by=middle)
     counts = store.apply_correction(1, None, [], [], [Move(newest, "household")])
-    assert counts == CorrectionCounts(0, 0, 1)
+    assert counts == CorrectionResult(0, [], [Move(newest, "household")])
     for fact in (newest, middle, oldest):
         assert row(pool, fact)[1:3] == ("household", None)
 
@@ -78,20 +78,20 @@ def test_move_household_to_private_sets_owner(store, pool):
     newest = add_fact(pool, "likes cocoa", layer="household")
     oldest = add_fact(pool, "likes tea", layer="household", replaced_by=newest)
     counts = store.apply_correction(1, None, [], [], [Move(newest, "person")])
-    assert counts.moved == 1
+    assert counts.moved == [Move(newest, "person")]
     for fact in (newest, oldest):
         assert row(pool, fact)[1:3] == ("person", 1)
 
 
 def test_move_to_the_same_layer_is_skipped(store, pool):
     fact = add_fact(pool, "likes tea")
-    assert store.apply_correction(1, None, [], [], [Move(fact, "person")]).moved == 0
+    assert store.apply_correction(1, None, [], [], [Move(fact, "person")]).moved == []
 
 
 def test_move_of_friday_fact_is_skipped(store, pool):
     fact = add_fact(pool, "Friday is a voice assistant", layer="friday")
     for target in ("household", "person"):
-        assert store.apply_correction(1, None, [], [], [Move(fact, target)]).moved == 0
+        assert store.apply_correction(1, None, [], [], [Move(fact, target)]).moved == []
     assert row(pool, fact)[1:3] == ("friday", None)
 
 
@@ -101,21 +101,21 @@ def test_move_of_other_persons_fact_is_skipped(store, pool):
             "INSERT INTO people (name, relationship) VALUES ('Jenna', 'sister') RETURNING id"
         ).fetchone()[0]
     fact = add_fact(pool, "likes tea", owner=other)
-    assert store.apply_correction(1, None, [], [], [Move(fact, "household")]).moved == 0
+    assert store.apply_correction(1, None, [], [], [Move(fact, "household")]).moved == []
     assert row(pool, fact)[1:3] == ("person", other)
 
 
 def test_move_of_a_replaced_fact_is_skipped(store, pool):
     newer = add_fact(pool, "likes coffee")
     old = add_fact(pool, "likes tea", replaced_by=newer)
-    assert store.apply_correction(1, None, [], [], [Move(old, "household")]).moved == 0
+    assert store.apply_correction(1, None, [], [], [Move(old, "household")]).moved == []
     assert row(pool, old)[1] == "person"
 
 
 def test_add_records_source_conversation_or_null(store, pool):
     cid = store.start_conversation(1, "tray", T0)
     fact = NewFact("person", 1, 1, "has a dog", False)
-    assert store.apply_correction(1, cid, [fact], [], []) == CorrectionCounts(1, 0, 0)
+    assert store.apply_correction(1, cid, [fact], [], []) == CorrectionResult(1, [], [])
     assert store.apply_correction(1, None, [NewFact("person", 1, 1, "has a cat", False)], [], []).added == 1
     with pool.connection() as conn:
         sources = dict(
