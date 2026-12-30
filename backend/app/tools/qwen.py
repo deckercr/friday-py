@@ -54,6 +54,11 @@ _NOT_A_PASS = re.compile(
     r"^\W*(?:(?:please|friday|now|then|and|can\s+you|could\s+you)\W+)*(?:fix|correct|apply|repair|tell|summari[sz]e|explain|read|show|what|how|did|has|is|"
     r"continue|resume|finish|keep\s+going|carry\s+on|go\s+on)\b"
     r"|\b(?:same|current|this)\s+session\b|\b(?:don'?t|do\s+not|without)\b[^.?!]*\bnew\s+(?:session|one)\b", re.IGNORECASE)
+# Words that make it worth looking up which pass comes next.
+_ABOUT_REVIEWS = re.compile(r"\b(?:pass|passes|reviews?|sections?|dis(?:prove|proving|approve))\b", re.IGNORECASE)
+_SECTION_SAID = re.compile(r"\bsection\W+(?!of\b|by\b|in\b|and\b|or\b|that\b|is\b)\w+", re.IGNORECASE)
+_FIRST = re.compile(r"\b(?:first|initial)\b", re.IGNORECASE)
+_SECOND = re.compile(r"\bsecond\b|\bdis(?:prov|approv)", re.IGNORECASE)
 NOT_ALLOWED = "Only the admin's own voice, or a typed message, can use Qwen Code."
 GATE_SECONDS, PULL_SECONDS = 35, 150
 OFFER_SECONDS = 600.0  # how long her offer of a pull request waits for a yes
@@ -96,6 +101,31 @@ def is_review_pass(request: str, said: str | None) -> bool:
     the user's own."""
     both = [w.replace("\u2019", "'") for w in (request, said or "")]
     return any(_REVIEW.search(w) for w in both) and not any(_NOT_A_PASS.search(w) for w in both)
+
+
+def about_reviews(words: str) -> bool:
+    return bool(_ABOUT_REVIEWS.search(words))
+
+
+def next_pass(reviews: dict) -> tuple[str, int, bool] | None:
+    """("first" or "second", its section, whether its report was begun): each
+    section gets both passes before the next. None once all are done."""
+    first, checked = reviews["first"], reviews["checked"]
+    for n in range(1, reviews["sections"] + 1):
+        for name, found in (("first", first), ("second", checked)):
+            if found.get(str(n)) is not True:
+                return name, n, str(n) in found
+    return None
+
+
+def with_section(words: str, reviews: dict | None) -> str:
+    """A pass passed on without its section gets it, if it is the one that comes next."""
+    following = next_pass(reviews) if reviews else None
+    if following is None:
+        return words
+    name, n, _ = following
+    other = _SECOND if name == "first" else _FIRST
+    return words if other.search(words) else f"{words} This is the {name} pass on section {n}."
 
 
 def wants_it_stopped(ctx: ToolContext) -> bool:
@@ -158,6 +188,33 @@ class QwenWork:
                     self._ended.append({"n": self._number, "state": job["state"], "tests": job.get("tests"),
                                         "asked": str(job.get("asked") or "")[:200], "said": str(job.get("said") or "")[:600]})
         return report
+
+    def reviews(self) -> dict | None:
+        """Which reports of the review plan are finished; None if that can't be had."""
+        try:
+            told = self._answer("GET", "/reviews")
+        except ToolFailed:
+            return None
+        sections = told.get("sections")
+        if type(sections) is not int or not all(isinstance(told.get(k), dict) for k in ("first", "checked")):
+            return None
+        return told
+
+    def reviews_line(self) -> str | None:
+        """One line for her instructions: which pass "another pass" would be."""
+        told = self.reviews()
+        if told is None:
+            return None
+        both = [str(n) for n in range(1, told["sections"] + 1)
+                if told["first"].get(str(n)) is True and told["checked"].get(str(n)) is True]
+        following = next_pass(told)
+        if following is None:
+            return "The review plan, just looked up: every section has had both passes."
+        name, n, begun = following
+        return ("The review plan, just looked up: " + (f"both passes are done on sections {', '.join(both)}. " if both else "")
+                + f"Next is the {name} pass on section {n}" + (", whose report is begun but not finished." if begun else ".")
+                + " When the user asks for another pass, or for a pass without its section, that is the one: "
+                "pass it on with its section, and name it.")
 
     def ended(self) -> list[dict]:
         """How the last jobs she passed on ended, numbered, for the window's notes."""
@@ -361,6 +418,8 @@ def qwen_tools(work: QwenWork, people=None, clock=time.monotonic) -> list[Tool]:
             if not new:
                 raise ToolFailed("Nothing was passed on: the session it had came back instead of a new one. Ask whether to try again.")
             ctx.window("refresh")
+        if review and not _SECTION_SAID.search(words):
+            words = with_section(words, work.reviews())
         busy = not new and report.get("state") == "working"
         go(ctx)
         answer = work.tell("/ask", words)

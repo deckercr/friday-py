@@ -99,7 +99,7 @@ QWEN = Skill(
     "qwen code",
     re.compile(r"\bqwen\b|\b(?:new|fresh)\s+(?:coding\s+)?session\b|\byour\s+(?:own\s+)?(?:box|workshop|code|source)\b|\bpull\s+request\b"
                # A pass of the review plan, which only Qwen Code does.
-               r"|\b(?:first|initial|second)\s+(?:review\s+)?pass\b|\breview\s+plan\b|\b(?:review|dis(?:prove|approve))\b[^.?!]*\bsection\b"
+               r"|\b(?:first|initial|second)\s+(?:review\s+)?pass\b|\b(?:start|run|do|begin)\s+(?:another|the\s+next)\s+(?:review\s+)?pass\b|\breview\s+plan\b|\bsection\b[^.?!]*\breview\b|\b(?:review|dis(?:prove|approve))\b[^.?!]*\bsection\b"
                r"|\b(?:search|look(?:ing)?\s+(?:it\s+|that\s+|this\s+)?up|find)\b[^.?!]*\b(?:web|online|internet)\b"
                r"|\b(?:web\s?site|web\s?page|url|https?)\b", _I),
     "working with Qwen Code, the coding program in your own box. 'Open' or 'close' it: call open_qwen_code or "

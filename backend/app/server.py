@@ -57,7 +57,7 @@ from app.memory.recall import RecallResult
 from app.memory.store import PersonInfo
 from app.memory.visibility import Visibility, visible_layers
 from app.sentence_chunker import SentenceChunker
-from app.skills import MUTE_ANSWER, MUTE_BARE, MUTE_ORDER, MUTING, WAYS_OF_TALKING, is_check, skill_lines, skills_for, talk_skills
+from app.skills import MUTE_ANSWER, MUTE_BARE, MUTE_ORDER, MUTING, QWEN, WAYS_OF_TALKING, is_check, skill_lines, skills_for, talk_skills
 from app.speech import FenceFilter, ToolCallFilter, strip_tool_calls, to_speech
 from app.enrolment import STOPPED_TEXT, Enrolment, parse_command
 from app.tools import ToolBox, ToolContext
@@ -66,7 +66,7 @@ from app.truth import (
 )
 from app.tools.clock import now_line
 from app.tools.levels import EXPIRES_SECONDS, Proposal
-from app.tools.qwen import OFFER_SECONDS, agrees_to_pull
+from app.tools.qwen import OFFER_SECONDS, about_reviews, agrees_to_pull
 from app.memory.voicelevels import DEFAULT_BETWEEN
 from app.voices import (
     HER_NAME_FIRST, LEVEL_SHARE, NOT_THEIRS, PIECE_CHUNKS, STEP_CHUNKS, THEIRS, Piece, Voices, for_her, keep, only_stop,
@@ -110,6 +110,7 @@ MIN_SPOKEN_WORDS = 4
 # A turn that begins this soon after a voice stopped her came with that voice.
 AFTER_STOP_SECONDS = 10.0
 QUIET_AFTER_STOP_SECONDS = 1.0
+REVIEWS_SECONDS = 1.5  # to look up which review pass comes next
 UNANSWERED = ("cancel", "replaced", "others", "stopped")
 PROBE_MAX_NO_SPEECH_PROB = 0.15
 # A short answer in a followed voice, maybe over other sound, need not be as clear.
@@ -1001,9 +1002,9 @@ class _Session:
         if self._voices is None or not len(self._voices):
             return False  # nobody can say whose words follow, so the transcript decides
         after = [p for p in stream.pieces if p.start >= PIECE_CHUNKS]
-        if self._said_more(stream):
         judging = _running(self._judging) and self._judging is not asyncio.current_task()
         behind = judging or stream.chunks >= stream.next_piece + PIECE_CHUNKS
+        if self._said_more(stream):
             stream.stop_said = False  # "Stop. What about Sunday?"
             return False
         # Quiet says nothing while some of what came before it is still unjudged.
@@ -2871,6 +2872,13 @@ async def _handle_utterance(
         thinks = any(sk not in WAYS_OF_TALKING for sk in skills)
         if skills:
             now += "\n" + skill_lines(skills)
+            if work is not None and QWEN in skills and about_reviews(f"{transcript} {last_reply}"):
+                try:
+                    following = await asyncio.wait_for(asyncio.to_thread(work.reviews_line), REVIEWS_SECONDS)
+                except TimeoutError:
+                    following = None
+                if following:
+                    now += "\n" + following
             logger.info("skills loaded: %s", ", ".join(sk.name for sk in skills))
         leading = [
             {"role": "system", "content": text}

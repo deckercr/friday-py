@@ -10,7 +10,8 @@ from app.skills import QWEN, skills_for
 from app.server import VoiceSession, awaits_yes, forced_tool
 from app.stt import hear_names
 from app.tools import ToolBox, ToolContext
-from app.tools.qwen import NOT_ALLOWED, QwenWork, agrees_to_pull, describe, describe_offer, facts, qwen_tools
+from app.tools.qwen import (NOT_ALLOWED, QwenWork, about_reviews, agrees_to_pull, describe, describe_offer, facts, next_pass,
+                            qwen_tools)
 from app.truth import TruthCheck
 
 WORKING = {"ok": True, "session": True, "state": "working", "asked": "Fix the clock", "said": "", "tests": None, "steps": [], "count": 0, "now": None}
@@ -658,3 +659,94 @@ def test_saying_she_starts_a_new_session_for_a_pass_asks_for_no_other_tool():
     ("What's in the produce section?", False), ("I'll pass on dessert", False), ("Give me a review of that movie", False)])
 def test_the_skill_loads_for_a_review_pass_without_qwen_named(words, loads):
     assert (QWEN in skills_for(words, None)) is loads
+
+
+def reviews(first, checked, sections=10):
+    return {"ok": True, "sections": sections, "first": first, "checked": checked}
+
+
+FIVE = {str(n): True for n in range(1, 6)}
+FOUR = {str(n): True for n in range(1, 5)}
+
+
+class ReviewGate(Gate):
+    def __init__(self, told, report=USED):
+        super().__init__(report, {"ok": True, "started": True})
+        self.told = told
+
+    def __call__(self, method, path, words=""):
+        if path == "/reviews":
+            if isinstance(self.told, Exception):
+                raise self.told
+            return self.told
+        return super().__call__(method, path, words)
+
+
+@pytest.mark.parametrize("told,next_", [
+    (reviews({}, {}), ("first", 1, False)), (reviews(FIVE, FOUR), ("second", 5, False)), (reviews(FIVE, FIVE), ("first", 6, False)),
+    (reviews({**FIVE, "6": False}, FIVE), ("first", 6, True)), (reviews(FIVE, {**FOUR, "5": False}), ("second", 5, True)),
+    (reviews(FIVE, FIVE, sections=5), None)])
+def test_which_pass_comes_next(told, next_):
+    assert next_pass(told) == next_
+
+
+def work_with(told):
+    return box(ReviewGate(told)).work
+
+
+def test_she_is_told_which_pass_comes_next():
+    line = work_with(reviews(FIVE, FOUR)).reviews_line()
+    assert "second pass on section 5" in line and "sections 1, 2, 3, 4" in line
+    assert "not finished" in work_with(reviews({**FIVE, "6": False}, FIVE)).reviews_line()
+    assert "every section" in work_with(reviews(FIVE, FIVE, sections=5)).reviews_line()
+
+
+@pytest.mark.parametrize("told", [OSError("no gate"), {"ok": False, "why": "x"}, {"ok": True}, {"ok": True, "sections": "ten", "first": [], "checked": 3}])
+def test_no_word_of_the_reviews_is_no_line(told):
+    assert work_with(told).reviews_line() is None
+
+
+@pytest.mark.parametrize("words,added", [
+    ("Run the second pass of the review plan: try to disprove its findings.", "This is the second pass on section 5."),
+    ("Follow the review plan and do the next pass.", "This is the second pass on section 5."),
+    ("Do the first pass of the review plan.", None),       # not what comes next: hers to sort out
+    ("Do the second pass on section three.", None),
+    ("Fix the findings of the review plan.", None)])
+def test_a_pass_is_passed_on_with_its_section(words, added):
+    gate = ReviewGate(reviews(FIVE, FOUR))
+    _, status = run(box(gate), "ask_qwen_code", ToolContext(typed=True), request=words)
+    asked = [w for path, w in gate.seen if path == "/ask"]
+    assert status == "ok" and asked == [words if added is None else f"{words} {added}"]
+
+
+@pytest.mark.parametrize("words,wants", [
+    ("Start another pass in Qwen Code.", True), ("Start the next pass", True), ("Which section is next in the review?", True),
+    ("Yes.", False), ("Ask Qwen Code to fix the clock", False)])
+def test_when_the_reviews_are_looked_up(words, wants):
+    assert about_reviews(words) is wants
+
+
+@pytest.mark.parametrize("words,loads", [("Start another pass", True), ("Start the next pass", True), ("Which section is next in the review?", True),
+                                         ("Which review comes next?", False), ("Take another pass at my email", False)])
+def test_the_skill_loads_for_another_pass(words, loads):
+    assert (QWEN in skills_for(words, None)) is loads
+
+
+def test_the_next_pass_reaches_her_instructions():
+    from fastapi.testclient import TestClient
+    from tests.test_server import FakeLlm, FakeStt, FakeTts
+    from app.server import create_app
+
+    class Seeing(FakeLlm):
+        def generate(self, history, *args, **kw):
+            seen.append("\n".join(str(m.get("content")) for m in history if m["role"] == "system"))
+            return super().generate(history, *args, **kw)
+
+    seen = []
+    app = create_app(FakeStt(), FakeTts(), Seeing(["Okay."]), None, tools=box(ReviewGate(reviews(FIVE, FOUR))))
+    with TestClient(app).websocket_connect("/ws/session") as ws:
+        for words in ("Start another pass in Qwen Code.", "What time is it?"):
+            ws.send_text(json.dumps({"type": "text_turn", "text": words}))
+            while "response_complete" not in (ws.receive().get("text") or ""):
+                pass
+    assert "Next is the second pass on section 5" in seen[0] and "Next is the second pass" not in seen[-1]
