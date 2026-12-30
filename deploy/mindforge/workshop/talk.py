@@ -150,7 +150,10 @@ def verdict(step: dict, output: str) -> str | None:
 
 # Commands that only look; anything else run after the tests may have changed the code they ran on.
 READS = frozenset("cat ls head tail less grep rg find which echo printf wc sort uniq cut tr nl diff cmp file stat du df pwd cd date "
-                  "true false test [ sleep jq ps pgrep env basename dirname realpath tree column".split())
+                  "true false test [ sleep jq ps pgrep basename dirname realpath tree column".split())
+# Options that make one of those write a file, or run something else.
+WRITES = {"find": re.compile(r"-(?:delete|exec|ok|fprint|fls)"), "sort": re.compile(r"-[a-zA-Z]*o|--output"), "tree": re.compile(r"-o"),
+          "sed": re.compile(r"-[nErsuz]*i|--in-place")}
 GIT_READS = frozenset("status diff log show rev-parse ls-files blame grep describe".split())
 
 
@@ -164,19 +167,25 @@ def changes(command: str) -> bool:
         return True
     parts, part = [], []
     for word in words:
-        if word in ("&&", "||", "|", ";", "&", "|&"):
-            parts.append(part)
-            part = []
+        if set(word) <= set(";&|()"):  # they can come as one word: "ls;(rm x)"
+            if set(word) & set(";&|"):
+                parts.append(part)
+                part = []
+            if "(" in word:
+                part.append("(")
         else:
             part.append(word)
     parts.append(part)
     tested = max((n for n, part in enumerate(parts) if TESTS.search(" ".join(part)) and not LOOKS.match(" ".join(part))), default=-1)
     for part in parts[tested + 1:]:
         for n, word in enumerate(part):
-            if word.startswith("<<") or (set(word) <= set("<>&|") and ">" in word
-                                         and not (part[n + 1:n + 2] or [""])[0].startswith(("/dev/", "1", "2"))):
+            to = (part[n + 1:n + 2] or [""])[0]
+            if word.startswith("<<") or word == "(" or "$(" in word or "`" in word:
+                return True  # a command inside the command
+            if set(word) <= set("<>&|;()") and ("(" in word or ">" in word) and not (
+                    to in ("/dev/null", "/dev/stdout", "/dev/stderr") or (word == ">&" and re.fullmatch(r"\d+|-", to))):
                 return True
-        while part and re.match(r"^\w+=", part[0]):
+        while part and (re.match(r"^\w+=", part[0]) or part[0].rpartition("/")[2] == "env"):
             part = part[1:]
         if not part:
             continue
@@ -184,10 +193,9 @@ def changes(command: str) -> bool:
         if name == "git":
             if (part[1:2] or [""])[0] not in GIT_READS:
                 return True
-        elif name == "sed":
-            if any(word.startswith(("-i", "--in-place")) for word in part):
-                return True
-        elif name not in READS or (name == "find" and {"-delete", "-exec", "-execdir", "-ok"} & set(part)):
+        elif name not in READS and name != "sed":
+            return True
+        elif name in WRITES and any(WRITES[name].match(word) for word in part[1:]):
             return True
     return False
 

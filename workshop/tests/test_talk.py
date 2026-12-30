@@ -146,6 +146,13 @@ def test_only_work_is_stopped(monkeypatch):
     ("python3 fix.py", "changed since"), ("ls\nrm a.py", "changed since"), ("cat <<E > a.py\nx\nE", "changed since"), ("echo 'oops", "changed since"),
     ("git status && git diff | head -5", "passed"), ("cd x; ls -la 2>&1 | tail -3", "passed"), ("grep -n 'a|b' a.py 2>/dev/null", "passed"),
     ("sed -n 1,5p a.py", "passed"),
+    ("echo $(rm a.py)", "changed since"), ('echo "$(rm a.py)"', "changed since"), ("echo `rm a.py`", "changed since"), ("X=$(rm a.py)", "changed since"),
+    ("diff a.py <(rm b.py)", "changed since"), ("ls &&(rm a.py)", "changed since"),
+    ("env rm a.py", "changed since"), ("env A=1 rm a.py", "changed since"), ("env -i rm a.py", "changed since"),
+    ("echo hi >1", "changed since"), ("echo hi > 2.py", "changed since"), ("ls &>1", "changed since"),
+    ("sed -ni s/a/b/ a.py", "changed since"), ("sort -o a.py a.py", "changed since"), ("find . -fprint a.py", "changed since"),
+    ("env", "passed"), ("env A=1 grep -n x a.py", "passed"), ("ls >/dev/null 2>&1", "passed"), ("ls >&2; ls 2>&-", "passed"),
+    ("grep -n 'def f(' a.py", "passed"), ("sed -n -e s/i/j/p a.py", "passed"),
 ])
 def test_a_command_that_may_change_code_ends_the_verdict(command, after):
     assert report(user("Go"), *ran("pytest", "1 passed"), *ran(command))["tests"] == after
@@ -154,6 +161,8 @@ def test_a_command_that_may_change_code_ends_the_verdict(command, after):
 def test_only_what_comes_after_the_tests_counts():
     assert report(user("Go"), *ran("printf x > a.py; pytest -q 2>&1 | tail -3", "1 passed"))["tests"] == "passed"
     assert report(user("Go"), *ran("pytest -q; printf x > a.py", "1 passed"))["tests"] == "changed since"
+    assert report(user("Go"), *ran("(cd x; pytest -q);rm a.py", "1 passed"))["tests"] == "changed since"
+    assert report(user("Go"), *ran("(cd x; pytest -q) 2>&1 | tail -3", "1 passed"))["tests"] == "passed"
 
 
 def test_each_job_is_told_by_its_own_number(monkeypatch):
