@@ -9,7 +9,7 @@ from websockets.asyncio.client import unix_connect
 
 from gate import screen
 from gate.hold import Hold
-from gate.screen import ScreenGate, clamp
+from gate.screen import ask_box, ScreenGate, clamp
 
 ECHO = """
 import os, signal, sys, tty
@@ -260,3 +260,12 @@ def test_what_the_box_answers_is_not_trusted(monkeypatch, script, ok, why):
     answer = asyncio.run(screen.talk_to_box("ask", words=b"hello"))
     assert answer["ok"] is ok
     assert answer.get("n") == 5 if ok else why in answer["why"]
+
+
+@pytest.mark.parametrize("code,running,session", [(0, True, True), (3, True, False), (4, False, False), (125, False, False)])
+def test_what_the_box_says_of_its_session(tmp_path, monkeypatch, code, running, session):
+    podman = tmp_path / "podman"
+    podman.write_text(f"#!/bin/sh\nexit {code}\n")
+    podman.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:/usr/bin:/bin")
+    assert asyncio.run(ask_box()) == {"running": running, "session": session}

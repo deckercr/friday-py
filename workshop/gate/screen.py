@@ -48,8 +48,8 @@ async def ask_box() -> dict:
         process.kill()
         await process.wait()
         code = None
-    # 0: there is one. 3: none. 4: her copy of the code is still being fetched.
-    return {"running": code in (0, 3, 4), "session": code == 0}
+    # 0: there is one. 3: none. Anything else is podman's: the box isn't there to ask.
+    return {"running": code in (0, 3), "session": code == 0}
 
 
 async def talk_to_box(*what: str, words: bytes = b"") -> dict:
