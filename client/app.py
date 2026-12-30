@@ -23,7 +23,7 @@ from audio import MicStalled, Player, listen_chunks
 from connection import SETTINGS_PATH, ConnectionManager, renew_key
 from feed import FEED_PORT, LocalFeed, origin_of
 from find_mindforge import find_local, find_remote
-from heat import CHECK_SECONDS, COOL_C, HeatWatch, warning_text
+from heat import CHECK_SECONDS, COOL_C, HeatWatch, all_clear_text, warning_text
 from mic_status import ECHO_CANCEL_SCRIPT, MicStatus
 from mic_tune import ChunkTap, MicTuner
 from page_proxy import NOT_PAIRED, PageProxy
@@ -121,7 +121,7 @@ class FridayApp:
         self._mutes_asked: set[str] = set()  # "voice" and "mic", to mute once she has said so
         self._heat = HeatWatch()
         self._heat_temp: "int | None" = None  # the last reading that came through
-        self._heat_to_say = False
+        self._heat_to_say: "str | None" = None  # "hot" or "cool"
         # An audio job (restart, or switching the canceller's mic or speakers)
         # asked for while she was busy or another job ran; only the latest is kept.
         self._restart_lock = threading.Lock()
@@ -1182,14 +1182,17 @@ class FridayApp:
         if temp is None:
             return
         self._heat_temp = temp
-        if temp < COOL_C:
-            self._heat_to_say = False
-        if self._heat.reading(temp, now):
-            text = warning_text(temp)
-            print(f"Heat warning: {temp} °C")
-            self._heat_to_say = True
-            self._publish({"type": "warning", "text": text})
-            self._notify(text)
+        if self._heat_to_say == ("hot" if temp < COOL_C else "cool"):
+            self._heat_to_say = None  # it waited too long and no longer holds
+        news = self._heat.reading(temp, now)
+        if news is None:
+            return
+        hot = news == "hot"
+        text = warning_text(temp) if hot else all_clear_text(temp)
+        print(f"{'Heat warning' if hot else 'Cooled down'}: {temp} °C")
+        self._heat_to_say = news
+        self._publish({"type": "warning" if hot else "all_clear", "text": text})
+        self._notify(text)
 
     def _read_heat(self) -> "int | None":
         try:
@@ -1203,17 +1206,20 @@ class FridayApp:
         return temp if isinstance(temp, int) else None
 
     def _say_heat(self) -> None:
-        """Say the warning that waits, unless someone is talking (then later)."""
+        """Say the warning or the all clear that waits, unless someone is talking (then later)."""
         if not self._heat_to_say:
             return
         if self._voice_muted:
-            self._heat_to_say = False
+            self._heat_to_say = None
             return
         if not self._listener.begin_typed_turn():
             return
-        self._heat_to_say = False
+        about = {"temp_c": self._heat_temp}
+        if self._heat_to_say == "cool":
+            about["cooled"] = True
+        self._heat_to_say = None
         try:
-            sound = self._page.fetch("POST", "/api/heat-warning", {"temp_c": self._heat_temp}, timeout=30)
+            sound = self._page.fetch("POST", "/api/heat-warning", about, timeout=30)
             with wave.open(io.BytesIO(sound)) as said:
                 rate, pcm = said.getframerate(), said.readframes(said.getnframes())
             with self._reply_lock:

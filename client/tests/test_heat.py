@@ -6,16 +6,25 @@ import pytest
 
 import app as app_module
 from app import FridayApp
-from heat import HeatWatch, warning_text
+from heat import HeatWatch, all_clear_text, warning_text
 from tests.test_app import BargePlayer, FakeClient, FakeFeed, FakeListener, _send
 
 SPOKEN = "My graphics card is at 88 degrees and has been hot for a while. You may want to check on me."
+COOLED = "My graphics card has cooled down to 72 degrees. All is well again."
+
+
+def _told(*readings):
+    """(time, temperature) pairs -> when it said what."""
+    watch = HeatWatch()
+    return [(now, what) for now, temp in readings if (what := watch.reading(temp, now))]
 
 
 def _watch(*readings):
-    """(time, temperature) pairs -> the times it warned."""
-    watch = HeatWatch()
-    return [now for now, temp in readings if watch.reading(temp, now)]
+    return [now for now, what in _told(*readings) if what == "hot"]
+
+
+def _run(start, end, temp):
+    return [(t, temp) for t in range(start, end, 10)]
 
 
 def test_it_warns_after_thirty_seconds_and_not_before():
@@ -28,11 +37,20 @@ def test_it_reminds_every_ten_minutes_until_it_cools():
     assert _watch(*hot) == [30, 630, 1230]
 
 
-def test_dipping_a_little_does_not_start_over_but_cooling_does():
-    dip = [(t, 88) for t in range(0, 40, 10)] + [(40, 82)] + [(t, 88) for t in range(50, 100, 10)]
-    assert _watch(*dip) == [30]
-    cool = [(t, 88) for t in range(0, 40, 10)] + [(40, 79)] + [(t, 88) for t in range(50, 100, 10)]
-    assert _watch(*cool) == [30, 80]
+def test_the_all_clear_comes_once_after_thirty_cool_seconds_and_only_after_a_warning():
+    assert _told(*_run(0, 40, 88), *_run(40, 200, 79)) == [(30, "hot"), (70, "cool")]
+    assert _told(*_run(0, 30, 88), *_run(30, 200, 60)) == []
+    assert _told(*_run(0, 40, 88), *_run(40, 200, 80)) == [(30, "hot")]
+
+
+def test_a_short_dip_does_not_start_over_but_cooling_does():
+    for dip in (82, 79):
+        assert _told(*_run(0, 40, 88), (40, dip), *_run(50, 100, 88), *_run(100, 120, 79), (120, 81), *_run(130, 150, 79)) == [(30, "hot")]
+    assert _told(*_run(0, 40, 88), *_run(40, 80, 79), *_run(80, 120, 88)) == [(30, "hot"), (70, "cool"), (110, "hot")]
+
+
+def test_the_seconds_asleep_do_not_count_as_cool():
+    assert _told(*_run(0, 40, 88), (40, 79), (3600, 50), (3610, 50), (3620, 50), (3630, 50)) == [(30, "hot"), (3630, "cool")]
 
 
 def test_a_missed_reading_changes_nothing_but_a_long_gap_starts_over():
@@ -127,6 +145,47 @@ def test_it_is_not_said_once_the_card_cooled(monkeypatch):
     app._check_heat(40)
     app._say_heat()
     assert player.writes == [] and app.told == [SPOKEN]
+
+
+def _cool_down(app, page, temp=72, start=40):
+    page.temp = temp
+    for now in range(start, start + 40, 10):
+        app._check_heat(now)
+
+
+def test_the_all_clear_is_told_three_ways_too(monkeypatch):
+    page = Page()
+    app, feed, player = _heat_app(monkeypatch, page)
+    _heat_up(app)
+    app._say_heat()
+    _cool_down(app, page)
+    assert app.told == [SPOKEN, COOLED] and all_clear_text(72) == COOLED
+    assert feed.events == [{"type": "warning", "text": SPOKEN}, {"type": "all_clear", "text": COOLED}]
+    app._say_heat()
+    app._say_heat()
+    assert len(player.writes) == 2
+    assert page.asked[-1] == ("POST", "/api/heat-warning", {"temp_c": 72, "cooled": True})
+
+
+def test_an_all_clear_that_no_longer_holds_is_not_said(monkeypatch):
+    page = Page()
+    app, _, player = _heat_app(monkeypatch, page, idle=False)
+    _heat_up(app)
+    _cool_down(app, page)
+    page.temp, app._listener.idle = 84, True
+    app._check_heat(80)
+    app._say_heat()
+    assert player.writes == []
+
+
+def test_a_muted_voice_only_writes_the_all_clear(monkeypatch):
+    page = Page()
+    app, feed, player = _heat_app(monkeypatch, page)
+    app._voice_muted = True
+    _heat_up(app)
+    _cool_down(app, page)
+    app._say_heat()
+    assert player.writes == [] and app.told == [SPOKEN, COOLED] and len(feed.events) == 2
 
 
 def test_a_muted_voice_only_writes_it(monkeypatch):

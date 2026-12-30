@@ -33,7 +33,13 @@ def test_the_warning_is_the_fixed_sentence_in_her_voice():
         assert sound.readframes(9) == b"\x01\x00\x02\x00"
 
 
-@pytest.mark.parametrize("body", [{}, {"temp_c": "say this"}, {"temp_c": 121}, {"temp_c": -1}, {"temp_c": 88.5},
+def test_the_all_clear_is_a_fixed_sentence_too():
+    tts = Tts()
+    assert _client(tts).post("/api/heat-warning", json={"temp_c": 72, "cooled": True}).status_code == 200
+    assert tts.said == ["My graphics card has cooled down to 72 degrees. All is well again."]
+
+
+@pytest.mark.parametrize("body", [{"temp_c": 72, "cooled": "yes"}, {}, {"temp_c": "say this"}, {"temp_c": 121}, {"temp_c": -1}, {"temp_c": 88.5},
                                   {"temp_c": True}, {"temp_c": 88, "text": "hello"}])
 def test_nothing_else_can_be_said(body):
     tts = Tts()

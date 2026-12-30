@@ -149,6 +149,13 @@ function startChat({ chat, input, send, light, speaker, codeTab, mind = null }, 
       el.textContent = ev.text;
       chat.appendChild(el);
     },
+    all_clear(ev) {
+      for (const old of chat.querySelectorAll(".note.warning")) old.classList.remove("warning"); // over: grey, but still there
+      const el = document.createElement("div");
+      el.className = "note cooled";
+      el.textContent = ev.text;
+      chat.appendChild(el);
+    },
     conversation_end() {
       replyBubble = null;
       const el = document.createElement("div");
