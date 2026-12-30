@@ -50,7 +50,7 @@ _SECRETS = (
     ("a password in an address", re.compile(r"\b[a-z][a-z0-9+.-]*://[^/\s:@\"'{}<>$]+:(?!test@|postgres@|password@)[^/\s:@\"'{}<>$]+@", re.IGNORECASE)),
     ("a Tailscale address", re.compile(r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b")),
     # Any ending counts, but for names no one can have mail at, GitHub's no-reply ones, and systemd's units (user@1000.service).
-    ("an email address", re.compile(r"(?<![\w.+-])[\w.+-]+@(?!(?:[\w-]+\.)*(?:example\.(?:com|org|net)|noreply\.github\.com|[\w-]+\.(?:example|test|invalid|local|service|timer|socket))(?![\w-]|\.\w))"
+    ("an email address", re.compile(r"(?<![\w.+-])[\w.+-]+@(?!(?:[\w-]+\.)*(?:example\.(?:com|org|net)|noreply\.github\.com|[\w-]+\.(?:example|test|invalid|local|service|timer|socket|path|target|slice|scope|mount))(?![\w-]|\.\w))"
                                     r"(?:[\w-]+\.)+(?:[^\W\d_]{2,}|xn--[a-z0-9-]+)\b", re.IGNORECASE)),
 )
 _TRAILER = re.compile(r"^\s*(?:co-authored-by|signed-off-by|generated (?:with|by))\b.*$", re.IGNORECASE | re.MULTILINE)

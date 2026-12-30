@@ -147,7 +147,7 @@ def test_an_email_address_is_seen_whatever_it_ends_in(domain):
         pulls.refuse_secrets(f"Ask <me@{domain}>.", "The text")
 
 
-@pytest.mark.parametrize("text", ["x@example.com", "x@mail.example.org.", "7+x@users.noreply.github.com", "x@app.test", "user@1000.service", "me@box.local",
+@pytest.mark.parametrize("text", ["x@example.com", "x@mail.example.org.", "7+x@users.noreply.github.com", "x@app.test", "user@1000.service", "backup@home.path", "backup@daily.target", "user@1000.slice", "me@box.local",
                                   "three@0.170.0", "@app.get", "a @ b.mean()", "postgres:test@localhost/x"])
 def test_what_is_no_ones_address_is_fine(text):
     pulls.refuse_secrets(text, "The text")
