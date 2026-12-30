@@ -10,6 +10,8 @@ def mute_tool() -> Tool:
         if not ctx.may_write():
             raise ToolFailed("Stopped.")
         ctx.mute(what, muted)
+        for one in ("voice", "mic") if what == "both" else (what,):
+            ctx.back(f"mute:{one}:{'off' if muted else 'on'}")
         name, are = _NAMES[what], "are" if what == "both" else "is"
         if not muted:
             return f"{name} {are} on again. Say so in a few words."

@@ -57,7 +57,7 @@ from app.memory.recall import RecallResult
 from app.memory.store import PersonInfo
 from app.memory.visibility import Visibility, visible_layers
 from app.sentence_chunker import SentenceChunker
-from app.skills import MUTE_ORDER, MUTING, WAYS_OF_TALKING, is_check, skill_lines, skills_for, talk_skills
+from app.skills import MUTE_ANSWER, MUTE_BARE, MUTE_ORDER, MUTING, WAYS_OF_TALKING, is_check, skill_lines, skills_for, talk_skills
 from app.speech import FenceFilter, ToolCallFilter, strip_tool_calls, to_speech
 from app.enrolment import STOPPED_TEXT, Enrolment, parse_command
 from app.tools import ToolBox, ToolContext
@@ -198,7 +198,7 @@ class RecallGate:
             result = without_live(self._recall.recall(vis, utterance, exclude_conversation_id))
             # An old "close Qwen Code" or "mute the mic" only teaches her to say it's done.
             result = replace(result, snippets=[
-                s for s in result.snippets if work_intent(s.user_text, "Qwen Code") not in _PANE_TOOLS and mute_intent(s.user_text) is None])
+                s for s in result.snippets if work_intent(s.user_text, "Qwen Code") not in _PANE_TOOLS and not MUTE_ORDER.search(s.user_text)])
             return result, format_memory_block(result, date.today())
 
         try:
@@ -1996,11 +1996,23 @@ def work_intent(transcript: str, last_reply: str = "", working: bool = False) ->
     return None
 
 
-def mute_intent(transcript: str) -> str | None:
-    """set_mute when the user plainly orders her voice or the mic on or off."""
-    for part in re.split(r"[.?!,;]|\bbut\b", transcript):
-        if MUTE_ORDER.search(part) and not _NOT_AN_ORDER.search(part):
+# "Never, ever mute it"; "he said 'mute the mic'": words before an order that make it none.
+_NOT_HERS_TO_DO = re.compile(r"\b(?:never|don'?t|do\s+not)\W+(?:ever\W+)?$"
+                             r"|\b(?:he|she|they)\s+(?:\w+\s+)?(?:said|says|told|tells|asked|asks|wants)\b(?:\s+(?!and\b)\w+)?(?:\s+to)?\W*$", re.IGNORECASE)
+
+
+def mute_intent(transcript: str, last_reply: str = "") -> str | None:
+    """set_mute when the user plainly orders her voice or the mic on or off, or
+    names one after she asked which."""
+    if MUTE_ANSWER.search(transcript) and MUTING.offered.search(last_reply or ""):
+        return "set_mute"
+    at = 0
+    for part in re.split(r"([.?!,;]|\bbut\b)", transcript):
+        order = MUTE_ORDER.search(part)
+        if order and not MUTE_BARE.search(part) and not _NOT_AN_ORDER.search(part) \
+                and not _NOT_HERS_TO_DO.search(transcript[:at + order.start()]):
             return "set_mute"
+        at += len(part)
     return None
 
 
@@ -2012,7 +2024,7 @@ def forced_tool(transcript: str, session, last_reply: str = "",
     if level is not None:
         return level
     # Asked plainly for the time she would often guess first, and be caught.
-    return name_intent(transcript) or mute_intent(transcript) or (pull_intent(transcript, session, last_reply, clock)
+    return name_intent(transcript) or mute_intent(transcript, last_reply) or (pull_intent(transcript, session, last_reply, clock)
                                        or work_intent(transcript, last_reply, working) if work else None) \
         or ("current_time" if _TIME_NOW.search(transcript) else None)
 

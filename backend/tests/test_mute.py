@@ -12,11 +12,13 @@ from app.truth import TruthCheck
 from tests.test_server import FakeStt, FakeTts, ScriptedToolLlm, _read_turn, _texts_of, _type
 
 ORDERS = ["Mute your voice.", "Friday, mute the mic.", "mute both", "Unmute yourself.", "Turn your mic back on.",
-          "Can you mute your voice, please?", "Turn off the microphone", "Mute your voice and the mic.", "Mute.",
-          "Un-mute the mic", "Mute both of them", "Switch your voice off", "It's late, so mute your voice", "unmute"]
+          "Can you mute your voice, please?", "Turn off the microphone", "Mute your voice and the mic.", "Don't worry, mute the mic.",
+          "Un-mute the mic", "Mute both of them", "Switch your voice off", "It's late, so mute your voice", "I said mute the mic"]
+BARE = ["Mute.", "unmute", "Friday, unmute please.", "Mute now"]
 NOT_ORDERS = ["Be quiet.", "Stop talking.", "Mute the TV.", "Are you muted?", "Don't mute the mic.", "Is the mic on?",
               "Why did you mute your voice?", "Should I mute the mic?", "How do I mute the mic on my phone?",
-              "Mute both TVs", "Turn off the lights", "Your voice is nice", "Mute the mic on the TV", "He is a deaf mute"]
+              "Mute both TVs", "Turn off the lights", "Your voice is nice", "Mute the mic on the TV", "He is a deaf mute",
+              "Never, ever mute the mic.", "Do not, mute the mic", "He said 'mute the mic'.", "She told me, mute your voice.", "Allie's teacher, she said to mute the mic"]
 
 
 @pytest.mark.parametrize("text", ORDERS)
@@ -30,8 +32,28 @@ def test_other_words_force_nothing(text):
     assert mute_intent(text) is None
 
 
+@pytest.mark.parametrize("text", BARE)
+def test_a_mute_of_nothing_named_is_asked_about(text):
+    assert mute_intent(text) is None
+    llm = ScriptedToolLlm(["My voice, the mic, or both?"])
+    messages = _session(llm, text)
+    assert _texts_of(messages) == ["My voice, the mic, or both?"] and not [m for m in messages if m[0] == "mute"]
+    assert "set_mute" not in json.dumps(llm.choices) and "If you can't tell which they mean, ask" in json.dumps(llm.calls)
+
+
+@pytest.mark.parametrize("asked", ["My voice, the mic, or both?", "Which should I mute?", "Do you want me to mute my voice, the microphone, or both?",
+                                   "Do you mean mute my voice? I can do that, or the microphone, or both. Just tell me which."])
+def test_the_answer_to_that_question_is_an_order(asked):
+    for text in ("Both.", "the mic", "Just your voice, please.", "Yes, both of them"):
+        assert mute_intent(text, asked) == forced_tool(text, None, last_reply=asked) == "set_mute", text
+        assert "muting" in [s.name for s in skills_for(text, asked)]
+        assert mute_intent(text, "The mic is off now.") is None and mute_intent(text) is None
+    for text in ("Neither.", "Not the mic.", "What time is it?", "Never mind"):
+        assert mute_intent(text, asked) is None, text
+
+
 def test_the_skill_loads_for_mutes_only():
-    for text in ORDERS + ["Are you muted?"]:
+    for text in ORDERS + BARE + ["Are you muted?"]:
         assert "muting" in [s.name for s in skills_for(text, None)], text
     for text in ("Mute the TV.", "Be quiet.", "What's the weather?"):
         assert "muting" not in [s.name for s in skills_for(text, None)], text
@@ -105,7 +127,37 @@ def test_the_truth_check_catches_a_claimed_mute(sentence):
     truth.about_mute = True
     assert truth.check(sentence) == "claim"
     truth.ran("set_mute")
+    for what in ("voice", "mic"):
+        truth.back(f"mute:{what}:{'on' if 'unmuted' in sentence else 'off'}")
     assert truth.check(sentence) is None
+
+
+@pytest.mark.parametrize("did, sentence, wrong", [
+    ("voice:off", "The mic is muted.", True), ("voice:off", "I've muted my voice and the mic is off.", True), ("mic:off", "I've unmuted the mic.", True),
+    ("mic:off", "The mic is on.", True), ("mic:on", "The mic is now muted.", True),
+    ("voice:off", "My voice is muted and the mic is on.", False), ("mic:off", "Both are now muted.", False), ("mic:off", "Your voice and the mic are now muted.", False),
+    ("mic:on", "The mic is back on.", False), ("voice:off", "Okay, muted.", False), ("voice:off", "My voice is off now, not the mic.", False)])
+def test_what_she_says_she_muted_is_what_was_muted(did, sentence, wrong):
+    truth = TruthCheck([], [])
+    truth.about_mute = True
+    truth.ran("set_mute")
+    truth.back("mute:" + did)
+    assert truth.check(sentence) == ("claim" if wrong else None)
+
+
+def test_the_tool_says_what_it_did():
+    facts = []
+    ctx = ToolContext(typed=True, mute=lambda *a: None, may_write=lambda: True, back=facts.append)
+    for args in ({"what": "both", "muted": True}, {"what": "mic", "muted": False}):
+        ToolBox([mute_tool()]).run_with_status(ToolCall("c", "set_mute", json.dumps(args)), ctx)
+    assert facts == ["mute:voice:off", "mute:mic:off", "mute:mic:on"]
+
+
+@pytest.mark.parametrize("sentence", ["I've muted the mic, not the voice.", "I've muted my voice, but not the mic."])
+def test_a_no_about_something_else_does_not_excuse_a_claim(sentence):
+    truth = TruthCheck([], [])
+    truth.about_mute = True
+    assert truth.check(sentence) == "claim"
 
 
 @pytest.mark.parametrize("sentence", ["Should I mute the mic?", "You can mute the mic in Settings.",

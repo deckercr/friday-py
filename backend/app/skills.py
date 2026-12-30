@@ -143,8 +143,10 @@ MUTE_WHAT = (r"(?:(?:your|the|my|both(?:\s+of)?)\s+)*(?:voice|mic(?:rophone)?|mi
              r"|yourself\b|both(?:\s+of\s+(?:them|those))?(?=\W*(?:$|(?:now|please|again|for)\b))")
 MUTE_VERB = r"\b(?:un-?\s?)?mut(?:e|ed|ing)\b"
 _SWITCH = r"\b(?:turn|switch|shut)(?:ed|ing|ning)?\b"
+# Nothing named: she has to ask which.
+MUTE_BARE = re.compile(r"^\W*(?:(?:friday|please|ok(?:ay)?|and)\W+)*(?:un-?\s?)?mute(?:\W+(?:now|please|again|friday))*\W*$", _I)
 MUTE_ORDER = re.compile(
-    rf"\b(?:un-?\s?)?mute\s+(?:{MUTE_WHAT})|^\W*(?:(?:friday|please|ok(?:ay)?|and)\W+)*(?:un-?\s?)?mute(?:\W+(?:now|please|again|friday))*\W*$"
+    rf"\b(?:un-?\s?)?mute\s+(?:{MUTE_WHAT})|{MUTE_BARE.pattern}"
     rf"|{_SWITCH}\s+(?:back\s+)?(?:on|off)\s+(?:{MUTE_WHAT})|{_SWITCH}\s+(?:{MUTE_WHAT})\s+(?:back\s+)?(?:on|off)\b", _I)
 MUTING = Skill(
     "muting",
@@ -155,8 +157,11 @@ MUTING = Skill(
     "can't tell which they mean, ask. Never say something is muted or unmuted unless the tool returned ok this turn. "
     "You can't see whether anything is muted right now: if asked, say the tray menu and Settings show it. "
     "Asked not to mute, change nothing. 'Be quiet' or 'stop' is not a mute, and you can't mute a TV or a phone.",
-    offered=re.compile(rf"{MUTE_VERB}[^.?!]*\?\W*$", _I),
+    # "Shall I mute the mic?", "My voice, the mic, or both?", "... Just tell me which."
+    offered=re.compile(rf"{MUTE_VERB}[^.?!]*\?\W*$|\bvoice\b[^.?!]*\bmic(?:rophone)?\b[^.?!]*\?\W*$|{MUTE_VERB}.*\bwhich\b[^.?!]*[.?!]*\W*$", _I | re.S),
 )
+MUTE_ANSWER = re.compile(r"^\W*(?:(?:yes|yeah|just|only|please|um|uh|oh)\W+)*(?:(?:your|the|my)\s+)?(?:voice|mic(?:rophone)?|mike|both(?:\s+of\s+(?:them|those))?)"
+                         r"(?:\W+(?:please|friday|thanks|thank\s+you))*\W*$", _I)
 
 TROUBLE = Skill(
     "finding the cause",

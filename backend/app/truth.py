@@ -377,8 +377,7 @@ class TruthCheck:
             done = bool(self._tried) if tool == "tried:" else tool in self._ran
             if not done and pattern.search(sentence) and context.search(sentence):
                 return "claim"
-        if self.about_mute and "set_mute" not in self._ran and _MUTE_CLAIM.search(sentence) \
-                and not _MUTE_UNSURE.search(sentence):
+        if self.about_mute and self._wrong_mute(sentence):
             return "claim"
         if not (self.about_work or _QWEN.search(sentence)):
             return None
@@ -396,6 +395,30 @@ class TruthCheck:
                 if not _NOT_CLAIMED.search(sentence[starts[-1] if starts else 0:ends.start() if ends else len(sentence)]):
                     return "work"
         return None
+
+    def _wrong_mute(self, sentence: str) -> bool:
+        """Does it say something was muted or unmuted that set_mute didn't do this turn?"""
+        for m in _MUTE_CLAIM.finditer(sentence):
+            starts = [p.end() for p in _PART.finditer(sentence, 0, m.end())]
+            ends = _PART.search(sentence, m.end())
+            clause = sentence[starts[-1] if starts else 0:ends.start() if ends else len(sentence)]
+            if _MUTE_UNSURE.search(clause):
+                continue
+            if "set_mute" not in self._ran:
+                return True
+            on = re.search(r"\bun-?muted\b|\bon\b", m[0], re.IGNORECASE) is not None
+            now, other = ("on", "off") if on else ("off", "on")
+            named = [what for what, word in (("voice", r"\bvoice\b"), ("mic", r"\bmic(?:rophone)?\b"))
+                     if re.search(word, m[0], re.IGNORECASE)] or \
+                    [what for what, word in (("voice", r"\b(?:voice|both)\b"), ("mic", r"\b(?:mic(?:rophone)?|both)\b"))
+                     if re.search(word, clause, re.IGNORECASE)]
+            # One of the two is enough: the other may have been muted before.
+            if not named or any(f"mute:{what}:{now}" in self._backed for what in named):
+                continue
+            # "The mic is on" may be how it was all along.
+            if not re.search(r"\bis\s+on$", m[0], re.IGNORECASE) or any(f"mute:{what}:{other}" in self._backed for what in named):
+                return True
+        return False
 
     def used_work(self) -> bool:
         return any("qwen_code" in tool or tool in ("propose_changes", "open_pull_request") for tool in self._tried)
