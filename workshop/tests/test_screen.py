@@ -190,13 +190,13 @@ while True:
     asyncio.run(go())
 
 
-def asking(answer, working=False):
+def asking(answer, working=False, idle=600):
     said = []
 
     async def talk(*what, words=b""):
         said.append((*what, words))
         return dict(answer)
-    return ScreenGate(Hold(), working=lambda: working, ask=None, talk=talk), said
+    return ScreenGate(Hold(), working=lambda: working, idle=lambda: idle, ask=None, talk=talk), said
 
 
 def ask_gate(gate, *requests):
@@ -241,6 +241,15 @@ def test_pull_requests_go_through_the_gatekeeper(tmp_path, monkeypatch):
 def test_silence_after_a_step_is_a_stop(report, busy, state):
     gate, _ = asking({"ok": True, **report}, busy)
     assert ask_gate(gate, ("GET", "/report", b""))[0].json()["state"] == state
+
+
+@pytest.mark.parametrize("idle,state", [(0.1, "working"), (19, "working"), (21, "stopped")])
+def test_silence_during_a_long_thought_that_just_ended_is_no_stop(idle, state):
+    # The box was asked while it thought; by the time it answered, the thought was over.
+    job = {"id": "a", "state": "working"}
+    gate, _ = asking({"ok": True, "state": "working", "now": None, "quiet": 150, "jobs": [job]}, idle=idle)
+    report = ask_gate(gate, ("GET", "/report", b""))[0].json()
+    assert report["state"] == report["jobs"][0]["state"] == state
 
 
 @pytest.mark.parametrize("script,ok,why", [

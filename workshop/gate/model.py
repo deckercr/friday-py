@@ -10,6 +10,7 @@ starts without one is stopped at its first word and asked for again.
 import asyncio
 import json
 import logging
+import time
 
 import httpx
 
@@ -54,9 +55,11 @@ def _problem(status: int, text: str) -> tuple[int, bytes]:
 
 class ModelGate:
     def __init__(self, upstream: str, model: str, places: int = 1, transport: httpx.AsyncBaseTransport | None = None,
-                 hold: Hold | None = None):
+                 hold: Hold | None = None, clock=time.monotonic):
         self._hold = hold or Hold()
         self._chats = 0
+        self._clock = clock
+        self._asked_at = clock()  # when the last chat request ended
         self._model = model
         self._places = asyncio.Semaphore(places)
         self._inside = 0
@@ -67,6 +70,10 @@ class ModelGate:
     def working(self) -> bool:
         """Is a chat request of the box waiting or being answered?"""
         return self._chats > 0
+
+    def idle(self) -> float:
+        """For how many seconds the box has asked the model nothing."""
+        return 0.0 if self.working() else self._clock() - self._asked_at
 
     async def __call__(self, scope, receive, send) -> None:
         if scope["type"] == "lifespan":
@@ -200,6 +207,7 @@ class ModelGate:
         finally:
             if method != "GET":
                 self._chats -= 1
+                self._asked_at = self._clock()
 
     @staticmethod
     async def _answer(send, status: int, body: bytes) -> None:

@@ -195,6 +195,27 @@ def test_a_held_request_waits_and_then_goes_on():
     asyncio.run(go())
 
 
+def test_it_knows_how_long_the_model_was_not_asked():
+    async def go():
+        now = [100.0]
+        strata = Strata()
+        gate = ModelGate("http://strata", "m", transport=strata, clock=lambda: now[0])
+        now[0] = 130.0
+        assert gate.idle() == 30  # since the gate opened
+        first, second = Call(gate), Call(gate)
+        await settle()
+        now[0] = 300.0
+        assert gate.idle() == 0
+        strata.go.set()
+        await asyncio.wait_for(asyncio.gather(first.task, second.task), 2)
+        assert gate.idle() == 0
+        now[0] = 325.0
+        listing = Call(gate, "GET", "/v1/models", b"")
+        await listing.task
+        assert gate.idle() == 25  # asking which model there is is no work
+    asyncio.run(go())
+
+
 def test_leaving_while_held_frees_the_place():
     async def go():
         strata, hold = Strata(), Hold()

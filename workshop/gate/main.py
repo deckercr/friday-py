@@ -103,7 +103,7 @@ async def main() -> None:
                                            log_level="warning", access_log=False))  # uvicorn opens it to all itself
     SCREEN_FOLDER.mkdir(parents=True, exist_ok=True)
     SCREEN_FOLDER.chmod(0o700)
-    screen = _Second(uvicorn.Config(ScreenGate(hold, model.working), uds=str(fresh_socket("screen.sock", SCREEN_FOLDER)),
+    screen = _Second(uvicorn.Config(ScreenGate(hold, model.working, model.idle), uds=str(fresh_socket("screen.sock", SCREEN_FOLDER)),
                                     log_level="warning", access_log=False, ws="websockets-sansio", ws_max_size=1024 * 1024))
     showing = asyncio.ensure_future(screen.serve())
     size = asyncio.ensure_future(watch_size())

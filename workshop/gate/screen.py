@@ -227,8 +227,10 @@ class Terminal:
 
 
 class ScreenGate:
-    def __init__(self, hold: Hold, working: Callable[[], bool] = lambda: False, ask=ask_box, command=view,
+    def __init__(self, hold: Hold, working: Callable[[], bool] = lambda: False, idle: Callable[[], float] = lambda: 0.0,
+                 ask=ask_box, command=view,
                  talk=talk_to_box, pull=pull, reviews=reviews):
+        self._idle = idle
         self._hold, self._working, self._ask, self._command, self._talk, self._pull = hold, working, ask, command, talk, pull
         self._reviews = reviews
 
@@ -279,8 +281,10 @@ class ScreenGate:
     async def _report(self) -> dict:
         report = await self._talk("report")
         # Stopped while a step ran, it says nothing more: only the silence shows it.
+        # A long thought is silent too, and may end between that answer and this look:
+        # so the model must have been left alone for as long.
         if (report.get("state") == "working" and report.get("now") is None and not self._working()
-                and isinstance(report.get("quiet"), int) and report["quiet"] > STUCK_SECONDS):
+                and self._idle() > STUCK_SECONDS and isinstance(report.get("quiet"), int) and report["quiet"] > STUCK_SECONDS):
             report["state"] = "stopped"
             for job in report.get("jobs") or []:
                 if job.get("state") == "working":
