@@ -7,7 +7,7 @@ function startBackupsCard({ root, cards }) {
   const rStatus = $("restore-status"), rErr = $("restore-error");
   let bState = null;          // latest GET /api/backups answer
   let bBusy = false;          // a Back up now call is in flight
-  let restoring = null;       // { name, before, started } while a restore is awaited
+  let restoring = null;       // { before, lastAnswer, safety } while a restore is awaited
   let restoreReady = false;   // compare succeeded for restorePick
   let saving = false;
   let restorePick = null;     // backup name shown in the confirm panel
@@ -87,6 +87,7 @@ function startBackupsCard({ root, cards }) {
       const r = await fetch("/api/backups");
       if (!r.ok) return null;
       const s = await r.json();
+      if (!restoring && s.last_restore && s.last_restore.state === "running") followRestore();
       paintBackups(s);
       return s;
     } catch (e) { return null; }  // backend unreachable; keep what is shown
@@ -178,9 +179,24 @@ function startBackupsCard({ root, cards }) {
   function closeRestore() { restorePick = null; restoreReady = false; rPanel.hidden = true; paintBackupButtons(); }
   $("restore-cancel").addEventListener("click", closeRestore);
   $("backup-restore").addEventListener("click", () => {
-    if (!restoring) { closeRestore(); showErr(rErr, ""); rStatus.hidden = true; loadBackups(); }
-    openPopup("restore", { mayClose: () => !restoring });  // while one runs, its result must not be missed
+    if (!restoring) {
+      closeRestore();
+      const last = bState && bState.last_restore;
+      showErr(rErr, last && last.state === "failed" ? "The last restore failed. " + (last.message || "") : "");
+      rStatus.hidden = true;
+      loadBackups();
+    }
+    openRestorePopup();
   });
+  // While one runs, its result must not be missed; while one is being
+  // confirmed, only a button ends it.
+  function openRestorePopup() {
+    openPopup("restore", { mayClose(how) {
+      if (restoring || (restorePick && how !== "button")) return false;
+      closeRestore();
+      return true;
+    } });
+  }
 
   function finishRestore(text, isErr) {
     restoring = null;
@@ -221,13 +237,7 @@ function startBackupsCard({ root, cards }) {
     if (!name || backupsBusy()) return;
     showErr(rErr, "");
     const before = bState && bState.last_restore ? bState.last_restore.at : null;
-    restoring = { name, before, started: Date.now(), lastAnswer: Date.now(), safety: "the before-restore backup" };
-    rPanel.hidden = true;
-    restorePick = null;
-    restoreReady = false;
-    rStatus.textContent = "Restoring… Friday is offline for a moment";
-    rStatus.hidden = false;
-    paintBackupButtons();
+    awaitRestore(before);
     try {
       const r = await fetch("/api/backups/" + encodeURIComponent(name) + "/restore", { method: "POST" });
       let body = {};
@@ -242,6 +252,22 @@ function startBackupsCard({ root, cards }) {
     } catch (e) { /* the backend may already be going down; the poll decides */ }
     if (restoring && !restoreTimer) restoreTimer = setInterval(pollRestore, 2000);
   });
+  function awaitRestore(before) {
+    restoring = { before, lastAnswer: Date.now(), safety: "the before-restore backup" };
+    rPanel.hidden = true;
+    restorePick = null;
+    restoreReady = false;
+    showErr(rErr, "");
+    rStatus.textContent = "Restoring… Friday is offline for a moment";
+    rStatus.hidden = false;
+    paintBackupButtons();
+  }
+  // One that runs already, begun before the window was opened or in another one.
+  function followRestore() {
+    awaitRestore(null);
+    openRestorePopup();
+    restoreTimer = setInterval(pollRestore, 2000);
+  }
 
   return { setVisible(on) { if (on) loadBackups(); } };
 }

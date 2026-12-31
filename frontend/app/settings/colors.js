@@ -16,6 +16,7 @@ function startColorsCard({ root, store, cards }) {
   let target = "menu";
   let place = theme.toHsl(colors.menu);  // hue and strength outlive black, white and grey, where the color itself has none
   let drawn = null;
+  let changes = 0, settled = 0;  // what the hand changed, and up to where it is saved
 
   function choose(name) { target = name; place = theme.toHsl(colors[target]); paint(); }
   function paint() {
@@ -63,9 +64,13 @@ function startColorsCard({ root, store, cards }) {
       draw.stroke();
     });
   }
-  function show(next) { colors = { ...colors, ...next }; theme.apply(colors); paint(); }
+  function show(next) { changes += 1; colors = { ...colors, ...next }; theme.apply(colors); paint(); }
   function put(h, s, l) { place = [h, s, l]; show({ [target]: theme.fromHsl(h, s, l) }); }
-  const save = () => saveOr(err, store, { colors });
+  async function save() {
+    const mine = changes;
+    await saveOr(err, store, { colors });
+    if (mine === changes) { settled = mine; if (store.get()) take(store.get()); }
+  }
 
   function pick(e) {
     const r = wheel.getBoundingClientRect(), x = e.clientX - r.left - r.width / 2, y = e.clientY - r.top - r.height / 2;
@@ -83,6 +88,7 @@ function startColorsCard({ root, store, cards }) {
     e.preventDefault();
     put((place[0] + step[0] + 360) % 360, Math.min(100, Math.max(0, place[1] + step[1])), place[2]);
   });
+  wheel.addEventListener("blur", () => { if (changes !== settled && !dragging) save(); });
   wheel.addEventListener("keyup", (e) => { if (KEYS[e.key]) save(); });
   bright.addEventListener("input", () => put(place[0], place[1], Number(bright.value)));
   bright.addEventListener("change", save);
@@ -115,13 +121,14 @@ function startColorsCard({ root, store, cards }) {
   cards.onResize((id, full) => { if (id === "colors") settle(full); });
   settle(cards.isFull("colors"));
 
-  store.on((s) => {
+  function take(s) {
+    if (changes !== settled) return;  // the answer to an earlier save, or another card's
     theme.apply(s.colors);
-    if (dragging) return;
     const same = s.colors[target] === colors[target];
     colors = { ...s.colors };
     if (!same) place = theme.toHsl(colors[target]);
     if (colors.bar === "solid" && target === "bottom") choose("top"); else paint();
-  });
+  }
+  store.on(take);
   paint();
 }

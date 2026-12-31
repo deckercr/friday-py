@@ -12,7 +12,7 @@ function startCards({ root, storage = window.localStorage }) {
   const box = root.querySelector("#cards");
   const arrange = root.querySelector("#cards-arrange"), standard = root.querySelector("#cards-standard"), hint = root.querySelector("#cards-hint");
   const cards = new Map(Array.from(box.querySelectorAll("[data-card]")).map((el) => [el.dataset.card, el]));
-  const resized = [];
+  const resized = [], troubles = new Map();
   let layout = read();
   let arranging = false;
 
@@ -131,7 +131,13 @@ function startCards({ root, storage = window.localStorage }) {
   return {
     // What a folded card still tells, and whether something in it needs a look.
     summary(id, text) { const el = cards.get(id); if (el) { const sum = el.querySelector(".card-sum"); sum.textContent = text; sum.title = text; } },
-    problem(id, on) { const el = cards.get(id); if (el) el.classList.toggle("trouble", !!on); },
+    // `what` keeps apart the things in one card that can go wrong.
+    problem(id, on, what = "") {
+      const el = cards.get(id), now = troubles.get(id) || new Set();
+      if (on) now.add(what); else now.delete(what);
+      troubles.set(id, now);
+      if (el) el.classList.toggle("trouble", now.size > 0);
+    },
     isFull: (id) => layout.full.includes(id),
     onResize(fn) { resized.push(fn); },
     done() { setArranging(false); },

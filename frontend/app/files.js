@@ -101,9 +101,11 @@ function startFiles({ pick, add, chips, input, onDrop = () => {} }) {
   // On the whole window: a file dropped anywhere else would open in place of Friday.
   const box = chips.parentNode;
   const holdsText = (e) => !e.dataTransfer || ![...e.dataTransfer.types].some((t) => t === "Files" || t === "text/uri-list");
+  const popupOpen = () => !!document.querySelector("dialog[open]");
   window.addEventListener("dragover", (e) => {
     if (holdsText(e)) return;
     e.preventDefault();
+    if (popupOpen()) { e.dataTransfer.dropEffect = "none"; return; }
     e.dataTransfer.dropEffect = "copy";
     box.classList.add("dropping");
   });
@@ -112,6 +114,7 @@ function startFiles({ pick, add, chips, input, onDrop = () => {} }) {
     box.classList.remove("dropping");
     if (holdsText(e)) return;
     e.preventDefault();
+    if (popupOpen()) return; // the chat it goes to is behind the popup
     onDrop();
     if (e.dataTransfer.files.length) take([...e.dataTransfer.files]);
     else complain("Only files can be dropped here.");

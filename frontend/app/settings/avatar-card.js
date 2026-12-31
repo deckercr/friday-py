@@ -7,6 +7,7 @@ function startAvatarCard({ root, store, cards }) {
   const sending = $("avatar-sending"), bar = $("avatar-progress"), percent = $("avatar-percent"), cancel = $("avatar-cancel");
   const saveView = $("view-save"), resetView = $("view-reset"), idle = $("idle"), mouth = $("mouth");
   let known = { current: null, missing: false, avatars: [] };
+  let asked = 0, said = "";  // the newest question to Mindforge; the trouble shown now
   let busy = false, removing = null, upload = null;
   const avatar = () => window.fridayAvatar;  // its module starts after this file
 
@@ -21,13 +22,19 @@ function startAvatarCard({ root, store, cards }) {
   const size = (bytes) => (bytes / 1048576).toFixed(1) + " MB";
   const plain = (name) => name.replace(/\.vrm$/i, "");
 
+  // What she wears isn't what was chosen: that file is gone, or can't be shown.
+  function trouble() {
+    if (known.missing) return "The avatar you chose isn't on Mindforge any more, so she wears another one.";
+    if (!avatar() || !avatar().failed() || avatar().failed() !== known.current) return "";
+    return "The avatar you chose couldn't be shown" + (avatar().name() ? ", so she wears another one." : ".");
+  }
   function paint() {
-    const name = known.current;
+    const name = (avatar() && avatar().name()) || known.current;
     $("avatar-name").textContent = name || "None yet";
     $("avatar-name").title = name || "";
     choose.disabled = saved.disabled = busy;
     cards.summary("avatar", (name ? plain(name) : "No avatar") + ", movement " + idle.value + "%");
-    cards.problem("avatar", known.missing);
+    cards.problem("avatar", trouble());
     const at = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.avatar : null;
     list.replaceChildren(...known.avatars.map((a) => {
       const row = document.createElement("div"), label = document.createElement("span"), much = document.createElement("span");
@@ -41,7 +48,7 @@ function startAvatarCard({ root, store, cards }) {
         const worn = document.createElement("span");
         worn.textContent = "in use";
         row.append(worn);
-        return row;
+        if (!trouble()) return row;
       }
       const button = (text, key, cls, onClick) => {
         const b = document.createElement("button");
@@ -54,20 +61,24 @@ function startAvatarCard({ root, store, cards }) {
         b.addEventListener("click", onClick);
         return b;
       };
-      row.append(button("Use", "use ", "", () => use(a.name)),
-        button(removing === a.name ? "Really remove?" : "Remove", "remove ", "quiet", () => remove(a.name)));
+      row.append(button("Use", "use ", "", () => use(a.name)));
+      if (a.name !== name && a.name !== known.current) row.append(button(removing === a.name ? "Really remove?" : "Remove", "remove ", "quiet", () => remove(a.name)));
       return row;
     }));
     if (!known.avatars.length) list.textContent = "None yet.";
     if (at) { const again = Array.from(list.querySelectorAll("[data-avatar]")).find((b) => b.dataset.avatar === at); if (again) again.focus({ preventScroll: true }); }
   }
   async function refresh() {
+    const mine = ++asked;
     try {
-      const was = known.missing;
-      known = await ask("GET", "/api/avatars");
-      if (known.missing) showErr(err, "The avatar you chose isn't on Mindforge any more, so she wears another one.");
-      else if (was) showErr(err, "");
+      const answer = await ask("GET", "/api/avatars");
+      if (mine !== asked) return;  // a later one knows better
+      known = answer;
     } catch (e) { /* what is shown stays */ }
+    const now = busy ? "" : trouble();
+    if (now) showErr(err, now);
+    else if (said && err.textContent === said) showErr(err, "");
+    said = now;
     paint();
   }
   // One thing at a time: `work` may throw words for the user.
@@ -159,12 +170,27 @@ function startAvatarCard({ root, store, cards }) {
     $("idle-val").textContent = idle.value + "%";
     $("mouth-val").textContent = mouth.value + "%";
   }
-  store.on((s) => { idle.value = s.idle; mouth.value = s.mouth; paintSliders(); paint(); });
+  const move = () => { if (avatar()) avatar().setMovement(Number(idle.value), Number(mouth.value)); };
+  const held = new Set();  // moved by hand and not saved yet: no answer to an earlier save moves it back
+  function takeSliders(s) {
+    if (!held.has(idle)) idle.value = s.idle;
+    if (!held.has(mouth)) mouth.value = s.mouth;
+    paintSliders();
+    move();
+    paint();
+  }
+  store.on(takeSliders);
   [[idle, "idle"], [mouth, "mouth"]].forEach(([slider, key]) => {
-    slider.addEventListener("input", () => { paintSliders(); if (avatar()) avatar().setMovement(Number(idle.value), Number(mouth.value)); });
-    slider.addEventListener("change", () => saveOr(err, store, { [key]: Number(slider.value) }));
+    let changes = 0;
+    slider.addEventListener("input", () => { changes += 1; held.add(slider); paintSliders(); move(); });
+    slider.addEventListener("change", async () => {
+      const mine = changes;
+      await saveOr(err, store, { [key]: Number(slider.value) });
+      if (mine === changes) { held.delete(slider); if (store.get()) takeSliders(store.get()); }
+    });
   });
   document.addEventListener("friday-avatar", () => {
+    if (store.get()) move();
     avatar().onMoved((moved) => { saveView.disabled = !moved; });
     avatar().onShown(refresh);
   });

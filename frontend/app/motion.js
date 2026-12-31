@@ -121,11 +121,11 @@ export class Motion {
   pose(dt) {
     const a = this.idle, t = this.t, A = this.act;
     const sway = (Math.sin(t * 0.62) + 0.55 * Math.sin(t * 0.37 + 1.3)) / 1.55;
-    let lean = 0, tilt = 0, turn = 0, nod = 0;
+    let lean = 0, tilt = 0, turn = 0, nod = 0, calm = 1;
     if (A) {
       const u = A.t / A.len, w = smooth(u / 0.25) * smooth((1 - u) / 0.3);
       if (A.kind === "lean") lean = Math.sin(u * 2 * Math.PI) * A.s * 1.5 * Math.min(1, w * 1.4);
-      if (A.kind === "face") { tilt = -A.s * 0.13 * w; turn = -A.s * 0.05 * w; nod = 0.03 * w; }
+      if (A.kind === "face") { tilt = -A.s * 0.13 * w; turn = -A.s * 0.05 * w; nod = 0.03 * w; calm = 1 - 0.5 * w; } // she holds still for it
       if (A.kind === "hair") {
         const before = smooth(u / 0.25) * smooth((0.5 - u) / 0.12), toss = smooth((u - 0.4) / 0.14) * smooth((0.86 - u) / 0.24);
         tilt = A.s * 0.10 * (toss - before);
@@ -133,7 +133,7 @@ export class Motion {
         nod = 0.05 * before - 0.09 * toss;
       }
     }
-    const move = MOST_LEAN * Math.tanh((sway * a + lean * Math.max(0.6, a)) / MOST_LEAN);
+    const move = MOST_LEAN * Math.tanh((sway * a * calm + lean * Math.max(0.6, a)) / MOST_LEAN);
     const breath = Math.sin(t * 1.5) * (0.012 + 0.008 * Math.min(1, a));
     if (this.hipsAt) this.bone("hips").position.copy(this.hipsAt).x += move * 0.010 * this.flip;
     this.set("spine", 0, move * 0.02, -move * 0.030);

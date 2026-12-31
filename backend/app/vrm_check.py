@@ -4,11 +4,15 @@ A glTF may name files by address, and whatever opens it fetches them. Friday's
 window would then ask the internet, or this machine, for whatever a stranger's
 file says, so only files with everything inside are let in."""
 import json
+import re
 import struct
 from pathlib import Path
 
 MAX_JSON_BYTES = 20 * 1024 * 1024
 BONES = ("head", "leftHand", "rightHand")  # what her view and her movements need
+
+
+INSIDE = re.compile(r"data:[^,\r\n\u2028\u2029]*,[^\r\n\u2028\u2029]*")  # the loader takes anything else for a path
 
 
 class NotAnAvatar(ValueError):
@@ -34,6 +38,12 @@ def _description(path: Path) -> dict:
         if total != size or length > min(size - 20, MAX_JSON_BYTES):
             raise NotAnAvatar(DAMAGED)
         text = file.read(length)
+        # One description and at most one body: a loader would take the last description.
+        rest = size - 20 - length
+        if rest:
+            body = file.read(8)
+            if len(body) < 8 or body[4:] != b"BIN\0" or struct.unpack("<I", body[:4])[0] != rest - 8:
+                raise NotAnAvatar(DAMAGED)
     try:
         found = json.loads(text)
     except (ValueError, RecursionError):
@@ -48,7 +58,7 @@ def _fetches(found: dict) -> bool:
     while left:
         part = left.pop()
         if isinstance(part, dict):
-            if "uri" in part and not (isinstance(part["uri"], str) and part["uri"].startswith("data:")):
+            if "uri" in part and not (isinstance(part["uri"], str) and INSIDE.fullmatch(part["uri"])):
                 return True
             left.extend(part.values())
         elif isinstance(part, list):

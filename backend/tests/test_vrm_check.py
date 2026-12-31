@@ -1,7 +1,7 @@
 import pytest
 
 from app.vrm_check import NotAnAvatar, check_vrm
-from tests.vrm_files import make_vrm, pack
+from tests.vrm_files import chunk, make_vrm, pack
 
 
 def check(tmp_path, data):
@@ -28,10 +28,18 @@ def test_anything_else_is_refused(tmp_path, data):
         check(tmp_path, data)
 
 
-@pytest.mark.parametrize("uri", ["https://x.test/a.png", "//x.test/a", "a.bin", "file:///etc/passwd", " data:x", "", None, ["https://x.test"]])
+@pytest.mark.parametrize("uri", ["https://x.test/a.png", "//x.test/a", "a.bin", "file:///etc/passwd", " data:x", "", "data:x/../../status", "data:a\nb,c", "data:a,b\u2028c", None, ["https://x.test"]])
 @pytest.mark.parametrize("vrm1", [False, True])
 def test_a_file_that_would_fetch_something_is_refused(tmp_path, uri, vrm1):
     for changes in ({"images": [{"uri": uri}]}, {"buffers": [{"byteLength": 8, "uri": uri}]},
                     {"textures": [{"extensions": {"X_other": {"deep": [{"uri": uri}]}}}]}):
         with pytest.raises(NotAnAvatar, match="outside"):
             check(tmp_path, make_vrm(vrm1, **changes))
+
+
+@pytest.mark.parametrize("more", [chunk(b"JSON", b'{"images": [{"uri": "https://x.test/a"}]}   '), chunk(b"BIN\0", b"1234"), chunk(b"MORE", b"1234"), b"1234",
+                                  b"\x04\0\0\0JSON12"], ids=range(5))
+def test_only_one_description_and_one_body(tmp_path, more):
+    """A loader reads the last description there is, not the first."""
+    with pytest.raises(NotAnAvatar):
+        check(tmp_path, make_vrm(more=more))

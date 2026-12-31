@@ -13,7 +13,7 @@ const LEVEL_TIMEOUT_SECONDS = 0.3;
 function noAvatar() {
   return {
     setLevel() {}, setState() {}, setMovement() {}, resetView() {}, onMoved() {}, onShown() {},
-    view: () => null, name: () => null, show: () => Promise.reject(new Error("no avatar here")),
+    view: () => null, name: () => null, failed: () => null, show: () => Promise.reject(new Error("no avatar here")),
   };
 }
 
@@ -56,6 +56,7 @@ export function startAvatar(canvas, { settings }) {
   scene.add(sun);
 
   let vrm = null, motion = null, worn = null, newest = 0;
+  let failed = null; // the chosen one, when it couldn't be shown at the start
   const light = document.getElementById("light");
   let idle = 1, mouth = 1, state = light && light.classList.contains("speaking") ? "speaking" : "idle"; // told before this started
   let level = 0, lastLevelAt = -Infinity;
@@ -121,7 +122,6 @@ export function startAvatar(canvas, { settings }) {
       worn = name;
       scene.add(vrm.scene);
       goHome();
-      shownTold.forEach((fn) => fn(name));
     } catch (e) {
       if (scene2) VRMUtils.deepDispose(scene2);
       throw e;
@@ -129,23 +129,48 @@ export function startAvatar(canvas, { settings }) {
       if (mine === newest) { showLoading(false); showBox(!!vrm); }
     }
   }
+  const address = (name) => "/api/avatars/" + encodeURIComponent(name);
   async function show(name, file) {
-    const url = file ? URL.createObjectURL(file) : "/api/avatars/" + encodeURIComponent(name);
-    try { await wear(name, url); } finally { if (file) URL.revokeObjectURL(url); }
+    const url = file ? URL.createObjectURL(file) : address(name);
+    try {
+      await wear(name, url);
+      failed = null;
+      shownTold.forEach((fn) => fn(name));
+    } catch (e) {
+      if (!vrm) first();  // it came before the first one was there
+      throw e;
+    } finally { if (file) URL.revokeObjectURL(url); }
   }
+  // The chosen one, or else any that can be shown: she is never without a
+  // picture because of one bad file.
   async function first() {
-    const r = await fetch("/api/avatars");
-    const name = r.ok ? (await r.json()).current : null;
-    if (!newest) await (name ? show(name) : wear(null, "/api/avatar"));
+    let at = newest, chosen = null;
+    try {
+      const { current, avatars } = await (await fetch("/api/avatars")).json();
+      chosen = current;
+      const others = avatars.map((a) => a.name).filter((name) => name !== current);
+      for (const name of [current, ...others].filter(Boolean)) {
+        if (vrm || newest !== at) return;  // the user has chosen one meanwhile
+        at += 1;
+        try {
+          await wear(name, address(name));
+          if (name !== chosen) failed = chosen;
+          shownTold.forEach((fn) => fn(name));
+          return;
+        } catch (e) { console.warn("Can't show " + name, e); }
+      }
+    } catch (e) { /* no answer, so none to show */ }
+    if (vrm || newest !== at) return;
+    failed = chosen;
+    showLoading(false);
+    showBox(false);
+    shownTold.forEach((fn) => fn(null));
   }
   showLoading(true);
-  first().catch(() => { if (!vrm && !newest) { showLoading(false); showBox(false); } });
+  first();
 
   let seenView = null;
   settings.on((s) => {
-    idle = s.idle / 50;
-    mouth = s.mouth / 100;
-    if (motion) Object.assign(motion, { idle, mouth });
     const view = JSON.stringify(s.views);
     if (view !== seenView && !moved) goHome();
     seenView = view;
@@ -186,6 +211,7 @@ export function startAvatar(canvas, { settings }) {
     },
     show,
     name: () => worn,
+    failed: () => failed,
     view: () => (motion ? { pos: fromHead(camera.position), target: fromHead(controls.target) } : null),
     resetView: goHome,
     onMoved(fn) { movedTold.push(fn); fn(moved); },

@@ -1,5 +1,5 @@
 // Which address reaches Mindforge.
-function startConnectionCard({ root, tray }) {
+function startConnectionCard({ root, tray, cards }) {
   // The addresses live on the laptop, so all of this goes through the tray.
   const SIDE_NAMES = { local: "Local", remote: "Remote (Tailscale)" };
   const modeRadios = Array.from(root.querySelectorAll('input[name="server-mode"]'));
@@ -32,6 +32,7 @@ function startConnectionCard({ root, tray }) {
     }
     showErr(serverErr, on ? server.error : "");
     root.querySelector("#connection-dot").className = "sdot " + (!on ? "off" : server.answering === false ? "down" : "up");
+    cards.problem("system", on && server.answering === false, "connection");
     root.querySelector("#connection-line").textContent = on ? serverStatus.textContent : "Connection: not known without the tray app";
   }
   modeRadios.forEach((r) => r.addEventListener("change", () => {
