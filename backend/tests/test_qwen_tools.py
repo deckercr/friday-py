@@ -126,6 +126,10 @@ def test_a_yes_to_her_question_stops_it():
     hers = "Should I stop it?"
     assert run(box(gate), "stop_qwen_code", ToolContext(typed=True, said="Yes.", asked="Yes. " + hers))[1] == "ok"
     assert run(box(gate), "stop_qwen_code", ToolContext(typed=True, said=hers, asked=hers))[1] == "error"
+    for said in ("No, leave it.", "Yes, don't stop it."):
+        gate = Gate()
+        assert run(box(gate), "stop_qwen_code", ToolContext(typed=True, said=said, asked=f"{said} {hers}"))[1] == "error"
+        assert gate.seen == [], said
 
 
 def test_a_report_from_the_session_before_is_not_kept():
@@ -503,6 +507,12 @@ def test_everyone_counting_as_the_admin_is_not_enough():
     ("Has it stopped?", False), ("Why did it stop?", False), ("Is it done? If not, stop it.", True), ("Is it done? Stop it.", True), ("Can you stop it?", True),
     ("Can you close Qwen Code while it's still running?", False), ("The endpoint is broken", False),
     ("Stop it.", True), ("Cancel that job", True), ("Never mind", True), ("end it", True), (None, True),
+    ("Don't stop it.", False), ("Please don\u2019t stop the job.", False), ("I don't want you to stop Qwen Code.", False), ("Never stop the job.", False),
+    ("Don't stop Qwen Code, it's almost done.", False), ("Do not cancel it.", False), ("No, don't stop it.", False), ("I didn't ask you to stop it.", False),
+    ("Don't stop or cancel it.", False), ("Don't let it stop.", False),
+    ("No, stop it.", True), ("No no, cancel that.", True), ("Stop it, I don't need it any more.", True), ("Stop it, it's not working.", True),
+    ("That's not what I meant, stop it.", True), ("Never mind, stop it.", True), ("Don't wait, cancel the job.", True), ("If it's not done stop it.", True),
+    ("Don't stop the job. Actually, stop it.", True),
 ])
 def test_work_is_stopped_only_when_asked(asked, stops):
     gate = Gate()

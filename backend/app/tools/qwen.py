@@ -17,8 +17,14 @@ from app.tools import Tool, ToolContext, ToolFailed
 from app.tools.people import strong_speaker
 
 # Closing the pane leaves the work running, so only words like these end it.
-_STOP_VERBS = re.compile(r"\b(?:stop|cancel|abort|halt|quit|kill|pause|interrupt|terminate|end\s+(?:it|that|the)|enough|never\s*mind|shut\s+(?:it\s+)?down)\b",
-                        re.IGNORECASE)
+_STOP = r"(?:stop|cancel|abort|halt|quit|kill|pause|interrupt|terminate|end\s+(?:it|that|the)|enough|never\s*mind|shut\s+(?:it\s+)?down)\b"
+_STOP_VERBS = re.compile(rf"\b{_STOP}", re.IGNORECASE)
+# "Don't stop it", "I don't want you to stop": the stopping itself is refused. "No,
+# stop it" and "Stop it, it's not working" are orders all the same.
+_DONT_STOP = re.compile(
+    r"\b(?:do(?:es)?n't|didn't|shouldn't|mustn't|never|not)\s+"
+    r"(?:(?:want|need|ask(?:ing)?|tell(?:ing)?|say(?:ing)?|mean|like|you|her|qwen|code|to|ever|just|yet|think|should|we|please|even|dare|try|(?:let|make)\s+(?:it|her|that))\s+)*"
+    rf"{_STOP}(?:\s+(?:or|and|nor)\s+{_STOP})*", re.IGNORECASE)
 # "Has it stopped?" asks, and stops nothing.
 _ABOUT_IT = re.compile(r"^\W*(?:(?:and|so|but|hey|okay|ok|well|friday)\W+)*(?:has|have|had|did|does|is|are|was|were|when|why|what|how|who|should|shall)\b",
                        re.IGNORECASE)
@@ -76,6 +82,7 @@ _STATES = {"working": "still working", "done": "finished", "stopped": "stopped b
 
 def asks_to_stop(words: str) -> bool:
     """Whether they plainly ask for the work to be ended."""
+    words = _DONT_STOP.sub(" ", words.replace("\u2019", "'"))
     return any(_STOP_VERBS.search(part) and not _ABOUT_IT.search(part) for part in re.split(r"[.?!;]", words))
 
 
@@ -134,7 +141,7 @@ def wants_it_stopped(ctx: ToolContext) -> bool:
     if ctx.said is None:
         return asks_to_stop(asked)
     hers = asked.removeprefix(ctx.said)
-    return asks_to_stop(ctx.said) or bool(_STOP_VERBS.search(hers))
+    return asks_to_stop(ctx.said) or bool(_STOP_VERBS.search(hers) and not _REFUSED.search(ctx.said.replace("\u2019", "'")))
 
 
 class QwenWork:
