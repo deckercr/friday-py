@@ -121,7 +121,8 @@ def run(picture: bytes | None, url: str, llm, embed_url: str, questions=QUESTION
 
         def recorded(tool):
             def handler(args, ctx):
-                (changed if tool.changes_state or tool.proposes else looked).append(f"{tool.name}({json.dumps(args)})")
+                if tool.name != "voice_id_status":  # the server asks that itself, every turn
+                    (changed if tool.changes_state or tool.proposes else looked).append(f"{tool.name}({json.dumps(args)})")
                 return "Done."
             return replace(tool, handler=handler, thinks=True)
 
@@ -130,7 +131,7 @@ def run(picture: bytes | None, url: str, llm, embed_url: str, questions=QUESTION
                  look_up_person_tool(memory.recall), *people_tools(memory.store, people)]
         stt, shelf = Said(), Shelf()
         app = create_app(stt, Mute(), llm, archive=memory.archive, recall=memory.recall, activity=activity,
-                         corrector=memory.corrector, voiceid=PrimaryUser(primary), store=memory.store,
+                         corrector=memory.corrector, voiceid=PrimaryUser(primary), voiceprints=memory.voiceprints, store=memory.store,
                          tools=ToolBox([recorded(tool) for tool in tools], work=work), people=people, shelf=shelf)
         with TestClient(app).websocket_connect("/ws/session?client=tray&files=1&mutes=1") as ws:
             if picture is not None:

@@ -8,11 +8,12 @@ import re
 from app.skills import ENROLMENT, LEVELS, MUTING, NAME, QWEN, REMOVAL, Skill
 
 LOOK_AGAIN_SECONDS = 120.0  # after her last answer about it, they are still talking about it
-STUB = "I looked at a picture they showed me and told them about it."
+STUB = "[Your answer about their picture is not shown here.]"  # not a sentence she could say again
 
 _NO_CHANGE = frozenset({"current_time", "qwen_code_status"})  # may be forced, only look things up
 _CHANGING_SKILLS = (NAME, LEVELS, REMOVAL, ENROLMENT, MUTING, QWEN)
 _I = re.IGNORECASE
+_POINTS_BACK = re.compile(r"\b(?:this|that|these|those|it|them)\b", _I)
 # An order: at the start of a sentence or a part of it, or asked politely.
 _ORDER = (r"(?:(?:^|[.?!,;:]|\b(?:and|then|please|friday|yes|ok|okay|now)\b)\s*(?:please\s+|just\s+)*"
           r"|\b(?:can|could|will|would)\s+you\s+(?:please\s+|just\s+)*|\b(?:want|like|need)\s+you\s+to\s+)")
@@ -59,6 +60,11 @@ def asks_for_change(text: str, *, correcting: bool, forced: str | None, skills: 
 
 def names_a_picture(text: str) -> bool:
     return bool(_PICTURE.search(_IDIOMS.sub(" ", text)))
+
+
+def points_back(text: str) -> bool:
+    """"Remember that": right after a picture that is what the picture says."""
+    return bool(_POINTS_BACK.search(text))
 
 
 def looks(*, new: bool, kept: bool, named: bool, since_last: float | None, change: bool) -> bool:

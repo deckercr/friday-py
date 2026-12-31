@@ -41,7 +41,7 @@ from app.protocol import (
 from app.files import MAX_WAITING, Shelf, device_of
 from app.guests import GuestTracker
 from app.llm import LlmInterrupted, LlmRefused, LlmUnavailable, ToolCall
-from app.looking import asks_for_change, changes_something, looks, names_a_picture, without_pictures
+from app.looking import asks_for_change, changes_something, looks, names_a_picture, points_back, without_pictures
 from app.conscience import Conscience
 from app.live import CLOCK, GENERAL_HEAT, WEATHER, without_live
 from app.identity import (
@@ -3046,6 +3046,8 @@ async def _handle_utterance(
         own = history_speaker(identity)
         seen = history_for(history, own, household=sees_household(identity),
                            work=may_see_work or (own == PRIMARY_PERSON_ID and identity.source in CARRIED_SOURCES))
+        hers = [m for m in seen if m.get("role") == "assistant"]
+        after_picture = bool(hers) and getattr(hers[-1], "pictures", False)
         seen = without_pictures(seen, identity.speaker_id, keep_own=looking)
         # A reply may repeat private or household things the model saw, or
         # person memories that must never be extracted: the turn carries the marks.
@@ -3098,7 +3100,7 @@ async def _handle_utterance(
         about_pictures = None
         if looking:
             about_pictures = LOOK_NOTE
-        elif change and (given and typed or names_a_picture(transcript)):
+        elif change and (given and typed or names_a_picture(transcript) or after_picture and points_back(transcript)):
             about_pictures = CANT_LOOK_NOTE
         elif any(getattr(m, "pictures", False) for m in seen):
             about_pictures = PICTURE_WORDS_NOTE
@@ -3282,7 +3284,8 @@ async def _handle_utterance(
             or bool(voice_session and voice_session.private_used),
             household=block.household or seen_household or any(name == "look_up_person" for name, *_ in used),
             work=seen_work or working is not None or truth.about_pane or truth.used_work() or bool(_QWEN_NAMED.search(written_response)),
-            no_extract=seen_no_extract or bool(voice_session and voice_session.no_extract),
+            # That she can't use a picture for it is nothing to learn.
+            no_extract=seen_no_extract or about_pictures is CANT_LOOK_NOTE or bool(voice_session and voice_session.no_extract),
             identify=identify, filler_at=filler_at, calls=used,
             pictures=[p.id for p in looked_at],
         )

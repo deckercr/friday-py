@@ -507,3 +507,32 @@ def test_her_words_about_a_picture_are_told_to_be_gone(shelf, clock):
         clock.now += 300
         typed(ws, "What was the last line again?")
     assert PICTURE_WORDS_NOTE in system_of(llm.calls[1])
+
+
+@pytest.mark.parametrize("words, told", [
+    ("Remember that.", True), ("Ask Qwen Code to fix that.", True), ("Mute the mic.", False),
+])
+def test_a_change_right_after_a_picture_says_it_must_come_in_words(shelf, box, words, told):
+    """"That" is what the picture says, which she no longer sees; and "I can't use the picture for it" is nothing to learn."""
+    kept = []
+
+    class Marks(FakeArchive):
+        def record_turn(self, session, identity, user_text, assistant_text, forgotten=False, **how):
+            kept.append((user_text, how.get("no_extract", False), how.get("from_picture", False)))
+
+    llm = ScriptedToolLlm([SAID_OF_IT], ["Tell me in words what to do."])
+    with app(llm, shelf, tools=box, archive=Marks()).websocket_connect(TRAY) as ws:
+        typed(ws, "What does it say?", give(shelf))
+        typed(ws, words)
+    assert (CANT_LOOK_NOTE in system_of(llm.calls[1])) is told
+    _wait_until(lambda: len(kept) == 2)
+    assert kept[1] == (words, told, False)
+
+
+def test_a_change_later_on_is_not_about_the_picture(shelf, box):
+    llm = ScriptedToolLlm([SAID_OF_IT], ["You're welcome."], ["Okay."])
+    with app(llm, shelf, tools=box).websocket_connect(TRAY) as ws:
+        typed(ws, "What does it say?", give(shelf))
+        typed(ws, "Thanks, Friday.")
+        typed(ws, "Ask Qwen Code to fix that bug.")
+    assert CANT_LOOK_NOTE not in system_of(llm.calls[2])
