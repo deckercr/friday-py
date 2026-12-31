@@ -68,7 +68,7 @@ def voice_tools(prints, levels, people_name: Callable[[int], str | None],
                     f"Using the household's levels: strong {levels.household().strong:.2f}, "
                     f"in-between {levels.household().between:.2f}.")
         note = ""
-        if match.reason == "too_short" and ctx.session is not None:
+        if match.reason == "too_short" and not match.someone_elses and ctx.session is not None:
             earlier = getattr(ctx.session, "previous_voice", None)
             before = earlier(120) if earlier is not None else None
             if before is not None and before.known and before.best_person_id is not None:

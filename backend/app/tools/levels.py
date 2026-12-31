@@ -175,7 +175,7 @@ def level_tools(levels, clock: Callable[[], float] = time.monotonic,
         """This turn's voice; when it was too short to score (a quick "Yes, do
         it"), the session's latest scored voice from the last 2 minutes."""
         match = ctx.speaker() if ctx.speaker else None
-        if match is not None and match.reason == "too_short" and ctx.session is not None:
+        if match is not None and match.reason == "too_short" and not match.someone_elses and ctx.session is not None:
             earlier = getattr(ctx.session, "previous_voice", None)
             match = earlier(EXPIRES_SECONDS) if earlier is not None else None
         if match is None or not match.known or match.best_person_id is None:
@@ -223,7 +223,7 @@ def level_tools(levels, clock: Callable[[], float] = time.monotonic,
     def undo(args: dict, ctx: ToolContext) -> str:
         logger.info("undo_match_level asked: scope %s", args.get("scope", "mine"))
         match = ctx.speaker() if ctx.speaker else None
-        if match is not None and match.reason == "too_short" and ctx.session is not None:
+        if match is not None and match.reason == "too_short" and not match.someone_elses and ctx.session is not None:
             # A quick "undo that": the session's latest scored voice, as for confirm.
             earlier = getattr(ctx.session, "previous_voice", None)
             match = earlier(EXPIRES_SECONDS) if earlier is not None else None

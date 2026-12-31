@@ -102,6 +102,12 @@ class VoiceMatch:
             object.__setattr__(self, "scores", {})
 
     @property
+    def someone_elses(self) -> bool:
+        """A short phrase in another voice than the last one: an earlier voice
+        must not vouch for it."""
+        return self.short is not None and self.short.verdict == "other"
+
+    @property
     def known(self) -> bool:
         return (
             self.reason == "scored"
