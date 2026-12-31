@@ -43,10 +43,29 @@ class ShortVoices:
         self._clock = clock
         self._lock = threading.Lock()
         self._phrases: list[_Phrase] = []
+        self._started = 0  # checks and clears begun so far
+        self._newest = 0   # the latest of them that has told its result
 
     def clear(self) -> None:
+        self._clear(self._begin())
+
+    def _begin(self) -> int:
         with self._lock:
-            self._phrases = []
+            self._started += 1
+            return self._started
+
+    def _current(self, began: int) -> bool:
+        """Under the lock: nothing begun later has told its result yet. A thrown-away
+        draft's comparison can end after the whole turn's, and then counts for nothing."""
+        if began < self._newest:
+            return False
+        self._newest = began
+        return True
+
+    def _clear(self, began: int) -> None:
+        with self._lock:
+            if self._current(began):
+                self._phrases = []
 
     def check(self, pcm: bytes, mic: str, limit: float, turn_id: int | None,
               expected: int | None) -> ShortVoice | None:
@@ -62,27 +81,35 @@ class ShortVoices:
         audio, seconds = voiced_audio(pcm, limit)
         if seconds < MIN_SHORT_SECONDS or len(audio) < MIN_SERVICE_SECONDS * SAMPLE_RATE * 2:
             return None
+        began = self._begin()
         match = self._voiceid.compare(audio, seconds, mic)
         if match.reason != "scored" or match.best_score is None:
             return None
         verdict = _verdict(match, expected)
         if verdict == "other":
-            self.clear()
+            self._clear(began)
         elif verdict != "match":
             together = self._add(_Phrase(turn_id, self._clock(), mic, match.best_person_id, audio, seconds),
-                                 joins=match.best_score >= SHORT_JOIN)
+                                 joins=match.best_score >= SHORT_JOIN, began=began)
             total = sum(p.seconds for p in together)
             if len(together) > 1 and total >= MIN_SCORE_SPEECH_SECONDS:
                 summed = self._voiceid.compare(b"".join(p.audio for p in together), total, mic)
-                if summed.known and summed.best_person_id == match.best_person_id:
+                with self._lock:
+                    current = self._current(began)
+                if current and expected is not None and summed.known and summed.best_person_id != expected:
+                    self._clear(began)
+                    return _short(summed, "other", added_up=True)
+                if current and summed.known and summed.best_person_id == match.best_person_id:
                     return _short(summed, "match", added_up=True)
         return _short(match, verdict)
 
-    def _add(self, phrase: _Phrase, joins: bool) -> list[_Phrase]:
+    def _add(self, phrase: _Phrase, joins: bool, began: int) -> list[_Phrase]:
         """The phrases that each sound most like the same person, this one last:
         two people taking turns are never added into one voice. A turn judged
         again (a draft, then the whole turn) replaces its earlier audio."""
         with self._lock:
+            if not self._current(began):
+                return [phrase]
             kept = [p for p in self._phrases if p.mic == phrase.mic and phrase.at - p.at <= ADD_UP_SECONDS
                     and (phrase.turn_id is None or p.turn_id != phrase.turn_id)]
             if joins:

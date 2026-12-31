@@ -457,6 +457,8 @@ def _asks_her_something(text: str) -> bool:
 
 
 RECENT_RESULT_SECONDS = 600.0
+# A short phrase is compared in 10 to 40 ms; the reply never waits longer than this.
+SHORT_VOICE_WAIT_SECONDS = 0.4
 
 
 class VoiceSession:
@@ -618,6 +620,8 @@ class _Session:
         if self._voices is not None and enrolment is not None:
             enrolment.on_learned = self._voices.follow  # introduced: no need to call her first
         self._short_voices = ShortVoices(voiceid) if hasattr(voiceid, "compare") else None
+        # Comparisons a turn's voice check didn't wait for, by that check.
+        self._late_short: dict[asyncio.Task, asyncio.Task] = {}
         self._judging: asyncio.Task | None = None
         # When a voice last stopped her reply, and whether it only said "stop".
         self._stopped_at: float | None = None
@@ -673,12 +677,15 @@ class _Session:
                         people=self._people, speech_ended_at=speech_ended_at,
                         conscience=self._conscience, lights=self._lights, laptop=self._laptop,
                     )
+                late = self._late_short.pop(identify, None)
                 if pending is None and identify is not None:
                     identify.cancel()  # a cancelled draft or a dropped turn: no voice id to show
                 if pending is not None:
                     self._identity_carry.settle(pending.identity)
                     if pending.identity.other_voice:
                         self._voice_session.forget_voice()
+                    if late is not None:
+                        self._heed_late(late)
                     self._pending = pending
                     if not self._reports_played:
                         self.finalize()
@@ -749,14 +756,40 @@ class _Session:
         """The match with what so short a phrase sounded like, if that can be told."""
         last = self._identity_carry.last_scored(SHORT_CARRY_SECONDS)
         began = time.monotonic()
-        short = await asyncio.to_thread(self._short_voices.check, raw_audio, mic, limit, turn_id,
-                                        last.speaker_id if last is not None else None)
+        check = self._track(asyncio.create_task(asyncio.to_thread(
+            self._short_voices.check, raw_audio, mic, limit, turn_id, last.speaker_id if last is not None else None)))
+        done, _ = await asyncio.wait({check}, timeout=SHORT_VOICE_WAIT_SECONDS)
+        if not done:
+            # As if it had not been compared: a slow service must not make the turn wait,
+            # or carry the last speaker on for longer than a short phrase does.
+            logger.info("short voice turn %s: not compared within %.1f s", turn_id, SHORT_VOICE_WAIT_SECONDS)
+            self._late_short[asyncio.current_task()] = check
+            return match
+        short = check.result()
         if short is None:
             return match
         logger.info("short voice turn %s: %s %s %.2f, %.1f s%s, %d ms", turn_id, short.verdict,
                     short.name or short.person_id, short.score, short.seconds,
                     " added up" if short.added_up else "", _elapsed_ms(began))
         return replace(match, short=short)
+
+    def _heed_late(self, check: asyncio.Task) -> None:
+        """An answered turn's comparison came late: someone else's voice still ends
+        the earlier speaker's, unless a newer voice has been heard meanwhile."""
+        voice, carried = self._voice_session.last_scored, self._identity_carry.latest
+
+        def heed(task: asyncio.Task) -> None:
+            if task.cancelled() or task.exception() is not None or task.result() is None or task.result().verdict != "other":
+                return
+            if self._voice_session.last_scored is voice:
+                self._voice_session.forget_voice()
+            if self._identity_carry.latest is carried:
+                self._identity_carry.end()
+
+        if check.done():
+            heed(check)
+        else:
+            check.add_done_callback(heed)
 
     async def _log_voice_pieces(self, mic: str) -> None:
         """Measuring only: how well each second of the turn matches, once the reply is out."""

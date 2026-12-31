@@ -7183,3 +7183,62 @@ def test_after_someone_elses_short_phrase_the_next_yes_has_no_earlier_voice(monk
     _carry_turns(ScriptedStt("tell me a story", "tell me more", "yes"),
                  ShortVoiceId(RICK, HIS_SHORT, SHORT), llm=Llm(["Hi there."]))
     assert before[2] is not None
+
+
+class SlowShortVoiceId(ShortVoiceId):
+    """Its first comparison takes longer than a turn waits; the turn after it starts once that is done."""
+
+    def __init__(self, *matches, **kw):
+        super().__init__(*matches, **kw)
+        self.compared, self.turns = threading.Event(), 0
+
+    def identify(self, pcm, mic):
+        self.turns += 1
+        if self.turns == 3:
+            assert self.compared.wait(5)
+            time.sleep(0.1)  # for the session to hear of it
+        return super().identify(pcm, mic)
+
+    def compare(self, audio, seconds, mic):
+        if self.compared.is_set():
+            return super().compare(audio, seconds, mic)
+        found = super().compare(audio, seconds, mic)
+        time.sleep(1.3)
+        self.compared.set()
+        return found
+
+
+def test_a_voice_heard_late_as_someone_else_still_ends_the_earlier_one(monkeypatch):
+    import app.server as server
+
+    sessions, before = [], []
+
+    class Kept(server.VoiceSession):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            sessions.append(self)
+
+    class Llm(FakeLlm):
+        def generate(self, *args, **kwargs):
+            before.append(sessions[-1].previous_voice(120))
+            yield from super().generate(*args, **kwargs)
+
+    monkeypatch.setattr(server, "VoiceSession", Kept)
+    _, archive = _carry_turns(ScriptedStt("tell me a story", "tell me more", "yes"),
+                              SlowShortVoiceId(RICK, HER_SHORT, SHORT), llm=Llm(["Hi there."]))
+    assert _filed(archive) == [(1, STRONG), (1, BETWEEN), (None, UNKNOWN)]
+    assert before[2] is None
+
+
+def test_a_slow_comparison_is_like_none_at_all(monkeypatch):
+    import app.server as server
+    from app.identity import IdentityCarry as Carry
+
+    recall = PrivateRecall()
+    _carry_turns(ScriptedStt("tell me a story", "tell me more"), SlowShortVoiceId(RICK, HIS_SHORT), recall=recall)
+    assert _asked_for(recall) == [((1,), True), ((), True)]  # household facts too, as before
+    now = [0.0]
+    monkeypatch.setattr(server, "IdentityCarry", lambda: Carry(clock=lambda: now[0]))
+    _, archive = _carry_turns(ScriptedStt("tell me a story", "tell me more"),
+                              SlowShortVoiceId(RICK, HER_SHORT, clock=now, gap=150.0))
+    assert _filed(archive)[1] == (None, UNKNOWN)  # two minutes, never the ten of a voice still being scored

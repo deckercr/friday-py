@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 import numpy as np
 import pytest
 
@@ -213,3 +215,53 @@ def test_a_turn_that_ends_unlike_him_takes_its_draft_out():
     short.check(pcm(1000, 0.8), "a", 300, 1, 1)   # the draft
     short.check(pcm(1100, 1.2), "a", 300, 1, 1)   # the whole turn
     assert short.check(pcm(1200, 0.8), "a", 300, 2, 1).verdict == "unclear"
+
+
+def test_added_up_phrases_of_somebody_else_are_other():
+    # Person 2's own in-between level is higher, so each phrase alone is only unclear.
+    clock, voice = Clock(), Voice({HERS: (2, 0.40)}, together=(2, 0.75))
+    scored = voice.compare
+    voice.compare = lambda *a: replace(scored(*a), between_level=0.45)
+    short = ShortVoices(voice, clock)
+    assert short.check(pcm(HERS, 0.8), "a", 300, 1, 1).verdict == "unclear"
+    heard = short.check(pcm(HERS, 0.8), "a", 300, 2, 1)
+    assert (heard.verdict, heard.person_id, heard.added_up) == ("other", 2, True)
+    assert short.check(pcm(HERS, 0.8), "a", 300, 3, 1).verdict == "unclear"  # and it starts again
+
+
+def _during(voice, nth, act):
+    """Runs `act` while the nth comparison is still being made."""
+    scored, count = voice.compare, [0]
+
+    def compare(*args):
+        count[0] += 1
+        if count[0] == nth:
+            act()
+        return scored(*args)
+
+    voice.compare = compare
+
+
+@pytest.mark.parametrize("ended_by", ["scored", "other"])
+def test_a_thrown_away_drafts_late_result_adds_nothing(ended_by):
+    _, voice, short, check = ears()
+    whole = short.clear if ended_by == "scored" else lambda: check(HERS, turn=1)
+    _during(voice, 1, whole)
+    check(UNCLEAR, turn=1)  # the draft: slow, and done only after the whole turn was judged
+    assert check(UNCLEAR, turn=2).verdict == "unclear"
+
+
+def test_a_late_draft_never_replaces_the_whole_turn():
+    _, voice, short, check = ears(together=(1, 0.40))
+    _during(voice, 1, lambda: check(UNCLEAR, seconds=1.2, turn=1))
+    check(UNCLEAR, seconds=0.56, turn=1)
+    check(UNCLEAR, turn=2)
+    assert max(voice.asked) == pytest.approx(2.0, abs=0.05)
+
+
+@pytest.mark.parametrize("nth", [1, 2])  # comparing the phrase, or all of them together
+def test_no_match_when_the_collection_was_ended_while_adding_up(nth):
+    _, voice, short, check = ears()
+    check(UNCLEAR)
+    _during(voice, nth, short.clear)
+    assert check(UNCLEAR).verdict == "unclear"

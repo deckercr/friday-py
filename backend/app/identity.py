@@ -74,7 +74,12 @@ class IdentityCarry:
             self.stranger = False
             self._scored = (replace(identity, tier=STRONG if identity.family else GUEST), self._clock())
         elif identity.other_voice:
-            self._scored = None
+            self.end()
+
+    def end(self) -> None:
+        """Someone else has spoken: a short phrase is no longer the last speaker's."""
+        self._scored = None
+        self.stranger = True
 
     def heard(self, match: VoiceMatch | None) -> None:
         """A voice check finished, also for a turn that never got as far as
@@ -91,6 +96,11 @@ class IdentityCarry:
         if within is not None and self._clock() - at > within:
             return None
         return identity
+
+    @property
+    def latest(self) -> tuple[TurnIdentity, float] | None:
+        """The last speaker and when; another object once that has changed."""
+        return self._scored
 
     def last_strong(self, within: float) -> TurnIdentity | None:
         return self._recent(self._strong, within)

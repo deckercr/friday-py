@@ -247,6 +247,15 @@ def test_settings_open_follows_each_window(feed):
     assert feed.commands == []  # handled by the feed, not passed on
 
 
+def test_a_named_short_phrase_is_the_last_speaker_too(feed):
+    feed.publish({"type": "speaker", "name": "Rick", "score": 0.80, "reason": "scored"})
+    feed.publish({"type": "speaker", "name": "Rick", "score": 0.72, "reason": "too_short"})
+    time.sleep(0.2)
+    with open_client(feed) as client:
+        events = [recv_json(client) for _ in range(4)]
+    assert [e["score"] for e in events if e["type"] == "speaker"] == [0.72]
+
+
 def test_feed_replays_last_speaker_on_connect(feed):
     first = {"type": "speaker", "name": "Rick", "score": 0.71, "reason": "scored"}
     feed.publish(first)
