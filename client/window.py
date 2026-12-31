@@ -77,7 +77,7 @@ class SizeTracker:
 
 
 class PaneRoom:
-    """The two things the page may ask of its window: be wider for the Qwen
+    """What the page may ask of its window, besides the title bar's colors: be wider for the Qwen
     pane, as far as the screen allows, and go back."""
 
     def __init__(self, tracker: SizeTracker, resize, screen_width):
@@ -99,7 +99,7 @@ class PaneRoom:
             self._resize(max(now - extra, MIN_SIZE[0]), height)
 
 
-def dress(native, tracker: SizeTracker, put_on=title_bar.put_on) -> None:
+def dress(native, tracker: SizeTracker, put_on) -> None:
     """The GTK window just before it is shown: gets Friday's title bar, or
     keeps the desktop's if that fails. The size kept is the page's: with the
     bar, the window's own counts bar and shadow too and would grow each time."""
@@ -126,8 +126,9 @@ def main() -> None:
     tracker = SizeTracker(SIZE_PATH, (width, height))
     # The narrowest screen: which one the window is on can't be told on Wayland.
     room = PaneRoom(tracker, window.resize, lambda: min((s.width for s in webview.screens), default=0))
-    window.expose(room.pane_open, room.pane_close)
-    window.events.before_show += lambda: dress(window.native, tracker)
+    bar = title_bar.Bar()
+    window.expose(room.pane_open, room.pane_close, bar.set_bar)
+    window.events.before_show += lambda: dress(window.native, tracker, bar.put_on)
     window.events.closing += tracker.closing
     STORAGE_PATH.mkdir(parents=True, exist_ok=True)
     webview.start(**start_options(STORAGE_PATH))
