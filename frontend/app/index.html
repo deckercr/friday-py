@@ -81,8 +81,10 @@
         <div class="row"><input type="text" id="place-q" maxlength="100" placeholder="Search for a town">
           <button type="button" id="place-search">Search</button></div>
         <div class="places" id="place-results"></div>
-        <div class="row"><label><input type="radio" name="units" value="imperial"> °F, mph</label>
-          <label><input type="radio" name="units" value="metric"> °C, km/h</label></div>
+        <div class="row"><span class="lab">Temperature</span><label><input type="radio" name="temperature" value="f"> °F</label>
+          <label><input type="radio" name="temperature" value="c"> °C</label></div>
+        <div class="row"><span class="lab">Wind</span><label><input type="radio" name="wind" value="mph"> mph</label>
+          <label><input type="radio" name="wind" value="kmh"> km/h</label></div>
         <div class="err" id="weather-error" hidden></div>
       </div>
       <div class="group">
@@ -206,11 +208,19 @@
   </section>
 </div>
 <script src="vendor/highlight.min.js"></script>
+<script src="store.js"></script>
 <script src="status.js"></script>
 <script src="code.js"></script>
 <script src="mind.js"></script>
 <script src="files.js"></script>
 <script src="chat.js"></script>
+<script src="settings/sound.js"></script>
+<script src="settings/weather.js"></script>
+<script src="settings/voice.js"></script>
+<script src="settings/system.js"></script>
+<script src="settings/connection.js"></script>
+<script src="settings/devices.js"></script>
+<script src="settings/backups.js"></script>
 <script src="settings.js"></script>
 <script src="vendor/xterm/xterm.js"></script>
 <script src="vendor/xterm/addon-fit.js"></script>

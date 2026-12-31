@@ -28,6 +28,21 @@ def make_client():
     return TestClient(app)
 
 
+def settings_js(client):
+    """Everything behind the Settings tab, one file per card."""
+    parts = sorted((FRONTEND / "app" / "settings").glob("*.js"))
+    return "".join(client.get(f"/app/{name}").text for name in ("settings.js", *(f"settings/{part.name}" for part in parts)))
+
+
+def test_every_script_of_the_page_is_served():
+    c = make_client()
+    names = re.findall(r'<script[^>]* src="([^"]+)"', c.get("/app/").text)
+    assert "settings/sound.js" in names and len(names) == len(set(names))
+    assert {f"settings/{p.name}" for p in (FRONTEND / "app" / "settings").glob("*.js")} <= set(names)
+    for name in names:
+        assert c.get("/app/" + name).status_code == 200, name
+
+
 def test_app_page_is_served():
     r = make_client().get("/app/")
     assert r.status_code == 200
@@ -118,9 +133,9 @@ def test_page_hides_avatar_box_if_module_fails():
 
 
 def test_settings_script_is_served():
-    r = make_client().get("/app/settings.js")
-    assert r.status_code == 200
-    assert "/api/settings" in r.text and "/api/services" in r.text
+    c = make_client()
+    assert c.get("/app/settings.js").status_code == 200
+    assert "/api/settings" in c.get("/app/store.js").text and "/api/services" in settings_js(c)
 
 
 def test_page_has_settings_controls():
@@ -140,7 +155,7 @@ def test_page_has_mic_status_and_device_pickers():
     assert 'id="mic-level"' in html
     assert '<select id="mic-select"' in html
     assert '<select id="speakers-select"' in html
-    js = make_client().get("/app/settings.js").text
+    js = settings_js(make_client())
     assert "set_mic" in js and "set_speakers" in js and "mic_status" in js and "mic_level" in js
     assert "innerHTML" not in js  # tray text goes in as text only
     assert "settings_open" in js
@@ -152,7 +167,7 @@ def test_page_has_backup_controls():
     html = make_client().get("/app/").text
     for needle in ('id="backup-now"', 'id="backup-auto"', 'id="backup-time"', 'id="backup-keep"', 'id="restore-confirm"'):
         assert needle in html
-    js = make_client().get("/app/settings.js").text
+    js = settings_js(make_client())
     assert "/api/backups" in js
     assert "innerHTML" not in js
 
@@ -165,7 +180,7 @@ def test_page_has_service_details_readable_pickers_and_mic_volume():
     assert '<input type="range" id="mic-volume"' in html
     assert '<input type="range" id="speakers-volume"' in html
     assert html.index('id="mic-select"') < html.index('id="mic-volume"') < html.index('id="speakers-select"') < html.index('id="speakers-volume"')
-    js = make_client().get("/app/settings.js").text
+    js = settings_js(make_client())
     assert "set_speakers_volume" in js
     assert "set_mic_volume" in js and "details" in js and "tuning" in js and "Normal level" in js
     assert "innerHTML" not in js
@@ -184,10 +199,11 @@ def test_app_page_has_speaker_line_and_voiceid_service_row():
 def test_page_has_weather_settings_and_chat_tool_note():
     html = make_client().get("/app/").text
     assert 'id="place-q"' in html and 'id="weather-error"' in html
-    assert 'name="units"' in html
-    assert html.index('name="units" value="imperial"') < html.index('name="units" value="metric"')
+    assert 'name="units"' not in html
+    for name, first, second in (("temperature", "f", "c"), ("wind", "mph", "kmh")):
+        assert html.index(f'name="{name}" value="{first}"') < html.index(f'name="{name}" value="{second}"')
     assert "toolnote" in make_client().get("/app/chat.js").text
-    js = make_client().get("/app/settings.js").text
+    js = settings_js(make_client())
     assert "/api/settings/places" in js and "innerHTML" not in js
 
 
