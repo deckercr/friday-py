@@ -38,6 +38,9 @@ class TurnIdentity:
     own_voice: bool = False
     # A short turn in another voice than the last speaker's.
     other_voice: bool = False
+    # A short turn that fits the speaker only together with the ones before it. One of
+    # those may be somebody else's, so it keeps them the speaker and opens nothing.
+    kept_voice: bool = False
 
 
 _NOBODY = TurnIdentity(None, UNKNOWN, None, False, "unknown_voice")
@@ -73,6 +76,9 @@ class IdentityCarry:
         if identity.own_voice:
             self.stranger = False
             self._scored = (replace(identity, tier=STRONG if identity.family else GUEST), self._clock())
+        elif identity.kept_voice:
+            last = self._scored[0] if self._scored is not None else None
+            self._scored = (last if last is not None and last.speaker_id == identity.speaker_id else identity, self._clock())
         elif identity.other_voice:
             self.end()
 
@@ -143,6 +149,11 @@ def _in_between(carried: TurnIdentity | None, source: str) -> TurnIdentity:
                         sure_carry=carried.tier in (STRONG, GUEST))
 
 
+def _short_carry(last: TurnIdentity | None, carry: IdentityCarry) -> TurnIdentity:
+    return replace(_in_between(last, "short"), household_carry=(
+        last is not None and last.tier == STRONG and last.family and not carry.stranger))
+
+
 def decide_identity(match: VoiceMatch | None, *, typed: bool, finished: bool,
                     carry: IdentityCarry, people: PeopleCache, laptop: bool = False) -> TurnIdentity:
     """laptop: the session is the user's own paired laptop's."""
@@ -170,12 +181,14 @@ def decide_identity(match: VoiceMatch | None, *, typed: bool, finished: bool,
             info = people.get(match.short.person_id)
             if info is None or info.relationship == "unknown":
                 return TurnIdentity(None, UNKNOWN, None, False, "short")
-            own = match.short.verdict == "match"
+            last = carry.last_scored(SHORT_CARRY_SECONDS)
+            if match.short.added_up and last is not None and last.speaker_id == info.id:
+                return replace(_short_carry(last, carry), kept_voice=True)
+            own = match.short.verdict == "match" and not match.short.added_up
             return TurnIdentity(info.id, BETWEEN, info.name or match.short.name, info.family, "short",
-                                sure_carry=own, household_carry=own and info.family, own_voice=own)
-        last = carry.last_scored(SHORT_CARRY_SECONDS)
-        return replace(_in_between(last, "short"), household_carry=(
-            last is not None and last.tier == STRONG and last.family and not carry.stranger))
+                                sure_carry=own, household_carry=own and info.family, own_voice=own,
+                                kept_voice=match.short.added_up)
+        return _short_carry(carry.last_scored(SHORT_CARRY_SECONDS), carry)
     # scored
     info = people.get(match.best_person_id) if match.best_person_id is not None else None
     if info is None or info.relationship == "unknown" or match.best_score is None:

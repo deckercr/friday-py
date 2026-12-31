@@ -7039,7 +7039,7 @@ def test_someone_elses_short_phrase_gets_none():
     assert _filed(archive)[1:] == [(None, UNKNOWN), (None, UNKNOWN)]
 
 
-def test_an_unclear_short_phrase_is_probably_him_until_two_of_them_tell():
+def test_phrases_added_up_keep_him_the_speaker_but_open_nothing_private():
     recall = PrivateRecall()
 
     class Together(ShortVoiceId):
@@ -7049,7 +7049,21 @@ def test_an_unclear_short_phrase_is_probably_him_until_two_of_them_tell():
 
     _carry_turns(ScriptedStt("tell me a story", "tell me more", "and then?"),
                  Together(RICK, UNCLEAR_SHORT, UNCLEAR_SHORT), recall=recall)
-    assert _asked_for(recall) == [((1,), True), ((), True), ((1,), True)]
+    assert _asked_for(recall) == [((1,), True), ((), True), ((), True)]
+
+
+def test_someone_a_little_like_him_never_reads_through_his_own_phrase():
+    # His unclear phrase and theirs, both most like him, make one clear match together.
+    recall, llm = PrivateRecall(), SystemLlm()
+
+    class Blend(ShortVoiceId):
+        def compare(self, audio, seconds, mic):
+            self.now = ("short", 1, 0.61 if seconds >= 1.5 else 0.40)
+            return super().compare(audio, seconds, mic)
+
+    _carry_turns(ScriptedStt("tell me a story", "go on", "what's the secret?"),
+                 Blend(RICK, UNCLEAR_SHORT, UNCLEAR_SHORT), recall=recall, llm=llm)
+    assert "Rick's secret." not in llm.systems[2] and "may use Rick's private memories" not in llm.systems[2]
 
 
 def test_remember_that_in_a_short_phrase_changes_nothing():

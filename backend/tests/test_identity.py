@@ -357,12 +357,37 @@ def test_an_opening_match_is_only_probably_them():
         BETWEEN, 1, "Rick", False, False, False)
 
 
-def test_added_up_phrases_confirm_an_opening():
-    _, carry, people = setup()
-    ident = decide(heard("match"), carry, people)
-    assert ident.own_voice
+def added_up(person=1, name="Rick"):
+    return VoiceMatch("too_short", 0.8, "mic", short=ShortVoice("match", person, name, 0.6, 1.6, True))
+
+
+def test_added_up_phrases_keep_the_speaker_but_open_nothing_private():
+    # Someone a little like him may be in the sum.
+    clock, carry, people = after_rick()
+    clock.t = 100
+    ident = decide(added_up(), carry, people)
+    assert (ident.speaker_id, ident.tier, ident.own_voice, ident.household_carry) == (1, BETWEEN, False, True)
+    assert visible_layers(1, ident.tier, True, ident.household_carry, ident.own_voice).person_ids == ()
     carry.settle(ident)
-    assert decide(short(), carry, people).speaker_id == 1
+    clock.t = 200
+    assert decide(short(), carry, people).speaker_id == 1  # the two minutes began again
+
+
+def test_added_up_phrases_open_a_conversation_as_probably_them():
+    _, carry, people = setup()
+    ident = decide(added_up(), carry, people)
+    assert (ident.speaker_id, ident.own_voice, ident.sure_carry, ident.household_carry) == (1, False, False, False)
+    carry.settle(ident)
+    later = decide(short(), carry, people)
+    assert (later.speaker_id, later.sure_carry, later.household_carry) == (1, False, False)
+
+
+def test_added_up_phrases_dont_undo_a_stranger():
+    clock, carry, people = after_rick()
+    carry.heard(heard("other", 2, "Allie"))
+    ident = decide(added_up(), carry, people)
+    carry.settle(ident)
+    assert not ident.household_carry and not decide(short(), carry, people).household_carry
 
 
 def test_a_match_for_someone_removed_is_nobody():
