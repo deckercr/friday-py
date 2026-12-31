@@ -37,6 +37,11 @@ _PICTURE = re.compile(
     r"(?:\w+\s+){0,2}?(?:pictures?|photos?|images?|screenshots?|pics?|snapshots?)\b", _I)
 
 
+def changes_something(skill: Skill) -> bool:
+    """It tells her how to use a tool that changes something."""
+    return skill in _CHANGING_SKILLS
+
+
 def asks_for_change(text: str, *, correcting: bool, forced: str | None, skills: list[Skill], waiting: bool) -> bool:
     """The user's words ask her to change, start or remember something.
     correcting: they ask to change her memory; forced: the tool they plainly
@@ -47,7 +52,7 @@ def asks_for_change(text: str, *, correcting: bool, forced: str | None, skills: 
     for skill in skills:
         if skill is QWEN and QWEN.heard.search(text) and not QWEN.heard.search(_SITE.sub(" ", text)):
             continue
-        if skill in _CHANGING_SKILLS:
+        if changes_something(skill):
             return True
     return bool(_CHANGE_WORDS.search(text) or _REMOVE_SOMEONE.search(text))
 

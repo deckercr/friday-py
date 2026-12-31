@@ -101,6 +101,7 @@ def build_app(pairing: Pairing | None = None):
         )], work=work),
         people=people,
         conscience=conscience,
+        shelf=shelf,
     )
     app.include_router(conscience_router(conscience))
     app.include_router(files_router(shelf))
