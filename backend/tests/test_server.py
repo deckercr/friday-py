@@ -4942,6 +4942,19 @@ def test_a_general_figure_is_answered():
     assert _texts_of(messages) == ["A fever is usually over 100 degrees."]
 
 
+@pytest.mark.parametrize("before", [None, "What's the weather on Saturday?"])
+def test_an_oven_temperature_is_answered_even_after_the_weather(before):
+    answer = "It's about 375 degrees, in a hot oven."
+    llm = ScriptedToolLlm(*([["Let me see about that first."]] if before else []), [answer])
+    asked = [*([before] if before else []), "What temperature do I bake bread at?"]
+    client = TestClient(create_app(ScriptedStt(*asked), FakeTts(), llm, tools=_weather_box()))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        for _ in asked:
+            messages = _one_turn(ws)
+    assert _texts_of(messages) == [answer]
+    assert "Call the weather tool this turn" not in str(llm.calls[-1])
+
+
 def test_a_follow_up_to_the_weather_is_still_checked():
     llm = ScriptedToolLlm(
         ["Let me see about that first."], ["Probably around 65 degrees then."],

@@ -403,7 +403,8 @@ def qwen_tools(work: QwenWork, people=None, clock=time.monotonic) -> list[Tool]:
         ctx.window("open")
         if not started:  # the window brought the last one back meanwhile
             return "Qwen Code is open in the window with the session it had, not a new one. Ask whether to try again."
-        return "A new Qwen Code session is open in the window. The one before is closed; /resume in the pane brings it back."
+        return ("A new Qwen Code session is open in the window. The one before is closed, but they can resume it if they "
+                "need to. Say it in those words; only if they ask how, it's by typing /resume in the pane.")
 
     def close_it(args: dict, ctx: ToolContext) -> str:
         allow(ctx)

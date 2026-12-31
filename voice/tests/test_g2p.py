@@ -80,3 +80,7 @@ def test_two_part_numbers_are_two_words():
     assert split_numbers("December twentyeighth, thirty-two, two thousand twentysix") == \
         "December twenty eighth, thirty two, two thousand twenty six"
     assert split_numbers("twenty, sixty, eighteen") == "twenty, sixty, eighteen"
+
+
+def test_shipped_list_says_the_resume_command_as_the_verb():
+    assert load_pronunciations(PRONUNCIATIONS, ARPABET)["rezoom"] == ["R", "IY0", "Z", "UW1", "M"]

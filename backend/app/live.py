@@ -7,8 +7,14 @@ from dataclasses import replace
 from app.memory.recall import RecallResult
 
 _I = re.IGNORECASE
+# "What temperature do I bake bread at?" asks for something she knows.
+_HEAT_OF = (r"\b(?:oven|preheat|bak(?:e|es|ing)|cook(?:s|ed|ing)?|roast(?:s|ed|ing)?|grill(?:s|ed|ing)?|fry(?:ing)?|broil(?:ing)?|simmer(?:ing)?|"
+            r"boil(?:s|ing)?|melt(?:s|ing)?|solder(?:ing)?|fevers?|body|internal|bread|pizza|cakes?|cookies|chicken|turkey|beef|pork|steaks?|meat|fish)\b")
+GENERAL_HEAT = re.compile(_HEAT_OF, _I)
 WEATHER = re.compile(
-    r"\b(?:weather|forecast|temperatures?|humidity|wind\s?chill|heat\s+index|uv\s+index)\b"
+    rf"\A(?![\s\S]*{_HEAT_OF})[\s\S]*?\btemperatures?\b"
+    r"|\btemperatures?\b[^.?!]{0,30}\b(?:outside|outdoors|today|tonight|tomorrow|right\s+now|this\s+week(?:end)?|\w+days?)\b"
+    r"|\b(?:weather|forecast|humidity|wind\s?chill|heat\s+index|uv\s+index)\b"
     r"|\b(?:is|will|gonna|going\s+to|does|did)\b[^.?!]{0,30}\b(?:rain|snow|storm|hail|drizzle|sunny|cloudy|windy|foggy|humid|freeze|freezing)(?:ing|y)?\b"
     r"|\bhow\s+(?:hot|cold|warm|chilly|windy|humid)\s+(?:is|will|does|was)\s+(?:it|the)\b"
     r"|\b(?:is|will|does)\s+it\s+(?:be\s+|get\s+|feel\s+)?(?:hot|cold|warm|chilly|nice|muddy|icy)\b[^.?!]{0,20}\b(?:out|outside|today|tonight|tomorrow)\b"

@@ -77,6 +77,12 @@ def test_a_new_session_closes_the_old_one():
     ctx = ToolContext(typed=True, window=shown.append, back=backed.append, asked="Start a new session")
     text, status = run(box(gate), "new_qwen_session", ctx)
     assert status == "ok" and gate.seen == [("/begin/fresh", "")] and shown == ["open"] and "qwen:new" in backed
+    assert "they can resume it" in text and "only if they ask how" in text
+
+
+def test_saying_the_old_session_can_be_resumed_is_no_claim():
+    for said in ("The old one is closed, but you can resume it if you need to.", "You can resume the previous one any time."):
+        assert began().check(said) is None, said
 
 
 @pytest.mark.parametrize("asked,ended", [

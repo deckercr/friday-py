@@ -16,6 +16,9 @@ _LETTERS_THEN_DIGIT = re.compile(r"(?<=[A-Za-z])(?=\d)")
 # dictionary says like the word ally ("AL-eye"). Capitalised, it is the name;
 # lowercase "ally" and all-caps "ALLY" stay the word.
 _NAME_ALLY = re.compile(r"\bAlly\b")
+# The voice tells "resume it" from "your resume" by grammar, but after "with" the
+# command "/resume" looks like the job paper. pronunciations.txt has this spelling.
+_RESUME_COMMAND = re.compile(r"(?<![\w/.~-])/resume\b(?!/)", re.IGNORECASE)
 
 
 # Her model's name blurs into "quenfer" without a break, and its size
@@ -56,6 +59,7 @@ def _unstretch(match: re.Match) -> str:
 
 
 def prepare(text: str) -> str:
+    text = _RESUME_COMMAND.sub("rezoom", text)
     text = _TIME.sub(_say_time, _NAME_ALLY.sub("Allie", text))
     text = _HYPHEN_BY_NUMBER.sub(" ", _MODEL.sub(r"Qwen... \1", text))
     text = _LETTERS_THEN_DIGIT.sub(" ", _WORD.sub(_unstretch, text))
