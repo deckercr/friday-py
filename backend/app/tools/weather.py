@@ -46,8 +46,8 @@ class OpenMeteo:
             response.raise_for_status()
             return response.json()
 
-    def forecast(self, lat: float, lon: float, units: str) -> dict:
-        key = (round(lat, 3), round(lon, 3), units)
+    def forecast(self, lat: float, lon: float, temperature: str, wind: str) -> dict:
+        key = (round(lat, 3), round(lon, 3), temperature, wind)
         hit = self._cache.get(key)
         now = self._clock()
         if hit is not None and now - hit[0] <= CACHE_SECONDS:
@@ -60,8 +60,10 @@ class OpenMeteo:
             "timezone": "auto",
             "forecast_days": 7,
         }
-        if units == "imperial":
-            params.update(temperature_unit="fahrenheit", wind_speed_unit="mph")
+        if temperature == "f":
+            params["temperature_unit"] = "fahrenheit"
+        if wind == "mph":
+            params["wind_speed_unit"] = "mph"
         data = self._get(FORECAST_URL, params)
         self._cache[key] = (now, data)
         return data
@@ -106,11 +108,11 @@ def _day(daily: dict, i: int) -> str:
     return ", ".join(parts) + "."
 
 
-def _report(data: dict, name: str, when: str, units: str) -> str:
-    degree, speed = ("F", "mph") if units == "imperial" else ("C", "km/h")
+def _report(data: dict, name: str, when: str, temperature: str, wind: str) -> str:
+    degree, speed = temperature.upper(), "mph" if wind == "mph" else "km/h"
     if when == "now":
         cur = data["current"]
-        temp, feels, wind = (_num(cur["temperature_2m"]), _num(cur["apparent_temperature"]),
+        temp, feels, blows = (_num(cur["temperature_2m"]), _num(cur["apparent_temperature"]),
                              _num(cur["wind_speed_10m"]))
         warm = ""
         if temp is not None:
@@ -120,8 +122,8 @@ def _report(data: dict, name: str, when: str, units: str) -> str:
         parts = [describe_code(cur["weather_code"])]
         if warm:
             parts.append(warm)
-        if wind is not None:
-            parts.append(f"wind {wind} {speed}")
+        if blows is not None:
+            parts.append(f"wind {blows} {speed}")
         return f"{name}: " + ", ".join(parts) + "."
     daily = data["daily"]
     if when == "week":
@@ -142,14 +144,14 @@ def weather_tool(settings, client: OpenMeteo) -> Tool:
         where = (args.get("place") or "").strip()
         if not home and not where:
             raise ToolFailed(NO_HOME)
-        units = current.get("units", "imperial")
+        units = current.get("temperature", "f"), current.get("wind", "mph")
         try:
             if where:
                 home = client.place(where)
                 if home is None:
                     raise ToolFailed(f"No place called {where[:60]} was found. Ask which town and state or country.")
-            data = client.forecast(home["latitude"], home["longitude"], units)
-            return _report(data, home["name"], when, units)
+            data = client.forecast(home["latitude"], home["longitude"], *units)
+            return _report(data, home["name"], when, *units)
         except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError):
             raise ToolFailed(NO_ANSWER)
 
