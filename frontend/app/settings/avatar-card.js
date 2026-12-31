@@ -119,6 +119,7 @@ function startAvatarCard({ root, store, cards }) {
         bar.value = part;
         percent.textContent = part + "%";
       };
+      x.upload.onload = () => { cancel.disabled = true; percent.textContent = "Checking…"; };  // too late: she has the whole file
       x.onload = () => {
         let answer = null;
         try { answer = JSON.parse(x.responseText); } catch (e) { /* not JSON */ }
@@ -137,6 +138,7 @@ function startAvatarCard({ root, store, cards }) {
     await during(err, async () => {
       bar.value = 0;
       percent.textContent = "0%";
+      cancel.disabled = false;
       sending.hidden = false;
       let name;
       try { name = await send(file); } finally { upload = null; sending.hidden = true; }
@@ -155,13 +157,18 @@ function startAvatarCard({ root, store, cards }) {
     showErr(err, "");
     const name = avatar() && avatar().name();
     if (!name) return;
+    const from = JSON.stringify(avatar().view());
     saveView.disabled = resetView.disabled = true;
     let kept = false;
     try { await ask("PUT", "/api/avatar/view", { name, view }); kept = true; } catch (e) { showErr(err, e.message); }
     resetView.disabled = false;
     if (!kept) { saveView.disabled = false; return; }
-    await store.load();
-    avatar().resetView();  // which now is this one
+    const views = { ...((store.get() || {}).views) };
+    if (view) views[name] = view; else delete views[name];
+    store.took({ views });
+    // Unless she was moved on, or changed, while it was being saved.
+    if (avatar().name() === name && JSON.stringify(avatar().view()) === from) avatar().resetView();
+    else saveView.disabled = false;
   }
   saveView.addEventListener("click", () => keepView(avatar().view()));
   resetView.addEventListener("click", () => keepView(null));

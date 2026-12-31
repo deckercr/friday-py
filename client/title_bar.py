@@ -6,6 +6,7 @@ the bar has none."""
 import colorsys
 import json
 import re
+import threading
 from pathlib import Path
 
 APP_ID = "friday"  # the desktop entry's name: by it the desktop finds the taskbar icon
@@ -26,7 +27,7 @@ def _text_on(color: str) -> str:
     r, g, b = (v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4
                for v in (int(color[i:i + 2], 16) / 255 for i in (1, 3, 5)))
     behind = 0.2126 * r + 0.7152 * g + 0.0722 * b
-    return "#ffffff" if 1.05 / (behind + 0.05) >= (behind + 0.05) / 0.0565 else "#101217"
+    return "#ffffff" if 1.05 / (behind + 0.05) >= (behind + 0.05) / 0.05 else "#000000"
 
 
 def css(top: str, bottom: str, bar: str) -> bytes:
@@ -60,6 +61,7 @@ class Bar:
 
     def __init__(self, look_path: Path = LOOK_PATH, show=None):
         self._path, self._show, self._styles = look_path, show or self._restyle, None
+        self._lock = threading.Lock()  # each call of the page comes in a thread of its own
 
     def put_on(self, window) -> None:
         import gi
@@ -75,14 +77,15 @@ class Bar:
     def set_bar(self, top, bottom, bar) -> bool:
         if not _good(top, bottom, bar):
             return False
-        try:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-            fresh = self._path.with_suffix(".new")
-            fresh.write_text(json.dumps({"top": top, "bottom": bottom, "bar": bar}))
-            fresh.replace(self._path)
-        except OSError as exc:
-            print(f"Could not keep the title bar's colors ({exc})")
-        self._show(css(top, bottom, bar))
+        with self._lock:
+            try:
+                self._path.parent.mkdir(parents=True, exist_ok=True)
+                fresh = self._path.with_suffix(".new")
+                fresh.write_text(json.dumps({"top": top, "bottom": bottom, "bar": bar}))
+                fresh.replace(self._path)
+            except OSError as exc:
+                print(f"Could not keep the title bar's colors ({exc})")
+            self._show(css(top, bottom, bar))
         return True
 
     def _restyle(self, styles: bytes) -> None:

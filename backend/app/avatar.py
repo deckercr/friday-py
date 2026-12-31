@@ -1,6 +1,7 @@
 """Her avatars: VRM files in one folder on this machine, one of them worn."""
 import asyncio
 import contextlib
+import hashlib
 import os
 import re
 import tempfile
@@ -190,7 +191,7 @@ def avatar_router(avatars: Avatars) -> APIRouter:
         if stat is None:
             raise HTTPException(status_code=404, detail="avatar not found")
         # The model is 25 MB: let the window keep it, but check before reuse.
-        headers = {"Cache-Control": "no-cache", "ETag": f'"{stat.st_size:x}-{stat.st_mtime_ns:x}"'}
+        headers = {"Cache-Control": "no-cache", "ETag": f'"{stat.st_size:x}-{stat.st_mtime_ns:x}-{hashlib.sha256(name.encode()).hexdigest()[:12]}"'}
         if _matches(request.headers.get("if-none-match", ""), headers["ETag"]):
             return Response(status_code=304, headers=headers)
         return FileResponse(path, media_type="model/gltf-binary", headers=headers)

@@ -251,3 +251,13 @@ def test_a_link_in_the_folder_is_no_avatar(client, folder, tmp_path):
     assert client.get("/api/avatars/link.vrm").status_code == 404
     assert client.put("/api/avatar/choice", json={"name": "link.vrm"}).status_code == 404
     assert upload(client, "link.vrm").json()["name"] == "link (2).vrm" and outside.read_bytes() == b"secret"
+
+
+def test_two_avatars_never_look_like_the_same_file(client, folder):
+    """/api/avatar answers for whichever is chosen, so size and time alone won't do."""
+    upload(client, "elf.vrm")
+    for name in ("elf.vrm", "friday.vrm"):
+        os.utime(folder / name, ns=(10**18, 10**18))
+    old = client.get("/api/avatar").headers["etag"]
+    client.put("/api/avatar/choice", json={"name": "elf.vrm"})
+    assert client.get("/api/avatar", headers={"If-None-Match": old}).status_code == 200

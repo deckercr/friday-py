@@ -205,7 +205,7 @@ body { background: var(--page); color: var(--text); font: 13px system-ui, sans-s
 .settings input[type=text] { flex: 1; background: #14171d; color: #e6e9ef; border: 1px solid #323846; border-radius: 6px; padding: 5px 8px; font: inherit; color-scheme: dark; }
 .settings .places { display: flex; flex-direction: column; gap: 4px; }
 .settings .places:empty { display: none; }
-.settings .places button { text-align: left; background: var(--line); }
+.settings .places button { text-align: left; background: var(--line); color: var(--text); }
 .settings .addrlabel { width: 52px; }
 .settings .devicelist { display: flex; flex-direction: column; gap: 4px; }
 .settings .devicelist[hidden] { display: none; }

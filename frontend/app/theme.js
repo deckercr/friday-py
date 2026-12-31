@@ -3,7 +3,7 @@
 window.fridayTheme = (() => {
   const KEY = "friday-colors", HEX = /^#[0-9a-f]{6}$/;
   const STANDARD = { menu: "#6144a2", top: "#9f82dc", bottom: "#0d0f13", bar: "gradient" };
-  const PAGE = "#14161c", WHITE = "#ffffff", DARK = "#101217";
+  const PAGE = "#14161c", WHITE = "#ffffff", DARK = "#000000";  // one of these two reads well on any color
   const HUE = 259;  // for the cards when the menu color is a grey
   const rgb = (hex) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255);
   const hex = (c) => "#" + c.map((v) => Math.round(Math.min(1, Math.max(0, v)) * 255).toString(16).padStart(2, "0")).join("");

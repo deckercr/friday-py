@@ -1,6 +1,8 @@
 import json
 import re
 import subprocess
+import threading
+import time
 
 import pytest
 
@@ -257,7 +259,7 @@ def test_the_standard_bar_is_as_it_was():
 
 
 @pytest.mark.parametrize("bar", ["gradient", "solid"])
-@pytest.mark.parametrize("top", ["#ffffff", "#000000", "#808080", "#ffff00", "#9f82dc", "#0000ff"])
+@pytest.mark.parametrize("top", ["#ffffff", "#000000", "#808080", "#797979", "#ffff00", "#9f82dc", "#0000ff"])
 def test_the_bars_words_and_buttons_can_be_read(top, bar):
     css = title_bar.css(top, "#0d0f13", bar).decode()
     for state in (".friday-bar", ".friday-bar:backdrop"):
@@ -298,3 +300,22 @@ def test_colors_that_cannot_be_kept_still_show(tmp_path, capsys):
     shown = []
     assert title_bar.Bar(tmp_path / "file" / "look.json", show=shown.append).set_bar("#101112", "#0d0f13", "solid") is True
     assert len(shown) == 1 and "Could not keep" in capsys.readouterr().out
+
+
+def test_two_changes_at_once_keep_and_show_the_same_one(tmp_path):
+    path, shown, begun = tmp_path / "look.json", [], []
+
+    def show(styles):
+        begun.append(styles)
+        if len(begun) == 1:
+            time.sleep(0.3)
+        shown.append(styles)
+
+    bar = title_bar.Bar(path, show=show)
+    calls = [threading.Thread(target=bar.set_bar, args=(color, "#0d0f13", "solid")) for color in ("#111111", "#222222")]
+    for call in calls:
+        call.start()
+        time.sleep(0.05)
+    for call in calls:
+        call.join()
+    assert shown[-1] == title_bar.css(*title_bar.load_look(path))

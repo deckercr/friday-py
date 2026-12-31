@@ -7,7 +7,7 @@ function startBackupsCard({ root, cards }) {
   const rStatus = $("restore-status"), rErr = $("restore-error");
   let bState = null;          // latest GET /api/backups answer
   let bBusy = false;          // a Back up now call is in flight
-  let restoring = null;       // { before, lastAnswer, safety } while a restore is awaited
+  let restoring = null;       // { before, lastAnswer, idle, safety } while a restore is awaited
   let restoreReady = false;   // compare succeeded for restorePick
   let saving = false;
   let restorePick = null;     // backup name shown in the confirm panel
@@ -181,10 +181,12 @@ function startBackupsCard({ root, cards }) {
   $("backup-restore").addEventListener("click", () => {
     if (!restoring) {
       closeRestore();
-      const last = bState && bState.last_restore;
-      showErr(rErr, last && last.state === "failed" ? "The last restore failed. " + (last.message || "") : "");
+      showErr(rErr, "");
       rStatus.hidden = true;
-      loadBackups();
+      loadBackups().then((s) => {
+        const last = s && s.last_restore;
+        if (!restoring && !restorePick && last && last.state === "failed") showErr(rErr, "The last restore failed. " + (last.message || ""));
+      });
     }
     openRestorePopup();
   });
@@ -201,8 +203,9 @@ function startBackupsCard({ root, cards }) {
   function finishRestore(text, isErr) {
     restoring = null;
     if (restoreTimer) { clearInterval(restoreTimer); restoreTimer = null; }
+    rStatus.hidden = isErr;
     if (isErr) showErr(rErr, text);
-    else { rStatus.textContent = text; rStatus.hidden = false; }
+    else rStatus.textContent = text;
     loadBackups();
     paintBackupButtons();
   }
@@ -227,6 +230,9 @@ function startBackupsCard({ root, cards }) {
         else finishRestore(lr.message || "The restore failed.", true);
         return;
       }
+      // The order never arrived: Mindforge answers and has nothing to do.
+      restoring.idle = s.running || (lr && lr.state === "running") ? 0 : restoring.idle + 1;
+      if (restoring.idle >= 5) { finishRestore("The restore didn't start. Her memory is as it was.", true); return; }
     }
     if (Date.now() - restoring.lastAnswer > 120000) {
       finishRestore("The restore may have failed and Friday's backend is stopped. On Mindforge: journalctl --user -u friday-restore", true);
@@ -245,7 +251,6 @@ function startBackupsCard({ root, cards }) {
       if (!r.ok || body.ok === false) {
         const m = r.status === 409 ? "Another backup or restore is running." : (body.message || "Restore failed (" + r.status + ")");
         finishRestore(m + (body.safety_backup ? " Safety backup: " + body.safety_backup : ""), true);
-        rStatus.hidden = true;
         return;
       }
       if (body.safety_backup && restoring) restoring.safety = body.safety_backup;
@@ -253,7 +258,7 @@ function startBackupsCard({ root, cards }) {
     if (restoring && !restoreTimer) restoreTimer = setInterval(pollRestore, 2000);
   });
   function awaitRestore(before) {
-    restoring = { before, lastAnswer: Date.now(), safety: "the before-restore backup" };
+    restoring = { before, lastAnswer: Date.now(), idle: 0, safety: "the before-restore backup" };
     rPanel.hidden = true;
     restorePick = null;
     restoreReady = false;
