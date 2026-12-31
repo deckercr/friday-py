@@ -15,6 +15,7 @@ logger = logging.getLogger(__name__)
 MIN_SHORT_SECONDS = 0.5   # the voice service takes no less
 SHORT_MATCH = 0.60        # one phrase alone; never below the person's own strong level
 SHORT_OTHER = 0.15        # below this it is nobody she knows
+SHORT_JOIN = 0.35         # a phrase less like someone than this never adds to theirs
 ADD_UP_SECONDS = 120.0
 MOST_SECONDS = 6.0
 _BETWEEN = 0.35
@@ -25,6 +26,7 @@ class _Phrase:
     turn_id: int | None
     at: float
     mic: str
+    person_id: int | None
     audio: bytes
     seconds: float
 
@@ -63,25 +65,28 @@ class ShortVoices:
         if verdict == "other":
             self.clear()
         elif verdict != "match":
-            together = self._add(_Phrase(turn_id, self._clock(), mic, audio, seconds))
+            together = self._add(_Phrase(turn_id, self._clock(), mic, match.best_person_id, audio, seconds),
+                                 joins=match.best_score >= SHORT_JOIN)
             total = sum(p.seconds for p in together)
             if len(together) > 1 and total >= MIN_SCORE_SPEECH_SECONDS:
                 summed = self._voiceid.compare(b"".join(p.audio for p in together), total, mic)
-                if summed.known:
+                if summed.known and summed.best_person_id == match.best_person_id:
                     return _short(summed, "match", added_up=True)
         return _short(match, verdict)
 
-    def _add(self, phrase: _Phrase) -> list[_Phrase]:
-        """The phrases that may be one voice, this one last. A turn judged again
-        (a draft, then the whole turn) replaces its earlier audio."""
+    def _add(self, phrase: _Phrase, joins: bool) -> list[_Phrase]:
+        """The phrases that each sound most like the same person, this one last:
+        two people taking turns are never added into one voice. A turn judged
+        again (a draft, then the whole turn) replaces its earlier audio."""
         with self._lock:
             kept = [p for p in self._phrases if p.mic == phrase.mic and phrase.at - p.at <= ADD_UP_SECONDS
                     and (phrase.turn_id is None or p.turn_id != phrase.turn_id)]
-            kept.append(phrase)
+            if joins:
+                kept.append(phrase)
             while len(kept) > 1 and sum(p.seconds for p in kept) > MOST_SECONDS:
                 kept.pop(0)
             self._phrases = kept
-            return list(kept)
+            return [p for p in kept if p.person_id == phrase.person_id] if joins else [phrase]
 
 
 def _verdict(match: VoiceMatch, expected: int | None) -> str:

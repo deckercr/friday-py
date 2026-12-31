@@ -7158,3 +7158,28 @@ def test_who_types_first_is_probably_the_admin_only_in_the_tray(client_name, lin
         _type(ws, "What day is Christmas?")
         _drain_utterance(ws)
     assert line in llm.systems[0] and _asked_for(recall) == [((), False)]
+
+
+def test_after_someone_elses_short_phrase_the_next_yes_has_no_earlier_voice(monkeypatch):
+    import app.server as server
+
+    sessions, before = [], []
+
+    class Kept(server.VoiceSession):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            sessions.append(self)
+
+    class Llm(FakeLlm):
+        def generate(self, *args, **kwargs):
+            before.append(sessions[-1].previous_voice(120))
+            yield from super().generate(*args, **kwargs)
+
+    monkeypatch.setattr(server, "VoiceSession", Kept)
+    _carry_turns(ScriptedStt("tell me a story", "tell me more", "yes"),
+                 ShortVoiceId(RICK, HER_SHORT, SHORT), llm=Llm(["Hi there."]))
+    assert before[1] is not None and before[2] is None
+    before.clear()
+    _carry_turns(ScriptedStt("tell me a story", "tell me more", "yes"),
+                 ShortVoiceId(RICK, HIS_SHORT, SHORT), llm=Llm(["Hi there."]))
+    assert before[2] is not None

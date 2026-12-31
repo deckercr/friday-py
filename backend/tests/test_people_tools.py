@@ -7,8 +7,8 @@ from app.identity import BETWEEN, GUEST, STRONG, UNKNOWN, TurnIdentity
 from app.llm import ToolCall
 from app.memory.store import PersonInfo
 from app.server import VoiceSession, level_intent
-from app.tools import ToolBox, ToolContext
-from app.tools.people import look_up_person_tool, people_tools
+from app.tools import ToolBox, ToolContext, ToolFailed
+from app.tools.people import look_up_person_tool, people_tools, strong_speaker
 from app.voiceid import VoiceMatch
 
 PEOPLE = {
@@ -360,3 +360,19 @@ def test_look_up_person_tells_nobody_else(identity):
 
 def test_look_up_person_says_when_nothing_is_saved():
     assert "don't know" in _look_up(FakeRecall(), TurnIdentity(1, STRONG, "Rick", True, "scored"))
+
+
+def test_a_short_turn_never_borrows_another_persons_earlier_voice():
+    # Rick was heard, then Allie's short phrase: "probably Allie" is not Rick.
+    session = VoiceSession()
+    session.note_voice(VoiceMatch("scored", 3.0, "m", best_person_id=1, best_name="Rick", best_score=0.8,
+                                  strong_level=0.5, between_level=0.35))
+    people = SimpleNamespace(get=PEOPLE.get)
+
+    def ctx(pid):
+        identity = TurnIdentity(pid, BETWEEN, PEOPLE[pid].name, True, "short")
+        return ToolContext(session=session, identity=lambda: identity)
+
+    assert strong_speaker(ctx(1), people=people) == 1
+    with pytest.raises(ToolFailed):
+        strong_speaker(ctx(2), people=people)

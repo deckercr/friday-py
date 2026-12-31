@@ -39,6 +39,8 @@ def strong_speaker(ctx: ToolContext, allow_guest: bool = False, people=None,
         if match is None or not match.known or match.best_person_id is None:
             raise ToolFailed(NOT_CONFIRMED_TEXT)
         pid = match.best_person_id
+        if pid != identity.speaker_id:
+            raise ToolFailed(NOT_CONFIRMED_TEXT)  # someone else has spoken since
         info = people.get(pid) if people is not None else None
         if info is None or info.relationship == "unknown" or (not info.family and not allow_guest):
             raise ToolFailed(NOT_CONFIRMED_TEXT)

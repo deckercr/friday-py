@@ -150,3 +150,52 @@ def test_a_comparison_that_breaks_says_nothing():
     _, voice, _, check = ears()
     voice.compare = None
     assert check(HIS) is None
+
+
+class Room:
+    """Real mixing: each level is a voice's direction, prints for 1 and 2."""
+
+    def __init__(self, **voices):
+        self.voices = {int(k[1:]): np.array(v) for k, v in voices.items()}
+
+    def compare(self, audio, seconds, mic):
+        x = np.frombuffer(audio, dtype="<i2")
+        v = sum((x == level).sum() * voice for level, voice in self.voices.items())
+        v = v / np.linalg.norm(v)
+        person, score = max(((1, float(v[0])), (2, float(v[1]))), key=lambda s: s[1])
+        return VoiceMatch("scored", seconds, mic, best_person_id=person, best_name=f"P{person}", best_score=score,
+                          scores={1: float(v[0]), 2: float(v[1])}, strong_level=0.50, between_level=0.35)
+
+
+def _voice(one, two, noise):
+    v = [one, two, 0.0, 0.0, 0.0]
+    v[noise] = (1 - one * one - two * two) ** 0.5
+    return v
+
+
+@pytest.mark.parametrize("first,second,expected", [
+    (_voice(0.65, 0.05, 2), _voice(0.05, 0.65, 3), None),   # he opens, then she speaks
+    (_voice(0.55, 0.05, 2), _voice(0.05, 0.30, 3), 1),      # his unclear phrase, then hers, unclear too
+    (_voice(0.55, 0.05, 2), _voice(0.30, 0.05, 3), 1),      # then somebody's a little like him
+])
+def test_two_peoples_phrases_are_never_one_voice(first, second, expected):
+    short = ShortVoices(Room(l1000=first, l1100=second), Clock())
+    short.check(pcm(1000, 1.36), "a", 300, 1, expected)
+    heard = short.check(pcm(1100, 0.56), "a", 300, 2, expected)
+    assert heard.verdict != "match" and not heard.added_up
+
+
+def test_his_own_phrases_still_add_up_after_hers():
+    short = ShortVoices(Room(l1000=_voice(0.55, 0.05, 2), l1100=_voice(0.05, 0.30, 3)), Clock())
+    short.check(pcm(1000, 0.8), "a", 300, 1, 1)
+    short.check(pcm(1100, 0.56), "a", 300, 2, 1)
+    heard = short.check(pcm(1000, 0.8), "a", 300, 3, 1)
+    assert (heard.verdict, heard.person_id, heard.added_up) == ("match", 1, True)
+
+
+def test_a_turn_that_ends_unlike_him_takes_its_draft_out():
+    voice = Room(l1000=_voice(0.55, 0.05, 2), l1100=_voice(0.30, 0.05, 3))
+    short = ShortVoices(voice, Clock())
+    short.check(pcm(1000, 0.8), "a", 300, 1, 1)   # the draft
+    short.check(pcm(1100, 1.2), "a", 300, 1, 1)   # the whole turn
+    assert short.check(pcm(1000, 0.8), "a", 300, 2, 1).verdict == "unclear"

@@ -493,6 +493,10 @@ class VoiceSession:
         if match is not None and match.reason == "scored":
             self.last_scored = (self._clock(), match)
 
+    def forget_voice(self) -> None:
+        """Someone else has spoken since: a quick "yes" isn't the earlier voice's."""
+        self.last_scored = None
+
     def previous_voice(self, within: float) -> VoiceMatch | None:
         """The latest scored voice of this session, if it came in the last
         `within` seconds: what a too-short "Yes, do it" can confirm with."""
@@ -673,6 +677,8 @@ class _Session:
                     identify.cancel()  # a cancelled draft or a dropped turn: no voice id to show
                 if pending is not None:
                     self._identity_carry.settle(pending.identity)
+                    if pending.identity.other_voice:
+                        self._voice_session.forget_voice()
                     self._pending = pending
                     if not self._reports_played:
                         self.finalize()
