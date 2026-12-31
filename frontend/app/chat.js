@@ -71,7 +71,8 @@ function startChat({ chat, input, send, light, speaker, codeTab, mind = null }, 
     },
     speaker(ev) {
       // Under her light: who she hears. A too-short turn leaves the last line.
-      if (!speaker || ev.reason === "too_short") return;
+      // unless it was still told whose voice it was.
+      if (!speaker || (ev.reason === "too_short" && !ev.name)) return;
       const score = typeof ev.score === "number" ? ev.score.toFixed(2) : "";
       let text = "";
       if (ev.reason === "unavailable") text = "Voice ID off";

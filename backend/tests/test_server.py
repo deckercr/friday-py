@@ -3,6 +3,7 @@ import base64
 import logging
 import json
 import queue
+import re
 import threading
 import time
 
@@ -11,7 +12,7 @@ import pytest
 from fastapi import WebSocketDisconnect
 from fastapi.testclient import TestClient
 
-from app.identity import BETWEEN, STRONG, IdentityCarry, TurnIdentity
+from app.identity import BETWEEN, STRONG, UNKNOWN, IdentityCarry, TurnIdentity
 from app.memory.visibility import Visibility, visible_layers
 from app.server import _Session
 from app.server import MAX_HISTORY_MESSAGES, MAX_UTTERANCE_BYTES, _handle_utterance, create_app
@@ -6928,7 +6929,7 @@ async def _identify_once(voiceid):
 
     async def send_text(data):
         pass
-    me = SimpleNamespace(_voiceid=voiceid, socket=SimpleNamespace(send_text=send_text), _pieces_of=None, _pieces_task=None, _track=lambda t: t, _limit=300.0)
+    me = SimpleNamespace(_voiceid=voiceid, socket=SimpleNamespace(send_text=send_text), _pieces_of=None, _pieces_task=None, _track=lambda t: t, _limit=300.0, _short_voices=None)
     me._log_voice_pieces = lambda mic: cls._log_voice_pieces(me, mic)
     await cls._identify(me, b"\0\0" * 100, "mic", 7)
     if me._pieces_task is not None:
@@ -6965,3 +6966,195 @@ def test_a_strangers_refused_introduction_ends_the_household_carry(slow, monkeyp
         assert carry.stranger and llm.calls == []
         assert any(m["type"] == "response_text" for m in sent)
     asyncio.run(go())
+
+
+# ---- Short phrases: whose voice, though it is too short to score
+
+class ShortVoiceId(SequenceVoiceId):
+    """Too short to score whenever the next match is ("short", person, score):
+    then `compare` says that, also for phrases added up. `gap` seconds pass
+    before each turn on `clock`."""
+
+    def __init__(self, *matches, clock=None, gap=0.0, block=None):
+        super().__init__(*matches)
+        self.clock, self.gap, self.hold = clock, gap, block
+        self.now = None
+
+    def identify(self, pcm, mic):
+        if self.clock is not None:
+            self.clock[0] += self.gap
+        found = super().identify(pcm, mic)
+        self.now = found if isinstance(found, tuple) else None
+        if self.now is not None:
+            return VoiceMatch("too_short", 0.96, mic)
+        return found
+
+    def compare(self, audio, seconds, mic):
+        if self.hold is not None:
+            self.hold.wait(5)
+        if self.now is None:
+            return VoiceMatch("unavailable", seconds, mic)
+        _, person, score = self.now
+        return VoiceMatch("scored", seconds, mic, best_person_id=person, best_name={1: "Rick", 2: "Carrie"}[person],
+                          best_score=score, scores={person: score}, strong_level=0.50, between_level=0.35)
+
+
+HIS_SHORT, HER_SHORT, UNCLEAR_SHORT = ("short", 1, 0.72), ("short", 2, 0.60), ("short", 1, 0.40)
+
+
+def _asked_for(recall):
+    return [(c[0].person_ids, c[0].household) for c in recall.calls]
+
+
+class SystemLlm(FakeLlm):
+    """Keeps the instructions too, which FakeLlm's calls may leave out."""
+
+    def __init__(self, reply=("Hi there.",)):
+        super().__init__(list(reply))
+        self.systems = []
+
+    def generate(self, history, *args, **kwargs):
+        self.systems.append("\n".join(m["content"] for m in history if m["role"] == "system"))
+        yield from super().generate(history, *args, **kwargs)
+
+
+def test_a_short_phrase_in_his_voice_gets_his_private_memories(caplog):
+    caplog.set_level(logging.INFO, logger="app.server")
+    recall, llm = PrivateRecall(), SystemLlm()
+    _, archive = _carry_turns(ScriptedStt("tell me a story", "tell me more"), ShortVoiceId(RICK, HIS_SHORT), recall=recall, llm=llm)
+    assert _asked_for(recall) == [((1,), True), ((1,), True)]
+    assert "Rick's secret." in llm.systems[1]
+    assert "Voice ID this turn: short, but it sounds like Rick." in llm.systems[1]
+    # Filed as heard, not confirmed: the archive learns nothing from such a turn.
+    assert _filed(archive) == [(1, STRONG), (1, BETWEEN)] and archive.identities[1].source == "short"
+    assert any(re.match(r"short voice turn \S+: match Rick 0\.72, 1\.0 s, \d+ ms", r.getMessage()) for r in caplog.records)
+
+
+def test_someone_elses_short_phrase_gets_none():
+    recall, llm = PrivateRecall(), SystemLlm()
+    stt = ScriptedStt("tell me a story", "tell me more", "and then?")
+    _, archive = _carry_turns(stt, ShortVoiceId(RICK, HER_SHORT, SHORT), recall=recall, llm=llm)
+    assert _asked_for(recall)[1:] == [((), False), ((), False)]
+    assert "Rick's secret." not in llm.systems[1] + llm.systems[2]
+    assert _filed(archive)[1:] == [(None, UNKNOWN), (None, UNKNOWN)]
+
+
+def test_an_unclear_short_phrase_is_probably_him_until_two_of_them_tell():
+    recall = PrivateRecall()
+
+    class Together(ShortVoiceId):
+        def compare(self, audio, seconds, mic):
+            self.now = ("short", 1, 0.66 if seconds >= 1.5 else 0.40)
+            return super().compare(audio, seconds, mic)
+
+    _carry_turns(ScriptedStt("tell me a story", "tell me more", "and then?"),
+                 Together(RICK, UNCLEAR_SHORT, UNCLEAR_SHORT), recall=recall)
+    assert _asked_for(recall) == [((1,), True), ((), True), ((1,), True)]
+
+
+def test_remember_that_in_a_short_phrase_changes_nothing():
+    corrector = FakeCorrector()
+    _carry_turns(ScriptedStt("my secret is blue", "Remember that."), ShortVoiceId(RICK, HIS_SHORT), corrector=corrector)
+    assert corrector.calls == []
+
+
+def test_short_replies_keep_him_past_two_minutes(monkeypatch):
+    import app.server as server
+    from app.identity import IdentityCarry as Carry
+
+    now = [0.0]
+    monkeypatch.setattr(server, "IdentityCarry", lambda: Carry(clock=lambda: now[0]))
+    for phrase, last in ((HIS_SHORT, (1, BETWEEN)), (UNCLEAR_SHORT, (None, UNKNOWN))):
+        voice = ShortVoiceId(RICK, phrase, phrase, SHORT, clock=now, gap=100.0)
+        if phrase is UNCLEAR_SHORT:
+            voice.compare = lambda audio, seconds, mic: VoiceMatch(
+                "scored", seconds, mic, best_person_id=1, best_score=0.4, strong_level=0.5, between_level=0.35)
+        _, archive = _carry_turns(ScriptedStt("tell me a story", "go on", "and then?", "why?"), voice)
+        assert _filed(archive)[-1] == last
+
+
+def test_an_early_draft_that_sounds_wrong_ends_nothing():
+    archive, llm = FormArchive(), HeldLlm()
+    llm.release.set()
+    voice = ShortVoiceId(RICK, HER_SHORT, HIS_SHORT, SHORT)
+    client = TestClient(create_app(
+        TextStt("Tell me a story.", "What time is it?", "What time is it in Tokyo?", "What time is it now?"), FakeTts(), llm, archive,
+        partial_stt=FixedPartialStt(), voiceid=voice))
+
+    def reply(ws):
+        while _next_message_of(ws)["type"] != "response_complete":
+            pass
+
+    try:
+        with client.websocket_connect("/ws/session?client=tray") as ws:
+            _stream_start(ws, 1)
+            ws.send_bytes(_pcm(1000, VOICED))
+            _send_chunks(ws, 0, FALLBACK_CHUNKS)
+            reply(ws)
+            llm.release.clear()
+            _stream_start(ws, 2)
+            ws.send_bytes(_pcm(1000, VOICED))
+            assert _silence_until(ws, lambda: len(llm.calls) == 2)  # the draft: her voice, it seems
+            _send_chunks(ws, 1000, 3)
+            assert _silence_until(ws, lambda: len(llm.calls) == 3)
+            llm.release.set()
+            reply(ws)
+            _stream_start(ws, 3)
+            ws.send_bytes(_pcm(1000, VOICED))
+            _send_chunks(ws, 0, FALLBACK_CHUNKS)
+            reply(ws)
+    finally:
+        llm.release.set()
+    assert _wait_until(lambda: len(archive.identities) == 3)
+    assert [(i.speaker_id, i.own_voice) for i in archive.identities] == [(1, False), (1, True), (1, False)]
+
+
+def _next_message_of(ws):
+    while True:
+        message = ws.receive()
+        if message.get("text") is not None:
+            return json.loads(message["text"])
+
+
+def test_a_slow_voice_service_doesnt_hold_the_reply():
+    hold = threading.Event()
+    voice = ShortVoiceId(HIS_SHORT, block=hold)
+    client = TestClient(_voice_app(voice))
+    try:
+        with client.websocket_connect("/ws/session?client=tray") as ws:
+            began = time.monotonic()
+            _turn_and_voice_id(ws, wait_for_voice_id=False)
+            assert time.monotonic() - began < 3.0
+            hold.set()
+    finally:
+        hold.set()
+
+
+def test_the_window_is_told_whose_short_phrase_it_was():
+    with TestClient(_voice_app(ShortVoiceId(RICK, HIS_SHORT, UNCLEAR_SHORT))).websocket_connect("/ws/session?client=tray") as ws:
+        told = [_turn_and_voice_id(ws)[1] for _ in range(2)]
+    assert [(m["reason"], m["name"], m["score"]) for m in told][1] == ("too_short", "Rick", 0.72)
+
+
+def test_someone_elses_short_phrase_gets_none_of_his_voice_details():
+    from app.server import _voice_details
+    from app.voiceid import ShortVoice
+
+    class Prev:
+        def previous_voice(self, within):
+            return RICK
+
+    box = ToolBox(voice_tools(_NamedPrints(), _NamedLevels(), {1: "Rick"}.get))
+    theirs = VoiceMatch("too_short", 0.8, "yeti", short=ShortVoice("other", 2, "Carrie", 0.6, 0.8, False))
+    assert asyncio.run(_voice_details(box, theirs, Prev())) is None
+
+
+@pytest.mark.parametrize("client_name,line", [
+    ("tray", "Speaker this turn: probably you, the primary user (not confirmed)"), ("browser", "Speaker this turn: unknown")])
+def test_who_types_first_is_probably_the_admin_only_in_the_tray(client_name, line):
+    recall, llm = PrivateRecall(), SystemLlm()
+    client = TestClient(create_app(SttThatMustNotRun(), FakeTts(), llm, voiceid=ShortVoiceId(RICK), recall=recall))
+    with client.websocket_connect(f"/ws/session?client={client_name}") as ws:
+        _type(ws, "What day is Christmas?")
+        _drain_utterance(ws)
+    assert line in llm.systems[0] and _asked_for(recall) == [((), False)]
