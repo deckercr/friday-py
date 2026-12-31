@@ -3,8 +3,9 @@ import subprocess
 
 import pytest
 
+import title_bar
 from app import WindowLauncher
-from window import PaneRoom, SizeTracker, backend_url, load_size, save_size, window_url
+from window import PaneRoom, SizeTracker, backend_url, dress, load_size, save_size, window_url
 
 
 @pytest.mark.parametrize(
@@ -189,3 +190,49 @@ def test_the_window_makes_room_for_the_pane_and_forgets_it(tmp_path):
 def test_only_as_wide_as_the_screen(tmp_path, screen, width, extra):
     room = PaneRoom(SizeTracker(tmp_path / "w", (1000, 700)), lambda w, h: None, lambda: screen)
     assert room.pane_open(width) == extra
+
+
+class FakePart:
+    """Stands in for the GTK window and for the page inside it."""
+
+    def __init__(self, inside=None):
+        self.inside, self.told = inside, {}
+
+    def get_child(self):
+        return self.inside
+
+    def connect(self, signal, told):
+        self.told[signal] = told
+
+
+class Room:
+    def __init__(self, width, height):
+        self.width, self.height = width, height
+
+
+def test_the_size_kept_is_the_page_without_bar_and_shadow(tmp_path):
+    page = FakePart()
+    tracker = SizeTracker(tmp_path / "window.json", (1200, 800))
+    dress(FakePart(page), tracker, put_on=lambda native: None)
+    page.told["size-allocate"](page, Room(1000, 700))
+    assert tracker.size == (1000, 700)
+
+
+def test_a_bar_that_fails_leaves_the_window_as_it_was(tmp_path, capsys):
+    def broken(native):
+        raise RuntimeError("no such theme")
+
+    page = FakePart()
+    tracker = SizeTracker(tmp_path / "window.json", (1200, 800))
+    dress(FakePart(page), tracker, put_on=broken)
+    assert "no such theme" in capsys.readouterr().out
+    page.told["size-allocate"](page, Room(1000, 700))
+    assert tracker.size == (1000, 700)
+
+
+def test_a_missing_or_broken_icon_is_only_left_out(tmp_path, capsys):
+    broken = tmp_path / "icon.png"
+    broken.write_text("no picture")
+    for path in (tmp_path / "none.png", broken):
+        assert title_bar._icon(path, None, None) is None
+    assert capsys.readouterr().out.count("No icon in the title bar") == 2
