@@ -15,7 +15,7 @@ const SECONDS = { face: 4.6, hair: 3.4, lean: 4.2 };
 const LEVEL_GAIN = 6;
 const RELEASE_SECONDS = 0.08;
 const BLINK_SECONDS = 0.15;
-const MOST_LEAN = 1.6; // further, and her hair would leave the picture
+const MOST_LEAN = 1.35; // further, and her hair would leave the picture
 const VIEW_ANGLE = 22; // degrees; the camera in avatar.js has the same
 
 export class Motion {
