@@ -61,6 +61,15 @@ def test_a_reading_is_weather_whatever_was_asked(sentence):
     assert TruthCheck([]).check(sentence) == "weather"
 
 
+def test_it_is_a_figure_answers_a_question_about_an_oven_or_a_fever():
+    t = TruthCheck([])
+    t.general_heat = True
+    for s in ["It's about 98.6 degrees.", "The temperature is 98.6 degrees.", "That's 375 degrees.", "A hot oven, about 350 degrees, is right."]:
+        assert t.check(s) is None, s
+    for s in ["It's 45 degrees outside.", "It's cloudy and 45 degrees.", "Sunday looks like 65 degrees."]:
+        assert t.check(s) == "weather", s
+
+
 def test_a_general_figure_doesnt_hide_a_made_up_match():
     assert TruthCheck([]).check("Your voice scored a 63% match, and a fever is over 100 degrees.") == "voice"
 

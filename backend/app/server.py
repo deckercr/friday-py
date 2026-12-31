@@ -40,7 +40,7 @@ from app.protocol import (
 from app.guests import GuestTracker
 from app.llm import LlmInterrupted, LlmUnavailable, ToolCall
 from app.conscience import Conscience
-from app.live import CLOCK, WEATHER, without_live
+from app.live import CLOCK, GENERAL_HEAT, WEATHER, without_live
 from app.identity import (
     BETWEEN, GUEST, STRONG, UNKNOWN, IdentityCarry, PeopleCache, TurnIdentity, decide_identity, sees_household,
     identity_line, writable_layers,
@@ -2952,7 +2952,8 @@ async def _handle_utterance(
         truth.about_weather = bool(WEATHER.search(transcript))
         # "What about Sunday?" asks for the weather too, after a question about it.
         lately = [m["content"] for m in history if m.get("role") == "user"][-2:]
-        truth.weather_talk = any(WEATHER.search(text) for text in lately)
+        truth.general_heat = not truth.about_weather and bool(GENERAL_HEAT.search(transcript))
+        truth.weather_talk = not truth.general_heat and any(WEATHER.search(text) for text in lately)
         truth.about_time = bool(CLOCK.search(transcript))
         # "Put that window away" right after they spoke of it is about it too.
         truth.about_pane = any(sk.name == "qwen code" for sk in skills) or (
