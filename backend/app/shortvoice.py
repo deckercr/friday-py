@@ -7,14 +7,18 @@ import time
 from dataclasses import dataclass
 
 from app.voiceid import (
-    MIN_SCORE_SPEECH_SECONDS, PROVISIONAL_MATCH_SCORE, ShortVoice, VoiceMatch, voiced_audio,
+    MIN_SCORE_SPEECH_SECONDS, PROVISIONAL_MATCH_SCORE, SAMPLE_RATE, ShortVoice, VoiceMatch, voiced_audio,
 )
 
 logger = logging.getLogger(__name__)
 
-MIN_SHORT_SECONDS = 0.5   # the voice service takes no less
-SHORT_MATCH = 0.60        # one phrase alone; never below the person's own strong level
-SHORT_OTHER = 0.15        # below this it is nobody she knows
+# Measured 2026-12-30 with 20 phrases each from two people and 117 computer voices,
+# against the first person: others at most 0.25 (0.35 when that person's samples came
+# from another microphone), their own 0.41 to 0.66 (0.24 to 0.62), two together 0.53 up.
+MIN_SHORT_SECONDS = 0.4   # of voice; half of real short phrases hold less than 0.5
+MIN_SERVICE_SECONDS = 0.5  # of sound, the quiet around the voice included
+SHORT_MATCH = 0.50        # one phrase alone; never below the person's own strong level
+SHORT_OTHER = 0.19        # below this it is nobody she knows
 SHORT_JOIN = 0.35         # a phrase less like someone than this never adds to theirs
 ADD_UP_SECONDS = 120.0
 MOST_SECONDS = 6.0
@@ -56,7 +60,7 @@ class ShortVoices:
 
     def _check(self, pcm, mic, limit, turn_id, expected) -> ShortVoice | None:
         audio, seconds = voiced_audio(pcm, limit)
-        if seconds < MIN_SHORT_SECONDS:
+        if seconds < MIN_SHORT_SECONDS or len(audio) < MIN_SERVICE_SECONDS * SAMPLE_RATE * 2:
             return None
         match = self._voiceid.compare(audio, seconds, mic)
         if match.reason != "scored" or match.best_score is None:

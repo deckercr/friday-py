@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from app.shortvoice import ADD_UP_SECONDS, ShortVoices
+from app.shortvoice import ADD_UP_SECONDS, SHORT_JOIN, SHORT_MATCH, SHORT_OTHER, ShortVoices
 from app.voiceid import VoiceMatch
 
 CHUNK = 1280  # 0.08 s
@@ -138,7 +138,21 @@ def test_no_more_than_the_newest_six_seconds_are_compared():
 
 def test_too_little_sound_is_not_compared():
     _, voice, _, check = ears()
-    assert check(HIS, seconds=0.4) is None and voice.asked == []
+    assert check(HIS, seconds=0.32) is None and voice.asked == []
+
+
+def test_a_quick_go_ahead_is_compared_when_the_service_gets_its_half_second():
+    # Measured: half of real short phrases hold only 0.4 to 0.5 s of voice.
+    _, _, short, check = ears()
+    assert check(HIS, seconds=0.4) is None  # no quiet around it: the service would refuse it
+    quiet = pcm(0, 0.16)
+    assert short.check(quiet + pcm(HIS, 0.4) + quiet, "a", 300, 1, 1).verdict == "match"
+
+
+def test_the_limits_are_the_measured_ones():
+    # 2026-12-30, 20 phrases each from two people and 117 computer voices, against
+    # the first: others at most 0.35, their own 0.24 to 0.77.
+    assert (SHORT_MATCH, SHORT_OTHER, SHORT_JOIN) == (0.50, 0.19, 0.35)
 
 
 def test_a_service_that_is_down_says_nothing():
@@ -175,8 +189,8 @@ def _voice(one, two, noise):
 
 @pytest.mark.parametrize("first,second,expected", [
     (_voice(0.65, 0.05, 2), _voice(0.05, 0.65, 3), None),   # he opens, then she speaks
-    (_voice(0.55, 0.05, 2), _voice(0.05, 0.30, 3), 1),      # his unclear phrase, then hers, unclear too
-    (_voice(0.55, 0.05, 2), _voice(0.30, 0.05, 3), 1),      # then somebody's a little like him
+    (_voice(0.49, 0.05, 2), _voice(0.25, 0.30, 3), 1),      # his unclear phrase, then hers, unclear too
+    (_voice(0.49, 0.05, 2), _voice(0.30, 0.05, 3), 1),      # then somebody's a little like him
 ])
 def test_two_peoples_phrases_are_never_one_voice(first, second, expected):
     short = ShortVoices(Room(l1000=first, l1100=second), Clock())
@@ -186,16 +200,16 @@ def test_two_peoples_phrases_are_never_one_voice(first, second, expected):
 
 
 def test_his_own_phrases_still_add_up_after_hers():
-    short = ShortVoices(Room(l1000=_voice(0.55, 0.05, 2), l1100=_voice(0.05, 0.30, 3)), Clock())
+    short = ShortVoices(Room(l1000=_voice(0.45, 0.05, 2), l1100=_voice(0.05, 0.30, 3), l1200=_voice(0.45, 0.05, 4)), Clock())
     short.check(pcm(1000, 0.8), "a", 300, 1, 1)
     short.check(pcm(1100, 0.56), "a", 300, 2, 1)
-    heard = short.check(pcm(1000, 0.8), "a", 300, 3, 1)
+    heard = short.check(pcm(1200, 0.8), "a", 300, 3, 1)
     assert (heard.verdict, heard.person_id, heard.added_up) == ("match", 1, True)
 
 
 def test_a_turn_that_ends_unlike_him_takes_its_draft_out():
-    voice = Room(l1000=_voice(0.55, 0.05, 2), l1100=_voice(0.30, 0.05, 3))
+    voice = Room(l1000=_voice(0.45, 0.05, 2), l1100=_voice(0.30, 0.05, 3), l1200=_voice(0.45, 0.05, 4))
     short = ShortVoices(voice, Clock())
     short.check(pcm(1000, 0.8), "a", 300, 1, 1)   # the draft
     short.check(pcm(1100, 1.2), "a", 300, 1, 1)   # the whole turn
-    assert short.check(pcm(1000, 0.8), "a", 300, 2, 1).verdict == "unclear"
+    assert short.check(pcm(1200, 0.8), "a", 300, 2, 1).verdict == "unclear"
