@@ -14,7 +14,7 @@ from app.llm import LlmRefused, LlmUnavailable, ToolCall
 from app.looking import STUB
 from app.pictures import CleanPicture
 from app.server import (
-    CANT_LOOK_NOTE, GONE_NOTE, LOOK_FAILED_TEXT, LOOK_FILLERS, LOOK_NOTE, PICTURE_WORDS_NOTE, _handle_utterance, create_app,
+    CANT_LOOK_NOTE, GONE_NOTE, LOOK_FAILED_TEXT, LOOK_FILLERS, LOOK_NOTE, OTHERS_NOTE, PICTURE_WORDS_NOTE, _handle_utterance, create_app,
 )
 from app.tools import Tool, ToolBox
 from tests.test_server import (
@@ -188,7 +188,7 @@ def test_looking_again_keeps_the_picture_and_the_talk_going(shelf, clock):
         picture = give(shelf)
         typed(ws, "What does it say?", picture)
         for _ in range(3):
-            clock.now += 110
+            clock.now += 95
             typed(ws, "And then?")
     assert all(pictures_in(call) == [PNG] for call in llm.calls)
     assert shelf.get("local", picture).used_at == clock.now
@@ -536,3 +536,142 @@ def test_a_change_later_on_is_not_about_the_picture(shelf, box):
         typed(ws, "Thanks, Friday.")
         typed(ws, "Ask Qwen Code to fix that bug.")
     assert CANT_LOOK_NOTE not in system_of(llm.calls[2])
+
+
+def test_ordinary_talk_after_a_picture_soon_goes_without_it(shelf, clock):
+    llm, archive = ScriptedToolLlm([SAID_OF_IT], *[["Nice."]] * 12), PictureArchive()
+    with app(llm, shelf, archive=archive).websocket_connect(TRAY) as ws:
+        picture = give(shelf)
+        typed(ws, "What does it say?", picture)
+        for _ in range(6):
+            clock.now += 100
+            typed(ws, "I started my new job today.")
+    assert [bool(pictures_in(call)) for call in llm.calls] == [True, True, *[False] * 5]
+    assert llm.thinks[2:] == [False] * 5
+    assert _wait_until(lambda: len(archive.kept) == 7)
+    assert [about for _, about in archive.kept] == [True, True, *[False] * 5]
+    clock.now += KEEP_SECONDS - 550
+    assert shelf.get("local", picture) is None  # idle talk doesn't keep it either
+
+
+def test_questions_that_point_at_it_go_on_for_five_minutes(shelf, clock):
+    llm = ScriptedToolLlm([SAID_OF_IT], *[["Yes, it does."]] * 12)
+    with app(llm, shelf).websocket_connect(TRAY) as ws:
+        typed(ws, "What does it say?", give(shelf))
+        for _ in range(4):
+            clock.now += 100
+            typed(ws, "And who wrote that?")
+        typed(ws, "Who wrote that in the picture?")
+        clock.now += 100
+        typed(ws, "And when was that?")
+    assert [bool(pictures_in(call)) for call in llm.calls] == [True, True, True, True, False, True, True]
+
+
+@pytest.mark.parametrize("words", [
+    "No, that's wrong, look at the picture again.", "Do you remember that picture I showed you?",
+    "That's not right, count them again.", "What does this pull request say?",
+])
+def test_asking_on_about_it_looks_and_corrects_no_memory(shelf, box, words):
+    corrector, llm = FakeCorrector(_outcome()), ScriptedToolLlm([SAID_OF_IT], ["Eight."])
+    stt = ScriptedStt("What does it say?", words)
+    give(shelf)
+    with app(llm, shelf, tools=box, stt=stt, corrector=corrector, archive=PictureArchive()).websocket_connect(TRAY) as ws:
+        spoken(ws)
+        spoken(ws)
+    assert pictures_in(llm.calls[1]) == [PNG] and CANT_LOOK_NOTE not in system_of(llm.calls[1])
+    assert corrector.calls == []
+    assert not set(_tool_names(llm.tools[1])) & set(CHANGING)
+
+
+RICK, CARRIE = _match(person_id=1, score=0.8), _match(person_id=2, score=0.7, name="Carrie")
+STRANGER = _match(person_id=1, score=0.05)
+
+
+def voices(shelf, llm, *matches):
+    return app(llm, shelf, stt=ScriptedStt(*["What is this in the picture?"] * len(matches)),
+               voiceid=SequenceVoiceId(*matches), archive=PictureArchive(), store=Family())
+
+
+class Family:
+    """Knows two people."""
+    def person_info(self, person_id):
+        from app.memory.store import PersonInfo
+        names = {1: "Rick", 2: "Carrie"}
+        return PersonInfo(id=person_id, name=names[person_id], relationship="family", family=True, admin_can_see=True) \
+            if person_id in names else None
+
+
+def test_a_picture_belongs_to_who_was_there_when_it_was_added(shelf):
+    from app.files import files_router
+    llm = ScriptedToolLlm(["Hello."], ["Hello."], ["A cat."])
+    client = voices(shelf, llm, RICK, CARRIE, RICK)
+    client.app.include_router(files_router(shelf, clean=lambda data: CleanPicture(PNG, 64, 32)))
+    with client.websocket_connect(TRAY) as ws:
+        spoken(ws)
+        assert client.post("/api/files", content=b"x").status_code == 200
+        assert "files" not in kinds(spoken(ws))  # Carrie's turn: it stays above the field
+        spoken(ws)
+    assert [pictures_in(call) for call in llm.calls] == [[], [], [PNG]]
+    assert OTHERS_NOTE in system_of(llm.calls[1]) and OTHERS_NOTE not in system_of(llm.calls[2])
+
+
+def test_a_picture_shown_by_an_unknown_voice_goes_to_nobody_else(shelf):
+    llm = ScriptedToolLlm([SAID_OF_IT])
+    give(shelf)
+    with voices(shelf, llm, STRANGER, STRANGER, CARRIE).websocket_connect(TRAY) as ws:
+        spoken(ws)
+        spoken(ws)
+        spoken(ws)
+    assert [pictures_in(call) for call in llm.calls] == [[PNG], [PNG], []]
+    assert SAID_OF_IT not in str(llm.calls[2])
+
+
+@pytest.mark.parametrize("seconds, words, confirmed", [(5, "Yes.", False), (5, "Yes, do it.", False), (5, "Yes, change the match level.", True)])
+def test_yes_to_a_question_from_a_picture_confirms_no_older_proposal(shelf, monkeypatch, seconds, words, confirmed):
+    ran = []
+    confirm = Tool("confirm_match_level", "Confirm.", {"type": "object", "properties": {}},
+                   lambda args, ctx: ran.append("confirmed") or "ok", changes_state=True, typed_ok=True)
+    monkeypatch.setattr(server, "pending_line", lambda proposal, clock=None: "A level change waits for a yes.")
+    llm = ScriptedToolLlm(["Shall I read on?"], ["Okay."], ["Okay."], ["Okay."])
+    with app(llm, shelf, tools=ToolBox([confirm])).websocket_connect(TRAY) as ws:
+        typed(ws, "What does it say?", give(shelf))
+        typed(ws, words)
+    forced = [choice for choice in llm.choices[1:] if choice]
+    assert bool(forced) is confirmed
+    assert confirmed or "confirm_match_level" not in _tool_names(llm.tools[1] or [])
+
+
+def test_and_not_when_the_picture_has_lapsed_meanwhile(shelf, monkeypatch):
+    confirm = Tool("confirm_match_level", "Confirm.", {"type": "object", "properties": {}},
+                   lambda args, ctx: "ok", changes_state=True, typed_ok=True)
+    monkeypatch.setattr(server, "pending_line", lambda proposal, clock=None: "A level change waits for a yes.")
+    llm = ScriptedToolLlm(["Shall I read on?"], ["Okay."])
+    with app(llm, shelf, tools=ToolBox([confirm])).websocket_connect(TRAY) as ws:
+        picture = give(shelf)
+        typed(ws, "What does it say?", picture)
+        shelf.remove("local", picture)
+        typed(ws, "Yes.")
+    assert llm.choices[1] is None and not llm.tools[1]
+
+
+def test_a_look_forces_no_tool_that_is_not_offered(shelf, box):
+    llm = ScriptedToolLlm([SAID_OF_IT], ["Yes."])
+    with app(llm, shelf, tools=box).websocket_connect(TRAY) as ws:
+        typed(ws, "What does it say?", give(shelf))
+        typed(ws, "Do you see mute the mic in this picture?")
+    assert pictures_in(llm.calls[1]) == [PNG] and llm.choices[1] is None
+
+
+def test_forgetting_the_last_exchange_does_not_bring_back_what_a_picture_said(shelf, clock):
+    ctxs = []
+    look = Tool("current_time", "Time.", {"type": "object", "properties": {}}, lambda args, ctx: ctxs.append(ctx) or "noon")
+    llm = ScriptedToolLlm([ASKED], ["Nice."], [[ToolCall("c", "current_time", "{}")]], ["Gone."])
+    corrector = FakeCorrector(_outcome(forget_requested=True, forgot_exchanges=1, forgot_last_exchange=True))
+    stt = ScriptedStt("What does it say?", "I have a cat.", "Forget that.")
+    give(shelf)
+    with app(llm, shelf, stt=stt, tools=ToolBox([look]), corrector=corrector, archive=PictureArchive()).websocket_connect(TRAY) as ws:
+        spoken(ws)
+        clock.now += 400
+        spoken(ws)
+        spoken(ws)
+    assert ctxs[0].said == "Forget that." and ctxs[0].hers == ""

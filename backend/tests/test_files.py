@@ -95,9 +95,20 @@ def test_a_shown_picture_is_for_its_owner(shelf):
     owned, anyones, waiting = (shelf.add("laptop", CLEAN) for _ in range(3))
     shelf.show("laptop", [owned.id], 1)
     shelf.show("laptop", [anyones.id], None)
-    assert [p.id for p in shelf.shown_to("laptop", 1)] == [owned.id, anyones.id]
-    assert [p.id for p in shelf.shown_to("laptop", 2)] == [anyones.id]
+    assert [p.id for p in shelf.shown_to("laptop", 1)] == [owned.id]
+    assert [p.id for p in shelf.shown_to("laptop", 2)] == []  # an unknown voice's is nobody else's
     assert [p.id for p in shelf.shown_to("laptop", None)] == [anyones.id]
+
+
+def test_a_waiting_picture_is_for_who_added_it(shelf):
+    shelf.typist["laptop"] = lambda: 1
+    his = shelf.add("laptop", CLEAN, owner=shelf.who("laptop"))
+    anyones = shelf.add("laptop", CLEAN, owner=shelf.who("phone"))
+    assert [p.id for p in shelf.waiting_for("laptop", 1)] == [his.id, anyones.id]
+    assert [p.id for p in shelf.waiting_for("laptop", 2)] == [anyones.id]
+    assert [p.id for p in shelf.waiting_for("laptop", None)] == [his.id, anyones.id]  # perhaps just not recognised
+    shelf.show("laptop", [his.id], None)
+    assert [p.id for p in shelf.shown_to("laptop", 1)] == [his.id] == [p.id for p in shelf.shown_to("laptop", None)]
 
 
 def client(shelf, clean=lambda data: CLEAN, device=None) -> TestClient:

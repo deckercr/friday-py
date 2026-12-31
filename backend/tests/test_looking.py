@@ -2,7 +2,7 @@ import copy
 
 import pytest
 
-from app.looking import LOOK_AGAIN_SECONDS, STUB, asks_for_change, looks, names_a_picture, without_pictures
+from app.looking import LOOK_AGAIN_SECONDS, STUB, apart_from_questions, asks_for_change, looks, names_a_picture, without_pictures
 from app.memory.corrections import wants_correction
 from app.server import _Said, forced_tool
 from app.skills import QWEN, skills_for
@@ -156,3 +156,32 @@ def test_only_the_speakers_own_stay_when_she_looks(speaker, wanted):
 def test_a_plain_history_passes_unchanged():
     history = [{"role": "user", "content": "Hi."}, {"role": "assistant", "content": "Hello."}]
     assert without_pictures(history, 1, keep_own=False) == history
+
+
+@pytest.mark.parametrize("text", [
+    "No, that's wrong, look at the picture again.", "Do you remember that picture I showed you?", "That's not right, count them again.",
+    "Do you remember this place?", "What does this pull request say?", "What is this error in Qwen Code?",
+    "What does your code do in this screenshot?", "What's the threshold on this chart?", "Did someone delete a file here?",
+    "Is the mic in this picture muted?", "Forget the first one, what's in the second picture?", "what does the pull request say",
+])
+def test_talk_about_a_picture_is_no_change(text):
+    left = apart_from_questions(text, answered=True)
+    assert not change(left), left
+
+
+@pytest.mark.parametrize("name", EXAMPLES)
+def test_orders_still_count_right_after_a_picture(name):
+    assert change(apart_from_questions(EXAMPLES[name], answered=True), waiting=name.startswith("confirm"))
+
+
+@pytest.mark.parametrize("text", [
+    "Remember that.", "Can you remember that?", "Could you please mute the mic?", "What does it say, and remember that.",
+    "Forget that.", "Would you ask Qwen Code to fix this?", "What is this? Remember that for me.", "Why don't you mute the mic?",
+    "Remember that the warranty ends in May.",
+])
+def test_an_order_beside_a_question_still_counts(text):
+    assert change(apart_from_questions(text, answered=True))
+
+
+def test_that_is_wrong_is_about_her_memory_when_she_told_of_no_picture():
+    assert change(apart_from_questions("That's wrong.", answered=False))

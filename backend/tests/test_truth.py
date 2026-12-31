@@ -251,3 +251,24 @@ def test_a_picture_backs_no_claim_of_a_change():
     truth.reads_picture = truth.about_mute = True
     assert truth.check("I've muted the mic.") == "claim"
     assert truth.check("I've asked Qwen Code to fix it.") == "work"
+
+
+@pytest.mark.parametrize("sentence", [
+    "It says all 42 tests passed.", "The pull request is open.", "The work is finished.", "The change is done.",
+    "It says the match level was changed to 0.5.", "The screenshot shows that the mic is muted.",
+    'It reads: "I muted the mic."',
+])
+def test_what_a_screenshot_says_is_no_claim_of_hers(sentence):
+    truth = TruthCheck(["What does this terminal say?"])
+    truth.about_work = truth.about_mute = truth.reads_picture = True
+    assert truth.check(sentence) is None
+
+
+@pytest.mark.parametrize("sentence", [
+    "I've muted the mic.", "I've asked Qwen Code to fix it.", "The mic is muted.",
+    "The note says to mute it, and I've muted the mic.", "I've changed your match level to 0.5.",
+])
+def test_her_own_claims_are_still_caught_while_she_looks(sentence):
+    truth = TruthCheck(["What does this say?"])
+    truth.about_work = truth.about_mute = truth.reads_picture = True
+    assert truth.check(sentence) is not None

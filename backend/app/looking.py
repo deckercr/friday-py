@@ -8,6 +8,7 @@ import re
 from app.skills import ENROLMENT, LEVELS, MUTING, NAME, QWEN, REMOVAL, Skill
 
 LOOK_AGAIN_SECONDS = 120.0  # after her last answer about it, they are still talking about it
+LOOK_ON_SECONDS = 300.0  # and at most this long after a picture was given or named
 STUB = "[Your answer about their picture is not shown here.]"  # not a sentence she could say again
 
 _NO_CHANGE = frozenset({"current_time", "qwen_code_status"})  # may be forced, only look things up
@@ -56,6 +57,37 @@ def asks_for_change(text: str, *, correcting: bool, forced: str | None, skills: 
         if changes_something(skill):
             return True
     return bool(_CHANGE_WORDS.search(text) or _REMOVE_SOMEONE.search(text))
+
+
+# In a talk about a picture: words that say what she should do, whatever else is asked.
+_EXPLICIT = re.compile(
+    rf"(?:{_ORDER}|\bwhy\s+don'?t\s+you\s+|\b(?:would|do)\s+you\s+mind\s+)"
+    r"(?:remember|forget|save|store|note|(?:un)?mut(?:e|ing)|delete|remove|erase|undo|revert|merge|propose|learn|call\s+me"
+    r"|(?:re)?open|close|hide|start|stop|cancel|change|set|raise|lower|correct|update|put"
+    r"|(?:ask|tell|have|get|let)\s+(?:it|qwen))\b", _I)
+_QUESTION = re.compile(
+    r"^\W*(?:(?:and|so|but|okay|ok|hey|friday|no|well)\W+)*(?:what|which|who|whose|where|when|why|how|is|are|was|were|do|does|did|has|have|can|could)\b", _I)
+_WRONG = re.compile(
+    r"\b(?:that|this|it|you)(?:['’]?s|['’]?re|\s+is|\s+are|\s+was)?\s+(?:wrong|incorrect|not\s+(?:right|true|correct))\b", _I)
+_FORGET_ONE = re.compile(r"\bforget\s+(?:about\s+)?the\s+(?:first|second|third|fourth|last|other)\s+(?:one|pictures?|photos?|images?)\b", _I)
+
+
+def asks_on(text: str) -> bool:
+    """Plainly still about the picture: "who wrote that", "and then?"."""
+    return points_back(text) or (text.rstrip().endswith("?") and len(text.split()) <= 5)
+
+
+def apart_from_questions(text: str, answered: bool) -> str:
+    """What is left of the words when they may be about a picture: a question
+    ("does it say remember?") asks for no change. Looking is the safe side of a
+    doubt, since nothing can be changed then. answered: her last reply was about
+    one, so "that's wrong" is too, and not about her memory."""
+    text = _FORGET_ONE.sub(" ", text.replace("’", "'"))
+    if answered or names_a_picture(text):
+        text = _WRONG.sub(" ", text)
+    parts = re.findall(r"[^.?!]+[.?!]*", text)
+    return " ".join(p.strip() for p in parts
+                    if _EXPLICIT.search(p) or not (p.rstrip().endswith("?") or _QUESTION.search(p)))
 
 
 def names_a_picture(text: str) -> bool:

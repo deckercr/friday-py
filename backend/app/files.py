@@ -32,8 +32,9 @@ class Picture:
     png: bytes
     width: int
     height: int
-    owner: int | None  # the first known speaker it was shown by
+    owner: int | None  # who was there when it was added, or else the first known speaker it was shown by
     shown: bool  # it has been part of a turn
+    by_unknown: bool  # of a turn whose voice nobody knew
     used_at: float
 
 
@@ -42,6 +43,12 @@ class Shelf:
         self._clock = clock
         self._lock = threading.Lock()
         self._kept: dict[str, dict[str, Picture]] = {}  # by device, then id, oldest first
+        # By device: who a message typed there now would come from. Set by its session.
+        self.typist: dict[str, Callable[[], int | None]] = {}
+
+    def who(self, device: str) -> int | None:
+        asked = self.typist.get(device)
+        return asked() if asked is not None else None
 
     def _of(self, device: str) -> dict[str, Picture]:
         """The device's pictures, everybody's lapsed ones dropped. With the lock held."""
@@ -50,14 +57,15 @@ class Shelf:
                       if (fresh := {i: p for i, p in kept.items() if now - p.used_at <= KEEP_SECONDS})}
         return self._kept.get(device, {})
 
-    def add(self, device: str, clean: CleanPicture) -> Picture:
+    def add(self, device: str, clean: CleanPicture, owner: int | None = None) -> Picture:
         with self._lock:
             kept = self._of(device)
             if sum(not p.shown for p in kept.values()) >= MAX_WAITING:
                 raise ShelfFull
             if len(kept) >= MAX_KEPT:
                 del kept[min((p for p in kept.values() if p.shown), key=lambda p: p.used_at).id]
-            picture = Picture(secrets.token_urlsafe(16), clean.png, clean.width, clean.height, None, False, self._clock())
+            picture = Picture(secrets.token_urlsafe(16), clean.png, clean.width, clean.height, owner, False, False,
+                              self._clock())
             self._kept.setdefault(device, {})[picture.id] = picture
             return picture
 
@@ -73,10 +81,17 @@ class Shelf:
         with self._lock:
             return [p for p in self._of(device).values() if not p.shown]
 
+    def waiting_for(self, device: str, speaker_id: int | None) -> list[Picture]:
+        """Those that go with this speaker's question: not what somebody else
+        added. A voice nobody knows may just not have been recognised."""
+        return [p for p in self.waiting(device) if speaker_id is None or p.owner in (None, speaker_id)]
+
     def shown_to(self, device: str, speaker_id: int | None) -> list[Picture]:
-        """What this speaker may be reminded of, the last used at the end."""
+        """What this speaker may be reminded of, the last used at the end. What
+        an unknown voice showed is not for whoever is known next."""
         with self._lock:
-            return sorted((p for p in self._of(device).values() if p.shown and p.owner in (None, speaker_id)),
+            return sorted((p for p in self._of(device).values()
+                           if p.shown and (p.by_unknown if speaker_id is None else p.owner == speaker_id)),
                           key=lambda p: p.used_at)
 
     def show(self, device: str, ids: list[str], speaker_id: int | None) -> None:
@@ -88,6 +103,7 @@ class Shelf:
                     picture = kept[picture_id]
                     kept[picture_id] = replace(
                         picture, shown=True, used_at=self._clock(),
+                        by_unknown=picture.by_unknown or speaker_id is None,
                         owner=speaker_id if picture.owner is None else picture.owner)
 
 
@@ -122,7 +138,8 @@ def files_router(shelf: Shelf, clean: Callable[[bytes], CleanPicture] = clean_pi
         data = await _body(request)
         try:
             async with opening:
-                picture = shelf.add(device, await asyncio.to_thread(clean, data))
+                clean_copy = await asyncio.to_thread(clean, data)
+                picture = shelf.add(device, clean_copy, await asyncio.to_thread(shelf.who, device))
         except NotAPicture as problem:
             raise HTTPException(415, str(problem)) from None
         except ShelfFull:

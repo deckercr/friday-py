@@ -41,7 +41,10 @@ from app.protocol import (
 from app.files import MAX_WAITING, Shelf, device_of
 from app.guests import GuestTracker
 from app.llm import LlmInterrupted, LlmRefused, LlmUnavailable, ToolCall
-from app.looking import asks_for_change, changes_something, looks, names_a_picture, points_back, without_pictures
+from app.looking import (
+    LOOK_ON_SECONDS, apart_from_questions, asks_for_change, asks_on, changes_something, looks, names_a_picture, points_back,
+    without_pictures,
+)
 from app.conscience import Conscience
 from app.live import CLOCK, GENERAL_HEAT, WEATHER, without_live
 from app.identity import (
@@ -364,6 +367,7 @@ class PendingTurn:
     # The pictures she looked at for it, by id: what she said of them stays out
     # of every request that could change something, and is never learned from.
     pictures: list[str] = field(default_factory=list)
+    look: str = ""  # how it came to look, see VoiceSession.looked
 
 
 class _LockedSocket:
@@ -500,13 +504,21 @@ class VoiceSession:
         # The latest guest heard or made this session (the admin may name them).
         self.last_guest_id: int | None = None
         self._looked_at: float | None = None
+        self._asked_of_picture: float | None = None  # last given or named
 
-    def looked(self) -> None:
-        """She just spoke of a picture, or was given one."""
-        self._looked_at = self._clock()
+    def looked(self, how: str) -> None:
+        """She just spoke of a picture: "anew" when it was given or named,
+        "on" when they asked on about it, "" when it was only still there."""
+        if how == "anew":
+            self._asked_of_picture = self._clock()
+        if how:
+            self._looked_at = self._clock()
 
     def since_look(self) -> float | None:
-        return None if self._looked_at is None else self._clock() - self._looked_at
+        """None: no talk about a picture goes on, or it has for long enough."""
+        if self._looked_at is None or self._clock() - self._asked_of_picture > LOOK_ON_SECONDS:
+            return None
+        return self._clock() - self._looked_at
 
     def note_voice(self, match: VoiceMatch | None) -> None:
         if match is not None and match.reason == "scored":
@@ -630,6 +642,10 @@ class _Session:
         self._people = people if people is not None else PeopleCache(
             store if store is not None else _NoStore())
         self._mic = "unknown"  # the open streamed turn's microphone
+        if shelf is not None:
+            # As decide_identity takes a typed message: a picture is that person's.
+            shelf.typist[device] = lambda: PRIMARY_PERSON_ID if voiceid is None else decide_identity(
+                None, typed=True, finished=True, carry=self._identity_carry, people=self._people, laptop=laptop).speaker_id
         self._store = store
         self._voiceprints = voiceprints
         self._guests = GuestTracker()
@@ -1634,7 +1650,7 @@ class _Session:
         if self._voices is not None:
             self._voices.talked()  # a long reply doesn't use up the time to answer it
         if turn.pictures:
-            self._voice_session.looked()  # asking on counts from when the answer was heard
+            self._voice_session.looked(turn.look)  # asking on counts from when the answer was heard
         if sentences is None:
             sentences, complete = len(turn.sentences), not turn.interrupted
         elif turn.filler_at is not None and sentences > turn.filler_at:
@@ -1955,6 +1971,7 @@ def _plain_yes(text: str) -> bool:
     return bool(_AFFIRM.search(text)) and not _HEDGE.search(text) and len(text.split()) <= 6
 
 
+_PULL_NAMED = re.compile(r"\b(?:pull\s+request|p\.?r\.?)\b", re.IGNORECASE)
 # "Yes, remove Allie and all her memories": the longer yes she asks for, so the
 # voice can be known. Nothing else may be in it.
 _REMOVAL_YES = re.compile(
@@ -2324,6 +2341,10 @@ GONE_NOTE = (
 PICTURE_WORDS_NOTE = (
     "You can't see the pictures from earlier now, and what you said about them isn't shown. If they ask about one, don't "
     "guess: say they can ask about 'the picture' to have you look again."
+)
+OTHERS_NOTE = (
+    "A picture waits above the message field, but it was added while somebody else was talking, so you don't see it. Only if "
+    "this message is about it: say so, and that they can add it again or send it with a typed message."
 )
 LOOK_FAILED_TEXT = "I can't open pictures right now."
 NO_TOOLS_NOTE = (
@@ -2966,11 +2987,62 @@ async def _handle_utterance(
         identity = await _turn_identity(identify, typed=not raw_audio, carry=identity_carry,
                                         people=people, laptop=laptop)
 
+        typed = not raw_audio
+        box = tools.work if tools is not None else None
+        may_order = typed or (identity.tier == STRONG and identity.speaker_id == PRIMARY_PERSON_ID
+                              and identity.source != "no_prints")
+
+        def what_is_asked(words: str) -> tuple[str, str | None]:
+            """(her last reply, the tool the words plainly ask for)"""
+            last = next((m for m in reversed(history) if m.get("role") == "assistant"), {})
+            # What she said of a picture never answers for the user: a "yes" to a
+            # question it put in her mouth agrees to nothing.
+            reply = "" if after_picture or getattr(last, "pictures", False) else last.get("content", "")
+            return reply, forced_tool(
+                words, None if stray_yes else voice_session, last_reply=reply, work=box is not None and may_order,
+                working=(box.latest() or {}).get("state") == "working" if box is not None and may_order else False)
+
+        after_picture = getattr(next((m for m in reversed(history) if m.get("role") == "assistant"), None), "pictures", False)
+        # Nor does it to anything that waited from before, unless they name that.
+        stray_yes = after_picture and bool(_AFFIRM.search(transcript)) and not (
+            _LEVEL_WORDS.search(transcript) or _REMOVAL_YES.search(transcript) or _PULL_NAMED.search(transcript))
+        if stray_yes and tools is not None:
+            for name in ("confirm_match_level", "confirm_remove_person", "open_pull_request"):
+                tools = tools.without(name)
+        given: list = []  # the pictures that came with this turn
+        lost = others = change = False
+        looked_at: list = []
+        look = ""  # see VoiceSession.looked
+        if shelf is not None:
+            given = [p for p in map(lambda i: shelf.get(device, i), files) if p is not None] if typed \
+                else shelf.waiting_for(device, identity.speaker_id)
+            lost = len(given) < len(files)
+            others = not typed and len(shelf.waiting(device)) > len(given)
+            kept = shelf.shown_to(device, identity.speaker_id)
+            named = names_a_picture(transcript)
+            # They have moved on: that needs no look, and no wait for one.
+            moved_on = not named and (is_closing(transcript) or bool(WEATHER.search(transcript) or _TIME_NOW.search(transcript)))
+            since = voice_session.since_look() if voice_session is not None and not moved_on else None
+            about_it = looks(new=bool(given), kept=bool(kept), named=named, since_last=since, change=False)
+            words = apart_from_questions(transcript, answered=after_picture) if about_it else transcript
+            agrees = _plain_yes(words)
+            reply, plainly = what_is_asked(words)
+            change = asks_for_change(
+                words, correcting=wants_correction(words), forced=plainly,
+                skills=skills_for(words, reply if agrees else None),
+                waiting=agrees and not stray_yes and awaits_yes(voice_session) == "yes")
+            if about_it and not change:
+                looked_at = given or kept[-MAX_WAITING:]
+            if looked_at or given:
+                look = "anew" if given or named else "on" if asks_on(transcript) else ""
+            if looked_at:
+                logger.info("looking at %d pictures (%s)", len(looked_at), "new" if given else "named" if named else "still")
+
         outcome = None
         # A draft never corrects: a correction writes memory, which a cancelled
         # draft could not undo (the session never drafts one; this is a backstop).
         correcting = corrector is not None and recorder is not None and on_commit is None \
-            and wants_correction(transcript)
+            and wants_correction(transcript) and not looked_at
         refused_note = None
         if correcting and identity.tier not in (STRONG, GUEST):
             # Only a sure voice (or a guest, for their own memories) changes memory.
@@ -3005,37 +3077,7 @@ async def _handle_utterance(
                 recorder.conversation_id if recorder is not None else None,
             )
 
-        typed = not raw_audio
-        # What she said of a picture never answers for the user: a "yes" to a
-        # question it put in her mouth agrees to nothing.
-        last = next((m for m in reversed(history) if m.get("role") == "assistant"), {})
-        last_reply = "" if getattr(last, "pictures", False) else last.get("content", "")
-        box = tools.work if tools is not None else None
-        may_order = typed or (identity.tier == STRONG and identity.speaker_id == PRIMARY_PERSON_ID
-                              and identity.source != "no_prints")
-        forced = forced_tool(transcript, voice_session, last_reply=last_reply, work=box is not None and may_order,
-                             working=(box.latest() or {}).get("state") == "working" if box is not None and may_order else False)
-        given: list = []  # the pictures that came with this turn
-        lost = False
-        looked_at: list = []
-        change = False
-        if shelf is not None:
-            given = [p for p in map(lambda i: shelf.get(device, i), files) if p is not None] if typed \
-                else shelf.waiting(device)
-            lost = len(given) < len(files)
-            kept = shelf.shown_to(device, identity.speaker_id)
-            named = names_a_picture(transcript)
-            agrees = _plain_yes(transcript)
-            change = asks_for_change(
-                transcript, correcting=wants_correction(transcript), forced=forced,
-                skills=skills_for(transcript, last_reply if agrees else None),
-                waiting=agrees and awaits_yes(voice_session) == "yes")
-            # They have moved on: that needs no look, and no wait for one.
-            moved_on = not named and (is_closing(transcript) or bool(WEATHER.search(transcript) or _TIME_NOW.search(transcript)))
-            since = voice_session.since_look() if voice_session is not None and not moved_on else None
-            if looks(new=bool(given), kept=bool(kept), named=named, since_last=since, change=change):
-                looked_at = given or kept[-MAX_WAITING:]
-                logger.info("looking at %d pictures (%s)", len(looked_at), "new" if given else "named" if named else "still")
+        last_reply, forced = what_is_asked(transcript)  # a forget may have dropped the last exchange
         looking = bool(looked_at)
         # Not the admin a session without voice ID takes everyone for.
         may_see_work = may_order
@@ -3046,8 +3088,6 @@ async def _handle_utterance(
         own = history_speaker(identity)
         seen = history_for(history, own, household=sees_household(identity),
                            work=may_see_work or (own == PRIMARY_PERSON_ID and identity.source in CARRIED_SOURCES))
-        hers = [m for m in seen if m.get("role") == "assistant"]
-        after_picture = bool(hers) and getattr(hers[-1], "pictures", False)
         seen = without_pictures(seen, identity.speaker_id, keep_own=looking)
         # A reply may repeat private or household things the model saw, or
         # person memories that must never be extracted: the turn carries the marks.
@@ -3106,7 +3146,8 @@ async def _handle_utterance(
             about_pictures = PICTURE_WORDS_NOTE
         leading = [
             {"role": "system", "content": text}
-            for text in (now, block.text, note, about_pictures, GONE_NOTE if lost else None) if text is not None
+            for text in (now, block.text, note, about_pictures, GONE_NOTE if lost else None,
+                         OTHERS_NOTE if others and not looking else None) if text is not None
         ]
         messages = [*leading, *messages]
         if voice_session is not None and identity.tier == GUEST and identity.speaker_id is not None:
@@ -3164,9 +3205,10 @@ async def _handle_utterance(
             new = [p.id for p in given]
             if not using or change and not typed:
                 return
-            shelf.show(device, using, identity.speaker_id)
+            if look:  # talk that only came along doesn't keep it
+                shelf.show(device, using, identity.speaker_id)
             if voice_session is not None:
-                voice_session.looked()
+                voice_session.looked(look)
             given = []
             if new:
                 await websocket.send_text(encode(FilesMessage(ids=new)))
@@ -3287,7 +3329,7 @@ async def _handle_utterance(
             # That she can't use a picture for it is nothing to learn.
             no_extract=seen_no_extract or about_pictures is CANT_LOOK_NOTE or bool(voice_session and voice_session.no_extract),
             identify=identify, filler_at=filler_at, calls=used,
-            pictures=[p.id for p in looked_at],
+            pictures=[p.id for p in looked_at], look=look,
         )
     except Exception as exc:
         logger.exception("Failed to handle utterance")

@@ -156,6 +156,12 @@ _MUTE_UNSURE = re.compile(r"\b(?:if|whether|when|once|can't|cannot|haven't|not|n
 
 # Claims about Qwen Code's work, and the fact (tools/qwen.py) that makes each true.
 _QWEN = re.compile(r"\bqwen\b", re.IGNORECASE)
+# While she looks at a picture: what it says is no claim of hers, what she says she did is.
+_QUOTED = re.compile(r"[\"“][^\"”]*[\"”]")
+_READS_OUT = re.compile(r"\b(?:says?|reads?|shows?|states?|written|pictures?|photos?|images?|screenshots?|terminal|screen|page|text"
+                        r"|sign|note|chart|message|title)\b", re.IGNORECASE)
+_I_DID = re.compile(r"\bI(?:['’]ve|['’]m|\s+have|\s+am)?\s+(?:(?:just|already|also|now)\s+)*"
+                    r"(?!see|can|think|read|notice|believe|guess|look)\w+(?:ed|ing|t)\b|\bI(?:['’]ve|\s+have)\b", re.IGNORECASE)
 _ANY = re.compile(r"")
 _BY = r"(?:I|we|it|qwen(?:\s+code)?)(?:'?ve|'s|\s+have|\s+has)?\s+(?:just\s+|now\s+|already\s+|also\s+|successfully\s+)*"
 _WORK_CLAIMS = (
@@ -390,13 +396,17 @@ class TruthCheck:
             return kind
         if sentence.rstrip().endswith("?"):
             return None
+        if self.reads_picture:
+            sentence = _QUOTED.sub(" ", sentence)
+            if not _I_DID.search(sentence) and _READS_OUT.search(sentence):
+                return None
         for tool, pattern, context in _CLAIMS:
             done = bool(self._tried) if tool == "tried:" else tool in self._ran
             if not done and pattern.search(sentence) and context.search(sentence):
                 return "claim"
         if self.about_mute and self._wrong_mute(sentence):
             return "claim"
-        if not (self.about_work or _QWEN.search(sentence)):
+        if not (self.about_work or _QWEN.search(sentence)) or self.reads_picture and not _I_DID.search(sentence):
             return None
         # After a look at the job, "it's done" is about the job.
         looked = (("qwen:done", _IT_IS_DONE, _ANY),) if "qwen_code_status" in self._tried else ()
