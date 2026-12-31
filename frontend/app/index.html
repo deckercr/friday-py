@@ -14,6 +14,7 @@
   "@pixiv/three-vrm": "./vendor/three-vrm/three-vrm.module.min.js"
 } }
 </script>
+<script src="theme.js"></script>
 </head>
 <body>
 <div class="fw">
@@ -126,6 +127,15 @@
           <div class="err" id="weather-error" hidden></div>
         </div>
       </section>
+      <section class="card" data-card="colors">
+        <h3><button type="button" class="card-head" aria-expanded="true"><span class="card-name">Colors</span><span class="card-sum"></span><span class="arrow" aria-hidden="true"></span></button></h3>
+        <div class="card-body">
+          <div class="row" id="colors-small"><span class="grow">Menu and title bar</span>
+            <span class="swatches"><i data-swatch="menu"></i><i data-swatch="top"></i><i data-swatch="bottom"></i></span>
+            <button type="button" class="quiet" data-popup="colors" aria-label="Change the colors">Change…</button></div>
+          <div id="colors-full" hidden></div>
+        </div>
+      </section>
       <section class="card" data-card="voice">
         <h3><button type="button" class="card-head" aria-expanded="true"><span class="card-name">Voice</span><span class="card-sum"></span><span class="arrow" aria-hidden="true"></span></button></h3>
         <div class="card-body">
@@ -205,6 +215,20 @@
         <div class="err" id="svc-error" hidden></div>
         <div class="row"><span class="grow"></span><button type="button" class="quiet" data-close>Close</button></div>
       </dialog>
+      <dialog id="popup-colors" class="popup" aria-label="Colors">
+        <h2>Colors</h2>
+        <div id="colors-popup"><div class="color-tools" id="color-tools">
+          <canvas id="color-wheel" width="280" height="280" tabindex="0" role="slider" aria-label="Color wheel: left and right for the color, up and down for its strength" aria-valuemin="0" aria-valuemax="360" aria-valuenow="0"></canvas>
+          <div class="col">
+            <div class="row wraps"><span>Title bar</span><span class="seg"><button type="button" data-bar="gradient">Gradient</button><button type="button" data-bar="solid">Solid</button></span>
+              <span class="grow"></span><button type="button" class="quiet" id="colors-reset">Reset</button></div>
+            <div class="picks"><button type="button" data-color="menu"><i></i><span>Menu</span></button><button type="button" data-color="top"><i></i><span>Bar, top</span></button><button type="button" data-color="bottom"><i></i><span>Bar, bottom</span></button></div>
+            <div class="row"><label for="color-light">Brightness</label><input type="range" id="color-light" min="0" max="100" step="1"></div>
+            <div class="picks" id="color-sets"></div>
+            <div class="err" id="colors-error" hidden></div>
+          </div></div></div>
+        <div class="row"><span class="grow"></span><button type="button" class="quiet" data-close>Close</button></div>
+      </dialog>
       <dialog id="popup-home" class="popup" aria-label="Home town">
         <h2>Home town</h2>
         <div class="row"><input type="text" id="place-q" maxlength="100" placeholder="Search for a town" aria-label="Town">
@@ -256,6 +280,7 @@
 <script src="settings/popup.js"></script>
 <script src="settings/sound.js"></script>
 <script src="settings/weather.js"></script>
+<script src="settings/colors.js"></script>
 <script src="settings/voice.js"></script>
 <script src="settings/system.js"></script>
 <script src="settings/connection.js"></script>

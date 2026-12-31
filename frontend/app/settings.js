@@ -14,6 +14,7 @@ function startSettings({ root, tray }) {
   const part = { root, tray, store, cards, visible: () => shown };
   const system = startSystemCard(part), devices = startDevicesCard(part);
   startVoiceCard(part);
+  startColorsCard(part);
   startWeatherCard(part);
   startConnectionCard(part);
   const watching = [startSoundCard(part), startBackupsCard(part)];

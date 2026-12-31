@@ -238,7 +238,7 @@ def test_pictures_go_nowhere_but_to_friday():
     assert "http:" not in script and "https:" not in script
     assert ".name" not in script  # a file's name stays on this computer
 
-CARDS = ["sound", "backups", "weather", "voice", "system"]
+CARDS = ["sound", "backups", "weather", "colors", "voice", "system"]
 
 
 def popup(html, name):
@@ -261,3 +261,17 @@ def test_rare_settings_are_in_popups():
     cards = re.sub(r"<dialog.*?</dialog>", "", html, flags=re.S)
     for one in ("backup-now", "backup-auto", "mic-volume", "speakers-volume", "mute-switch", "weather-home"):
         assert f'id="{one}"' in cards, one
+
+
+def test_page_colors_have_names():
+    c = make_client()
+    css = c.get("/app/app.css").text
+    rules = re.sub(r":root \{.*?\}", "", css, flags=re.S)
+    for fixed in ("#2f4a7a", "#283042", "#14161c", "#1e222b", "#262b36", "#dfe3ea", "#9aa3b2", "#6f788a"):
+        assert fixed not in rules, fixed
+    for light in ("#98c379", "#e5c07b", "#e06c75"):  # these mean something: never the user's color
+        assert light in rules, light
+    html = c.get("/app/").text
+    scripts = re.findall(r'<script src="([^"]+)"', html)
+    assert scripts[0] == "theme.js" and html.index("theme.js") < html.index("<body>")
+    assert 'id="color-tools"' in popup(html, "colors")
