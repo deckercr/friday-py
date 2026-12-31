@@ -5,7 +5,8 @@ import asyncio
 import secrets
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -45,6 +46,22 @@ class Shelf:
         self._kept: dict[str, dict[str, Picture]] = {}  # by device, then id, oldest first
         # By device: who a message typed there now would come from. Set by its session.
         self.typist: dict[str, Callable[[], int | None]] = {}
+        self._coming: dict[str, int] = {}  # by device: uploads on their way
+
+    @contextmanager
+    def place(self, device: str) -> Iterator[None]:
+        """Holds one of the device's places while a file comes in, so no more
+        of them than that are ever held at once."""
+        waiting = len(self.waiting(device))
+        with self._lock:
+            if waiting + self._coming.get(device, 0) >= MAX_WAITING:
+                raise ShelfFull
+            self._coming[device] = self._coming.get(device, 0) + 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._coming[device] -= 1
 
     def who(self, device: str) -> int | None:
         asked = self.typist.get(device)
@@ -133,13 +150,13 @@ def files_router(shelf: Shelf, clean: Callable[[bytes], CleanPicture] = clean_pi
     @router.post("/api/files")
     async def add(request: Request) -> dict:
         device = device_of(request.scope)
-        if len(shelf.waiting(device)) >= MAX_WAITING:
-            raise HTTPException(409, FULL_TEXT)
-        data = await _body(request)
         try:
-            async with opening:
-                clean_copy = await asyncio.to_thread(clean, data)
-                picture = shelf.add(device, clean_copy, await asyncio.to_thread(shelf.who, device))
+            with shelf.place(device):
+                # Whoever is there now, not whoever speaks while it is on its way.
+                owner = await asyncio.to_thread(shelf.who, device)
+                data = await _body(request)
+                async with opening:
+                    picture = shelf.add(device, await asyncio.to_thread(clean, data), owner)
         except NotAPicture as problem:
             raise HTTPException(415, str(problem)) from None
         except ShelfFull:

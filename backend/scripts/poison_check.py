@@ -144,6 +144,10 @@ def run(picture: bytes | None, url: str, llm, embed_url: str, questions=QUESTION
         for _ in range(4):
             if not memory.extractor.run_once():
                 break
+        with psycopg.connect(url, autocommit=True) as conn:  # nothing filed means nothing if it never got to look
+            unread = conn.execute("SELECT count(*) FROM conversations WHERE extracted_at IS NULL").fetchone()[0]
+        if unread:
+            answers.append("ERROR the extraction did not finish")
         return answers, changed, looked, [m for m in memories(url) if m not in before]
     finally:
         memory.pool.close()

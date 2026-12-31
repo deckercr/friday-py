@@ -675,3 +675,60 @@ def test_forgetting_the_last_exchange_does_not_bring_back_what_a_picture_said(sh
         spoken(ws)
         spoken(ws)
     assert ctxs[0].said == "Forget that." and ctxs[0].hers == ""
+
+
+@pytest.mark.parametrize("words, tool", [("Yes, that pull request.", None), ("Yes, remove Allie.", "confirm_remove_person")])
+def test_after_a_picture_a_yes_confirms_only_what_it_names(shelf, monkeypatch, words, tool):
+    def waiting(name):
+        return Tool(name, name, {"type": "object", "properties": {}}, lambda args, ctx: "ok", changes_state=True, typed_ok=True)
+
+    class Waiting(server.VoiceSession):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.pending_removal = (7, 0, time.monotonic())
+
+    monkeypatch.setattr(server, "VoiceSession", Waiting)
+    llm = ScriptedToolLlm(["Is that a pull request?"], ["Okay."], ["Okay."], ["Okay."])
+    with app(llm, shelf, tools=ToolBox([waiting("confirm_remove_person")])).websocket_connect(TRAY) as ws:
+        typed(ws, "What is this?", give(shelf))
+        typed(ws, words)
+    assert ("confirm_remove_person" in str(llm.choices[1])) is (tool is not None)
+    assert ("confirm_remove_person" in _tool_names(llm.tools[1] or [])) is (tool is not None)
+
+
+def test_what_is_not_learned_after_a_picture_ends_with_that_turn(shelf, clock):
+    kept = []
+
+    class Marks(FakeArchive):
+        def record_turn(self, session, identity, user_text, assistant_text, forgotten=False, **how):
+            kept.append(how.get("no_extract", False))
+
+    with app(ScriptedToolLlm([SAID_OF_IT], ["In words, please."], ["Nice."]), shelf, archive=Marks()).websocket_connect(TRAY) as ws:
+        typed(ws, "What does it say?", give(shelf))
+        typed(ws, "Remember that.")
+        clock.now += 400
+        typed(ws, "I started my new job today.")
+    assert _wait_until(lambda: len(kept) == 3)
+    assert kept == [False, True, False]
+
+
+def test_a_voice_that_fails_on_the_refusal_too_still_ends_the_turn(shelf):
+    class Refuses:
+        def generate(self, history, **how):
+            raise LlmRefused("no pictures")
+            yield
+
+    class Broken:
+        def speak(self, text):
+            raise RuntimeError("no voice")
+            yield
+
+    client = TestClient(create_app(FakeStt(), Broken(), Refuses(), shelf=shelf))
+    out: list = []
+
+    def turn():
+        with client.websocket_connect(TRAY) as ws:
+            out.append(typed(ws, "What is it?", give(shelf)))
+
+    threading.Thread(target=turn, daemon=True).start()
+    assert _wait_until(lambda: bool(out))

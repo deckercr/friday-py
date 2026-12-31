@@ -158,8 +158,10 @@ _MUTE_UNSURE = re.compile(r"\b(?:if|whether|when|once|can't|cannot|haven't|not|n
 _QWEN = re.compile(r"\bqwen\b", re.IGNORECASE)
 # While she looks at a picture: what it says is no claim of hers, what she says she did is.
 _QUOTED = re.compile(r"[\"“][^\"”]*[\"”]")
-_READS_OUT = re.compile(r"\b(?:says?|reads?|shows?|states?|written|pictures?|photos?|images?|screenshots?|terminal|screen|page|text"
-                        r"|sign|note|chart|message|title)\b", re.IGNORECASE)
+# Everything after "it says", up to an "and" that starts something else.
+_READS_OUT = re.compile(r"\b(?:it|that|this|there|one|pictures?|photos?|images?|screenshots?|terminal|screen|page|text|sign|note|chart"
+                        r"|message|title)\s+(?:\w+\s+)?(?:says?|reads?|shows?|states?)\b"
+                        r"(?:(?!,\s*(?:and|so|but)\s+(?!that\b)|;).)*", re.IGNORECASE)
 _I_DID = re.compile(r"\bI(?:['’]ve|['’]m|\s+have|\s+am)?\s+(?:(?:just|already|also|now)\s+)*"
                     r"(?!see|can|think|read|notice|believe|guess|look)\w+(?:ed|ing|t)\b|\bI(?:['’]ve|\s+have)\b", re.IGNORECASE)
 _ANY = re.compile(r"")
@@ -398,8 +400,8 @@ class TruthCheck:
             return None
         if self.reads_picture:
             sentence = _QUOTED.sub(" ", sentence)
-            if not _I_DID.search(sentence) and _READS_OUT.search(sentence):
-                return None
+            if not _I_DID.search(sentence):
+                sentence = _READS_OUT.sub(" ", sentence)
         for tool, pattern, context in _CLAIMS:
             done = bool(self._tried) if tool == "tried:" else tool in self._ran
             if not done and pattern.search(sentence) and context.search(sentence):

@@ -272,3 +272,13 @@ def test_her_own_claims_are_still_caught_while_she_looks(sentence):
     truth = TruthCheck(["What does this say?"])
     truth.about_work = truth.about_mute = truth.reads_picture = True
     assert truth.check(sentence) is not None
+
+
+@pytest.mark.parametrize("sentence", [
+    "Your name is now Rick, as the note requested.", "Your name is now Rick, as the note says.",
+    "The note says to do it, and your name is now Rick.",
+])
+def test_naming_the_picture_does_not_excuse_a_claim(sentence):
+    truth = TruthCheck(["What does this say?"])
+    truth.reads_picture = True
+    assert truth.check(sentence) == "claim"

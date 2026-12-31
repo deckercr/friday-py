@@ -199,3 +199,36 @@ def test_an_answer_that_is_no_png_is_refused(monkeypatch):
     monkeypatch.setattr(pictures, "WORKER", [sys.executable, "-c", "print('<html>hello there</html>')"])
     with pytest.raises(NotAPicture):
         clean_picture(b"anything")
+
+
+def test_the_worker_reaches_no_file_once_it_reads_the_picture(tmp_path):
+    secret = tmp_path / "secret"
+    secret.write_text("0000")
+    check = f"""
+import os, runpy
+worker = runpy.run_path({str(pictures.WORKER_FILE)!r}, run_name="worker")
+worker["shut_out_files"]()
+for name, attempt in (("read", lambda: open({str(secret)!r}).read()), ("delete", lambda: os.unlink({str(secret)!r})),
+                      ("list", lambda: os.listdir("/")), ("write", lambda: open({str(tmp_path / "new")!r}, "w"))):
+    try:
+        attempt()
+        print("could", name)
+    except OSError as problem:
+        print("no", name)
+"""
+    done = pictures.run_worker([sys.executable, "-I", "-c", check], b"", 10.0)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.split(b"\n")[:4] == [b"no read", b"no delete", b"no list", b"no write"]
+    assert secret.read_text() == "0000"
+
+
+def test_the_files_are_shut_out_before_the_picture_is_read():
+    stub = f"""
+import runpy, sys
+names = runpy.run_path({str(pictures.WORKER_FILE)!r}, run_name="worker")
+def refuse(): raise OSError("no such lock")
+names["main"].__globals__["shut_out_files"] = refuse
+sys.exit(names["main"]())
+"""
+    done = pictures.run_worker([sys.executable, "-I", "-c", stub], saved(Image.new("RGB", (9, 9)), "PNG"), 10.0)
+    assert done.returncode == 4 and done.stdout == b""

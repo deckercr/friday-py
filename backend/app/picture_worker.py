@@ -1,8 +1,9 @@
 """Redraws one picture: the file on stdin, on stdout its new width and height
 (two little-endian uint32) and a PNG. Run by pictures.py as its own process, and
 on its own: it imports nothing of Friday's. Whatever a broken or hostile file
-does to the libraries that read it stays in here, without a network, files to
-write or anything secret."""
+does to the libraries that read it stays in here, without a network, without any
+file and without anything secret."""
+import ctypes
 import io
 import os
 import resource
@@ -25,6 +26,27 @@ def lock_down() -> None:
         resource.setrlimit(what, (limit, limit))
 
 
+def shut_out_files() -> None:
+    """From here on this process opens, lists, makes and deletes no file at
+    all (Landlock); what it has open, its pipes, still works."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    everything = ctypes.c_uint64((1 << 13) - 1)  # every right the first version of Landlock knows
+    rules = libc.syscall(444, ctypes.byref(everything), ctypes.c_size_t(8), 0)  # landlock_create_ruleset
+    no_new_privs = 38
+    if rules < 0 or libc.prctl(no_new_privs, 1, 0, 0, 0) or libc.syscall(446, rules, 0):  # landlock_restrict_self
+        raise OSError(ctypes.get_errno(), "the files can't be shut out")
+    os.close(rules)
+
+
+def load_readers() -> None:
+    """Everything that reads pictures, while files can still be opened."""
+    import pillow_heif
+    from PIL import Image, ImageOps  # noqa: F401
+
+    pillow_heif.register_heif_opener()
+    Image.init()
+
+
 def padded(side: int) -> int:
     return -(-side // STEP) * STEP
 
@@ -40,10 +62,8 @@ def fitting(width: int, height: int) -> tuple[int, int]:
 
 
 def redraw(data: bytes) -> tuple[int, int, bytes]:
-    import pillow_heif
     from PIL import Image, ImageOps
 
-    pillow_heif.register_heif_opener()
     Image.MAX_IMAGE_PIXELS = MAX_PIXELS
     warnings.simplefilter("error", Image.DecompressionBombWarning)
     with Image.open(io.BytesIO(data), formats=FORMATS) as picture:
@@ -68,6 +88,8 @@ def redraw(data: bytes) -> tuple[int, int, bytes]:
 def main() -> int:
     try:
         lock_down()
+        load_readers()
+        shut_out_files()
     except Exception:
         return NOT_LOCKED
     data = sys.stdin.buffer.read()

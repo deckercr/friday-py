@@ -23,6 +23,7 @@ function startFiles({ pick, add, chips, input, onDrop = () => {} }) {
   }
   function drop(item) {
     items = items.filter((other) => other !== item);
+    item.left(); // Send may be waiting for it
     item.el.remove();
     draw();
   }
@@ -31,6 +32,7 @@ function startFiles({ pick, add, chips, input, onDrop = () => {} }) {
   }
   function chip() {
     const item = { id: null, el: document.createElement("div"), upload: null };
+    item.gone = new Promise((done) => { item.left = done; });
     item.el.className = "chip";
     item.el.textContent = "adding…";
     const x = document.createElement("button");
@@ -80,7 +82,7 @@ function startFiles({ pick, add, chips, input, onDrop = () => {} }) {
       if (items.length >= MAX_PICTURES) { complain("Four pictures at a time."); break; }
       if (file.size > MAX_PICTURE_BYTES) { complain("That file is too big, 25 MB is the most."); continue; }
       const item = chip();
-      item.upload = upload(item, file);
+      item.upload = Promise.race([upload(item, file), item.gone]);
     }
   }
 

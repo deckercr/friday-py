@@ -243,3 +243,37 @@ def test_a_window_opened_again_finds_what_still_waits(shelf):
     shelf.show("aa", ids[:1], 1)
     assert laptop.get("/api/files").json() == {"waiting": ids[1:]}
     assert client(shelf, device=Device("phone", "bb")).get("/api/files").json() == {"waiting": []}
+
+
+def test_uploads_on_their_way_count_and_belong_to_who_began_them(shelf):
+    import asyncio
+
+    import httpx
+
+    typing = [1]
+    shelf.typist["local"] = lambda: typing[0]
+    begun, let_go = [], asyncio.Event()
+
+    async def body():
+        begun.append(1)
+        yield b"x"
+        await let_go.wait()
+
+    async def go():
+        app = FastAPI()
+        app.include_router(files_router(shelf, clean=lambda data: CLEAN))
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://x") as web:
+            first = [asyncio.create_task(web.post("/api/files", content=body())) for _ in range(4)]
+            while len(begun) < 4:
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.05)
+            fifth = await asyncio.wait_for(web.post("/api/files", content=b"x"), 2)
+            typing[0] = 2
+            let_go.set()
+            return fifth.status_code, [r.status_code for r in await asyncio.gather(*first)]
+
+    assert asyncio.run(go()) == (409, [200] * 4)
+    assert {p.owner for p in shelf.waiting("local")} == {1}
+    for picture in shelf.waiting("local"):
+        shelf.remove("local", picture.id)
+    assert client(shelf).post("/api/files", content=b"x").status_code == 200  # the places are free again

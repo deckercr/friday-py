@@ -368,6 +368,7 @@ class PendingTurn:
     # of every request that could change something, and is never learned from.
     pictures: list[str] = field(default_factory=list)
     look: str = ""  # how it came to look, see VoiceSession.looked
+    unlearned: bool = False  # never extracted either, but later turns that see it are
 
 
 class _LockedSocket:
@@ -1668,7 +1669,7 @@ class _Session:
             # and is only a stub in the archive, however much of it played.
             if self._recorder is not None:
                 self._recorder.record(turn.identity, turn.transcript, turn.written,
-                                      forgotten=True, at=turn.at, no_extract=turn.no_extract,
+                                      forgotten=True, at=turn.at, no_extract=turn.no_extract or turn.unlearned,
                                       from_picture=bool(turn.pictures))
             self._score(turn.identify, turn)
             return
@@ -1685,7 +1686,7 @@ class _Session:
             # the heard sentences plus a cut-off mark otherwise.
             self._recorder.record(
                 turn.identity, turn.transcript, archived, interrupted=not complete, at=turn.at,
-                no_extract=turn.no_extract, from_picture=bool(turn.pictures),
+                no_extract=turn.no_extract or turn.unlearned, from_picture=bool(turn.pictures),
             )
         self._score(turn.identify, turn)
 
@@ -1978,6 +1979,9 @@ _REMOVAL_YES = re.compile(
     r"^\W*(?:friday\W+)?(?:yes|yeah|yep|yup|sure|ok(?:ay)?|confirm)\W+(?:friday\W+)?(?:please\W+)?(?:go\s+ahead\s+and\s+)?"
     r"(?:remove|delete)\s+(?:(?:that|the)\s+)?[\w'-]+"
     r"(?:\W+(?:and|with|all|everything|of|the|his|her|hers|their|theirs|messages|memories|please|friday))*\W*$", re.IGNORECASE)
+
+# What a "yes" can carry out, and the words that name it.
+_CONFIRMED_BY = {"confirm_match_level": _LEVEL_WORDS, "confirm_remove_person": _REMOVAL_YES, "open_pull_request": _PULL_NAMED}
 
 
 def awaits_yes(session, clock: Callable[[], float] = time.monotonic) -> str | None:
@@ -2770,7 +2774,12 @@ def _generate_and_synthesize(
             result_queue.put(("error", _error_text(exc), None))
             return
         logger.error("the model takes no pictures (%s)", exc)
-        speak([LOOK_FAILED_TEXT], check=False)
+        try:
+            speak([LOOK_FAILED_TEXT], check=False)
+        except Exception as failed:  # the turn waits for an end, whatever happens
+            logger.exception("synthesis failed")
+            result_queue.put(("error", _error_text(failed), None))
+            return
         rounds.append([LOOK_FAILED_TEXT])
         done()
     except Exception as exc:
@@ -2998,17 +3007,20 @@ async def _handle_utterance(
             # What she said of a picture never answers for the user: a "yes" to a
             # question it put in her mouth agrees to nothing.
             reply = "" if after_picture or getattr(last, "pictures", False) else last.get("content", "")
-            return reply, forced_tool(
-                words, None if stray_yes else voice_session, last_reply=reply, work=box is not None and may_order,
-                working=(box.latest() or {}).get("state") == "working" if box is not None and may_order else False)
+            working = (box.latest() or {}).get("state") == "working" if box is not None and may_order else False
+            asked = forced_tool(words, voice_session, last_reply=reply, work=box is not None and may_order, working=working)
+            if asked in not_named:  # an older proposal, not what this yes is to
+                asked = forced_tool(words, None, last_reply=reply, work=box is not None and may_order, working=working)
+                if asked is None and "open_pull_request" not in not_named and may_order:
+                    asked = pull_intent(words, voice_session, reply)
+            return reply, asked
 
         after_picture = getattr(next((m for m in reversed(history) if m.get("role") == "assistant"), None), "pictures", False)
-        # Nor does it to anything that waited from before, unless they name that.
-        stray_yes = after_picture and bool(_AFFIRM.search(transcript)) and not (
-            _LEVEL_WORDS.search(transcript) or _REMOVAL_YES.search(transcript) or _PULL_NAMED.search(transcript))
-        if stray_yes and tools is not None:
-            for name in ("confirm_match_level", "confirm_remove_person", "open_pull_request"):
-                tools = tools.without(name)
+        # Nor does it to what waited from before: only to that which they name.
+        not_named = [name for name, named_by in _CONFIRMED_BY.items() if not named_by.search(transcript)] \
+            if after_picture and _AFFIRM.search(transcript) else []
+        for name in not_named if tools is not None else ():
+            tools = tools.without(name)
         given: list = []  # the pictures that came with this turn
         lost = others = change = False
         looked_at: list = []
@@ -3030,7 +3042,7 @@ async def _handle_utterance(
             change = asks_for_change(
                 words, correcting=wants_correction(words), forced=plainly,
                 skills=skills_for(words, reply if agrees else None),
-                waiting=agrees and not stray_yes and awaits_yes(voice_session) == "yes")
+                waiting=agrees and len(not_named) < len(_CONFIRMED_BY) and awaits_yes(voice_session) == "yes")
             if about_it and not change:
                 looked_at = given or kept[-MAX_WAITING:]
             if looked_at or given:
@@ -3327,7 +3339,8 @@ async def _handle_utterance(
             household=block.household or seen_household or any(name == "look_up_person" for name, *_ in used),
             work=seen_work or working is not None or truth.about_pane or truth.used_work() or bool(_QWEN_NAMED.search(written_response)),
             # That she can't use a picture for it is nothing to learn.
-            no_extract=seen_no_extract or about_pictures is CANT_LOOK_NOTE or bool(voice_session and voice_session.no_extract),
+            unlearned=about_pictures is CANT_LOOK_NOTE,
+            no_extract=seen_no_extract or bool(voice_session and voice_session.no_extract),
             identify=identify, filler_at=filler_at, calls=used,
             pictures=[p.id for p in looked_at], look=look,
         )

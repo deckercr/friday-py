@@ -27,13 +27,18 @@ function startChat({ chat, input, send, light, speaker, codeTab, mind = null, fi
   const sentById = new Map(); // id -> sent typed bubble, so a late `failed` can find it
   const sentQueue = [];      // sent typed bubbles still waiting for their `user` echo
   const picturesOf = new Map(); // id -> the pictures of a typed message
+  const looked = new Set();  // pictures that were part of an answer
   let lastUser = null;       // the bubble of the turn she is answering
   let sending = false;       // a message waits for its pictures
 
   // A picture gets its height only once it is there, which would push the
   // newest message out of sight.
-  let following = true;
-  chat.addEventListener("scroll", () => { following = chat.scrollHeight - chat.scrollTop - chat.clientHeight < 40; });
+  let following = true, lastTop = 0;
+  chat.addEventListener("scroll", () => {
+    if (chat.scrollHeight - chat.scrollTop - chat.clientHeight < 40) following = true;
+    else if (chat.scrollTop < lastTop) following = false; // they scrolled up; it didn't just grow
+    lastTop = chat.scrollTop;
+  });
   chat.addEventListener("load", () => { if (following) chat.scrollTop = chat.scrollHeight; }, true);
 
   function bubble(kind, text) {
@@ -54,6 +59,7 @@ function startChat({ chat, input, send, light, speaker, codeTab, mind = null, fi
     chat.textContent = "";
     replyBubble = partialBubble = lastUser = null;
     picturesOf.clear();
+    looked.clear();
     if (codeTab) codeTab.clear();
     pending.clear();
     sentQueue.length = 0;
@@ -116,6 +122,7 @@ function startChat({ chat, input, send, light, speaker, codeTab, mind = null, fi
       lastUser = bubble("user", ev.text);
     },
     files(ev) { // she looked at these for the turn above
+      ev.ids.forEach((id) => looked.add(id));
       if (lastUser) addPictures(lastUser, ev.ids);
       files.taken(ev.ids);
     },
@@ -198,13 +205,14 @@ function startChat({ chat, input, send, light, speaker, codeTab, mind = null, fi
       sentQueue.push(el);
     },
     failed(ev) {
+      // Also when its words were echoed already, and its bubble is done with.
+      files.back((picturesOf.get(ev.id) || []).filter((id) => !looked.has(id)), live);
       const el = pending.get(ev.id) || sentById.get(ev.id);
       if (!el) return;
       pending.delete(ev.id);
       sentById.delete(ev.id);
       const at = sentQueue.indexOf(el);
       if (at !== -1) sentQueue.splice(at, 1);
-      if (picturesOf.has(ev.id)) files.back(picturesOf.get(ev.id), live);
       setLabel(el, "couldn't send — try again", "failed");
     },
   };
