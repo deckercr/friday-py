@@ -103,3 +103,31 @@ def test_the_tray_asks_for_itself(proxy, mindforge):
     mindforge.key = "another"
     with pytest.raises(ValueError):
         proxy.fetch("GET", "/api/status")
+
+
+MB = 1024 * 1024
+
+
+def test_a_picture_may_be_big(proxy, mindforge):
+    response, _ = ask(proxy, "/api/files", "POST", b"x" * 20 * MB, Origin=proxy.origin)
+    assert response.status == 200 and len(mindforge.asked[0][3]) == 20 * MB
+
+
+@pytest.mark.parametrize("path, size", [("/api/files", 26), ("/api/settings", 2), ("/api/files/../settings", 2),
+                                        ("/api/files/", 2), ("/api/files?x=1", 2), ("/api/files/abc", 2)])
+def test_nothing_else_may(proxy, mindforge, path, size):
+    try:
+        response, data = ask(proxy, path, "POST", b"x" * size * MB, Origin=proxy.origin)
+        assert response.status == 413
+        assert path != "/api/files" or b"25 MB is the most" in data
+    except (BrokenPipeError, ConnectionResetError):
+        pass  # it hung up without reading it all
+    assert mindforge.asked == []
+
+
+def test_a_picture_is_removed_only_from_fridays_own_page(proxy, mindforge):
+    for headers in ({}, {"Origin": "http://evil.example"}):
+        assert ask(proxy, "/api/files/abc", "DELETE", **headers)[0].status == 403
+    assert mindforge.asked == []
+    assert ask(proxy, "/api/files/abc", "DELETE", Origin=proxy.origin)[0].status == 200
+    assert mindforge.asked[0][:2] == ("DELETE", "/api/files/abc")

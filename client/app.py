@@ -4,6 +4,7 @@ import io
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -36,6 +37,9 @@ from ws_client import SERVER_URL, connect_to_server
 # To try the heat warning without heating the card: a file holding a temperature.
 PRETEND_TEMP_PATH = Path.home() / ".local" / "state" / "friday" / "pretend-temp"
 MAX_TYPED_CHARS = 4000  # the backend ignores longer typed messages
+MAX_PICTURES = 4  # with one message
+_PICTURE_ID = re.compile(r"[A-Za-z0-9_-]{22}")
+
 MODELS_DIR = os.path.join(os.path.dirname(__file__), "models")
 # A barge-in probe the backend never answers (e.g. the connection dropped)
 # counts as "no words", so she is never left paused.
@@ -60,6 +64,13 @@ _ICON_COLORS = {
     "recording": "red",
     "sending": "orange",
 }
+
+
+def _picture_ids(files) -> list[str]:
+    """The ids Mindforge gave the pictures of a typed message; anything else is dropped."""
+    if not isinstance(files, list):
+        return []
+    return list(dict.fromkeys(f for f in files if isinstance(f, str) and _PICTURE_ID.fullmatch(f)))[:MAX_PICTURES]
 
 
 def _create_icon_image(color: str) -> Image.Image:
@@ -353,13 +364,14 @@ class FridayApp:
             text = text.strip() if isinstance(text, str) else ""
             if not text:
                 return
+            files = _picture_ids(command.get("files"))
             with self._typed_lock:
                 self._typed_next_id += 1
                 message_id = self._typed_next_id
                 too_long = len(text) > MAX_TYPED_CHARS
                 if not too_long:
-                    self._typed_queue.append((message_id, text))
-            self._publish({"type": "pending", "id": message_id, "text": text})
+                    self._typed_queue.append((message_id, text, files))
+            self._publish({"type": "pending", "id": message_id, "text": text, **({"files": files} if files else {})})
             if too_long:
                 self._publish({"type": "failed", "id": message_id})
                 return
@@ -566,12 +578,12 @@ class FridayApp:
                 # Another thread took it meanwhile: don't leave her in SENDING.
                 message_id = None
             else:
-                message_id, text = self._typed_queue.popleft()
+                message_id, text, files = self._typed_queue.popleft()
         if message_id is None:
             self._listener.mark_sending_finished(answered=False)
             return
         self._publish({"type": "sent", "id": message_id})
-        threading.Thread(target=self._run_text_turn, args=(message_id, text), daemon=True).start()
+        threading.Thread(target=self._run_text_turn, args=(message_id, text, files), daemon=True).start()
 
     def _connected_client(self):
         """The open connection, or a new one. One that closed while nobody
@@ -584,13 +596,13 @@ class FridayApp:
                 self._late_answers = 0
         return self._client
 
-    def _run_text_turn(self, message_id: int, text: str) -> None:
+    def _run_text_turn(self, message_id: int, text: str, files: list[str]) -> None:
         answered = failed = stopped = False
         with self._reply_lock:
             try:
                 try:
                     client = self._connected_client()
-                    events = client.text_turn(text)
+                    events = client.text_turn(text, files)
                 except (OSError, WebSocketException, ValueError, KeyError) as exc:
                     print(f"Disconnected ({exc}); will reconnect on next utterance")
                     self._discard_client()
@@ -838,6 +850,9 @@ class FridayApp:
                     continue
                 if kind == "mind":
                     self._publish(payload)
+                    continue
+                if kind == "files":
+                    self._publish({"type": "files", "ids": payload})
                     continue
                 if kind == "window":
                     self._show_qwen(payload)
