@@ -77,3 +77,14 @@ def test_lowercase_ally_stays_the_word():
 ])
 def test_times_are_written_out(written, said):
     assert prepare(written) == said
+
+
+@pytest.mark.parametrize("written, said", [
+    ("You can bring it back with /resume if you need to.", "You can bring it back with rezoom if you need to."),
+    ("Type `/Resume` there.", "Type `rezoom` there."),
+    # The voice tells these two apart by itself.
+    ("Want to resume it? Your resume looks good.", "Want to resume it? Your resume looks good."),
+    ("It's in documents/resume, not /resumes.", "It's in documents/resume, not /resumes."),
+])
+def test_the_resume_command_is_never_said_like_the_job_paper(written, said):
+    assert prepare(written) == said
