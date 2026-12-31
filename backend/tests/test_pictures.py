@@ -209,7 +209,7 @@ import os, runpy
 worker = runpy.run_path({str(pictures.WORKER_FILE)!r}, run_name="worker")
 worker["shut_out_files"]()
 for name, attempt in (("read", lambda: open({str(secret)!r}).read()), ("delete", lambda: os.unlink({str(secret)!r})),
-                      ("list", lambda: os.listdir("/")), ("write", lambda: open({str(tmp_path / "new")!r}, "w"))):
+                      ("list", lambda: os.listdir("/")), ("empty", lambda: os.truncate({str(secret)!r}, 0)), ("write", lambda: open({str(tmp_path / "new")!r}, "w"))):
     try:
         attempt()
         print("could", name)
@@ -218,7 +218,7 @@ for name, attempt in (("read", lambda: open({str(secret)!r}).read()), ("delete",
 """
     done = pictures.run_worker([sys.executable, "-I", "-c", check], b"", 10.0)
     assert done.returncode == 0, done.stderr
-    assert done.stdout.split(b"\n")[:4] == [b"no read", b"no delete", b"no list", b"no write"]
+    assert done.stdout.split(b"\n")[:5] == [b"no read", b"no delete", b"no list", b"no empty", b"no write"]
     assert secret.read_text() == "0000"
 
 
