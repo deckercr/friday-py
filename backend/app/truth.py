@@ -28,7 +28,7 @@ UNCHECKED_TEXT = "I couldn't check that just now."
 
 _NUMBER = r"\d+(?:\.\d+)?"
 _NUMBER_RE = re.compile(_NUMBER)
-# Always weather: a degree sign, mph, km/h, miles per hour, "% chance", "% humidity",
+# Weather, when it reads like a reading: a degree sign, mph, km/h, miles per hour, "% chance", "% humidity",
 # a high/low figure, and a bare uppercase F/C (not glued to a word or a dot, and
 # not a seat/row label).
 _WEATHER_RE = re.compile(
@@ -44,6 +44,18 @@ _ANGLE_RE = re.compile(
     r"\b(?:rotat|angle|tilt|spin|radian|axis|axes|clockwise|counterclockwise)\w*"
     r"|\bturn(?:s|ed|ing)?\s+(?:it\s+|the\s+\w+\s+)?(?:\d|by\b|left\b|right\b|around\b)"
     r"|\bdegrees?\s+turn\b",
+    re.IGNORECASE)
+# Such a figure is a live one only in a sentence that reads like a reading: "it's
+# 45 degrees", "65 on Sunday". A fever, an oven or a train has degrees and mph too.
+_READING = re.compile(
+    r"\b(?:it|that)(?:['\u2019]s|['\u2019]ll\s+be|\s+(?:is|was|will\s+be|feels))\s+"
+    r"(?:(?:about|around|only|just|nearly|almost|roughly|over|under|currently|now|still|like|a|hot|warm|cold|cool|chilly|mild|freezing)\b[\s,]*){0,3}\d"
+    r"|(?<!body )(?<!oven )\btemperatures?\s+(?:is|are|was|were|will|near|around|about|in\s+the)\b"
+    r"|\b(?:high|low)s?\s+(?:of|around|near|is|are|will\s+be|\d)"
+    r"|\b(?:weather|forecast|humidity|humid|winds?|windy|gusts?|breezy?|outside|outdoors|out\s+there|in\s+here|"
+    r"sunny|sunshine|cloudy|clouds|overcast|rain(?:y|ing)?|showers|drizzl\w+|snow(?:y|ing)?|sleet|storm(?:y|s|ing)?|thunderstorms?|foggy|muggy|"
+    r"today|tonight|tomorrow|right\s+now|currently|this\s+(?:morning|afternoon|evening|week|weekend)|"
+    r"(?:mon|tues|wednes|thurs|fri|satur|sun)days?)\b",
     re.IGNORECASE)
 _PERCENT_RE = re.compile(rf"({_NUMBER})\s*(?:%|percent\b)", re.IGNORECASE)
 _DECIMAL_RE = re.compile(r"(?<![\d.])(0\.\d+)(?!\.?\d)")
@@ -284,6 +296,7 @@ class TruthCheck:
         self.caught = 0  # sentences stopped so far
         self.results: list[str] = []  # what the tools said, for her conscience
         self.about_weather = False  # the user asked for the weather: "it's sunny" is a claim
+        self.weather_talk = False  # they just asked, now or a moment ago: "around 65" is a reading
         self.about_time = False  # the user asked for the time or date
         self._times: set[tuple[int, bool]] = set()  # the time now, and nothing older
         self._days: set[str] = set()
@@ -446,7 +459,8 @@ class TruthCheck:
             figures.append(m.group(1) or m.group(2) or m.group(3))
         if not _ANGLE_RE.search(sentence):
             figures += _DEGREES_RE.findall(sentence)
-        if any(_round(float(f)) not in self._weather for f in figures):
+        if (self.about_weather or self.weather_talk or _READING.search(sentence)) \
+                and any(_round(float(f)) not in self._weather for f in figures):
             return "weather"
         if not _VOICE_WORD_RE.search(sentence):
             return None

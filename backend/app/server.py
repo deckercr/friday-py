@@ -2950,6 +2950,9 @@ async def _handle_utterance(
                 truth.back(fact)
         truth.heard(transcript)
         truth.about_weather = bool(WEATHER.search(transcript))
+        # "What about Sunday?" asks for the weather too, after a question about it.
+        lately = [m["content"] for m in history if m.get("role") == "user"][-2:]
+        truth.weather_talk = any(WEATHER.search(text) for text in lately)
         truth.about_time = bool(CLOCK.search(transcript))
         # "Put that window away" right after they spoke of it is about it too.
         truth.about_pane = any(sk.name == "qwen code" for sk in skills) or (

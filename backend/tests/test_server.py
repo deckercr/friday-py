@@ -4933,6 +4933,26 @@ def test_the_round_after_a_catch_must_call_a_tool():
     assert _texts_of(messages) == ["It's 55 degrees and overcast out there."]
 
 
+def test_a_general_figure_is_answered():
+    llm = ScriptedToolLlm(["A fever is usually over 100 degrees."])
+    client = TestClient(create_app(ScriptedStt("When is it a fever?"), FakeTts(), llm, tools=_weather_box()))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        messages = _one_turn(ws)
+    assert _texts_of(messages) == ["A fever is usually over 100 degrees."]
+
+
+def test_a_follow_up_to_the_weather_is_still_checked():
+    llm = ScriptedToolLlm(
+        ["Let me see about that first."], ["Probably around 65 degrees then."],
+        [[ToolCall("w", "weather", "{}")]], ["It's 55 degrees and overcast out there."])
+    client = TestClient(create_app(
+        ScriptedStt("What's the weather on Saturday?", "And the day after?"), FakeTts(), llm, tools=_weather_box()))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _one_turn(ws)
+        messages = _one_turn(ws)
+    assert _texts_of(messages) == ["It's 55 degrees and overcast out there."]
+
+
 def test_caught_in_final_round_speaks_unchecked_text():
     llm = ScriptedToolLlm(["Well, hello there my friend.", " ", GUESS])
     client = TestClient(create_app(FakeStt(), FakeTts(), llm))  # no tools: a no-tools round

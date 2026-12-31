@@ -1,3 +1,5 @@
+import pytest
+
 from app.truth import TRUTH_NOTE, UNCHECKED_TEXT, TruthCheck
 
 
@@ -28,6 +30,39 @@ def test_other_weather_units_caught():
     for s in ["It's 45 degrees and cloudy.", "It's 45°F out.", "It's 45 degrees F.", "A high of 70 degrees.", "About 7C today.", "Wind is 12 mph.", "Wind is 20 km/h.",
               "There's a 30% chance of rain.", "A 30 percent chance of rain."]:
         assert t.check(s) == "weather", s
+
+
+GENERAL = ["A fever is usually over 100 degrees.", "The oven should be at 350 degrees for a pizza.",
+           "Cheetahs run about 70 mph.", "There's a 90% chance I'll be late.", "The train does 200 km/h on that line.",
+           "Water boils at 212 degrees Fahrenheit.", "Bake it at 425 degrees.", "350 degrees for twenty minutes.",
+           "Normal body temperature is about 98.6 degrees.", "The speed limit there is 65 mph.", "Chicken is done at 165 F.",
+           "Let it cool to 110 degrees.", "Water freezes at 32 degrees."]
+
+
+@pytest.mark.parametrize("sentence", GENERAL)
+def test_general_knowledge_is_no_live_weather(sentence):
+    assert TruthCheck([]).check(sentence) is None
+
+
+@pytest.mark.parametrize("sentence", GENERAL)
+def test_a_weather_question_keeps_every_figure_checked(sentence):
+    t = TruthCheck([])
+    t.weather_talk = True
+    assert t.check(sentence) == "weather"
+
+
+@pytest.mark.parametrize("sentence", [
+    "It's 45 degrees.", "It\u2019s about 45 degrees.", "It will be around 60 degrees.", "It feels like 38 degrees.", "It's cold, 45 degrees.",
+    "Sunday looks like 65 degrees.", "The wind is 12 mph.", "Gusts up to 30 mph.", "Expect a high of 70.", "The low will be 31.",
+    "Right now, 52 degrees in Ames.", "The temperature is 45 degrees.", "Temperatures near 50 degrees.", "Cloudy and 50 degrees.",
+    "A 40% chance of storms.", "The air is at 40% humidity.",
+])
+def test_a_reading_is_weather_whatever_was_asked(sentence):
+    assert TruthCheck([]).check(sentence) == "weather"
+
+
+def test_a_general_figure_doesnt_hide_a_made_up_match():
+    assert TruthCheck([]).check("Your voice scored a 63% match, and a fever is over 100 degrees.") == "voice"
 
 
 def test_weather_figure_from_tool_passes():
