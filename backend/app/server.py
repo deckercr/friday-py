@@ -1782,8 +1782,9 @@ class _Said(dict):
 
     def __init__(self, *args, speaker_id: int | None = None, private: bool = False,
                  no_extract: bool = False, household: bool = False, work: bool = False,
-                 calls: list | None = None, at: datetime | None = None, **kwargs):
+                 calls: list | None = None, at: datetime | None = None, pictures: bool = False, **kwargs):
         super().__init__(*args, **kwargs)
+        self.pictures = pictures  # her reply was about pictures (see looking.py)
         self.speaker_id = speaker_id
         self.private = private
         self.no_extract = no_extract
