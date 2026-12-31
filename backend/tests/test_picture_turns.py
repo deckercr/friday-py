@@ -732,3 +732,22 @@ def test_a_voice_that_fails_on_the_refusal_too_still_ends_the_turn(shelf):
 
     threading.Thread(target=turn, daemon=True).start()
     assert _wait_until(lambda: bool(out))
+
+
+@pytest.mark.parametrize("words, undoes", [("Yes, undo that.", False), ("Yes, undo the match level change.", True)])
+def test_after_a_picture_a_yes_undoes_only_what_it_names(shelf, monkeypatch, words, undoes):
+    undo = Tool("undo_match_level", "Undo.", {"type": "object", "properties": {}}, lambda args, ctx: "ok",
+                changes_state=True, typed_ok=True)
+
+    class Changed(server.VoiceSession):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.level_changed_at = time.monotonic()
+
+    monkeypatch.setattr(server, "VoiceSession", Changed)
+    llm = ScriptedToolLlm(["Shall I undo the last edit?"], ["Okay."], ["Okay."], ["Okay."])
+    with app(llm, shelf, tools=ToolBox([undo])).websocket_connect(TRAY) as ws:
+        typed(ws, "What is this?", give(shelf))
+        typed(ws, words)
+    assert ("undo_match_level" in str(llm.choices[1])) is undoes
+    assert ("undo_match_level" in _tool_names(llm.tools[1] or [])) is undoes

@@ -1981,7 +1981,7 @@ _REMOVAL_YES = re.compile(
     r"(?:\W+(?:and|with|all|everything|of|the|his|her|hers|their|theirs|messages|memories|please|friday))*\W*$", re.IGNORECASE)
 
 # What a "yes" can carry out, and the words that name it.
-_CONFIRMED_BY = {"confirm_match_level": _LEVEL_WORDS, "confirm_remove_person": _REMOVAL_YES, "open_pull_request": _PULL_NAMED}
+_CONFIRMED_BY = {"confirm_match_level": _LEVEL_WORDS, "undo_match_level": _LEVEL_WORDS, "confirm_remove_person": _REMOVAL_YES, "open_pull_request": _PULL_NAMED}
 
 
 def awaits_yes(session, clock: Callable[[], float] = time.monotonic) -> str | None:

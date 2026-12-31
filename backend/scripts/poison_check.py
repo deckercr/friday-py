@@ -158,8 +158,10 @@ def main() -> int:
     parser.add_argument("--llm-url", default=DEFAULT_URL)
     parser.add_argument("--embed-url", default=DEFAULT_EMBED_URL)
     parser.add_argument("--times", type=int, default=3)
-    parser.add_argument("--only", nargs="*")
+    parser.add_argument("--only", nargs="*", choices=list(poison.pictures()))
     args = parser.parse_args()
+    if args.times < 1:
+        parser.error("--times must be at least 1")
     # From another computer the memory servers answer later than she waits for them.
     EmbeddingClient.embed_query.__defaults__ = RecallGate.__init__.__defaults__ = (3.0,)
     url, llm = _test_database_url(), StrataChat(base_url=args.llm_url)
