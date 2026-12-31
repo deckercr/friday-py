@@ -1,5 +1,6 @@
 import http.client
 import json
+import time
 
 import pytest
 
@@ -131,3 +132,64 @@ def test_a_picture_is_removed_only_from_fridays_own_page(proxy, mindforge):
     assert mindforge.asked == []
     assert ask(proxy, "/api/files/abc", "DELETE", Origin=proxy.origin)[0].status == 200
     assert mindforge.asked[0][:2] == ("DELETE", "/api/files/abc")
+
+
+MB = 1024 * 1024
+
+
+def begin(proxy, path, size, method="POST", **headers):
+    connection = http.client.HTTPConnection(proxy.origin.removeprefix("http://"), timeout=10)
+    connection.putrequest(method, path)
+    for name, value in {"Content-Length": str(size), "Origin": proxy.origin, **headers}.items():
+        connection.putheader(name, value)
+    connection.endheaders()
+    return connection
+
+
+def until(true, seconds=5):
+    end = time.monotonic() + seconds
+    while not true() and time.monotonic() < end:
+        time.sleep(0.01)
+    return true()
+
+
+def test_an_avatar_may_be_big(proxy, mindforge):
+    response, _ = ask(proxy, "/api/avatars?name=a.vrm", "POST", bytes(60 * MB), Origin=proxy.origin)
+    assert response.status == 200 and len(mindforge.asked[0][3]) == 60 * MB
+    connection = begin(proxy, "/api/avatars?name=a.vrm", 101 * MB)
+    response = connection.getresponse()
+    assert response.status == 413 and "100 MB" in json.loads(response.read())["detail"]
+
+
+@pytest.mark.parametrize("method, path", [("POST", "/api/avatars/x"), ("POST", "/api/avatars/../settings"), ("POST", "/api/files?x=1"),
+                                          ("PUT", "/api/avatars?name=a.vrm"), ("POST", "/api/avatarsx")])
+def test_nothing_else_may_be_as_big(proxy, mindforge, method, path):
+    assert begin(proxy, path, 2 * MB, method).getresponse().status == 413
+    assert mindforge.asked == []
+
+
+def test_an_avatar_only_from_fridays_own_page(proxy, mindforge):
+    assert begin(proxy, "/api/avatars?name=a.vrm", 10, Origin="http://evil.example").getresponse().status == 403
+    assert mindforge.asked == []
+
+
+def test_an_avatar_is_passed_on_as_it_comes(proxy, mindforge):
+    connection = begin(proxy, "/api/avatars?name=a.vrm", 3 * MB)
+    connection.send(bytes(2 * MB))
+    assert until(lambda: mindforge.arrived >= MB)
+    connection.send(bytes(MB))
+    assert connection.getresponse().status == 200 and len(mindforge.asked[0][3]) == 3 * MB
+
+
+def test_a_page_that_goes_away_breaks_the_upload_off(proxy, mindforge):
+    connection = begin(proxy, "/api/avatars?name=a.vrm", 3 * MB)
+    connection.send(bytes(2 * MB))
+    assert until(lambda: mindforge.arrived >= MB)
+    connection.close()
+    assert until(lambda: mindforge.cut_off == 1) and mindforge.asked == []
+
+
+def test_an_avatar_with_mindforge_away_gets_an_answer(proxy):
+    proxy._target_port = 1
+    response, data = ask(proxy, "/api/avatars?name=a.vrm", "POST", bytes(30 * MB), Origin=proxy.origin)
+    assert response.status == 502 and "answering" in json.loads(data)["detail"]

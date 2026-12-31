@@ -21,8 +21,10 @@ PAGE_PORT = 8766
 CONNECT_TIMEOUT_SECONDS = 5.0
 ANSWER_TIMEOUT_SECONDS = 300.0  # a backup or restore check takes a while
 MAX_BODY_BYTES = 1024 * 1024
-UPLOAD_PATH = "/api/files"  # a picture for her; the only thing that may be big
+UPLOAD_PATH = "/api/files"  # a picture for her
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
+AVATAR_UPLOAD_PATH = "/api/avatars"  # with ?name=
+MAX_AVATAR_BYTES = 100 * 1024 * 1024
 _REQUEST_HEADERS = ("Accept", "Content-Type", "If-None-Match", "If-Modified-Since")
 _ANSWER_HEADERS = ("Content-Type", "Content-Length", "ETag", "Last-Modified", "Cache-Control", "Allow", "X-Content-Type-Options")
 SCREEN_PATH = "/api/qwen/screen"  # Qwen Code's screen, the one WebSocket the page may open here
@@ -75,7 +77,7 @@ class PageProxy:
         sock = socket.create_connection((address, self._target_port), timeout=CONNECT_TIMEOUT_SECONDS)
         return address, paired.secure(sock, CONNECT_TIMEOUT_SECONDS), paired
 
-    def ask(self, method: str, path: str, headers: dict, body: bytes | None, timeout: float = ANSWER_TIMEOUT_SECONDS):
+    def ask(self, method: str, path: str, headers: dict, body: "bytes | _Coming | None", timeout: float = ANSWER_TIMEOUT_SECONDS):
         """(connection, response) from Mindforge. Errors as in open()."""
         address, sock, paired = self.open()
         connection = http.client.HTTPConnection(address, self._target_port)
@@ -99,6 +101,36 @@ class PageProxy:
         if response.status != 200:
             raise ValueError(f"Mindforge answered {response.status}")
         return answer
+
+
+class _Coming:
+    """A body handed on while the page still sends it, so the progress the page
+    shows is how far it really is."""
+
+    def __init__(self, source, size: int):
+        self._source, self._left = source, size
+        self.broken = False  # the page went away in the middle
+
+    def read(self, size: int = -1) -> bytes:
+        piece = b""
+        if self._left:
+            try:
+                piece = self._source.read1(min(self._left, size if size > 0 else 65536))
+            except OSError:
+                pass
+            if not piece:
+                self.broken = True
+                raise ConnectionError("the page stopped sending")
+        self._left -= len(piece)
+        return piece
+
+    def finish(self) -> None:
+        """Take the rest: a page that is still sending hears no answer."""
+        try:
+            while self.read():
+                pass
+        except OSError:
+            pass
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -141,17 +173,28 @@ class _Handler(BaseHTTPRequestHandler):
                 size = int(self.headers.get("Content-Length") or 0)
             except ValueError:
                 size = -1
-            upload = self.command == "POST" and self.path == UPLOAD_PATH
-            if not 0 <= size <= (MAX_UPLOAD_BYTES if upload else MAX_BODY_BYTES):
+            most, too_much = MAX_BODY_BYTES, b'{"detail":"Too much"}'
+            avatar = self.command == "POST" and self.path.partition("?")[0] == AVATAR_UPLOAD_PATH
+            if avatar:
+                most, too_much = MAX_AVATAR_BYTES, b'{"detail":"That file is too big, 100 MB is the most."}'
+            elif self.command == "POST" and self.path == UPLOAD_PATH:
+                most, too_much = MAX_UPLOAD_BYTES, b'{"detail":"That file is too big, 25 MB is the most."}'
+            if not 0 <= size <= most:
                 self.close_connection = True  # what it still sends is not another request
-                self._answer(413, "application/json", b'{"detail":"That file is too big, 25 MB is the most."}' if upload
-                             else b'{"detail":"Too much"}')
+                self._answer(413, "application/json", too_much)
                 return
-            body = self.rfile.read(size)
+            body = _Coming(self.rfile, size) if avatar else self.rfile.read(size)
         headers = {name: self.headers[name] for name in _REQUEST_HEADERS if self.headers.get(name)}
+        if isinstance(body, _Coming):
+            headers["Content-Length"] = str(size)
         try:
             connection, response = self.owner.ask(self.command, self.path, headers, body)
         except (OSError, ValueError, http.client.HTTPException) as exc:
+            if isinstance(body, _Coming):
+                body.finish()
+                if body.broken:
+                    self.close_connection = True
+                    return
             self._problem(str(exc) if type(exc) is ValueError else f"Mindforge isn't answering ({exc}).")
             return
         try:

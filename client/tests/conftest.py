@@ -34,14 +34,22 @@ def server_context(folder):
 class Backend:
     def __init__(self, folder):
         self.key, self.asked, self.new_key = KEY, [], "new-key"
+        self.arrived, self.cut_off = 0, 0  # bytes of the newest body; bodies that never came whole
         self.pending, self.can_switch = None, True  # like Mindforge: a new key counts from its first use
         self.body = json.dumps({"gpu": None, "ram": {}, "cpu": {}}).encode()
         backend = self
 
         class Handler(BaseHTTPRequestHandler):
             def answer(self):
-                size = int(self.headers.get("Content-Length") or 0)
-                backend.asked.append((self.command, self.path, dict(self.headers), self.rfile.read(size)))
+                left, body = int(self.headers.get("Content-Length") or 0), bytearray()
+                while left and (piece := self.rfile.read1(min(left, 65536))):
+                    left -= len(piece)
+                    body += piece
+                    backend.arrived = len(body)
+                if left:
+                    backend.cut_off += 1
+                    return
+                backend.asked.append((self.command, self.path, dict(self.headers), bytes(body)))
                 status = 200
                 sent = self.headers.get("Authorization")
                 if backend.pending and backend.can_switch and sent == f"Bearer {backend.pending}":
