@@ -1,5 +1,5 @@
 // Backups of her memory, and putting one back.
-function startBackupsCard({ root }) {
+function startBackupsCard({ root, cards }) {
   const $ = (id) => root.querySelector("#" + id);
   const bNow = $("backup-now"), bAuto = $("backup-auto"), bTime = $("backup-time"), bKeep = $("backup-keep");
   const bErr = $("backup-error"), bLast = $("backup-last"), bWhere = $("backup-where"), bNext = $("backup-next");
@@ -20,7 +20,7 @@ function startBackupsCard({ root }) {
   }
   function fmtTime(iso) {
     const d = new Date(iso);
-    return isNaN(d) ? String(iso || "—") : d.toLocaleString();
+    return isNaN(d) ? String(iso || "—") : d.toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
   }
   function labelOf(name) {
     const m = /^friday-\d{8}-\d{6}-([a-z-]+)\.dump$/.exec(name);
@@ -44,6 +44,7 @@ function startBackupsCard({ root }) {
     bAuto.setAttribute("aria-checked", sch.enabled ? "true" : "false");
     if (document.activeElement !== bTime && sch.time) bTime.value = sch.time;
     if (document.activeElement !== bKeep && s.keep) bKeep.value = s.keep;
+    cards.summary("backups", (real ? "Last: " + fmtTime(real.time) : "No backups yet") + ", automatic " + (sch.enabled ? "on" : "off"));
     bNext.textContent = sch.enabled && sch.next_run ? "Next backup: " + fmtTime(sch.next_run) : "Automatic backups are off";
     bList.textContent = "";
     dumps.forEach((d) => {
@@ -176,6 +177,10 @@ function startBackupsCard({ root }) {
   }
   function closeRestore() { restorePick = null; restoreReady = false; rPanel.hidden = true; paintBackupButtons(); }
   $("restore-cancel").addEventListener("click", closeRestore);
+  $("backup-restore").addEventListener("click", () => {
+    if (!restoring) { closeRestore(); showErr(rErr, ""); rStatus.hidden = true; loadBackups(); }
+    openPopup("restore", { mayClose: () => !restoring });  // while one runs, its result must not be missed
+  });
 
   function finishRestore(text, isErr) {
     restoring = null;

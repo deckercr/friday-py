@@ -1,5 +1,5 @@
 // The Sound card: this laptop's mic, speakers and mutes. All of it goes through the tray.
-function startSoundCard({ root, tray, visible }) {
+function startSoundCard({ root, tray, visible, cards }) {
   const mute = root.querySelector("#mute-switch");
   const voiceOff = root.querySelector("#voice-switch");
   const restartAudio = root.querySelector("#restart-audio");
@@ -66,6 +66,9 @@ function startSoundCard({ root, tray, visible }) {
     paintMicVolume();
     paintSpeakersVolume();
     trayState();
+    const chosen = (select, volume) => (select.selectedOptions[0] ? select.selectedOptions[0].textContent + (Number.isFinite(volume) ? " " + volume + "%" : "") : "");
+    cards.summary("sound", r ? [chosen(micSelect, r.volume), chosen(speakersSelect, r.speakers_volume)].filter(Boolean).join(", ") : "");
+    cards.problem("sound", status && status !== "working");
   }
   function paintMicVolume() {
     const r = micReport;

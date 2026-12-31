@@ -1,5 +1,5 @@
 // The services behind her: which answer, and the one that can be restarted.
-function startSystemCard({ root }) {
+function startSystemCard({ root, cards }) {
   const svcErr = root.querySelector("#svc-error");
   const restartVoice = root.querySelector("#restart-voice");
 
@@ -19,6 +19,12 @@ function startSystemCard({ root }) {
         el.textContent = typeof text === "string" && text ? text : "—";
         el.title = el.textContent === "—" ? "" : el.textContent;
       });
+      const silent = Array.from(root.querySelectorAll(".svc")).filter((row) => services[row.dataset.svc] === "down").map((row) => row.querySelector(".grow").textContent);
+      const text = silent.length ? "Not answering: " + silent.join(", ") : "All running";
+      root.querySelector("#services-dot").className = "sdot " + (silent.length ? "down" : "up");
+      root.querySelector("#services-line").textContent = silent.length ? text : "Services: all running";
+      cards.summary("system", text);
+      cards.problem("system", silent.length);
     } catch (e) { /* leave the dots as they were */ }
   }
   restartVoice.addEventListener("click", async () => {

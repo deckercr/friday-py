@@ -56,6 +56,9 @@ function startDevicesCard({ root, tray }) {
     if (!devices.devices.length) devList.append(span("hint", "No device is paired."));
     const total = devices.refused.reduce((n, r) => n + r.count, 0);
     refusedLine.textContent = "Refused in the last 24 hours: " + (total || "none");
+    const paired = devices.devices.length;
+    root.querySelector("#devices-dot").className = "sdot " + (paired ? "up" : "off");
+    root.querySelector("#devices-line").textContent = paired + (paired === 1 ? " device" : " devices") + " paired" + (total ? ", " + total + " refused today" : "");
     refusedMore.hidden = !total;
     if (!total) refusedList.hidden = true;
     refusedMore.textContent = refusedList.hidden ? "Details" : "Hide";

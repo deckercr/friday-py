@@ -9,7 +9,9 @@ async function saveOr(errEl, store, change) {
 function startSettings({ root, tray }) {
   let shown = false, timer = null;
   const store = window.fridaySettings;
-  const part = { root, tray, store, visible: () => shown };
+  startPopups({ root });
+  const cards = startCards({ root });
+  const part = { root, tray, store, cards, visible: () => shown };
   const system = startSystemCard(part), devices = startDevicesCard(part);
   startVoiceCard(part);
   startWeatherCard(part);
@@ -25,6 +27,7 @@ function startSettings({ root, tray }) {
       if (on && !timer) { refresh(); timer = setInterval(refresh, 5000); }
       if (!on && timer) { clearInterval(timer); timer = null; }
       if (on) store.load();
+      else cards.done();
     },
   };
 }

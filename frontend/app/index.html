@@ -66,39 +66,107 @@
     </section>
     <section class="pane" id="tab-code" hidden><div class="codelist" id="code-list"></div></section>
     <section class="pane" id="tab-settings" hidden><div class="settings" id="settings">
-      <div class="group">
-        <h3>Voice</h3>
-        <div class="row"><label><input type="radio" name="voice" value="sovits"> GPT-SoVITS</label>
-          <label><input type="radio" name="voice" value="piper"> Piper</label></div>
-        <div class="row"><label for="voice-speed">Speed</label>
-          <input type="range" id="voice-speed" min="0.7" max="1.3" step="0.05" value="0.9">
-          <span id="voice-speed-val">0.90</span></div>
-        <div class="err" id="voice-error" hidden></div>
+      <div class="row cards-top"><span class="grow hint" id="cards-hint" hidden>Drag a card to move it. Half or Full sets its width.</span>
+        <button type="button" class="quiet" id="cards-standard" hidden>Standard layout</button>
+        <button type="button" class="quiet" id="cards-arrange" aria-pressed="false">Arrange</button></div>
+      <div class="cards" id="cards">
+      <section class="card" data-card="sound">
+        <h3><button type="button" class="card-head" aria-expanded="true"><span class="card-name">Sound</span><span class="card-sum"></span><span class="arrow" aria-hidden="true"></span></button></h3>
+        <div class="card-body">
+          <div class="row" id="mic-row"><span class="mdot" id="mic-dot"></span>
+            <span class="grow"><span>Microphone: </span><span id="mic-text">—</span></span>
+            <span class="mlevel"><span class="fill" id="mic-level"></span></span></div>
+          <div class="row"><label class="lab" for="mic-select">Mic</label>
+            <select id="mic-select" class="grow" disabled></select></div>
+          <div class="row"><label class="lab" for="mic-volume">Mic volume</label>
+            <input type="range" id="mic-volume" min="0" max="100" step="1" disabled>
+            <span class="val" id="mic-volume-val">—</span></div>
+          <div class="hint" id="mic-volume-note" hidden></div>
+          <div class="row"><label class="lab" for="speakers-select">Speakers</label>
+            <select id="speakers-select" class="grow" disabled></select></div>
+          <div class="row"><label class="lab" for="speakers-volume">Speaker volume</label>
+            <input type="range" id="speakers-volume" min="0" max="100" step="1" disabled>
+            <span class="val" id="speakers-volume-val">—</span></div>
+          <div class="row wraps"><span class="pair">Mute mic
+            <button type="button" id="mute-switch" class="switch" role="switch" aria-checked="false" aria-label="Mute mic" disabled><span class="knob"></span></button></span>
+            <span class="pair" title="Replies are only written">Mute voice
+            <button type="button" id="voice-switch" class="switch" role="switch" aria-checked="false" aria-label="Mute voice (replies are only written)" disabled><span class="knob"></span></button></span>
+            <span class="grow" id="audio-status"></span>
+            <button type="button" class="quiet" id="restart-audio" disabled>Restart audio</button></div>
+          <div class="hint" id="tray-note" hidden>This needs the tray app.</div>
+        </div>
+      </section>
+      <section class="card" data-card="backups">
+        <h3><button type="button" class="card-head" aria-expanded="true"><span class="card-name">Backups</span><span class="card-sum"></span><span class="arrow" aria-hidden="true"></span></button></h3>
+        <div class="card-body">
+          <div class="row"><span class="grow" id="backup-last">—</span>
+            <button type="button" id="backup-now">Back up now</button></div>
+          <div class="hint" id="backup-where"></div>
+          <div class="row"><span class="grow">Automatic backups</span>
+            <button type="button" id="backup-auto" class="switch" role="switch" aria-checked="false" aria-label="Automatic backups"><span class="knob"></span></button></div>
+          <div class="row wraps"><label for="backup-time">Time</label>
+            <input type="time" id="backup-time" value="03:30">
+            <label for="backup-keep">Keep</label>
+            <input type="number" id="backup-keep" min="3" max="60" value="14">
+            <span class="grow"></span>
+            <button type="button" class="quiet" id="backup-restore">Restore…</button></div>
+          <div class="hint" id="backup-next"></div>
+          <div class="err" id="backup-error" hidden></div>
+        </div>
+      </section>
+      <section class="card" data-card="weather">
+        <h3><button type="button" class="card-head" aria-expanded="true"><span class="card-name">Weather</span><span class="card-sum"></span><span class="arrow" aria-hidden="true"></span></button></h3>
+        <div class="card-body">
+          <div class="row"><span class="grow" id="weather-home">Home: not set</span>
+            <button type="button" class="quiet" data-popup="home">Change…</button></div>
+          <div class="row"><span class="lab">Temperature</span><label><input type="radio" name="temperature" value="f"> °F</label>
+            <label><input type="radio" name="temperature" value="c"> °C</label></div>
+          <div class="row"><span class="lab">Wind speed</span><label><input type="radio" name="wind" value="mph"> mph</label>
+            <label><input type="radio" name="wind" value="kmh"> km/h</label></div>
+          <div class="err" id="weather-error" hidden></div>
+        </div>
+      </section>
+      <section class="card" data-card="voice">
+        <h3><button type="button" class="card-head" aria-expanded="true"><span class="card-name">Voice</span><span class="card-sum"></span><span class="arrow" aria-hidden="true"></span></button></h3>
+        <div class="card-body">
+          <div class="row"><label><input type="radio" name="voice" value="sovits"> GPT-SoVITS</label>
+            <label><input type="radio" name="voice" value="piper"> Piper</label></div>
+          <div class="row"><label class="lab" for="voice-speed">Speed</label>
+            <input type="range" id="voice-speed" min="0.7" max="1.3" step="0.05" value="0.9">
+            <span class="val" id="voice-speed-val">0.90</span></div>
+          <div class="err" id="voice-error" hidden></div>
+        </div>
+      </section>
+      <section class="card" data-card="system">
+        <h3><button type="button" class="card-head" aria-expanded="true"><span class="card-name">System</span><span class="card-sum"></span><span class="arrow" aria-hidden="true"></span></button></h3>
+        <div class="card-body">
+          <div class="row"><span class="sdot" id="services-dot"></span><span class="grow line" id="services-line">—</span>
+            <button type="button" class="quiet" data-popup="services" aria-label="Service details">Details…</button></div>
+          <div class="row"><span class="sdot" id="connection-dot"></span><span class="grow line" id="connection-line">—</span>
+            <button type="button" class="quiet" data-popup="connection" aria-label="Change the connection">Change…</button></div>
+          <div class="row"><span class="sdot" id="devices-dot"></span><span class="grow line" id="devices-line">—</span>
+            <button type="button" class="quiet" data-popup="devices" aria-label="Manage devices and keys">Manage…</button></div>
+        </div>
+      </section>
       </div>
-      <div class="group">
-        <h3>Weather</h3>
-        <div class="row"><span class="grow" id="weather-home">Home: not set</span></div>
-        <div class="row"><input type="text" id="place-q" maxlength="100" placeholder="Search for a town">
-          <button type="button" id="place-search">Search</button></div>
-        <div class="places" id="place-results"></div>
-        <div class="row"><span class="lab">Temperature</span><label><input type="radio" name="temperature" value="f"> °F</label>
-          <label><input type="radio" name="temperature" value="c"> °C</label></div>
-        <div class="row"><span class="lab">Wind</span><label><input type="radio" name="wind" value="mph"> mph</label>
-          <label><input type="radio" name="wind" value="kmh"> km/h</label></div>
-        <div class="err" id="weather-error" hidden></div>
-      </div>
-      <div class="group">
-        <h3>Services</h3>
-        <div class="row svc" data-svc="model"><span class="sdot"></span><span class="grow">Model</span><span class="detail" data-detail="model">—</span></div>
-        <div class="row svc" data-svc="voice"><span class="sdot"></span><span class="grow">Voice server</span>
-          <button type="button" id="restart-voice">Restart</button></div>
-        <div class="row svc" data-svc="embed"><span class="sdot"></span><span class="grow">Embedding</span><span class="detail" data-detail="embed">—</span></div>
-        <div class="row svc" data-svc="database"><span class="sdot"></span><span class="grow">Database</span><span class="detail" data-detail="database">—</span></div>
-        <div class="row svc" data-svc="voiceid"><span class="sdot"></span><span class="grow">Voice ID</span><span class="detail" data-detail="voiceid">—</span></div>
-        <div class="err" id="svc-error" hidden></div>
-      </div>
-      <div class="group" id="connection">
-        <h3>Connection</h3>
+      <dialog id="popup-restore" class="popup" aria-label="Restore a backup">
+        <h2>Restore a backup</h2>
+        <div class="backuplist" id="backup-list"></div>
+        <div class="restorepanel" id="restore-panel" hidden>
+          <div id="restore-which"></div>
+          <div id="restore-now"></div>
+          <div class="warn" id="restore-lost"></div>
+          <div id="restore-forget" class="hint">Anything you asked her to forget stays forgotten.</div>
+          <div id="restore-safety" class="hint">A backup of her memory as it is now is made first, so you can undo this.</div>
+          <div class="row"><button type="button" id="restore-cancel">Cancel</button>
+            <button type="button" id="restore-confirm" disabled>Replace her memory</button></div>
+        </div>
+        <div class="hint" id="restore-status" hidden></div>
+        <div class="err" id="restore-error" hidden></div>
+        <div class="row"><span class="grow"></span><button type="button" class="quiet" data-close>Close</button></div>
+      </dialog>
+      <dialog id="popup-connection" class="popup" aria-label="Connection">
+        <h2>Connection</h2>
         <div class="row"><label><input type="radio" name="server-mode" value="auto" disabled> Automatic</label>
           <label><input type="radio" name="server-mode" value="local" disabled> Local</label>
           <label><input type="radio" name="server-mode" value="remote" disabled> Remote (Tailscale)</label></div>
@@ -114,67 +182,37 @@
           <button type="button" id="server-save" disabled>Save</button></div>
         <div class="hint">Automatic uses Local when it answers, otherwise Remote. A switch starts a new conversation.</div>
         <div class="err" id="server-error" hidden></div>
-      </div>
-      <div class="group" id="devices">
-        <h3>Devices and keys</h3>
+        <div class="row"><span class="grow"></span><button type="button" class="quiet" data-close>Close</button></div>
+      </dialog>
+      <dialog id="popup-devices" class="popup" aria-label="Devices and keys">
+        <h2>Devices and keys</h2>
         <div class="devicelist" id="device-list"></div>
         <div class="hint" id="device-note" hidden></div>
         <div class="row"><span class="grow" id="refused-line">—</span>
           <button type="button" id="refused-more" hidden>Details</button></div>
         <div class="devicelist" id="refused-list" hidden></div>
         <div class="err" id="device-error" hidden></div>
-      </div>
-      <div class="group">
-        <h3>This laptop</h3>
-        <div class="row" id="mic-row"><span class="mdot" id="mic-dot"></span>
-          <span class="grow"><span>Microphone: </span><span id="mic-text">—</span></span>
-          <span class="mlevel"><span class="fill" id="mic-level"></span></span></div>
-        <div class="row"><label for="mic-select">Mic</label>
-          <select id="mic-select" class="grow" disabled></select></div>
-        <div class="row"><label for="mic-volume">Mic volume</label>
-          <input type="range" id="mic-volume" min="0" max="100" step="1" disabled>
-          <span id="mic-volume-val">—</span></div>
-        <div class="hint" id="mic-volume-note" hidden></div>
-        <div class="row"><label for="speakers-select">Speakers</label>
-          <select id="speakers-select" class="grow" disabled></select></div>
-        <div class="row"><label for="speakers-volume">Speaker volume</label>
-          <input type="range" id="speakers-volume" min="0" max="100" step="1" disabled>
-          <span id="speakers-volume-val">—</span></div>
-        <div class="row"><span class="grow">Mute mic</span>
-          <button type="button" id="mute-switch" class="switch" role="switch" aria-checked="false" aria-label="Mute mic" disabled><span class="knob"></span></button></div>
-        <div class="row"><span class="grow">Mute voice <span class="hint">(replies are only written)</span></span>
-          <button type="button" id="voice-switch" class="switch" role="switch" aria-checked="false" aria-label="Mute voice" disabled><span class="knob"></span></button></div>
-        <div class="row"><span class="grow" id="audio-status"></span>
-          <button type="button" id="restart-audio" disabled>Restart audio</button></div>
-        <div class="hint" id="tray-note" hidden>This needs the tray app.</div>
-      </div>
-      <div class="group" id="backups">
-        <h3>Backups</h3>
-        <div class="row"><span class="grow" id="backup-last">—</span>
-          <button type="button" id="backup-now">Back up now</button></div>
-        <div class="hint" id="backup-where"></div>
-        <div class="row"><span class="grow">Automatic backups</span>
-          <button type="button" id="backup-auto" class="switch" role="switch" aria-checked="false" aria-label="Automatic backups"><span class="knob"></span></button></div>
-        <div class="row"><label for="backup-time">Time</label>
-          <input type="time" id="backup-time" value="03:30">
-          <label for="backup-keep" class="keeplabel">Keep</label>
-          <input type="number" id="backup-keep" min="3" max="60" value="14">
-          <span class="grow hint" id="backup-next"></span></div>
-        <div class="err" id="backup-error" hidden></div>
-        <h3>Restore</h3>
-        <div class="backuplist" id="backup-list"></div>
-        <div class="restorepanel" id="restore-panel" hidden>
-          <div id="restore-which"></div>
-          <div id="restore-now"></div>
-          <div class="warn" id="restore-lost"></div>
-          <div id="restore-forget" class="hint">Anything you asked her to forget stays forgotten.</div>
-          <div id="restore-safety" class="hint">A backup of her memory as it is now is made first, so you can undo this.</div>
-          <div class="row"><button type="button" id="restore-cancel">Cancel</button>
-            <button type="button" id="restore-confirm" disabled>Replace her memory</button></div>
-        </div>
-        <div class="hint" id="restore-status" hidden></div>
-        <div class="err" id="restore-error" hidden></div>
-      </div>
+        <div class="row"><span class="grow"></span><button type="button" class="quiet" data-close>Close</button></div>
+      </dialog>
+      <dialog id="popup-services" class="popup" aria-label="Services">
+        <h2>Services</h2>
+        <div class="row svc" data-svc="model"><span class="sdot"></span><span class="grow">Model</span><span class="detail" data-detail="model">—</span></div>
+        <div class="row svc" data-svc="voice"><span class="sdot"></span><span class="grow">Voice server</span>
+          <button type="button" id="restart-voice">Restart</button></div>
+        <div class="row svc" data-svc="embed"><span class="sdot"></span><span class="grow">Embedding</span><span class="detail" data-detail="embed">—</span></div>
+        <div class="row svc" data-svc="database"><span class="sdot"></span><span class="grow">Database</span><span class="detail" data-detail="database">—</span></div>
+        <div class="row svc" data-svc="voiceid"><span class="sdot"></span><span class="grow">Voice ID</span><span class="detail" data-detail="voiceid">—</span></div>
+        <div class="err" id="svc-error" hidden></div>
+        <div class="row"><span class="grow"></span><button type="button" class="quiet" data-close>Close</button></div>
+      </dialog>
+      <dialog id="popup-home" class="popup" aria-label="Home town">
+        <h2>Home town</h2>
+        <div class="row"><input type="text" id="place-q" maxlength="100" placeholder="Search for a town" aria-label="Town">
+          <button type="button" id="place-search">Search</button></div>
+        <div class="places" id="place-results"></div>
+        <div class="err" id="place-error" hidden></div>
+        <div class="row"><span class="grow"></span><button type="button" class="quiet" data-close>Close</button></div>
+      </dialog>
     </div></section>
   </div>
   <aside class="side" id="side">
@@ -214,6 +252,8 @@
 <script src="mind.js"></script>
 <script src="files.js"></script>
 <script src="chat.js"></script>
+<script src="settings/cards.js"></script>
+<script src="settings/popup.js"></script>
 <script src="settings/sound.js"></script>
 <script src="settings/weather.js"></script>
 <script src="settings/voice.js"></script>

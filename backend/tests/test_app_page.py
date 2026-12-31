@@ -237,3 +237,27 @@ def test_pictures_go_nowhere_but_to_friday():
     script = (FRONTEND / "app" / "files.js").read_text()
     assert "http:" not in script and "https:" not in script
     assert ".name" not in script  # a file's name stays on this computer
+
+CARDS = ["sound", "backups", "weather", "voice", "system"]
+
+
+def popup(html, name):
+    return re.search(rf'<dialog id="popup-{name}".*?</dialog>', html, re.S).group(0)
+
+
+def test_page_has_the_cards():
+    html = make_client().get("/app/").text
+    assert re.findall(r'data-card="(\w+)"', html) == CARDS
+    assert 'id="cards-arrange"' in html and 'id="cards-standard"' in html
+
+
+def test_rare_settings_are_in_popups():
+    html = make_client().get("/app/").text
+    inside = {"restore": ("backup-list", "restore-confirm", "restore-status"), "connection": ("server-local", "server-save"),
+              "devices": ("device-list", "refused-list"), "services": ("restart-voice", "svc-error"), "home": ("place-q", "place-results")}
+    for name, ids in inside.items():
+        for one in ids:
+            assert f'id="{one}"' in popup(html, name), (name, one)
+    cards = re.sub(r"<dialog.*?</dialog>", "", html, flags=re.S)
+    for one in ("backup-now", "backup-auto", "mic-volume", "speakers-volume", "mute-switch", "weather-home"):
+        assert f'id="{one}"' in cards, one

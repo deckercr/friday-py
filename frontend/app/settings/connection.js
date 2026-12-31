@@ -31,6 +31,8 @@ function startConnectionCard({ root, tray }) {
         : (server.answering === false ? "Not answering: " : "Connected through ") + place;
     }
     showErr(serverErr, on ? server.error : "");
+    root.querySelector("#connection-dot").className = "sdot " + (!on ? "off" : server.answering === false ? "down" : "up");
+    root.querySelector("#connection-line").textContent = on ? serverStatus.textContent : "Connection: not known without the tray app";
   }
   modeRadios.forEach((r) => r.addEventListener("change", () => {
     if (!r.checked || !tray) return;
