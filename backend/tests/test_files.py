@@ -224,3 +224,11 @@ def test_at_most_two_are_opened_at_once(shelf):
             sender.join()
     assert most == 2
     assert len(shelf.waiting("local")) == 4
+
+
+def test_a_window_opened_again_finds_what_still_waits(shelf):
+    laptop = client(shelf, device=Device("laptop", "aa"))
+    ids = [laptop.post("/api/files", content=b"x").json()["id"] for _ in range(3)]
+    shelf.show("aa", ids[:1], 1)
+    assert laptop.get("/api/files").json() == {"waiting": ids[1:]}
+    assert client(shelf, device=Device("phone", "bb")).get("/api/files").json() == {"waiting": []}

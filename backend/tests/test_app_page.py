@@ -206,3 +206,18 @@ def test_window_asks_about_page_files_each_time_it_opens():
         again = c.get(path, headers={"If-None-Match": first.headers["etag"]})
         assert (again.status_code, again.content) == (304, b""), path
         assert again.headers["cache-control"] == "no-cache", path
+
+
+def test_app_page_can_take_pictures():
+    c = make_client()
+    page = c.get("/app/").text
+    for needle in ('id="file-add"', 'id="file-chips"', 'id="file-pick"'):
+        assert needle in page
+    assert page.index('src="files.js"') < page.index('src="chat.js"') < page.index('src="app.js"')
+    assert c.get("/app/files.js").status_code == 200
+
+
+def test_pictures_go_nowhere_but_to_friday():
+    script = (FRONTEND / "app" / "files.js").read_text()
+    assert "http:" not in script and "https:" not in script
+    assert ".name" not in script  # a file's name stays on this computer

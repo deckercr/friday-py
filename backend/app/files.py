@@ -129,6 +129,11 @@ def files_router(shelf: Shelf, clean: Callable[[bytes], CleanPicture] = clean_pi
             raise HTTPException(409, FULL_TEXT) from None
         return {"id": picture.id, "width": picture.width, "height": picture.height}
 
+    @router.get("/api/files")
+    def waiting(request: Request) -> dict:
+        """For a window opened again: these still go with the next question."""
+        return {"waiting": [p.id for p in shelf.waiting(device_of(request.scope))]}
+
     @router.get("/api/files/{picture_id}")
     def look(picture_id: str, request: Request) -> Response:
         picture = shelf.get(device_of(request.scope), picture_id)
