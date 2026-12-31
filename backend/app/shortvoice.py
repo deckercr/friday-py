@@ -1,0 +1,101 @@
+"""Whose voice a short phrase is. Under 1.5 s of speech a voice isn't scored like
+a sentence is, but it can still be compared, and several phrases together make
+enough. The audio kept for that is in memory only."""
+import logging
+import threading
+import time
+from dataclasses import dataclass
+
+from app.voiceid import (
+    MIN_SCORE_SPEECH_SECONDS, PROVISIONAL_MATCH_SCORE, ShortVoice, VoiceMatch, voiced_audio,
+)
+
+logger = logging.getLogger(__name__)
+
+MIN_SHORT_SECONDS = 0.5   # the voice service takes no less
+SHORT_MATCH = 0.60        # one phrase alone; never below the person's own strong level
+SHORT_OTHER = 0.15        # below this it is nobody she knows
+ADD_UP_SECONDS = 120.0
+MOST_SECONDS = 6.0
+_BETWEEN = 0.35
+
+
+@dataclass(frozen=True)
+class _Phrase:
+    turn_id: int | None
+    at: float
+    mic: str
+    audio: bytes
+    seconds: float
+
+
+class ShortVoices:
+    """One session's short phrases. `check` blocks and runs on threads."""
+
+    def __init__(self, voiceid, clock=time.monotonic):
+        self._voiceid = voiceid
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._phrases: list[_Phrase] = []
+
+    def clear(self) -> None:
+        with self._lock:
+            self._phrases = []
+
+    def check(self, pcm: bytes, mic: str, limit: float, turn_id: int | None,
+              expected: int | None) -> ShortVoice | None:
+        """What the phrase sounds like, given who spoke last (`expected`). None when
+        it holds too little speech or the comparison fails. Never raises."""
+        try:
+            return self._check(pcm, mic, limit, turn_id, expected)
+        except Exception:
+            logger.exception("a short phrase could not be compared")
+            return None
+
+    def _check(self, pcm, mic, limit, turn_id, expected) -> ShortVoice | None:
+        audio, seconds = voiced_audio(pcm, limit)
+        if seconds < MIN_SHORT_SECONDS:
+            return None
+        match = self._voiceid.compare(audio, seconds, mic)
+        if match.reason != "scored" or match.best_score is None:
+            return None
+        verdict = _verdict(match, expected)
+        if verdict == "other":
+            self.clear()
+        elif verdict != "match":
+            together = self._add(_Phrase(turn_id, self._clock(), mic, audio, seconds))
+            total = sum(p.seconds for p in together)
+            if len(together) > 1 and total >= MIN_SCORE_SPEECH_SECONDS:
+                summed = self._voiceid.compare(b"".join(p.audio for p in together), total, mic)
+                if summed.known:
+                    return _short(summed, "match", added_up=True)
+        return _short(match, verdict)
+
+    def _add(self, phrase: _Phrase) -> list[_Phrase]:
+        """The phrases that may be one voice, this one last. A turn judged again
+        (a draft, then the whole turn) replaces its earlier audio."""
+        with self._lock:
+            kept = [p for p in self._phrases if p.mic == phrase.mic and phrase.at - p.at <= ADD_UP_SECONDS
+                    and (phrase.turn_id is None or p.turn_id != phrase.turn_id)]
+            kept.append(phrase)
+            while len(kept) > 1 and sum(p.seconds for p in kept) > MOST_SECONDS:
+                kept.pop(0)
+            self._phrases = kept
+            return list(kept)
+
+
+def _verdict(match: VoiceMatch, expected: int | None) -> str:
+    strong = match.strong_level if match.strong_level is not None else PROVISIONAL_MATCH_SCORE
+    between = match.between_level if match.between_level is not None else _BETWEEN
+    if match.best_score < SHORT_OTHER:
+        return "other"
+    if expected is not None and match.best_person_id != expected:
+        return "other" if match.best_score >= between else "unclear"
+    if match.best_score >= max(SHORT_MATCH, strong):
+        return "match" if expected is not None else "probably"
+    return "unclear"
+
+
+def _short(match: VoiceMatch, verdict: str, added_up: bool = False) -> ShortVoice:
+    return ShortVoice(verdict, match.best_person_id, match.best_name, match.best_score,
+                      match.speech_seconds, added_up)

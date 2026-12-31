@@ -67,6 +67,19 @@ class VoiceIdClient:
 
 
 @dataclass(frozen=True)
+class ShortVoice:
+    """What a phrase too short to score sounded like (see shortvoice.py)."""
+    # "match": their voice. "probably": like theirs, but nobody was known before.
+    # "other": someone else's. "unclear": can't be told.
+    verdict: str
+    person_id: int | None
+    name: str | None
+    score: float
+    seconds: float
+    added_up: bool  # told from several phrases together
+
+
+@dataclass(frozen=True)
 class VoiceMatch:
     reason: str  # "scored" | "too_short" | "unavailable" | "no_prints"
     speech_seconds: float
@@ -81,6 +94,8 @@ class VoiceMatch:
     embedding: list[float] | None = None
     strong_level: float | None = None
     between_level: float | None = None
+    # Only for reason "too_short", which everything else treats as not scored.
+    short: ShortVoice | None = None
 
     def __post_init__(self):
         if self.scores is None:

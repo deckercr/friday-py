@@ -1,0 +1,152 @@
+import numpy as np
+import pytest
+
+from app.shortvoice import ADD_UP_SECONDS, ShortVoices
+from app.voiceid import VoiceMatch
+
+CHUNK = 1280  # 0.08 s
+
+
+def pcm(level: int, seconds: float) -> bytes:
+    return np.full(CHUNK * round(seconds / 0.08), level, dtype="<i2").tobytes()
+
+
+class Clock:
+    t = 0.0
+
+    def __call__(self):
+        return self.t
+
+
+class Voice:
+    """Scores audio by its loudness: {level: (person, score)}. More than 1.5 s of
+    it (phrases added up) scores `together`."""
+
+    def __init__(self, levels, together=(1, 0.62), strong=0.50):
+        self.levels, self.together, self.strong, self.asked = levels, together, strong, []
+
+    def compare(self, audio, seconds, mic):
+        self.asked.append(round(seconds, 2))
+        person, score = self.together if seconds >= 1.5 else self.levels[int(np.frombuffer(audio, dtype="<i2").max())]
+        if person is None:
+            return VoiceMatch("unavailable", seconds, mic)
+        return VoiceMatch("scored", seconds, mic, best_person_id=person, best_name=f"P{person}", best_score=score,
+                          scores={person: score}, strong_level=self.strong, between_level=0.35)
+
+
+HIS, UNCLEAR, HERS, NOBODY, DOWN = 1000, 1100, 1200, 1300, 1400
+LEVELS = {HIS: (1, 0.70), UNCLEAR: (1, 0.40), HERS: (2, 0.55), NOBODY: (1, 0.10), DOWN: (None, None)}
+
+
+def ears(**kw):
+    clock, voice = Clock(), Voice(LEVELS, **kw)
+    short = ShortVoices(voice, clock)
+    turns = iter(range(100, 200))
+
+    def check(level, seconds=0.8, mic="a", turn=None, expected=1):
+        return short.check(pcm(level, seconds), mic, 300, next(turns) if turn is None else turn, expected)
+
+    return clock, voice, short, check
+
+
+def test_a_phrase_like_the_last_speaker_matches():
+    *_, check = ears()
+    heard = check(HIS)
+    assert (heard.verdict, heard.person_id, heard.name, heard.score, heard.added_up) == ("match", 1, "P1", 0.70, False)
+    assert heard.seconds == pytest.approx(0.8)
+
+
+def test_the_limit_is_never_below_their_own_strong_level():
+    *_, check = ears(strong=0.75)
+    assert check(HIS).verdict == "unclear"
+
+
+def test_another_known_voice_is_other():
+    *_, check = ears()
+    assert check(HERS).verdict == "other"
+
+
+def test_a_voice_like_nobody_is_other():
+    *_, check = ears()
+    assert check(NOBODY).verdict == check(NOBODY, expected=None).verdict == "other"
+
+
+def test_nobody_yet_and_a_good_match_is_probably():
+    *_, check = ears()
+    assert check(HIS, expected=None).verdict == "probably"
+    *_, check = ears()
+    assert check(UNCLEAR, expected=None).verdict == "unclear"
+
+
+def test_unclear_phrases_add_up_to_a_match():
+    _, voice, _, check = ears()
+    assert check(UNCLEAR).verdict == "unclear"
+    heard = check(UNCLEAR)
+    assert (heard.verdict, heard.person_id, heard.score, heard.added_up) == ("match", 1, 0.62, True)
+    assert voice.asked == [0.8, 0.8, 1.6]
+
+
+def test_an_opening_is_confirmed_by_added_up_phrases():
+    *_, check = ears()
+    assert check(HIS, expected=None).verdict == "probably"
+    heard = check(HIS, expected=None)
+    assert (heard.verdict, heard.added_up) == ("match", True)
+
+
+def test_added_up_phrases_need_the_normal_strong_level():
+    *_, check = ears(together=(1, 0.45))
+    check(UNCLEAR)
+    assert check(UNCLEAR).verdict == "unclear"
+
+
+def test_a_turn_judged_twice_counts_once():
+    _, voice, _, check = ears()
+    for _ in range(3):
+        check(UNCLEAR, turn=5)
+    assert max(voice.asked) == 0.8
+
+
+def test_another_voice_starts_the_collection_again():
+    for other in (HERS, NOBODY):
+        _, voice, _, check = ears()
+        check(UNCLEAR), check(other), check(UNCLEAR)
+        assert max(voice.asked) == 0.8
+
+
+def test_other_microphones_and_old_phrases_dont_add_up():
+    clock, voice, _, check = ears()
+    check(UNCLEAR), check(UNCLEAR, mic="b")
+    clock.t = ADD_UP_SECONDS + 1
+    check(UNCLEAR, mic="b")
+    assert max(voice.asked) == 0.8
+
+
+def test_a_cleared_collection_is_empty():
+    _, voice, short, check = ears()
+    check(UNCLEAR)
+    short.clear()
+    check(UNCLEAR)
+    assert max(voice.asked) == 0.8
+
+
+def test_no_more_than_the_newest_six_seconds_are_compared():
+    _, voice, _, check = ears(together=(1, 0.40))
+    for _ in range(12):
+        check(UNCLEAR)
+    assert max(voice.asked) <= 6.0
+
+
+def test_too_little_sound_is_not_compared():
+    _, voice, _, check = ears()
+    assert check(HIS, seconds=0.4) is None and voice.asked == []
+
+
+def test_a_service_that_is_down_says_nothing():
+    *_, check = ears()
+    assert check(DOWN) is None
+
+
+def test_a_comparison_that_breaks_says_nothing():
+    _, voice, _, check = ears()
+    voice.compare = None
+    assert check(HIS) is None
