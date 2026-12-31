@@ -176,6 +176,11 @@ class VoiceId:
         audio, seconds = voiced_audio(pcm, limit)
         if seconds < MIN_SCORE_SPEECH_SECONDS:
             return VoiceMatch("too_short", seconds, mic)
+        return self.compare(audio, seconds, mic)
+
+    def compare(self, audio: bytes, seconds: float, mic: str) -> VoiceMatch:
+        """How well voiced audio of any length (the service takes 0.5 s and up) fits
+        the voices she knows. Blocking; never raises."""
         try:
             embedding = self._client.embed(audio)
         except Exception as error:

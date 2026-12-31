@@ -164,6 +164,13 @@ def test_identify_levels_failure_uses_defaults(caplog):
     assert "match levels" in caplog.text
 
 
+def test_compare_scores_audio_of_any_length():
+    voice = VoiceId(FakeClient(unit(1)), FakePrints([print_(1, unit(1))]))
+    match = voice.compare(pcm(1000, 8), 0.64, "yeti")
+    assert (match.reason, match.best_person_id, match.speech_seconds) == ("scored", 1, 0.64)
+    assert VoiceId(FakeClient(fail=True), FakePrints([])).compare(b"", 0.6, "yeti").reason == "unavailable"
+
+
 def test_pieces_score_each_second_and_skip_silence():
     client = FakeClient(unit(1.0))
     voice = VoiceId(client, FakePrints([print_(1, unit(1.0))]))
