@@ -156,6 +156,8 @@ body { background: var(--page); color: var(--text); font: 13px system-ui, sans-s
 .popup[open] { display: flex; flex-direction: column; gap: 10px; }
 .popup::backdrop { background: rgba(8, 10, 14, .75); }
 .popup h2 { margin: 0; font-size: 15px; }
+#avatar-list { display: flex; flex-direction: column; gap: 8px; }
+.settings progress { height: 8px; min-width: 0; accent-color: var(--menu-edge); }
 .swatches { display: inline-flex; gap: 5px; }
 .swatches i, .picks i { width: 15px; height: 15px; border-radius: 4px; border: 1px solid #ffffff66; flex: none; }
 .color-tools { display: flex; gap: 16px; align-items: center; flex-wrap: wrap; }

@@ -15,6 +15,7 @@ function startSettings({ root, tray }) {
   const system = startSystemCard(part), devices = startDevicesCard(part);
   startVoiceCard(part);
   startColorsCard(part);
+  const avatar = startAvatarCard(part);
   startWeatherCard(part);
   startConnectionCard(part);
   const watching = [startSoundCard(part), startBackupsCard(part)];
@@ -27,7 +28,7 @@ function startSettings({ root, tray }) {
       watching.forEach((card) => card.setVisible(on));
       if (on && !timer) { refresh(); timer = setInterval(refresh, 5000); }
       if (!on && timer) { clearInterval(timer); timer = null; }
-      if (on) store.load();
+      if (on) { store.load(); avatar.refresh(); }
       else cards.done();
     },
   };

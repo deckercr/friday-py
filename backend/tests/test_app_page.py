@@ -238,7 +238,7 @@ def test_pictures_go_nowhere_but_to_friday():
     assert "http:" not in script and "https:" not in script
     assert ".name" not in script  # a file's name stays on this computer
 
-CARDS = ["sound", "backups", "weather", "colors", "voice", "system"]
+CARDS = ["sound", "avatar", "backups", "weather", "colors", "voice", "system"]
 
 
 def popup(html, name):
@@ -275,3 +275,19 @@ def test_page_colors_have_names():
     scripts = re.findall(r'<script src="([^"]+)"', html)
     assert scripts[0] == "theme.js" and html.index("theme.js") < html.index("<body>")
     assert 'id="color-tools"' in popup(html, "colors")
+
+
+def test_page_has_the_avatar_card():
+    html = make_client().get("/app/").text
+    card = re.search(r'<section class="card" data-card="avatar">.*?</section>', html, re.S).group(0)
+    assert re.search(r'<input type="file" id="avatar-pick" accept="\.vrm"', card)
+    for name in ("avatar-choose", "avatar-saved", "view-save", "view-reset"):
+        assert f'id="{name}"' in card, name
+    assert re.search(r'id="idle" min="0" max="100"', card) and re.search(r'id="mouth" min="50" max="300" step="10"', card)
+    assert 'id="avatar-list"' in popup(html, "avatars")
+
+
+def test_motion_module_is_served():
+    c = make_client()
+    assert 'from "./motion.js"' in c.get("/app/avatar.js").text
+    assert "export class Motion" in c.get("/app/motion.js").text

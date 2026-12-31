@@ -97,6 +97,21 @@
           <div class="hint" id="tray-note" hidden>This needs the tray app.</div>
         </div>
       </section>
+      <section class="card" data-card="avatar">
+        <h3><button type="button" class="card-head" aria-expanded="true"><span class="card-name">Avatar</span><span class="card-sum"></span><span class="arrow" aria-hidden="true"></span></button></h3>
+        <div class="card-body">
+          <div class="row wraps"><span class="lab">Avatar file</span><span class="grow line" id="avatar-name"></span>
+            <button type="button" id="avatar-choose">Choose a VRM file…</button><button type="button" class="quiet" id="avatar-saved">Saved avatars…</button>
+            <input type="file" id="avatar-pick" accept=".vrm" hidden></div>
+          <div class="row" id="avatar-sending" hidden><progress class="grow" id="avatar-progress" max="100" value="0" aria-label="Sending the avatar"></progress>
+            <span class="val" id="avatar-percent"></span><button type="button" class="quiet" id="avatar-cancel">Cancel</button></div>
+          <div class="err" id="avatar-error" role="status" hidden></div>
+          <div class="row wraps"><span class="lab">Default view</span><span class="grow hint">Drag her, or scroll on her to zoom, then save.</span>
+            <button type="button" id="view-save" disabled>Save this view</button><button type="button" class="quiet" id="view-reset">Reset</button></div>
+          <div class="row"><label class="lab" for="idle">Idle movement</label><input type="range" id="idle" min="0" max="100" step="1"><span class="val" id="idle-val"></span></div>
+          <div class="row"><label class="lab" for="mouth">Mouth opening</label><input type="range" id="mouth" min="50" max="300" step="10"><span class="val" id="mouth-val"></span></div>
+        </div>
+      </section>
       <section class="card" data-card="backups">
         <h3><button type="button" class="card-head" aria-expanded="true"><span class="card-name">Backups</span><span class="card-sum"></span><span class="arrow" aria-hidden="true"></span></button></h3>
         <div class="card-body">
@@ -215,6 +230,12 @@
         <div class="err" id="svc-error" hidden></div>
         <div class="row"><span class="grow"></span><button type="button" class="quiet" data-close>Close</button></div>
       </dialog>
+      <dialog id="popup-avatars" class="popup" aria-label="Saved avatars">
+        <h2>Saved avatars</h2>
+        <div id="avatar-list"></div>
+        <div class="err" id="avatars-error" role="status" hidden></div>
+        <div class="row"><span class="grow"></span><button type="button" class="quiet" data-close>Close</button></div>
+      </dialog>
       <dialog id="popup-colors" class="popup" aria-label="Colors">
         <h2>Colors</h2>
         <div id="colors-popup"><div class="color-tools" id="color-tools">
@@ -281,6 +302,7 @@
 <script src="settings/sound.js"></script>
 <script src="settings/weather.js"></script>
 <script src="settings/colors.js"></script>
+<script src="settings/avatar-card.js"></script>
 <script src="settings/voice.js"></script>
 <script src="settings/system.js"></script>
 <script src="settings/connection.js"></script>
