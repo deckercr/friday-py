@@ -33,13 +33,18 @@ function startChat({ chat, input, send, light, speaker, codeTab, mind = null, fi
 
   // A picture gets its height only once it is there, which would push the
   // newest message out of sight.
-  let following = true, lastTop = 0;
+  let following = true, lastTop = 0, lastHeight = 0;
   chat.addEventListener("scroll", () => {
     if (chat.scrollHeight - chat.scrollTop - chat.clientHeight < 40) following = true;
-    else if (chat.scrollTop < lastTop) following = false; // they scrolled up; it didn't just grow
+    // Only the user scrolls up while nothing in it changes its height.
+    else if (chat.scrollTop < lastTop && chat.scrollHeight === lastHeight) following = false;
+    else if (following) follow();
     lastTop = chat.scrollTop;
+    lastHeight = chat.scrollHeight;
   });
-  chat.addEventListener("load", () => { if (following) chat.scrollTop = chat.scrollHeight; }, true);
+  const follow = () => { if (following) chat.scrollTop = chat.scrollHeight; };
+  chat.addEventListener("load", follow, true);
+  new ResizeObserver(follow).observe(chat); // the previews above the field make it shorter
 
   function bubble(kind, text) {
     const el = document.createElement("div");

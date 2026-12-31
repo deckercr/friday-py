@@ -193,6 +193,7 @@ function addPictures(bubble, ids) {
       gone.dataset.id = id;
       gone.textContent = "picture no longer kept";
       open.replaceWith(gone);
+      gone.dispatchEvent(new Event("load")); // its height changed, as when a picture comes in
     });
     open.addEventListener("click", () => showFullSize(id, open));
     open.appendChild(img);
