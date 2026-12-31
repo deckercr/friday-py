@@ -228,3 +228,26 @@ def test_a_bare_apostrophe_s_name_claim_is_caught():
         assert t.check(s) == "claim", s
     t.ran("set_my_name")
     assert t.check("Your name's set to Rick.") is None
+
+
+def test_figures_read_from_a_picture_pass():
+    sentences = ("It's 45 degrees on the display.", "The match score is 73 percent.")
+    truth = TruthCheck(["What does it say?"])
+    assert [truth.check(s) for s in sentences] == ["weather", "voice"]
+    truth.reads_picture = True
+    assert [truth.check(s) for s in sentences] == [None, None]
+
+
+def test_a_time_read_from_a_picture_passes():
+    truth = TruthCheck(["What time is on that clock in the photo?"], ["Now: Tuesday, 3:15 PM"])
+    truth.about_time = True
+    assert truth.check("It's 11:52 on that clock.") == "time"
+    truth.reads_picture = True
+    assert truth.check("It's 11:52 on that clock.") is None
+
+
+def test_a_picture_backs_no_claim_of_a_change():
+    truth = TruthCheck(["Mute it?"])
+    truth.reads_picture = truth.about_mute = True
+    assert truth.check("I've muted the mic.") == "claim"
+    assert truth.check("I've asked Qwen Code to fix it.") == "work"

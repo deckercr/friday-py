@@ -307,6 +307,7 @@ class TruthCheck:
         self._forecast = False  # a source holds real weather
         self.about_pane = False  # the user spoke of Qwen Code now: "it's open" is a claim
         self.about_mute = False  # the user spoke of muting her voice or the mic
+        self.reads_picture = False  # she has a picture before her: its figures aren't live ones
         self.about_work = False  # this turn is about Qwen Code: "the tests pass" is a claim
         for text in sources:
             self.add(text)
@@ -380,11 +381,11 @@ class TruthCheck:
         source backs, "claim" when it says a voice change happened that no tool
         did this turn, "work" when it says something of Qwen Code's work that no
         report backs, else None."""
-        live = self._live_kind(sentence)
+        live = self._live_kind(sentence) if not self.reads_picture else None
         if live is not None:
             return live
         sentence = words_to_digits(sentence)
-        kind = self._figure_kind(sentence)
+        kind = self._figure_kind(sentence) if not self.reads_picture else None
         if kind is not None:
             return kind
         if sentence.rstrip().endswith("?"):

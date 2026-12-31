@@ -273,7 +273,7 @@ def level_tools(levels, clock: Callable[[], float] = time.monotonic,
                                        "description": "A fraction from 0 to 1, e.g. 0.51 for 51%."},
                              "scope": _SCOPE},
               "required": ["level", "value"]},
-             propose, note="checked voice levels"),
+             propose, note="checked voice levels", proposes=True),
         Tool("confirm_match_level",
              "Confirm the pending match level proposal (shown as 'Waiting for confirmation'), "
              "on a later turn than it was proposed.",

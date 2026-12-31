@@ -33,6 +33,8 @@ class HandOver(Exception):
 class ToolContext:
     typed: bool = False
     draft: bool = False
+    # She has the user's pictures before her: nothing that changes something may run.
+    looking: bool = False
     # Blocking (<= 1 s) look at this turn's voice match; None = not confirmed.
     speaker: Callable[[], "VoiceMatch | None"] | None = None
     session: object | None = None  # the VoiceSession
@@ -63,6 +65,7 @@ class Tool:
     handler: Callable[[dict, ToolContext], str]
     timeout_s: float = 5.0
     changes_state: bool = False
+    proposes: bool = False  # changes nothing yet, but the user's next "yes" would
     note: str = ""
     typed_ok: bool = False  # a typed message may use it although it changes something
     thinks: bool = False  # never called without reasoning first
@@ -107,12 +110,18 @@ class ToolBox:
             return self
         return ToolBox([t for t in self._tools.values() if t.name != name], work=self.work)
 
-    def schemas(self, typed: bool) -> list[dict]:
-        return self._schemas(lambda t: not typed or t.typed_ok or not t.changes_state)
+    def schemas(self, typed: bool, looking: bool = False) -> list[dict]:
+        return self._schemas(lambda t: (not typed or t.typed_ok or not t.changes_state)
+                             and not (looking and self._leads_to_change(t)))
 
-    def lookups(self) -> list[dict]:
+    def lookups(self, looking: bool = False) -> list[dict]:
         """The tools that only look up live figures."""
-        return self._schemas(lambda t: t.backs_figures and not t.changes_state)
+        return self._schemas(lambda t: t.backs_figures and not t.changes_state
+                             and not (looking and self._leads_to_change(t)))
+
+    @staticmethod
+    def _leads_to_change(tool: Tool) -> bool:
+        return tool.changes_state or tool.proposes
 
     def _schemas(self, wanted: Callable[[Tool], bool]) -> list[dict]:
         return [
@@ -159,6 +168,8 @@ class ToolBox:
         reason = _validate(tool.parameters, args)
         if reason:
             return f"Invalid arguments for {name}: {reason}.", "error"
+        if ctx.looking and self._leads_to_change(tool):
+            return "Nothing can be changed or started while you look at a picture.", "refused"
         if tool.changes_state and ctx.typed and not tool.typed_ok:
             return "That can't be done from a typed message.", "refused"
 
