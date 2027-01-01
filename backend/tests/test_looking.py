@@ -2,7 +2,7 @@ import copy
 
 import pytest
 
-from app.looking import LOOK_AGAIN_SECONDS, STUB, apart_from_questions, asks_for_change, looks, names_a_file, names_a_picture, without_pictures
+from app.looking import LOOK_AGAIN_SECONDS, STUB, apart_from_questions, asks_for_change, looks, names_a_file, names_a_picture, names_the_screen, without_pictures
 from app.memory.corrections import wants_correction
 from app.server import _Said, forced_tool
 from app.skills import QWEN, skills_for
@@ -232,3 +232,28 @@ def test_talk_about_a_document_is_no_change(text):
 def test_orders_still_count_beside_a_document(name):
     for text in (f"{EXAMPLES[name]} It's in the document.", f"I read the contract. {EXAMPLES[name]}"):
         assert change(apart_from_questions(text, answered=False), waiting=name.startswith("confirm")), text
+
+
+@pytest.mark.parametrize("words, asked", [
+    ("Look at my screen.", True), ("Friday, can you see my screen?", True), ("What's this error on my screen?", True),
+    ("Read what's on the screen.", True), ("Take a screenshot.", True), ("What do you see on my screen now?", True),
+    ("Look at my screen again.", True), ("Check my screen, please.", True), ("Explain the chart on my screen.", True),
+    ("Can you take a look at my screen?", True), ("Could you please take a screenshot and tell me what's wrong?", True),
+    ("I don't get it. Look at my screen.", True), ("I don't understand this error, can you look at my screen?", True),
+    ("Look at my computer screen.", True), ("Is there a typo on my screen?", True), ("What’s on my screen?", True),
+    ("My screen is broken.", False), ("How do I clean my screen?", False), ("Turn the screen off.", False),
+    ("Show me Qwen's screen.", False), ("What's on Qwen Code's screen?", False), ("How do I take a screenshot?", False),
+    ("Don't look at my screen.", False), ("What was in the screenshot?", False), ("What's on TV?", False),
+    ("Please never look at my screen.", False), ("You don't have to look at my screen.", False),
+    ("Can you look at my screen protector order?", False), ("Did you look at my screen?", False),
+    ("Stop looking at my screen.", False), ("There is a scratch on my screen.", False), ("I took a screenshot.", False),
+    ("What size is my screen?", False), ("How do I get a dead pixel off my screen?", False),
+    ("There's an error on my screen. What does it mean?", True), ("Why don't you look at my screen?", True),
+    ("Look at my screen and ask Qwen Code to fix it.", True), ("Do you see my screen?", True),
+    ("Tell me what's on my screen.", True), ("Take another screenshot.", True),
+    ("Look at my screen size in the shop.", False), ("Can you put the clock on my screen?", False),
+    ("Look at the screen of my phone.", False), ("What is Qwen doing on the screen?", False),
+    ("There is a scratch on my screen. Is that bad?", False),
+])
+def test_what_asks_for_a_look_at_the_screen(words, asked):
+    assert names_the_screen(words) is asked

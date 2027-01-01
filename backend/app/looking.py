@@ -116,6 +116,40 @@ def names_a_file(text: str) -> bool:
     return names_a_picture(text) or bool(_DOCUMENT.search(_NO_DOCUMENT.sub(" ", text)))
 
 
+# A look at the laptop's own screen. Not Qwen Code's, a phone's, or a thing that is bought.
+_SCREEN = (r"(?:my|the|this)\s+(?:(?:computer|laptop|whole|entire|desktop)\s+)?screen\b"
+           r"(?!\s+(?:size|protector|saver|time|resolution|brightness|settings?)\b|\s+(?:of|on|from)\s+(?:qwen|(?:my|the|his|her)\s+(?:phone|tv|tablet|watch))\b)")
+_LOOK = r"(?:(?:take|have)\s+(?:a|another)\s+(?:\w+\s+)?look\s+at|look\s+at|see|check|read|explain|describe|view)"
+_LOOK_AT_SCREEN = re.compile(
+    rf"(?:{_ORDER}|\bdo\s+you\s+){_LOOK}\s+{_SCREEN}"
+    rf"|{_ORDER}(?:take|grab|get)\s+(?:a|another|one\s+more)\s+(?:\w+\s+)?screenshot\b", _I)
+_ON_SCREEN = re.compile(rf"\bon\s+{_SCREEN}", _I)
+_TELL = re.compile(rf"{_ORDER}(?:{_LOOK}|tell\s+me|translate|summari[sz]e|solve|answer|find|help\s+me)\b", _I)
+_SHOWN_THERE = re.compile(r"\b(?:errors?|messages?|warnings?|text|code|pop-?ups?|dialogs?|windows?)\b", _I)
+_NO_LOOK = re.compile(
+    r"\bhow\s+(?:do|can|could|would|should|did)\s+(?:i|you|we)\b"
+    r"|\b(?:don'?t|do\s+not|never|not|without|stop|quit|no\s+need)\b[^,;]*$"
+    r"|\bqwen\b[^,;]*$"
+    r"|\b(?:put|show|display|open|move|turn|keep|make)\b[^,;]*$", _I)
+
+
+def names_the_screen(text: str) -> bool:
+    """The user's own words ask for a look at the laptop's screen, now."""
+    parts = re.findall(r"[^.?!]+[.?!]*", re.sub(r"\bwhy\s+don't\s+you\b", "please", text.replace("’", "'"), flags=_I))
+    for at, part in enumerate(parts):
+        found = _LOOK_AT_SCREEN.search(part)
+        if found is not None and not _NO_LOOK.search(part[:found.start()] + " "):
+            return True
+        there = _ON_SCREEN.search(part)
+        if there is None or _NO_LOOK.search(part[:there.start()]):
+            continue
+        # "There's an error on my screen. What does it mean?"
+        asked_next = bool(_SHOWN_THERE.search(part)) and any(p.rstrip().endswith("?") and points_back(p) for p in parts[at + 1:])
+        if part.rstrip().endswith("?") or _QUESTION.search(part) or _TELL.search(part) or asked_next:
+            return True
+    return False
+
+
 def points_back(text: str) -> bool:
     """"Remember that": right after a picture that is what the picture says."""
     return bool(_POINTS_BACK.search(text))
