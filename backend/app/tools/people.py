@@ -1,6 +1,7 @@
 """Tools about people: who is talking, privacy from the admin, guests, removal.
 Code checks who is speaking, so she can't be talked past the rules."""
 import logging
+import re
 import time
 from datetime import datetime, timezone
 from typing import Callable
@@ -14,19 +15,25 @@ EXPIRES_SECONDS = 120
 MAX_FACTS = 20
 MAX_NAME = 40
 NOT_CONFIRMED_TEXT = "I couldn't confirm your voice this time; please say it again."
+TOO_SHORT_TEXT = "That was too short to be sure of your voice; please ask again in a longer sentence."
 STOPPED_TEXT = "Stopped."
 PRIVATE_TEXT = "Their memories are private."
 logger = logging.getLogger(__name__)
 
 
-def strong_speaker(ctx: ToolContext, allow_guest: bool = False, people=None) -> int:
+def strong_speaker(ctx: ToolContext, allow_guest: bool = False, people=None,
+                   own: str | None = None) -> int:
     """The turn's speaker when sure of the voice (strong; a guest where allowed).
     A turn too short to score uses the session's last scored voice from the last
-    2 minutes if that was a sure match."""
+    2 minutes if that was a sure match, unless `own` is given: then the turn's own
+    voice must be sure, and `own` is what a too-short turn is told. That is for what
+    is private or can't be undone, as anyone can say a quick "yes"."""
     identity = ctx.identity() if ctx.identity else None
     if identity is None or identity.speaker_id is None:
         raise ToolFailed(NOT_CONFIRMED_TEXT)
     if identity.source == "short":
+        if own is not None:
+            raise ToolFailed(own)
         earlier = getattr(ctx.session, "previous_voice", None)
         match = earlier(EXPIRES_SECONDS) if earlier is not None else None
         if match is None or not match.known or match.best_person_id is None:
@@ -60,7 +67,7 @@ def look_up_person_tool(recall) -> Tool:
                  "required": ["who"]}, look_up, thinks=True)
 
 
-def people_tools(store, prints, people, clock: Callable[[], float] = time.monotonic) -> list[Tool]:
+def people_tools(store, people, clock: Callable[[], float] = time.monotonic) -> list[Tool]:
     def find(name: str, ctx: ToolContext, speaker: int | None = None) -> int:
         """A person by name (case-insensitive), never the shared unknown person.
         "me" is the speaker; "the guest" is the most recent guest of this session."""
@@ -92,7 +99,7 @@ def people_tools(store, prints, people, clock: Callable[[], float] = time.monoto
         return identity_line(identity) + score
 
     def set_admin_can_see(args: dict, ctx: ToolContext) -> str:
-        speaker = strong_speaker(ctx, allow_guest=True, people=people)
+        speaker = strong_speaker(ctx, allow_guest=True, people=people, own=TOO_SHORT_TEXT)
         target = find(args["person"], ctx, speaker)
         on = args["on"]
         if target == PRIMARY_PERSON_ID:
@@ -113,7 +120,7 @@ def people_tools(store, prints, people, clock: Callable[[], float] = time.monoto
         identity = ctx.identity() if ctx.identity else None
         if ctx.typed or (identity is not None and identity.source == "typed"):
             raise ToolFailed("Asking about someone else's memories only works by voice.")
-        speaker = strong_speaker(ctx, people=people)
+        speaker = strong_speaker(ctx, people=people, own=TOO_SHORT_TEXT)
         if speaker != PRIMARY_PERSON_ID:
             raise ToolFailed("Only the admin can ask that.")
         target = find(args["person"], ctx, speaker)
@@ -173,7 +180,7 @@ def people_tools(store, prints, people, clock: Callable[[], float] = time.monoto
         return f"Your name is now {name}."
 
     def merge_guest(args: dict, ctx: ToolContext) -> str:
-        if strong_speaker(ctx, people=people) != PRIMARY_PERSON_ID:
+        if strong_speaker(ctx, people=people, own=TOO_SHORT_TEXT) != PRIMARY_PERSON_ID:
             raise ToolFailed("Only the admin can merge people.")
         source = find(args["guest"], ctx)
         target = find(args["into"], ctx)
@@ -194,10 +201,11 @@ def people_tools(store, prints, people, clock: Callable[[], float] = time.monoto
         people.invalidate()
         return f"Done: {name} is now merged into {label(target)}."
 
-    counter = [0]
+    def removal_yes(pid: int) -> str:
+        return f'"Yes, remove {label(pid)} and all their memories."'
 
     def remove(args: dict, ctx: ToolContext) -> str:
-        if strong_speaker(ctx, people=people) != PRIMARY_PERSON_ID:
+        if strong_speaker(ctx, people=people, own=TOO_SHORT_TEXT) != PRIMARY_PERSON_ID:
             raise ToolFailed("Only the admin can remove people.")
         target = find(args["person"], ctx)
         if target == PRIMARY_PERSON_ID:
@@ -210,7 +218,8 @@ def people_tools(store, prints, people, clock: Callable[[], float] = time.monoto
         stamp = session.turn_no + (1 if pending_turn else 0)
         session.pending_removal = (target, stamp, clock())
         return (f"Proposed: remove {label(target)} with all their messages and memories. "
-                "Ask the admin to confirm on their next turn; it expires in 2 minutes.")
+                "Ask the admin to confirm on their next turn; it expires in 2 minutes. A bare yes "
+                f"is too short to know their voice by, so ask them to say: {removal_yes(target)}")
 
     def confirm_remove(args: dict, ctx: ToolContext) -> str:
         session = ctx.session
@@ -226,9 +235,16 @@ def people_tools(store, prints, people, clock: Callable[[], float] = time.monoto
         if clock() - at > EXPIRES_SECONDS:
             session.pending_removal = None
             raise ToolFailed("That removal has expired.")
-        if strong_speaker(ctx, people=people) != PRIMARY_PERSON_ID:
+        if strong_speaker(ctx, people=people, own=(
+                "That was too short to be sure of your voice, and a removal can't be undone. "
+                f"Please say: {removal_yes(target)}")) != PRIMARY_PERSON_ID:
             raise ToolFailed("Only the admin can confirm that.")
         name = label(target)
+        for other in store.list_people():
+            if other.id not in (target, PRIMARY_PERSON_ID) and other.name \
+                    and re.search(rf"\b{re.escape(other.name)}\b", ctx.said or "", re.IGNORECASE):
+                raise ToolFailed(f"They named {other.name}, but it is {name} who waits to be removed. "
+                                 "Nobody was removed. Ask who they mean.")
         if not ctx.may_write():
             raise ToolFailed(STOPPED_TEXT)
         try:

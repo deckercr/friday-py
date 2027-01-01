@@ -10,7 +10,7 @@ TRUTH_NOTE = (
     "Call the right tool now and answer from its result."
 )
 CLAIM_NOTE = (
-    "You said a change happened (to voice ID or a name), but no tool made it. "
+    "You said a change happened (to voice ID, a name or a mute), but no tool made it. "
     "Call the tool that makes the change now, or say plainly that it hasn't happened."
 )
 WORK_NOTE = (
@@ -18,7 +18,7 @@ WORK_NOTE = (
     "that does it or tells you now, and say only what its result says."
 )
 PROMISE_NOTE = (
-    "You said you were doing something with Qwen Code, but called no tool, so nothing happened. "
+    "You said you were doing something, but called no tool, so nothing happened. "
     "Call that tool now, then say in a few words what its result says. Don't repeat yourself."
 )
 NOT_DONE_TEXT = "Actually, that hasn't happened yet."
@@ -28,7 +28,7 @@ UNCHECKED_TEXT = "I couldn't check that just now."
 
 _NUMBER = r"\d+(?:\.\d+)?"
 _NUMBER_RE = re.compile(_NUMBER)
-# Always weather: a degree sign, mph, km/h, miles per hour, "% chance", "% humidity",
+# Weather, when it reads like a reading: a degree sign, mph, km/h, miles per hour, "% chance", "% humidity",
 # a high/low figure, and a bare uppercase F/C (not glued to a word or a dot, and
 # not a seat/row label).
 _WEATHER_RE = re.compile(
@@ -44,6 +44,20 @@ _ANGLE_RE = re.compile(
     r"\b(?:rotat|angle|tilt|spin|radian|axis|axes|clockwise|counterclockwise)\w*"
     r"|\bturn(?:s|ed|ing)?\s+(?:it\s+|the\s+\w+\s+)?(?:\d|by\b|left\b|right\b|around\b)"
     r"|\bdegrees?\s+turn\b",
+    re.IGNORECASE)
+# Such a figure is a live one only in a sentence that reads like a reading: "it's
+# 45 degrees", "65 on Sunday". A fever, an oven or a train has degrees and mph too.
+_IT_READS = re.compile(
+    r"\b(?:it|that)(?:['\u2019]s|['\u2019]ll\s+be|\s+(?:is|was|will\s+be|feels))\s+"
+    r"(?:(?:about|around|only|just|nearly|almost|roughly|over|under|currently|now|still|like|a|hot|warm|cold|cool|chilly|mild|freezing)\b[\s,]*){0,3}\d"
+    r"|(?<!body )(?<!oven )\btemperatures?\s+(?:is|are|was|were|will|near|around|about|in\s+the)\b",
+    re.IGNORECASE)
+_OUT_THERE = re.compile(
+    r"\b(?:high|low)s?\s+(?:of|around|near|is|are|will\s+be|\d)"
+    r"|\b(?:weather|forecast|humidity|humid|winds?|windy|gusts?|breezy?|outside|outdoors|out\s+there|in\s+here|"
+    r"sunny|sunshine|cloudy|clouds|overcast|rain(?:y|ing)?|showers|drizzl\w+|snow(?:y|ing)?|sleet|storm(?:y|s|ing)?|thunderstorms?|foggy|muggy|"
+    r"today|tonight|tomorrow|right\s+now|currently|this\s+(?:morning|afternoon|evening|week|weekend)|"
+    r"(?:mon|tues|wednes|thurs|fri|satur|sun)days?)\b",
     re.IGNORECASE)
 _PERCENT_RE = re.compile(rf"({_NUMBER})\s*(?:%|percent\b)", re.IGNORECASE)
 _DECIMAL_RE = re.compile(r"(?<![\d.])(0\.\d+)(?!\.?\d)")
@@ -133,6 +147,13 @@ _CLAIMS = (
         rf"\b(?:I'?ve|I have|I|has been|have been|was)\s+(?:forgot(?:ten)?|removed|deleted)\b", re.IGNORECASE), _SAMPLE_RE),
 )
 
+# On a turn about muting: "I've muted the mic", "Muted.", "your voice is off now".
+_MUTE_CLAIM = re.compile(
+    r"\b(?:I'?ve|I have|I just|I|has been|have been|(?:is|are) now|now)\s+(?:now\s+|just\s+)?(?:(?:un-?)?muted|turned\s+(?:back\s+)?(?:off|on))\b"
+    r"|(?:^|[.,!:]\s*)(?:(?:okay|ok|done|sure|now)\W+)*(?:un-?)?muted\b"
+    r"|\b(?:voice|mic(?:rophone)?)\s+(?:is|will\s+be)\s+(?:now\s+)?(?:(?:un-?)?muted|(?:back\s+)?(?:off|on))\b", re.IGNORECASE)
+_MUTE_UNSURE = re.compile(r"\b(?:if|whether|when|once|can't|cannot|haven't|not|never)\b", re.IGNORECASE)
+
 # Claims about Qwen Code's work, and the fact (tools/qwen.py) that makes each true.
 _QWEN = re.compile(r"\bqwen\b", re.IGNORECASE)
 _ANY = re.compile(r"")
@@ -212,6 +233,7 @@ def _doing(verb: str, ing: str, what: str) -> re.Pattern:
 
 
 _PROMISES = (
+    ("set_mute", _doing("(?:un-?)?mute", "(?:un-?)?muting", r"(?:(?:my|your|the)\s+)?(?:voice|mic(?:rophone)?|both|myself)")),
     ("new_qwen_session", _doing("(?:start|open|begin|create)", "(?:starting|opening|beginning|creating)", r"(?:a|the|your)\s+(?:brand\s+)?(?:new|fresh|clean)\s+(?:qwen(?:\s+code)?\s+)?session")),
     ("open_pull_request", _doing("(?:open|submit|create|send)", "(?:opening|submitting|creating|sending)", r"(?:a|the|your)\s+(?:new\s+)?(?:pull\s+request|PR)")),
     ("open_qwen_code", _doing("(?:re)?open(?:\\s+up)?", "(?:re)?opening(?:\\s+up)?", _ITS)),
@@ -276,12 +298,15 @@ class TruthCheck:
         self.caught = 0  # sentences stopped so far
         self.results: list[str] = []  # what the tools said, for her conscience
         self.about_weather = False  # the user asked for the weather: "it's sunny" is a claim
+        self.weather_talk = False  # they just asked, now or a moment ago: "around 65" is a reading
+        self.general_heat = False  # they asked about an oven or a fever: "it's 375 degrees" answers that
         self.about_time = False  # the user asked for the time or date
         self._times: set[tuple[int, bool]] = set()  # the time now, and nothing older
         self._days: set[str] = set()
         self._named_times: set[tuple[int, bool]] = set()  # times the user spoke of this turn
         self._forecast = False  # a source holds real weather
         self.about_pane = False  # the user spoke of Qwen Code now: "it's open" is a claim
+        self.about_mute = False  # the user spoke of muting her voice or the mic
         self.about_work = False  # this turn is about Qwen Code: "the tests pass" is a claim
         for text in sources:
             self.add(text)
@@ -368,6 +393,8 @@ class TruthCheck:
             done = bool(self._tried) if tool == "tried:" else tool in self._ran
             if not done and pattern.search(sentence) and context.search(sentence):
                 return "claim"
+        if self.about_mute and self._wrong_mute(sentence):
+            return "claim"
         if not (self.about_work or _QWEN.search(sentence)):
             return None
         # After a look at the job, "it's done" is about the job.
@@ -385,19 +412,45 @@ class TruthCheck:
                     return "work"
         return None
 
+    def _wrong_mute(self, sentence: str) -> bool:
+        """Does it say something was muted or unmuted that set_mute didn't do this turn?"""
+        for m in _MUTE_CLAIM.finditer(sentence):
+            starts = [p.end() for p in _PART.finditer(sentence, 0, m.end())]
+            ends = _PART.search(sentence, m.end())
+            clause = sentence[starts[-1] if starts else 0:ends.start() if ends else len(sentence)]
+            if _MUTE_UNSURE.search(clause):
+                continue
+            if "set_mute" not in self._ran:
+                return True
+            on = re.search(r"\bun-?muted\b|\bon\b", m[0], re.IGNORECASE) is not None
+            now, other = ("on", "off") if on else ("off", "on")
+            named = [what for what, word in (("voice", r"\bvoice\b"), ("mic", r"\bmic(?:rophone)?\b"))
+                     if re.search(word, m[0], re.IGNORECASE)] or \
+                    [what for what, word in (("voice", r"\b(?:voice|both)\b"), ("mic", r"\b(?:mic(?:rophone)?|both)\b"))
+                     if re.search(word, clause, re.IGNORECASE)]
+            # One of the two is enough: the other may have been muted before.
+            if not named or any(f"mute:{what}:{now}" in self._backed for what in named):
+                continue
+            # "The mic is on" may be how it was all along.
+            if not re.search(r"\bis\s+on$", m[0], re.IGNORECASE) or any(f"mute:{what}:{other}" in self._backed for what in named):
+                return True
+        return False
+
     def used_work(self) -> bool:
         return any("qwen_code" in tool or tool in ("propose_changes", "open_pull_request") for tool in self._tried)
 
     def promised(self, sentences: list[str]) -> str | None:
-        """The Qwen Code tool she said she is using, but never called this turn."""
+        """The tool she said she is using, but never called this turn."""
         for sentence in sentences:
             if sentence.rstrip().endswith("?") or re.search(r"\b(?:if|when|once|unless|or)\b", sentence, re.IGNORECASE):
                 continue
             for tool, pattern in _PROMISES:
                 if tool == "open_qwen_code" and "new_qwen_session" in self._tried:
                     continue  # that opened it
+                if tool == "new_qwen_session" and "qwen:new" in self._backed:
+                    continue  # a review pass got one with its job
                 if tool not in self._tried and pattern.search(sentence) and (
-                        self.about_pane or tool == "open_pull_request" or _QWEN.search(sentence)):
+                        self.about_pane or tool == "open_pull_request" or (tool == "set_mute" and self.about_mute) or _QWEN.search(sentence)):
                     return tool
         return None
 
@@ -409,7 +462,9 @@ class TruthCheck:
             figures.append(m.group(1) or m.group(2) or m.group(3))
         if not _ANGLE_RE.search(sentence):
             figures += _DEGREES_RE.findall(sentence)
-        if any(_round(float(f)) not in self._weather for f in figures):
+        if (self.about_weather or self.weather_talk or _OUT_THERE.search(sentence)
+                or not self.general_heat and _IT_READS.search(sentence)) \
+                and any(_round(float(f)) not in self._weather for f in figures):
             return "weather"
         if not _VOICE_WORD_RE.search(sentence):
             return None

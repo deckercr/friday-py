@@ -7,6 +7,7 @@ import time
 from dataclasses import dataclass, replace
 from typing import Callable
 
+from app.guests import cosine
 from app.memory.archive import PRIMARY_PERSON_ID
 from app.memory.voicelevels import DEFAULT_BETWEEN
 from app.voiceid import (
@@ -18,6 +19,8 @@ logger = logging.getLogger(__name__)
 
 LAPSE_SECONDS = 120.0
 NEW_MIC_ENROL_SCORE = 0.3
+# Cosine every two readings must reach. One voice's own came out at 0.78-0.82.
+SAME_VOICE_SCORE = 0.5
 SENTENCES = (
     "The quick brown fox jumps over the lazy dog near the riverbank.",
     "Please call Stella and ask her to bring these things with her from the store.",
@@ -197,6 +200,16 @@ class Enrolment:
         index = len(self._embeddings)
         if match.speech_seconds < ANCHOR_MIN_SPEECH_SECONDS or not match.embedding:
             return f"I didn't catch enough of that. Please say it again: {SENTENCES[index]}"
+        # Whoever started was checked; whoever reads must be too, or their voice
+        # would replace the one she knows.
+        if (command.kind == "self" and self._prints.has_any_anchors()
+                and self._refusal(command, match) is not None):
+            return f"That didn't sound like you. Please say it again: {SENTENCES[index]}"
+        if any(cosine(match.embedding, e) < SAME_VOICE_SCORE for e in self._embeddings):
+            # Which of the voices is the right one can't be told, so none is kept.
+            self._embeddings, self._seconds = [], []
+            return ("That didn't sound like the same voice as before, so let's start again. "
+                    f"First: {SENTENCES[0]}")
         self._embeddings.append(match.embedding)
         self._seconds.append(match.speech_seconds)
         if len(self._embeddings) == 1:

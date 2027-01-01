@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 
 from app.identity import BETWEEN, STRONG, IdentityCarry, TurnIdentity
 from app.memory.visibility import Visibility, visible_layers
+from app.server import _Session
 from app.server import MAX_HISTORY_MESSAGES, MAX_UTTERANCE_BYTES, _handle_utterance, create_app
 
 
@@ -1262,6 +1263,34 @@ def test_forget_purges_session_history():
     assert "Forgotten: 1 saved facts" in _notes(llm.calls[1])[0]
 
 
+def test_an_exchange_the_archive_blanked_leaves_the_session_history_too():
+    """Blanked for being like the forgotten fact, with none of the terms in it."""
+    from app.memory.corrections import CorrectionOutcome
+
+    class Timed(FormArchive):
+        ats = []
+
+        def record_turn(self, session, identity, user_text, assistant_text, forgotten=False,
+                        interrupted=False, at=None, no_extract=False):
+            super().record_turn(session, identity, user_text, assistant_text, forgotten, interrupted)
+            self.ats.append(at)
+
+    archive = Timed()
+
+    class Forgets(FakeCorrector):
+        def correct(self, *a, **k):
+            return CorrectionOutcome(attempted=True, forget_requested=True, forgot_facts=1,
+                                     forgot_exchanges=1, blanked_turns=archive.ats[:1])
+
+    llm = FakeLlm(["Okay."])
+    stt = ScriptedStt("I start working on Monday", "what's for dinner", "forget the new job", "what's up")
+    with _correction_app(stt, llm, Forgets(), archive).websocket_connect("/ws/session?client=tray") as ws:
+        for _ in range(4):
+            _one_turn(ws)
+    last = [m["content"] for m in llm.calls[3] if m["role"] != "system"]
+    assert last == ["what's for dinner", "Okay.", "what's up"]
+
+
 def test_forget_turn_is_archived_as_a_forgotten_stub():
     corrector = FakeCorrector(_outcome(forgot_facts=1, forget_requested=True, terms=("tea",)))
     archive = FormArchive()
@@ -1841,6 +1870,58 @@ def test_disconnect_mid_reply_cancels_generation():
     assert not llm.finished
 
 
+def _leaves_mid_reply(app, query, leave_when):
+    """A session whose client goes away once `leave_when(sent)` is true: from then
+    on every send fails, as on the real server."""
+    async def go():
+        inbox, sent, gone = asyncio.Queue(), [], asyncio.Event()
+        for message in ({"type": "websocket.connect"},
+                        {"type": "websocket.receive", "bytes": b"\x00\x00" * 100},
+                        {"type": "websocket.receive", "text": json.dumps({"type": "end_utterance"})}):
+            inbox.put_nowait(message)
+
+        async def send(message):
+            if gone.is_set():
+                raise OSError("the client has gone")
+            sent.append(message)
+            if leave_when(sent):
+                gone.set()
+                inbox.put_nowait({"type": "websocket.disconnect", "code": 1006})
+
+        scope = {"type": "websocket", "path": "/ws/session", "raw_path": b"/ws/session", "root_path": "",
+                 "query_string": query.encode(), "headers": [], "subprotocols": [], "scheme": "ws",
+                 "client": ("test", 1), "server": ("test", 80), "state": {}}
+        await asyncio.wait_for(app(scope, inbox.get, send), 10)
+    asyncio.run(go())
+
+
+def _sent_a(kind):
+    return lambda sent: any(json.loads(m["text"])["type"] == kind for m in sent if m.get("text"))
+
+
+@pytest.mark.parametrize("query", ["client=tray&played=1", "client=browser"])
+def test_a_client_that_leaves_mid_reply_keeps_the_exchange_as_cut_off(query):
+    archive, llm = FlagArchive(), GatedLlm()
+    _leaves_mid_reply(create_app(FakeStt(), FakeTts(), llm, archive), query, _sent_a("response_text"))
+    assert archive.calls == [("record", "hello world", "One two three four.", False, True), ("end",)]
+    assert not llm.finished
+
+
+def test_a_client_that_leaves_before_the_reply_keeps_what_was_said():
+    archive = FlagArchive()
+    _leaves_mid_reply(create_app(FakeStt(), FakeTts(), GatedLlm(), archive), "client=tray&played=1", _sent_a("transcript"))
+    assert archive.calls == [("record", "hello world", "", False, True), ("end",)]
+
+
+def test_a_forget_leaves_no_trace_when_the_client_leaves_too():
+    corrector = FakeCorrector(_outcome(forgot_facts=1, forget_requested=True, terms=("tea",)))
+    archive = FlagArchive()
+    app = _correction_app(ScriptedStt("forget the tea"), GatedLlm(), corrector, archive).app
+    _leaves_mid_reply(app, "client=tray&played=1", _sent_a("response_text"))
+    (record,) = _records(archive)
+    assert record[1] == "forget the tea" and record[3] is True
+
+
 def test_late_played_for_the_previous_turn_is_ignored():
     archive = FlagArchive()
     llm = GatedLlm()
@@ -2310,6 +2391,55 @@ def test_new_turn_start_drops_the_open_stream():
         assert _next_message(ws) == {"type": "turn_end", "turn_id": 2, "dropped": False}
         _drain_reply(ws)
     assert stt.seconds == [1.0 + SILENCE_TO_END]
+
+
+def _turn_ended_by_its_late_transcript(stt, fast, voiced=0.4, **start):
+    """A turn whose accurate transcript arrives only after silence has
+    ended the turn, and does not agree with the draft made from the fast one."""
+    llm = FakeLlm(["Hi there."])
+    with _quick_app(stt, llm, partial_stt=FixedPartialStt(fast)).websocket_connect("/ws/session") as ws:
+        _stream_start(ws, 1, **start)
+        ws.send_bytes(_pcm(1000, voiced))
+        for _ in range(20):
+            ws.send_bytes(_pcm(0, 0.08))
+            time.sleep(0.03)
+        assert _wait_until(lambda: len(llm.calls) == 1)
+        assert stt.calls == 1 and stt.returned == 0
+        stt.release.set()
+        turn_end = _next_message(ws)
+        transcript, _ = _drain_reply(ws)
+    return turn_end, transcript
+
+
+def test_a_late_transcript_that_ends_its_own_short_turn_is_not_made_again():
+    stt = GatedStt("Friday, yep?")
+    turn_end, transcript = _turn_ended_by_its_late_transcript(stt, "Friday, yes?")
+    assert turn_end["dropped"] is False and transcript["text"] == "Friday, yep?"
+    assert stt.calls == 1
+
+
+def test_a_late_transcript_that_ends_an_interruption_is_not_made_again(monkeypatch):
+    real = _Session.open_stream
+
+    async def after_a_stop(self, parsed):
+        self._stopped_at = time.monotonic()
+        await real(self, parsed)
+
+    monkeypatch.setattr(_Session, "open_stream", after_a_stop)
+    stt = GatedStt("What day is it?")
+    turn_end, transcript = _turn_ended_by_its_late_transcript(stt, "What time is it?", voiced=VOICED, follow_up=True)
+    assert turn_end["dropped"] is False and transcript["text"] == "What day is it?"
+    assert stt.calls == 1
+
+
+@pytest.mark.parametrize("frame", ["this is not json", "[1, 2]", '"a string"', "42", "null"])
+def test_a_frame_that_is_no_message_is_ignored(frame, caplog):
+    with TestClient(_streaming_app()).websocket_connect("/ws/session") as ws:
+        ws.send_text(frame)
+        ws.send_text(json.dumps({"type": "text_turn", "text": "hi"}))
+        assert _next_message(ws)["type"] == "transcript"
+    assert any("no message" in r.getMessage() for r in caplog.records)
+    assert not any("a string" in r.getMessage() for r in caplog.records)  # it may hold what was said
 
 
 def test_malformed_turn_start_is_ignored(caplog):
@@ -4803,6 +4933,39 @@ def test_the_round_after_a_catch_must_call_a_tool():
     assert _texts_of(messages) == ["It's 55 degrees and overcast out there."]
 
 
+def test_a_general_figure_is_answered():
+    llm = ScriptedToolLlm(["A fever is usually over 100 degrees."])
+    client = TestClient(create_app(ScriptedStt("When is it a fever?"), FakeTts(), llm, tools=_weather_box()))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        messages = _one_turn(ws)
+    assert _texts_of(messages) == ["A fever is usually over 100 degrees."]
+
+
+@pytest.mark.parametrize("before", [None, "What's the weather on Saturday?"])
+def test_an_oven_temperature_is_answered_even_after_the_weather(before):
+    answer = "It's about 375 degrees, in a hot oven."
+    llm = ScriptedToolLlm(*([["Let me see about that first."]] if before else []), [answer])
+    asked = [*([before] if before else []), "What temperature do I bake bread at?"]
+    client = TestClient(create_app(ScriptedStt(*asked), FakeTts(), llm, tools=_weather_box()))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        for _ in asked:
+            messages = _one_turn(ws)
+    assert _texts_of(messages) == [answer]
+    assert "Call the weather tool this turn" not in str(llm.calls[-1])
+
+
+def test_a_follow_up_to_the_weather_is_still_checked():
+    llm = ScriptedToolLlm(
+        ["Let me see about that first."], ["Probably around 65 degrees then."],
+        [[ToolCall("w", "weather", "{}")]], ["It's 55 degrees and overcast out there."])
+    client = TestClient(create_app(
+        ScriptedStt("What's the weather on Saturday?", "And the day after?"), FakeTts(), llm, tools=_weather_box()))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _one_turn(ws)
+        messages = _one_turn(ws)
+    assert _texts_of(messages) == ["It's 55 degrees and overcast out there."]
+
+
 def test_caught_in_final_round_speaks_unchecked_text():
     llm = ScriptedToolLlm(["Well, hello there my friend.", " ", GUESS])
     client = TestClient(create_app(FakeStt(), FakeTts(), llm))  # no tools: a no-tools round
@@ -6617,6 +6780,13 @@ def test_her_memory_light_counts_only_what_this_turn_looked_up(found, facts):
     ("Open that website.", "Qwen Code found a website.", None),
     ("What's Qwen Code?", "", None),
     ("Ask Qwen Code to open the clock file.", "", None),
+    # Somebody else's words, told to her.
+    ("He said close Qwen Code.", "", None), ("Mom said, close Qwen Code.", "", None),
+    ("Rick told me to open Qwen Code.", "", None), ("My wife wants me to stop Qwen Code.", "", None),
+    ("Allie asked me to start a new session in Qwen Code.", "", None), ("Mom said close it.", "Qwen Code is open.", None),
+    ("I said close Qwen Code.", "", "close_qwen_code"), ("I just said, open Qwen Code.", "", "open_qwen_code"),
+    ("I told you to stop Qwen Code.", "", "stop_qwen_code"), ("That's what Mom said. Close Qwen Code.", "", "close_qwen_code"),
+    ("Mom said hi and close Qwen Code.", "", "close_qwen_code"),
 ])
 def test_plain_orders_about_qwen_code_are_not_left_to_the_model(words, last, tool):
     from app.server import work_intent

@@ -2,7 +2,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from app.live import asks_live, without_live
+from app.live import GENERAL_HEAT, WEATHER, asks_live, without_live
 from app.memory.recall import RecallResult
 from app.memory.store import Exchange, Fact
 from app.skills import LIVE, skills_for
@@ -105,3 +105,17 @@ def test_only_the_now_line_tells_the_time():
     check.about_time = True
     assert check.check("It's 1:06 PM.") is None
     assert check.check("It's 3:15 PM.") == check.check("It's 9:15 AM.") == "time"
+
+
+@pytest.mark.parametrize("asked", [
+    "What temperature do I bake bread at?", "What's a normal body temperature?", "At what temperature is it a fever?",
+    "What internal temperature should chicken be?", "What temperature does butter melt at?", "Set the oven temperature for pizza"])
+def test_the_temperature_of_an_oven_or_a_body_is_not_the_weather(asked):
+    assert not WEATHER.search(asked) and GENERAL_HEAT.search(asked)
+
+
+@pytest.mark.parametrize("asked", [
+    "What's the temperature?", "What's the temperature outside?", "Temperatures this weekend?", "How hot is it going to get, and the temperature tonight?",
+    "Is the temperature outside okay for grilling?", "What will the temperature be tomorrow? I want to bake.", "Will it rain while I grill?"])
+def test_the_temperature_out_there_is(asked):
+    assert WEATHER.search(asked)

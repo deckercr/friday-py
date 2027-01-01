@@ -82,7 +82,8 @@ REMOVAL = Skill(
     re.compile(r"\b(?:remove|delete)\b[^.?!]*\b(?:person|people|guests?|someone|somebody|name|"
                r"him|her|them)\b|\b(?:person|guest|someone)\b[^.?!]*\b(?:remove|delete)d?\b", _I),
     "removing a person. remove_person only proposes it; ask them to confirm, and call "
-    "confirm_remove_person only after a plain yes. Never say someone was removed unless the "
+    "confirm_remove_person only after a plain yes. A bare yes is too short to know the voice by, "
+    "so ask for the sentence remove_person gives you. Never say someone was removed unless the "
     "tool returned ok.",
 )
 
@@ -97,6 +98,8 @@ ENROLMENT = Skill(
 QWEN = Skill(
     "qwen code",
     re.compile(r"\bqwen\b|\b(?:new|fresh)\s+(?:coding\s+)?session\b|\byour\s+(?:own\s+)?(?:box|workshop|code|source)\b|\bpull\s+request\b"
+               # A pass of the review plan, which only Qwen Code does.
+               r"|\b(?:first|initial|second)\s+(?:review\s+)?pass\b|\b(?:start|run|do|begin)\s+(?:another|the\s+next)\s+(?:review\s+)?pass\b|\breview\s+plan\b|\bsection\b[^.?!]*\breview\b|\b(?:review|dis(?:prove|approve))\b[^.?!]*\bsection\b"
                r"|\b(?:search|look(?:ing)?\s+(?:it\s+|that\s+|this\s+)?up|find)\b[^.?!]*\b(?:web|online|internet)\b"
                r"|\b(?:web\s?site|web\s?page|url|https?)\b", _I),
     "working with Qwen Code, the coding program in your own box. 'Open' or 'close' it: call open_qwen_code or "
@@ -111,8 +114,8 @@ QWEN = Skill(
     "asked, opened, finished, tested or fixed unless a tool said so this turn. To put a finished change up as a "
     "pull request: call propose_changes, tell the user what it holds, and ask; only after their yes call open_pull_request. "
     "You can never merge one; the user does that on GitHub. In your box are the plan for reviewing your own code and its reports, by section. "
-    "You can't see them, Qwen Code can: when the user names the review plan, a section, or a second pass that disproves a section's "
-    "findings, pass that on in their words without asking which. 'Disapprove section one' means disprove its findings.",
+    "You can't see them, Qwen Code can: when the user names the review plan, a section, a first (initial) pass that reviews one, or a second pass that disproves its "
+    "findings, pass that on in their words without asking which. Such a pass gets a new session by itself, so never call new_qwen_session for it; say it's on it 'in a new session' when the tool says so. 'Disapprove section one' means disprove its findings.",
 )
 _PROGRESS = re.compile(
     r"\bhow(?:'s|\s+is|\s+are)\s+(?:it|that|things|the\s+\w+)\b|\bis\s+(?:it|that)\s+(?:done|finished|ready|working|still)\b"
@@ -137,6 +140,31 @@ PEOPLE = Skill(
     "If it isn't there, call look_up_person; if that doesn't have it either, say you don't know it and ask. Never guess.",
     user_only=True,
 )
+
+# Her own voice and microphone; a TV or a phone is not hers to mute.
+MUTE_WHAT = (r"(?:(?:your|the|my|both(?:\s+of)?)\s+)*(?:voice|mic(?:rophone)?|mike)\b(?!\s+(?:on|of|in|from)\s+(?:the|my|a|his|her)\b)"
+             r"|yourself\b|both(?:\s+of\s+(?:them|those))?(?=\W*(?:$|(?:now|please|again|for)\b))")
+MUTE_VERB = r"\b(?:un-?\s?)?mut(?:e|ed|ing)\b"
+_SWITCH = r"\b(?:turn|switch|shut)(?:ed|ing|ning)?\b"
+# Nothing named: she has to ask which.
+MUTE_BARE = re.compile(r"^\W*(?:(?:friday|please|ok(?:ay)?|and)\W+)*(?:un-?\s?)?mute(?:\W+(?:now|please|again|friday))*\W*$", _I)
+MUTE_ORDER = re.compile(
+    rf"\b(?:un-?\s?)?mute\s+(?:{MUTE_WHAT})|{MUTE_BARE.pattern}"
+    rf"|{_SWITCH}\s+(?:back\s+)?(?:on|off)\s+(?:{MUTE_WHAT})|{_SWITCH}\s+(?:{MUTE_WHAT})\s+(?:back\s+)?(?:on|off)\b", _I)
+MUTING = Skill(
+    "muting",
+    re.compile(rf"{MUTE_ORDER.pattern}|{MUTE_VERB}[^.?!]*\b(?:you(?:r|rself)?|voice|mic(?:rophone)?)\b(?!\s+(?:on|of|in|from)\s+(?:the|a)\b)"
+               rf"|\b(?:you|voice|mic(?:rophone)?)\b[^.?!]*{MUTE_VERB}", _I),
+    "muting your own voice or the microphone. To mute or unmute, call set_mute every time you are asked, even if it was "
+    "done before: only the tool does it. 'voice' is you speaking, 'mic' is you hearing the user, 'both' is the two. If you "
+    "can't tell which they mean, ask. Never say something is muted or unmuted unless the tool returned ok this turn. "
+    "You can't see whether anything is muted right now: if asked, say the tray menu and Settings show it. "
+    "Asked not to mute, change nothing. 'Be quiet' or 'stop' is not a mute, and you can't mute a TV or a phone.",
+    # "Shall I mute the mic?", "My voice, the mic, or both?", "... Just tell me which."
+    offered=re.compile(rf"{MUTE_VERB}[^.?!]*\?\W*$|\bvoice\b[^.?!]*\bmic(?:rophone)?\b[^.?!]*\?\W*$|{MUTE_VERB}.*\bwhich\b[^.?!]*[.?!]*\W*$", _I | re.S),
+)
+MUTE_ANSWER = re.compile(r"^\W*(?:(?:yes|yeah|just|only|please|um|uh|oh)\W+)*(?:(?:your|the|my)\s+)?(?:voice|mic(?:rophone)?|mike|both(?:\s+of\s+(?:them|those))?)"
+                         r"(?:\W+(?:please|friday|thanks|thank\s+you))*\W*$", _I)
 
 TROUBLE = Skill(
     "finding the cause",
@@ -224,7 +252,7 @@ def is_check(transcript: str) -> bool:
     text = transcript or ""
     return bool(_IS_CHECK.search(text) or _ASKS.match(text))
 
-SKILLS = (NAME, IDENTITY, LEVELS, REMOVAL, ENROLMENT, LIVE, PEOPLE, QWEN)
+SKILLS = (NAME, IDENTITY, LEVELS, REMOVAL, ENROLMENT, LIVE, PEOPLE, MUTING, QWEN)
 
 
 def skills_for(transcript: str, last_reply: str | None, *, proposal_waits: bool = False,

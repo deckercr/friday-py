@@ -17,8 +17,14 @@ from app.tools import Tool, ToolContext, ToolFailed
 from app.tools.people import strong_speaker
 
 # Closing the pane leaves the work running, so only words like these end it.
-_STOP_VERBS = re.compile(r"\b(?:stop|cancel|abort|halt|quit|kill|pause|interrupt|terminate|end\s+(?:it|that|the)|enough|never\s*mind|shut\s+(?:it\s+)?down)\b",
-                        re.IGNORECASE)
+_STOP = r"(?:stop|cancel|abort|halt|quit|kill|pause|interrupt|terminate|end\s+(?:it|that|the)|enough|never\s*mind|shut\s+(?:it\s+)?down)\b"
+_STOP_VERBS = re.compile(rf"\b{_STOP}", re.IGNORECASE)
+# "Don't stop it", "I don't want you to stop": the stopping itself is refused. "No,
+# stop it" and "Stop it, it's not working" are orders all the same.
+_DONT_STOP = re.compile(
+    r"\b(?:do(?:es)?n't|didn't|shouldn't|mustn't|never|not)\s+"
+    r"(?:(?:want|need|ask(?:ing)?|tell(?:ing)?|say(?:ing)?|mean|like|you|her|qwen|code|to|ever|just|yet|think|should|we|please|even|dare|try|(?:let|make)\s+(?:it|her|that))\s+)*"
+    rf"{_STOP}(?:\s+(?:or|and|nor)\s+{_STOP})*", re.IGNORECASE)
 # "Has it stopped?" asks, and stops nothing.
 _ABOUT_IT = re.compile(r"^\W*(?:(?:and|so|but|hey|okay|ok|well|friday)\W+)*(?:has|have|had|did|does|is|are|was|were|when|why|what|how|who|should|shall)\b",
                        re.IGNORECASE)
@@ -40,6 +46,25 @@ _REFUSED = re.compile(r"\b(?:no|not|don'?t|never|nope|without)\b", re.IGNORECASE
 # "Never mind that job. Start a new one." lets the job go; "Never mind." alone, or after the order, takes it back.
 _LET_IT_GO = re.compile(r"\bnever\s*mind\b(?=.*\b(?:start|open|begin|make|create|launch|give\s+me|want|need|like)\b.*\b(?:new|fresh|clean|another|over)\b)",
                         re.IGNORECASE | re.DOTALL)
+PASS_WAITS = ("Nothing was passed on: a review pass needs a new session, and Qwen Code is still working on {asked}. Ask the user: "
+              "should I stop that and start the review, or wait until it's done?")
+# A pass of the review plan (specs/review-plan.md in the box) is judged with fresh eyes.
+_SECTION = r"\b(?:section\s+\w+|(?:next|this|that)\s+section|review\s+plan)\b"
+_PASS = r"(?:(?:code\s+)?review|pass)\b"
+_REVIEW = re.compile(
+    rf"\b(?:review|dis(?:prove|approve)s?)\b[^.?!]*{_SECTION}"
+    rf"|\b(?:start|do|run|begin|follow|perform|carry\s+out|launch)\b[^.?!]*(?:{_PASS}[^.?!]*{_SECTION}|{_SECTION}[^.?!]*\b{_PASS})"
+    r"|\bfollow\b[^.?!]*\breview\s+plan\b", re.IGNORECASE)
+# About a pass that was, or going on with one: that belongs where it was done.
+_NOT_A_PASS = re.compile(
+    r"^\W*(?:(?:please|friday|now|then|and|can\s+you|could\s+you)\W+)*(?:fix|correct|apply|repair|tell|summari[sz]e|explain|read|show|what|how|did|has|is|"
+    r"continue|resume|finish|keep\s+going|carry\s+on|go\s+on)\b"
+    r"|\b(?:same|current|this)\s+session\b|\b(?:don'?t|do\s+not|without)\b[^.?!]*\bnew\s+(?:session|one)\b", re.IGNORECASE)
+# Words that make it worth looking up which pass comes next.
+_ABOUT_REVIEWS = re.compile(r"\b(?:pass|passes|reviews?|sections?|dis(?:prove|proving|approve))\b", re.IGNORECASE)
+_SECTION_SAID = re.compile(r"\bsection\W+(?!of\b|by\b|in\b|and\b|or\b|that\b|is\b)\w+", re.IGNORECASE)
+_FIRST = re.compile(r"\b(?:first|initial)\b", re.IGNORECASE)
+_SECOND = re.compile(r"\bsecond\b|\bdis(?:prov|approv)", re.IGNORECASE)
 NOT_ALLOWED = "Only the admin's own voice, or a typed message, can use Qwen Code."
 GATE_SECONDS, PULL_SECONDS = 35, 150
 OFFER_SECONDS = 600.0  # how long her offer of a pull request waits for a yes
@@ -57,6 +82,7 @@ _STATES = {"working": "still working", "done": "finished", "stopped": "stopped b
 
 def asks_to_stop(words: str) -> bool:
     """Whether they plainly ask for the work to be ended."""
+    words = _DONT_STOP.sub(" ", words.replace("\u2019", "'"))
     return any(_STOP_VERBS.search(part) and not _ABOUT_IT.search(part) for part in re.split(r"[.?!;]", words))
 
 
@@ -77,13 +103,45 @@ def agrees_to_pull(words: str, hers: str | None) -> bool:
         and (hers is None or bool(_PULL.search(hers)) and not _TWO_THINGS.search(hers))
 
 
+def is_review_pass(request: str, said: str | None) -> bool:
+    """The job is a first or second pass of the review plan, by her words for it or
+    the user's own."""
+    both = [w.replace("\u2019", "'") for w in (request, said or "")]
+    return any(_REVIEW.search(w) for w in both) and not any(_NOT_A_PASS.search(w) for w in both)
+
+
+def about_reviews(words: str) -> bool:
+    return bool(_ABOUT_REVIEWS.search(words))
+
+
+def next_pass(reviews: dict) -> tuple[str, int, bool] | None:
+    """("first" or "second", its section, whether its report was begun): each
+    section gets both passes before the next. None once all are done."""
+    first, checked = reviews["first"], reviews["checked"]
+    for n in range(1, reviews["sections"] + 1):
+        for name, found in (("first", first), ("second", checked)):
+            if found.get(str(n)) is not True:
+                return name, n, str(n) in found
+    return None
+
+
+def with_section(words: str, reviews: dict | None) -> str:
+    """A pass passed on without its section gets it, if it is the one that comes next."""
+    following = next_pass(reviews) if reviews else None
+    if following is None:
+        return words
+    name, n, _ = following
+    other = _SECOND if name == "first" else _FIRST
+    return words if other.search(words) else f"{words} This is the {name} pass on section {n}."
+
+
 def wants_it_stopped(ctx: ToolContext) -> bool:
     """They ask for it themselves, or say yes to her asking whether to."""
     asked = ctx.asked or ""
     if ctx.said is None:
         return asks_to_stop(asked)
     hers = asked.removeprefix(ctx.said)
-    return asks_to_stop(ctx.said) or bool(_STOP_VERBS.search(hers))
+    return asks_to_stop(ctx.said) or bool(_STOP_VERBS.search(hers) and not _REFUSED.search(ctx.said.replace("\u2019", "'")))
 
 
 class QwenWork:
@@ -137,6 +195,33 @@ class QwenWork:
                     self._ended.append({"n": self._number, "state": job["state"], "tests": job.get("tests"),
                                         "asked": str(job.get("asked") or "")[:200], "said": str(job.get("said") or "")[:600]})
         return report
+
+    def reviews(self) -> dict | None:
+        """Which reports of the review plan are finished; None if that can't be had."""
+        try:
+            told = self._answer("GET", "/reviews")
+        except ToolFailed:
+            return None
+        sections = told.get("sections")
+        if type(sections) is not int or not all(isinstance(told.get(k), dict) for k in ("first", "checked")):
+            return None
+        return told
+
+    def reviews_line(self) -> str | None:
+        """One line for her instructions: which pass "another pass" would be."""
+        told = self.reviews()
+        if told is None:
+            return None
+        both = [str(n) for n in range(1, told["sections"] + 1)
+                if told["first"].get(str(n)) is True and told["checked"].get(str(n)) is True]
+        following = next_pass(told)
+        if following is None:
+            return "The review plan, just looked up: every section has had both passes."
+        name, n, begun = following
+        return ("The review plan, just looked up: " + (f"both passes are done on sections {', '.join(both)}. " if both else "")
+                + f"Next is the {name} pass on section {n}" + (", whose report is begun but not finished." if begun else ".")
+                + " When the user asks for another pass, or for a pass without its section, that is the one: "
+                "pass it on with its section, and name it.")
 
     def ended(self) -> list[dict]:
         """How the last jobs she passed on ended, numbered, for the window's notes."""
@@ -288,16 +373,17 @@ def qwen_tools(work: QwenWork, people=None, clock=time.monotonic) -> list[Tool]:
             ", as it was left: the same session, not a new one." if not started
             else ", with the last conversation." if args.get("continue_last") else ", with a new session.")
 
-    def fresh(args: dict, ctx: ToolContext) -> str:
-        allow(ctx)
-        report = work.report()
+    def start_over(ctx: ToolContext, report: dict, still: str) -> bool:
+        """Close the session and begin an empty one: False if the last one came back
+        meanwhile. Work is ended only when they asked for that; else ToolFailed, with
+        `still` for her to tell."""
         if report.get("state") == "working":
             asked = ctx.asked or ""
             # Her own question, which a "yes" answers, may hold a "not" too.
             if not wants_it_stopped(ctx) or _REFUSED.search(asked if ctx.said is None else _LET_IT_GO.sub("", ctx.said)):
                 for fact in facts(report):  # so she may say what it is doing
                     ctx.back(fact)
-                raise ToolFailed(STILL_WORKING.format(asked=_quote(report.get("asked"), 100)))
+                raise ToolFailed(still.format(asked=_quote(report.get("asked"), 100)))
             go(ctx)
             try:
                 work.tell("/stop")
@@ -306,12 +392,19 @@ def qwen_tools(work: QwenWork, people=None, clock=time.monotonic) -> list[Tool]:
         go(ctx)
         started = work.tell("/begin/fresh").get("started")
         work.fresh()
-        ctx.window("open")
         ctx.back("qwen:session")
+        if started:
+            ctx.back("qwen:new")
+        return bool(started)
+
+    def fresh(args: dict, ctx: ToolContext) -> str:
+        allow(ctx)
+        started = start_over(ctx, work.report(), STILL_WORKING)
+        ctx.window("open")
         if not started:  # the window brought the last one back meanwhile
             return "Qwen Code is open in the window with the session it had, not a new one. Ask whether to try again."
-        ctx.back("qwen:new")
-        return "A new Qwen Code session is open in the window. The one before is closed; /resume in the pane brings it back."
+        return ("A new Qwen Code session is open in the window. The one before is closed, but they can resume it if they "
+                "need to. Say it in those words; only if they ask how, it's by typing /resume in the pane.")
 
     def close_it(args: dict, ctx: ToolContext) -> str:
         allow(ctx)
@@ -326,14 +419,28 @@ def qwen_tools(work: QwenWork, people=None, clock=time.monotonic) -> list[Tool]:
             raise ToolFailed("What should Qwen Code do?")
         if _WEB.search(words):
             words += SEARCH_HINT
-        busy = work.report().get("state") == "working"
+        report = work.report()
+        review, new = is_review_pass(words, ctx.said), False
+        if review and report.get("session") and report.get("state") != "idle":  # idle: nothing was asked in it yet
+            new = start_over(ctx, report, PASS_WAITS)
+            if not new:
+                raise ToolFailed("Nothing was passed on: the session it had came back instead of a new one. Ask whether to try again.")
+            ctx.window("refresh")
+        if review and not _SECTION_SAID.search(words):
+            words = with_section(words, work.reviews())
+        busy = not new and report.get("state") == "working"
         go(ctx)
         answer = work.tell("/ask", words)
         ctx.back("qwen:asked")
-        if answer.get("started"):
+        if answer.get("started") and not new:
             ctx.window("refresh")
+        if review and answer.get("started") and not new:
+            new = True
+            ctx.back("qwen:new")
         work.given(words, answer.get("job"))
         return ("Passed on. " + ("It is still busy and takes this next." if busy else "It is starting on it now.")
+                + ("" if not review else " This review pass runs in a new session; say so." if new
+                   else " The open session was still unused, so this review pass runs in that one.")
                 + " It is not done: tell the user it's on it, and don't guess the outcome. "
                 "A note appears in the chat when it ends; you can't speak up by yourself.")
 
@@ -409,7 +516,7 @@ def qwen_tools(work: QwenWork, people=None, clock=time.monotonic) -> list[Tool]:
              "request in full: it hears nothing of this conversation. It takes a while; the result comes later.",
              {"type": "object", "properties": {"request": {"type": "string", "description": "The whole job, in plain words."}},
               "required": ["request"]},
-             ask_it, timeout_s=40, changes_state=True, note="asked Qwen Code", **shared),
+             ask_it, timeout_s=90, changes_state=True, note="asked Qwen Code", **shared),
         Tool("stop_qwen_code", "Stop what Qwen Code is doing now, only when the user asks for that. The session stays open.", _NONE,
              stop_it, timeout_s=15, changes_state=True, note="stopped Qwen Code", **shared),
         Tool("qwen_code_status", "What Qwen Code was asked, what it did, whether tests passed, and what it said.", _NONE,

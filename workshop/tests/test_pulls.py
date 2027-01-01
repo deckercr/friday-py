@@ -140,6 +140,19 @@ def test_what_may_never_be_sent(world, name, text, why):
     assert not told["ok"] and why in told["why"] and not (world.places.store / "offer.json").exists()
 
 
+@pytest.mark.parametrize("domain", ["web.de", "corp.co", "corp.info", "mail.corp.xyz", "corp.co.uk", "corp.museum", "corp.xn--p1ai",
+                                    "example.com.de", "noreply.github.com.de", "corp.service.de"])
+def test_an_email_address_is_seen_whatever_it_ends_in(domain):
+    with pytest.raises(pulls.Refused, match="an email address"):
+        pulls.refuse_secrets(f"Ask <me@{domain}>.", "The text")
+
+
+@pytest.mark.parametrize("text", ["x@example.com", "x@mail.example.org.", "7+x@users.noreply.github.com", "x@app.test", "user@1000.service", "backup@home.path", "backup@daily.target", "user@1000.slice", "me@box.local",
+                                  "three@0.170.0", "@app.get", "a @ b.mean()", "postgres:test@localhost/x"])
+def test_what_is_no_ones_address_is_fine(text):
+    pulls.refuse_secrets(text, "The text")
+
+
 def test_a_branch_name_is_looked_at_too(world):
     git(world.box, "checkout", "-q", "-b", "friday/ghp_" + "b2" * 20)
     world.write("app.py", "one\n")

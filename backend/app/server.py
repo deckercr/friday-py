@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 
 import numpy as np
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from starlette.websockets import WebSocketState
 
 from app.activity import TurnActivity
 from app.protocol import (
@@ -26,6 +27,7 @@ from app.protocol import (
     ResponseCompleteMessage,
     ResumeMessage,
     MindMessage,
+    MuteMessage,
     WindowMessage,
     SAMPLE_RATE,
     ResponseTextMessage,
@@ -38,7 +40,7 @@ from app.protocol import (
 from app.guests import GuestTracker
 from app.llm import LlmInterrupted, LlmUnavailable, ToolCall
 from app.conscience import Conscience
-from app.live import CLOCK, WEATHER, without_live
+from app.live import CLOCK, GENERAL_HEAT, WEATHER, without_live
 from app.identity import (
     BETWEEN, GUEST, STRONG, UNKNOWN, IdentityCarry, PeopleCache, TurnIdentity, decide_identity, sees_household,
     identity_line, writable_layers,
@@ -56,7 +58,7 @@ from app.memory.recall import RecallResult
 from app.memory.store import PersonInfo
 from app.memory.visibility import Visibility, visible_layers
 from app.sentence_chunker import SentenceChunker
-from app.skills import WAYS_OF_TALKING, is_check, skill_lines, skills_for, talk_skills
+from app.skills import MUTE_ANSWER, MUTE_BARE, MUTE_ORDER, MUTING, QWEN, WAYS_OF_TALKING, is_check, skill_lines, skills_for, talk_skills
 from app.speech import FenceFilter, ToolCallFilter, strip_tool_calls, to_speech
 from app.enrolment import STOPPED_TEXT, Enrolment, parse_command
 from app.tools import ToolBox, ToolContext
@@ -65,7 +67,7 @@ from app.truth import (
 )
 from app.tools.clock import now_line
 from app.tools.levels import EXPIRES_SECONDS, Proposal
-from app.tools.qwen import OFFER_SECONDS, agrees_to_pull
+from app.tools.qwen import OFFER_SECONDS, about_reviews, agrees_to_pull
 from app.memory.voicelevels import DEFAULT_BETWEEN
 from app.voices import (
     HER_NAME_FIRST, LEVEL_SHARE, NOT_THEIRS, PIECE_CHUNKS, STEP_CHUNKS, THEIRS, Piece, Voices, for_her, keep, only_stop,
@@ -109,6 +111,7 @@ MIN_SPOKEN_WORDS = 4
 # A turn that begins this soon after a voice stopped her came with that voice.
 AFTER_STOP_SECONDS = 10.0
 QUIET_AFTER_STOP_SECONDS = 1.0
+REVIEWS_SECONDS = 1.5  # to look up which review pass comes next
 UNANSWERED = ("cancel", "replaced", "others", "stopped")
 PROBE_MAX_NO_SPEECH_PROB = 0.15
 # A short answer in a followed voice, maybe over other sound, need not be as clear.
@@ -195,9 +198,9 @@ class RecallGate:
 
         def run():
             result = without_live(self._recall.recall(vis, utterance, exclude_conversation_id))
-            # An old "close Qwen Code" only teaches her to say it's closed.
+            # An old "close Qwen Code" or "mute the mic" only teaches her to say it's done.
             result = replace(result, snippets=[
-                s for s in result.snippets if work_intent(s.user_text, "Qwen Code") not in _PANE_TOOLS])
+                s for s in result.snippets if work_intent(s.user_text, "Qwen Code") not in _PANE_TOOLS and not MUTE_ORDER.search(s.user_text)])
             return result, format_memory_block(result, date.today())
 
         try:
@@ -356,26 +359,42 @@ class PendingTurn:
 class _LockedSocket:
     """Serializes every send of a session: the turn task and probe replies share
     one socket. A send given `unless` is skipped once that event is set, checked
-    under the lock, so nothing of a reply goes out after interrupt_confirmed."""
+    under the lock, so nothing of a reply goes out after interrupt_confirmed.
+    Once the client has gone nothing is sent any more, and `gone` says so; the
+    session itself ends when it next listens."""
 
     def __init__(self, websocket):
         self._ws = websocket
         self._lock = asyncio.Lock()
+        self.gone = False
+
+    async def _send(self, send, data) -> bool:
+        if self.gone:
+            return False
+        try:
+            await send(data)
+        except (WebSocketDisconnect, RuntimeError) as exc:
+            # Which one depends on who noticed first; any other failure is an error.
+            if not isinstance(exc, WebSocketDisconnect) and WebSocketState.DISCONNECTED not in (
+                    getattr(self._ws, "client_state", None), getattr(self._ws, "application_state", None)):
+                raise
+            logger.info("the client has gone")
+            self.gone = True
+            return False
+        return True
 
     async def send_text(self, data: str, unless: threading.Event | None = None) -> bool:
         """Send, unless `unless` is set; True when it was sent."""
         async with self._lock:
             if unless is not None and unless.is_set():
                 return False
-            await self._ws.send_text(data)
-            return True
+            return await self._send(self._ws.send_text, data)
 
     async def send_bytes(self, data: bytes, unless: threading.Event | None = None) -> bool:
         async with self._lock:
             if unless is not None and unless.is_set():
                 return False
-            await self._ws.send_bytes(data)
-            return True
+            return await self._send(self._ws.send_bytes, data)
 
 
 @dataclass
@@ -1000,10 +1019,13 @@ class _Session:
         if self._voices is None or not len(self._voices):
             return False  # nobody can say whose words follow, so the transcript decides
         after = [p for p in stream.pieces if p.start >= PIECE_CHUNKS]
+        judging = _running(self._judging) and self._judging is not asyncio.current_task()
+        behind = judging or stream.chunks >= stream.next_piece + PIECE_CHUNKS
         if self._said_more(stream):
             stream.stop_said = False  # "Stop. What about Sunday?"
             return False
-        if stream.silence_seconds < QUIET_AFTER_STOP_SECONDS and len(after) < 2:
+        # Quiet says nothing while some of what came before it is still unjudged.
+        if (behind or stream.silence_seconds < QUIET_AFTER_STOP_SECONDS) and len(after) < 2:
             return False
         await self._end_stream("stopped")
         return True
@@ -1405,6 +1427,8 @@ class _Session:
         reuse = reuse_speculation or reason == "silence"
         speculation = self._current_speculation(stream) if reuse else None
         covered = self._speculation_words
+        # When the speculation itself ends the turn: the text it has just made.
+        held = self._accurate_result[2] if self._accurate_result is not None and speculation is asyncio.current_task() else None
         self._cancel_draft(reason)
         self._close_stream()
         if reason not in UNANSWERED and self._voices is not None:
@@ -1432,9 +1456,7 @@ class _Session:
             # otherwise the turn is transcribed.
             try:
                 if speculation is asyncio.current_task():
-                    # This speculation is ending the turn itself: use its text.
-                    result = self._accurate_result
-                    named = result[2] if result is not None and result[0] is stream else None
+                    named = held
                 elif speculation is not None and not check_follow_up:
                     named = await speculation
                 if named == "" and stream.follow_up and not check_follow_up:
@@ -1467,7 +1489,9 @@ class _Session:
         if stream.interrupting and not dropped and named is None:
             # Said over her reply, it may be a long "Friday, stop."
             try:
-                if speculation is not None and speculation is not asyncio.current_task():
+                if speculation is asyncio.current_task():
+                    named = held
+                elif speculation is not None:
                     named = await speculation
                 if named is None:
                     named = await asyncio.to_thread(self._stt.transcribe, pcm16_bytes_to_float32(stream.audio()))
@@ -1548,7 +1572,8 @@ class _Session:
             self._score(turn.identify, turn)
             return
         who = {"speaker_id": turn.identity.speaker_id, "private": turn.private,
-               "no_extract": turn.no_extract, "household": turn.household, "work": turn.work}
+               "no_extract": turn.no_extract, "household": turn.household, "work": turn.work,
+               "at": turn.at}
         self._history.append(_Said({"role": "user", "content": turn.transcript}, **who))
         self._history.append(_Said({"role": "assistant", "content": said}, calls=turn.calls, **who))
         _trim_history(self._history)
@@ -1593,7 +1618,9 @@ def create_app(stt, tts, llm, archive: Archive | None = None, recall=None,
             partial_stt=partial_stt, voiceid=voiceid,
             enrolment=Enrolment(voiceprints, store, model=lambda: getattr(voiceid, "model", None) or "")
             if voiceprints is not None and store is not None else None,
-            tools=tools, store=store, voiceprints=voiceprints, people=people,
+            # Only a client that has the mute switches is offered them.
+            tools=tools if tools is None or websocket.query_params.get("mutes") == "1" else tools.without("set_mute"),
+            store=store, voiceprints=voiceprints, people=people,
             # Every client's turn ends the judging of the last answer; only some show the lights.
             conscience=conscience, lights=websocket.query_params.get("mind") == "1",
         )
@@ -1614,7 +1641,14 @@ def create_app(stt, tts, llm, archive: Archive | None = None, recall=None,
                         buffer.extend(chunk)
                     continue
                 if message.get("text") is not None:
-                    parsed = decode(message["text"])
+                    try:
+                        parsed = decode(message["text"])
+                    except ValueError:
+                        parsed = None
+                    if not isinstance(parsed, dict):
+                        # Its length only: it may hold what somebody said.
+                        logger.warning("ignoring a frame of %d characters that is no message", len(message["text"]))
+                        continue
                     kind = parsed.get("type")
                     if kind == "turn_start":
                         # Audio that reached the old buffer since the last turn
@@ -1685,7 +1719,7 @@ class _Said(dict):
 
     def __init__(self, *args, speaker_id: int | None = None, private: bool = False,
                  no_extract: bool = False, household: bool = False, work: bool = False,
-                 calls: list | None = None, **kwargs):
+                 calls: list | None = None, at: datetime | None = None, **kwargs):
         super().__init__(*args, **kwargs)
         self.speaker_id = speaker_id
         self.private = private
@@ -1693,6 +1727,7 @@ class _Said(dict):
         self.household = household
         self.work = work  # it told of the admin's work in Qwen Code
         self.calls = calls or []  # the tools her reply used
+        self.at = at  # when the turn ended, as in the archive
 
 
 def with_calls(history: list) -> list[dict]:
@@ -1819,6 +1854,14 @@ def _plain_yes(text: str) -> bool:
     return bool(_AFFIRM.search(text)) and not _HEDGE.search(text) and len(text.split()) <= 6
 
 
+# "Yes, remove Allie and all her memories": the longer yes she asks for, so the
+# voice can be known. Nothing else may be in it.
+_REMOVAL_YES = re.compile(
+    r"^\W*(?:friday\W+)?(?:yes|yeah|yep|yup|sure|ok(?:ay)?|confirm)\W+(?:friday\W+)?(?:please\W+)?(?:go\s+ahead\s+and\s+)?"
+    r"(?:remove|delete)\s+(?:(?:that|the)\s+)?[\w'-]+"
+    r"(?:\W+(?:and|with|all|everything|of|the|his|her|hers|their|theirs|messages|memories|please|friday))*\W*$", re.IGNORECASE)
+
+
 def awaits_yes(session, clock: Callable[[], float] = time.monotonic) -> str | None:
     """What the session waits for: "yes" while a level proposal or a removal
     waits, "undo" while only a level change is still undoable, else None."""
@@ -1884,7 +1927,7 @@ def level_intent(transcript: str, session, clock: Callable[[], float] = time.mon
         return "confirm_match_level"
     removal = getattr(session, "pending_removal", None)
     if removal is not None and clock() - removal[2] <= EXPIRES_SECONDS \
-            and _plain_yes(transcript):
+            and (_plain_yes(transcript) or (_REMOVAL_YES.search(transcript) and "?" not in transcript)):
         return "confirm_remove_person"
     # "Confirm" right after she talked about a level change, with nothing
     # waiting: the confirm tool says so honestly instead of her inventing why.
@@ -1967,6 +2010,29 @@ _HOW_IS_QWEN = re.compile(
     r"\bhow(?:'s|\s+is|\s+are)\b[^.?!]*\bqwen\b|\bqwen(?:\s+code)?(?:'s|\s+is)?\s+(?:done|finished|ready|doing|still\s+\w+ing)\b", re.IGNORECASE)
 
 
+_SAID = re.compile(
+    r"\b(?:said|says|told|tells|asked|asks|wants|wrote|texted)\b(?:[^\w.?!]+(?:(?:me|us|you|him|her|them|friday)\b|\w+(?=\s+to\b)))?(?:\s+to)?[^\w.?!]*$",
+    re.IGNORECASE)
+_BY_THE_SPEAKER = re.compile(
+    r"(?:^|\b(?:i|we|you)(?:['\u2019]\w+)?(?:\s+(?:already|just|also|only|really|clearly|have|had))*)\W*$", re.IGNORECASE)
+
+
+def _someone_elses(before: str) -> bool:
+    """Do the words before an order make it another person's ("Mom told me to")?
+    "I said" keeps it the speaker's own."""
+    said = _SAID.search(before)
+    return bool(said) and not _BY_THE_SPEAKER.search(before[:said.start()])
+
+
+def _parts(pattern: str, text: str):
+    """The pieces of text between the matches of pattern, each with where it starts."""
+    at = 0
+    for gap in re.finditer(pattern, text):
+        yield at, text[at:gap.start()]
+        at = gap.end()
+    yield at, text[at:]
+
+
 def work_intent(transcript: str, last_reply: str = "", working: bool = False) -> str | None:
     """The Qwen Code tool the user's words plainly ask for. Left to herself she
     often says "Closing it now" and calls nothing (half the times, seen live)."""
@@ -1977,19 +2043,44 @@ def work_intent(transcript: str, last_reply: str = "", working: bool = False) ->
     if _plain_yes(transcript) and not _NEGATE.search(transcript) \
             and (meant and _OFFERED_NEW.search(last_reply) or new and _OFFERED_ONE.search(last_reply)):
         return "new_qwen_session"
-    for part in re.split(r"[.?!,;]", transcript):
-        if (meant or new or "session" in part.lower()) and _NEW_SESSION.search(part) and not _NOT_AN_ORDER.search(part):
+
+    def ordered(order: re.Match | None, at: int) -> bool:
+        return order is not None and not _someone_elses(transcript[:at + order.start()])
+
+    for at, part in _parts(r"[.?!,;]", transcript):
+        if (meant or new or "session" in part.lower()) and ordered(_NEW_SESSION.search(part), at) and not _NOT_AN_ORDER.search(part):
             return "new_qwen_session"
-    for part in re.split(r"[.?!,;]|\bbut\b|\bwhile\b|\band\b", transcript):
+    for at, part in _parts(r"[.?!,;]|\bbut\b|\bwhile\b|\band\b", transcript):
         if _NOT_AN_ORDER.search(part):
             continue
-        if _STOP_IT.search(part):
+        if ordered(_STOP_IT.search(part), at):
             return "stop_qwen_code"
         for tool, (pane, it) in (("close_qwen_code", _CLOSE_IT), ("open_qwen_code", _OPEN_IT)):
-            if pane.search(part) or (meant and it.search(part)):
+            if ordered(pane.search(part), at) or (meant and ordered(it.search(part), at)):
                 return tool
     if _HOW_IS_QWEN.search(transcript) or (working and _HOW_IS_IT.search(transcript)):
         return "qwen_code_status"
+    return None
+
+
+# "Never, ever mute it"; "he said 'mute the mic'": words before an order that make it none.
+_NOT_HERS_TO_DO = re.compile(r"\b(?:never|don'?t|do\s+not)\W+(?:ever\W+)?$"
+                             r"|\b(?:he|she|they)\s+(?:\w+\s+)?(?:said|says|told|tells|asked|asks|wants)\b(?:\s+(?!and\b)\w+)?(?:\s+to)?\W*$", re.IGNORECASE)
+
+
+def mute_intent(transcript: str, last_reply: str = "") -> str | None:
+    """set_mute when the user plainly orders her voice or the mic on or off, or
+    names one after she asked which."""
+    if MUTE_ANSWER.search(transcript) and MUTING.offered.search(last_reply or ""):
+        return "set_mute"
+    at = 0
+    for part in re.split(r"([.?!,;]|\bbut\b)", transcript):
+        order = MUTE_ORDER.search(part)
+        if order and not MUTE_BARE.search(part) and not _NOT_AN_ORDER.search(part) \
+                and not _NOT_HERS_TO_DO.search(transcript[:at + order.start()]) \
+                and not _someone_elses(transcript[:at + order.start()]):
+            return "set_mute"
+        at += len(part)
     return None
 
 
@@ -2001,7 +2092,7 @@ def forced_tool(transcript: str, session, last_reply: str = "",
     if level is not None:
         return level
     # Asked plainly for the time she would often guess first, and be caught.
-    return name_intent(transcript) or (pull_intent(transcript, session, last_reply, clock)
+    return name_intent(transcript) or mute_intent(transcript, last_reply) or (pull_intent(transcript, session, last_reply, clock)
                                        or work_intent(transcript, last_reply, working) if work else None) \
         or ("current_time" if _TIME_NOW.search(transcript) else None)
 
@@ -2189,6 +2280,7 @@ def _generate_and_synthesize(
     cancel = cancel if cancel is not None else threading.Event()
     ctx = ctx if ctx is not None else ToolContext()
     ctx = replace(ctx, window=lambda what: result_queue.put(("window", what, None)),
+                  mute=lambda what, muted: result_queue.put(("mute", (what, muted), None)),
                   back=truth.back if truth is not None else ctx.back)
     schemas = (tools.schemas(ctx.typed) or None) if tools is not None else None
     fences = FenceFilter()
@@ -2453,7 +2545,7 @@ def _generate_and_synthesize(
                 # The user plainly said yes (or undo) to a voice level change:
                 # make the call, rather than trust her to (she often says "Done").
                 choice = {"type": "function", "function": {"name": first_tool}}
-            if held_to in ("open_qwen_code", "close_qwen_code", "new_qwen_session") and offer is not None and truth.promised(spoken) == held_to:
+            if held_to in ("open_qwen_code", "close_qwen_code", "new_qwen_session", "set_mute") and offer is not None and truth.promised(spoken) == held_to:
                 choice = {"type": "function", "function": {"name": held_to}}
             if force_tool and offer is not None and read_only:
                 offer, choice = read_only, "required"
@@ -2462,7 +2554,8 @@ def _generate_and_synthesize(
             spoken_before_round = spoken_before
             # A request forced to a named tool needs no reasoning (seen live:
             # ~250 reasoning tokens, a few seconds, for the same call).
-            thinking = think and not isinstance(choice, dict)
+            # Muting is the exception: it must work out what to mute, and which way.
+            thinking = think and (not isinstance(choice, dict) or choice["function"]["name"] == "set_mute")
             only_tool_call, calls = run(messages, offer, choice, thinking)
             if cancel.is_set():
                 break
@@ -2762,7 +2855,7 @@ async def _handle_utterance(
                             and history[own[-1]].get("role") == "assistant" \
                             and history[own[-2]].get("role") == "user":
                         del history[own[-2]:own[-1] + 1]
-                drop_exchanges_mentioning(history, outcome.terms)
+                drop_exchanges_mentioning(history, outcome.terms, outcome.blanked_turns)
         # A turn that deleted something, or whose correction failed (it may have
         # been a forget, and a timed-out one may still finish), leaves no trace:
         # not in the history and only a stub in the archive.
@@ -2817,11 +2910,20 @@ async def _handle_utterance(
         proposal_waits, undoable = level_state(voice_session)
         skills = skills_for(transcript, last_reply, proposal_waits=proposal_waits,
                             undoable=undoable, work=working is not None)
+        if tools is None or tools.get("set_mute") is None:
+            skills = [sk for sk in skills if sk is not MUTING]  # this client can't
         skills = skills or talk_skills(transcript, _exchanges(seen))
         # How to go about a problem or a plan needs no wait for thinking.
         thinks = any(sk not in WAYS_OF_TALKING for sk in skills)
         if skills:
             now += "\n" + skill_lines(skills)
+            if work is not None and QWEN in skills and about_reviews(f"{transcript} {last_reply}"):
+                try:
+                    following = await asyncio.wait_for(asyncio.to_thread(work.reviews_line), REVIEWS_SECONDS)
+                except TimeoutError:
+                    following = None
+                if following:
+                    now += "\n" + following
             logger.info("skills loaded: %s", ", ".join(sk.name for sk in skills))
         leading = [
             {"role": "system", "content": text}
@@ -2848,10 +2950,15 @@ async def _handle_utterance(
                 truth.back(fact)
         truth.heard(transcript)
         truth.about_weather = bool(WEATHER.search(transcript))
+        # "What about Sunday?" asks for the weather too, after a question about it.
+        lately = [m["content"] for m in history if m.get("role") == "user"][-2:]
+        truth.general_heat = not truth.about_weather and bool(GENERAL_HEAT.search(transcript))
+        truth.weather_talk = not truth.general_heat and any(WEATHER.search(text) for text in lately)
         truth.about_time = bool(CLOCK.search(transcript))
         # "Put that window away" right after they spoke of it is about it too.
         truth.about_pane = any(sk.name == "qwen code" for sk in skills) or (
             work is not None and bool(_QWEN_NAMED.search(last_reply) or re.search(r"\b(?:window|pane)\b", transcript, re.IGNORECASE)))
+        truth.about_mute = MUTING.matches(transcript, last_reply)
         truth.about_work = working is not None or truth.about_pane
         tool_notes: list[str] = []
         used: list[tuple[str, str, str]] = []
@@ -2929,6 +3036,9 @@ async def _handle_utterance(
                     elif kind == "window":
                         if committed:
                             await websocket.send_text(encode(WindowMessage(qwen=payload)))
+                    elif kind == "mute":
+                        if committed:
+                            await websocket.send_text(encode(MuteMessage(what=payload[0], muted=payload[1])))
                     elif kind == "await_commit":
                         # A draft reached a state-changing tool: it runs only
                         # once the turn is committed.
@@ -2969,7 +3079,7 @@ async def _handle_utterance(
         )
         return PendingTurn(
             transcript=transcript, sentences=sentences, written=written_response,
-            leave_no_trace=leave_no_trace, interrupted=cancel.is_set(),
+            leave_no_trace=leave_no_trace, interrupted=cancel.is_set() or websocket.gone,
             at=datetime.now(timezone.utc), identity=identity,
             private=block.private or seen_private
             or bool(voice_session and voice_session.private_used),

@@ -15,3 +15,5 @@ MENUS  M EH2 N Y UW1 Z
 # "mic" is short for microphone, said "mike".
 MIC  M AY1 K
 MICS  M AY1 K S
+# The command "/resume", written this way by text.py: "re-ZOOM", never the job paper.
+REZOOM  R IY0 Z UW1 M

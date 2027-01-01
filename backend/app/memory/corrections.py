@@ -1,6 +1,8 @@
 import logging
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field
+from datetime import datetime
 
 from app.memory.extraction import (
     AddOp,
@@ -14,7 +16,7 @@ from app.memory.extraction import (
     resolve_add,
 )
 from app.memory.prompt import strip_code
-from app.memory.store import Fact, FactUpdate, Move, NewFact, Person
+from app.memory.store import Fact, FactUpdate, Move, NewFact, Person, is_short_name, is_usable_term
 
 logger = logging.getLogger(__name__)
 
@@ -22,7 +24,6 @@ CORRECTION_MAX_TOKENS = 600
 RECENT_MESSAGE_MAX_CHARS = 600
 MAX_OPERATIONS = 10
 MAX_TERMS = 10
-TERM_MIN_CHARS = 3
 TERM_MAX_CHARS = 60
 
 _TRIGGERS = re.compile(
@@ -164,7 +165,7 @@ def _parse_forget(raw: dict, offered: dict[int, Fact]) -> ForgetOp | str:
         if not isinstance(t, str):
             continue
         t = _clean(t)
-        if TERM_MIN_CHARS <= len(t) <= TERM_MAX_CHARS and t.lower() not in (
+        if len(t) <= TERM_MAX_CHARS and is_usable_term(t) and t.lower() not in (
             x.lower() for x in terms
         ):
             terms.append(t)
@@ -303,6 +304,8 @@ class CorrectionOutcome:
     fixed: list[str] = field(default_factory=list)
     moved: list[tuple[str, str]] = field(default_factory=list)
     remembered: list[str] = field(default_factory=list)
+    skipped: list[str] = field(default_factory=list)  # asked for, but the fact had just changed
+    blanked_turns: list[datetime] = field(default_factory=list)  # when each ended
 
     @property
     def forgot(self) -> bool:
@@ -352,25 +355,31 @@ def describe(outcome: CorrectionOutcome) -> str | None:
         where = "shared with the household" if to == "household" else "private to the user"
         lines.append(f"- Now {where}: {text}")
     lines += [f"- Saved: {t}" for t in outcome.remembered]
+    skipped = [f"- Not changed, as that memory was changed or removed a moment ago; say so: {t}"
+               for t in outcome.skipped]
     if not lines:
-        return _UNCHANGED
+        return "\n".join([_UNCHANGED, *skipped])
+    lines += skipped
     return "\n".join([_HEADER, *lines])
 
 
 def _term_regex(term: str) -> re.Pattern | None:
     term = term.strip()
-    if len(term) < 3:
+    if not is_usable_term(term):
         return None
     start = r"(?<!\w)" if re.match(r"\w", term[0]) else ""
     end = r"(?!\w)" if re.match(r"\w", term[-1]) else ""
-    return re.compile(start + re.escape(term) + end, re.IGNORECASE)
+    return re.compile(start + re.escape(term) + end, 0 if is_short_name(term) else re.IGNORECASE)
 
 
-def drop_exchanges_mentioning(history: list[dict], terms: tuple[str, ...]) -> None:
+def drop_exchanges_mentioning(history: list[dict], terms: tuple[str, ...],
+                              turns: Iterable[datetime] = ()) -> None:
     """Remove, in place, each user message with the assistant message right after
-    it when either of the two mentions a term."""
+    it when either of the two mentions a term, or when its turn is one of `turns`
+    (when they ended: those the archive blanked)."""
+    turns = set(turns)
     patterns = [p for t in terms if (p := _term_regex(t))]
-    if not patterns:
+    if not patterns and not turns:
         return
     kept: list[dict] = []
     i = 0
@@ -380,7 +389,7 @@ def drop_exchanges_mentioning(history: list[dict], terms: tuple[str, ...]) -> No
             nxt = history[i + 1] if i + 1 < len(history) else None
             reply = nxt if nxt is not None and nxt.get("role") == "assistant" else None
             texts = [str(m.get("content", ""))] + ([str(reply.get("content", ""))] if reply else [])
-            if any(p.search(t) for p in patterns for t in texts):
+            if getattr(m, "at", None) in turns or any(p.search(t) for p in patterns for t in texts):
                 i += 2 if reply else 1
                 continue
         kept.append(m)

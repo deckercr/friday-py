@@ -10,6 +10,7 @@ import fcntl
 import json
 import logging
 import os
+import re
 import struct
 import sys
 import termios
@@ -29,6 +30,16 @@ STUCK_SECONDS = 20     # a step came back, the model isn't asked, nothing more h
 PULL_SECONDS = 140     # fetching, and on GitHub's side making the fork
 LEAVE = b"\x1b[9999~"  # tmux.conf: this viewer goes, the session stays
 LEAVE_SECONDS = 3.0
+REVIEWS_SECONDS = 10.0
+CODE = "/home/friday/friday-py"
+# How many sections her review plan has, and which reports say they are finished.
+REVIEWS = r"""
+echo "sections $(sed -n '/^## Sections/,$p' specs/review-plan.md | grep -c '^[0-9][0-9]*\. ')"
+for f in reviews/section-*.md; do
+  [ -f "$f" ] || continue
+  if tail -n 3 "$f" | grep -qx 'Status: finished'; then echo "$f done"; else echo "$f open"; fi
+done
+"""
 SIZE_SECONDS = 5.0     # how long to wait for the viewer's first size
 READ_BYTES = 65536
 log = logging.getLogger("gate")
@@ -48,8 +59,8 @@ async def ask_box() -> dict:
         process.kill()
         await process.wait()
         code = None
-    # 0: there is one. 3: none. 4: her copy of the code is still being fetched.
-    return {"running": code in (0, 3, 4), "session": code == 0}
+    # 0: there is one. 3: none. Anything else is podman's: the box isn't there to ask.
+    return {"running": code in (0, 3), "session": code == 0}
 
 
 async def talk_to_box(*what: str, words: bytes = b"") -> dict:
@@ -82,6 +93,38 @@ async def talk_to_box(*what: str, words: bytes = b"") -> dict:
                 process.kill()
             await process.wait()
     return {"ok": False, "why": "My box isn't running." if process.returncode in (125, 126, 127) else "My box didn't answer."}
+
+
+async def reviews() -> dict:
+    """Which reports of the review plan are finished. Only numbers and yes or no
+    leave the box: its files can say anything."""
+    try:
+        process = await asyncio.create_subprocess_exec(
+            "podman", "exec", "-w", CODE, BOX, "sh", "-c", REVIEWS,
+            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    except OSError:
+        return {"ok": False, "why": "My box isn't running."}
+    try:
+        async with asyncio.timeout(REVIEWS_SECONDS):
+            told = b""
+            while len(told) <= TALK_BYTES and (piece := await process.stdout.read(READ_BYTES)):
+                told += piece
+    except TimeoutError:
+        told = b""
+    finally:
+        if process.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
+            await process.wait()
+    lines = told[:TALK_BYTES].decode(errors="replace").splitlines()
+    sections = next((int(m[1]) for line in lines if (m := re.fullmatch(r"sections ([0-9]{1,3})", line))), 0)
+    if not sections:
+        return {"ok": False, "why": "My box didn't say which reviews are done."}
+    found = {"first": {}, "checked": {}}
+    for line in lines:
+        if m := re.fullmatch(r"reviews/section-([0-9]{1,3})(-checked)?\.md (done|open)", line):
+            found["checked" if m[2] else "first"][m[1]] = m[3] == "done"
+    return {"ok": True, "sections": sections, **found}
 
 
 async def pull(what: str, words: bytes) -> dict:
@@ -184,9 +227,12 @@ class Terminal:
 
 
 class ScreenGate:
-    def __init__(self, hold: Hold, working: Callable[[], bool] = lambda: False, ask=ask_box, command=view,
-                 talk=talk_to_box, pull=pull):
+    def __init__(self, hold: Hold, working: Callable[[], bool] = lambda: False, idle: Callable[[], float] = lambda: 0.0,
+                 ask=ask_box, command=view,
+                 talk=talk_to_box, pull=pull, reviews=reviews):
+        self._idle = idle
         self._hold, self._working, self._ask, self._command, self._talk, self._pull = hold, working, ask, command, talk, pull
+        self._reviews = reviews
 
     async def __call__(self, scope, receive, send) -> None:
         if scope["type"] == "lifespan":
@@ -208,6 +254,8 @@ class ScreenGate:
             self._hold.release()
         elif what == ("GET", "/report"):
             status, body = 200, json.dumps(await self._report()).encode()
+        elif what == ("GET", "/reviews"):
+            status, body = 200, json.dumps(await self._reviews()).encode()
         elif what in (("POST", "/begin/new"), ("POST", "/begin/continue"), ("POST", "/begin/fresh")):
             status, body = 200, json.dumps(await self._talk("begin", scope["path"].rpartition("/")[2])).encode()
         elif what == ("POST", "/stop"):
@@ -233,8 +281,10 @@ class ScreenGate:
     async def _report(self) -> dict:
         report = await self._talk("report")
         # Stopped while a step ran, it says nothing more: only the silence shows it.
+        # A long thought is silent too, and may end between that answer and this look:
+        # so the model must have been left alone for as long.
         if (report.get("state") == "working" and report.get("now") is None and not self._working()
-                and isinstance(report.get("quiet"), int) and report["quiet"] > STUCK_SECONDS):
+                and self._idle() > STUCK_SECONDS and isinstance(report.get("quiet"), int) and report["quiet"] > STUCK_SECONDS):
             report["state"] = "stopped"
             for job in report.get("jobs") or []:
                 if job.get("state") == "working":

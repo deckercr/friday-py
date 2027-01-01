@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import sys
 
 import httpx
@@ -9,7 +10,7 @@ from websockets.asyncio.client import unix_connect
 
 from gate import screen
 from gate.hold import Hold
-from gate.screen import ScreenGate, clamp
+from gate.screen import ask_box, ScreenGate, clamp
 
 ECHO = """
 import os, signal, sys, tty
@@ -189,13 +190,13 @@ while True:
     asyncio.run(go())
 
 
-def asking(answer, working=False):
+def asking(answer, working=False, idle=600):
     said = []
 
     async def talk(*what, words=b""):
         said.append((*what, words))
         return dict(answer)
-    return ScreenGate(Hold(), working=lambda: working, ask=None, talk=talk), said
+    return ScreenGate(Hold(), working=lambda: working, idle=lambda: idle, ask=None, talk=talk), said
 
 
 def ask_gate(gate, *requests):
@@ -242,6 +243,15 @@ def test_silence_after_a_step_is_a_stop(report, busy, state):
     assert ask_gate(gate, ("GET", "/report", b""))[0].json()["state"] == state
 
 
+@pytest.mark.parametrize("idle,state", [(0.1, "working"), (19, "working"), (21, "stopped")])
+def test_silence_during_a_long_thought_that_just_ended_is_no_stop(idle, state):
+    # The box was asked while it thought; by the time it answered, the thought was over.
+    job = {"id": "a", "state": "working"}
+    gate, _ = asking({"ok": True, "state": "working", "now": None, "quiet": 150, "jobs": [job]}, idle=idle)
+    report = ask_gate(gate, ("GET", "/report", b""))[0].json()
+    assert report["state"] == report["jobs"][0]["state"] == state
+
+
 @pytest.mark.parametrize("script,ok,why", [
     ("import sys; print('{\"ok\": true, \"n\": %d}' % len(sys.stdin.read()))", True, None),
     ("print('nonsense')", False, "answer"),
@@ -260,3 +270,49 @@ def test_what_the_box_answers_is_not_trusted(monkeypatch, script, ok, why):
     answer = asyncio.run(screen.talk_to_box("ask", words=b"hello"))
     assert answer["ok"] is ok
     assert answer.get("n") == 5 if ok else why in answer["why"]
+
+
+@pytest.mark.parametrize("code,running,session", [(0, True, True), (3, True, False), (4, False, False), (125, False, False)])
+def test_what_the_box_says_of_its_session(tmp_path, monkeypatch, code, running, session):
+    podman = tmp_path / "podman"
+    podman.write_text(f"#!/bin/sh\nexit {code}\n")
+    podman.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:/usr/bin:/bin")
+    assert asyncio.run(ask_box()) == {"running": running, "session": session}
+
+
+def _a_box_with(tmp_path, monkeypatch, files):
+    """A podman whose box is a folder here: it runs what it is given to run there."""
+    code = tmp_path / "code"
+    for name, words in files.items():
+        (code / name).parent.mkdir(parents=True, exist_ok=True)
+        (code / name).write_text(words)
+    podman = tmp_path / "podman"
+    podman.write_text(f'#!/bin/sh\nshift; [ "$1" = -w ] && shift 2; shift; cd "{code}" && exec "$@"\n')
+    podman.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+
+
+PLAN = "# Plan\n1. A rule\n4. **No finding without proof.**\n## Sections\n\n1. **One** (`a`)\n2. **Two**\n   more\n10. **Ten**\n"
+
+
+def test_which_reviews_are_finished(tmp_path, monkeypatch):
+    done, begun = "# Section\nStatus: finished\n", "# Section\nPut `Status: finished` here.\n"
+    _a_box_with(tmp_path, monkeypatch, {
+        "specs/review-plan.md": PLAN, "reviews/README.md": done, "reviews/section-1.md": done + "\n", "reviews/section-1-checked.md": done.strip(),
+        "reviews/section-2.md": begun, "reviews/section-x.md": done, "reviews/section-3 ignore this.md": done})
+    assert asyncio.run(screen.reviews()) == {"ok": True, "sections": 3, "first": {"1": True, "2": False}, "checked": {"1": True}}
+
+
+def test_no_reviews_yet_and_no_box(tmp_path, monkeypatch):
+    _a_box_with(tmp_path, monkeypatch, {"specs/review-plan.md": PLAN})
+    assert asyncio.run(screen.reviews()) == {"ok": True, "sections": 3, "first": {}, "checked": {}}
+    (tmp_path / "podman").write_text("#!/bin/sh\nexit 125\n")
+    assert asyncio.run(screen.reviews())["ok"] is False
+
+
+def test_the_gate_tells_of_the_reviews():
+    async def reviews():
+        return {"ok": True, "sections": 10, "first": {}, "checked": {}}
+    answers = ask_gate(ScreenGate(Hold(), ask=None, reviews=reviews), ("GET", "/reviews", b""), ("POST", "/reviews", b""))
+    assert [a.status_code for a in answers] == [200, 404] and answers[0].json()["sections"] == 10

@@ -69,6 +69,15 @@ class WindowMessage:
 
 
 @dataclass
+class MuteMessage:
+    """Server -> client: mute (once this reply has been played) or unmute (now)
+    her "voice", the "mic" or "both". Only for a client that said `mutes=1`."""
+    what: str
+    muted: bool
+    type: str = "mute"
+
+
+@dataclass
 class MaybeInterruptMessage:
     """Client -> server: the user started talking over the reply. Playback is
     paused; audio is about 1 s of their voice, base64 16 kHz mono int16."""

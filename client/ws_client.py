@@ -126,6 +126,8 @@ class FridayClient:
                 yield ("mind", parsed)
             elif kind == "window":
                 yield ("window", parsed.get("qwen"))
+            elif kind == "mute":
+                yield ("mute", (parsed.get("what"), parsed.get("muted")))
             elif kind in _PROBE_ANSWERS:
                 # The answer to a barge-in probe; can land mid-reply.
                 yield (kind, None)
@@ -217,6 +219,8 @@ def connect_to_server(url: str = SERVER_URL, open_ipv4=_ipv4_socket, connector=c
         extra.append("played=1")
     if "mind" not in query:
         extra.append("mind=1")  # this client shows the lights under her avatar
+    if "mutes" not in query:
+        extra.append("mutes=1")  # and has switches for her voice and the mic
     if extra:
         url = parts._replace(query="&".join(filter(None, [parts.query, *extra]))).geturl()
     port = parts.port or (443 if parts.scheme == "wss" else 80)

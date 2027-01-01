@@ -43,6 +43,8 @@ class ToolContext:
     may_write: Callable[[], bool] = lambda: True
     # Tells the window something ("open", "close" or "refresh" the Qwen Code pane).
     window: Callable[[str], None] = lambda what: None
+    # Tells the client to mute (True) or unmute "voice", "mic" or "both".
+    mute: Callable[[str, bool], None] = lambda what, muted: None
     # The user's words this turn; None = not known.
     asked: str | None = None
     # Those words alone, when `asked` also holds her question that a "yes" answers.
@@ -99,6 +101,11 @@ class ToolBox:
     def __init__(self, tools: list[Tool], work=None):
         self.work = work  # QwenWork, for what she is told of it each turn
         self._tools = {t.name: t for t in tools}
+
+    def without(self, name: str) -> "ToolBox":
+        if name not in self._tools:
+            return self
+        return ToolBox([t for t in self._tools.values() if t.name != name], work=self.work)
 
     def schemas(self, typed: bool) -> list[dict]:
         return self._schemas(lambda t: not typed or t.typed_ok or not t.changes_state)

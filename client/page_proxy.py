@@ -73,18 +73,30 @@ class PageProxy:
         sock = socket.create_connection((address, self._target_port), timeout=CONNECT_TIMEOUT_SECONDS)
         return address, paired.secure(sock, CONNECT_TIMEOUT_SECONDS), paired
 
-    def ask(self, method: str, path: str, headers: dict, body: bytes | None):
+    def ask(self, method: str, path: str, headers: dict, body: bytes | None, timeout: float = ANSWER_TIMEOUT_SECONDS):
         """(connection, response) from Mindforge. Errors as in open()."""
         address, sock, paired = self.open()
         connection = http.client.HTTPConnection(address, self._target_port)
         connection.sock = sock
-        connection.sock.settimeout(ANSWER_TIMEOUT_SECONDS)
+        connection.sock.settimeout(timeout)
         try:
             connection.request(method, path, body=body, headers={**headers, **paired.headers})
             return connection, connection.getresponse()
         except BaseException:
             connection.close()
             raise
+
+    def fetch(self, method: str, path: str, body: dict | None = None, timeout: float = 10.0) -> bytes:
+        """The tray's own question to Mindforge. ValueError when it says no, or errors as in ask()."""
+        sent = json.dumps(body).encode() if body is not None else None
+        connection, response = self.ask(method, path, {"Content-Type": "application/json"} if sent else {}, sent, timeout)
+        try:
+            answer = response.read()
+        finally:
+            connection.close()
+        if response.status != 200:
+            raise ValueError(f"Mindforge answered {response.status}")
+        return answer
 
 
 class _Handler(BaseHTTPRequestHandler):

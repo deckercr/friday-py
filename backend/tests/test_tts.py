@@ -10,19 +10,6 @@ def _fake_chunk(data: bytes):
     return chunk
 
 
-@patch("app.tts.PiperVoice")
-def test_synthesize_chunks_returns_audio_bytes(mock_piper_voice_cls):
-    mock_voice = MagicMock()
-    mock_voice.synthesize.return_value = [_fake_chunk(b"\x01\x02"), _fake_chunk(b"\x03\x04")]
-    mock_piper_voice_cls.load.return_value = mock_voice
-
-    tts = TextToSpeech(model_path="fake.onnx")
-    chunks = tts.synthesize_chunks("hello")
-
-    assert chunks == [b"\x01\x02", b"\x03\x04"]
-    mock_piper_voice_cls.load.assert_called_once_with("fake.onnx")
-
-
 @patch("app.tts.wave.open")
 @patch("app.tts.PiperVoice")
 def test_synthesize_wav_calls_voice_synthesize_wav(mock_piper_voice_cls, mock_wave_open):

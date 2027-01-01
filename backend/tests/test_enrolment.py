@@ -419,3 +419,54 @@ def test_family_flag_is_set_before_the_prints():
     e.take("x", reading(embedding=(2.0,), person=None, score=None))
     e.take("x", reading(embedding=(3.0,), mic="mic-b", person=None, score=None))
     assert order == ["family", "prints"]
+
+
+# Three voices far apart from each other; the readings of one are close together.
+MINE, MINE_AGAIN, SOMEONE_ELSE = (1.0, 0.1, 0.0), (1.0, 0.3, 0.1), (0.0, 0.1, 1.0)
+START_OVER = f"That didn't sound like the same voice as before, so let's start again. First: {SENTENCES[0]}"
+
+
+@pytest.mark.parametrize("person,score,strong", [(1, 0.05, None), (3, 0.9, None), (1, 0.55, 0.6)])
+def test_another_voice_cannot_read_the_sentences_of_a_redo(person, score, strong):
+    e, prints, _ = make()
+    e.begin(parse_command("learn my voice"), reading(strong=strong))
+    other = reading(person=person, score=score, strong=strong, embedding=SOMEONE_ELSE)
+    for _ in range(4):
+        assert e.take("x", other) == f"That didn't sound like you. Please say it again: {SENTENCES[0]}"
+    assert prints.saved == [] and e.active
+    for _ in range(3):
+        e.take("x", reading(embedding=MINE, strong=strong))
+    assert prints.saved[0][2] == [list(MINE)] * 3
+
+
+def test_another_voice_at_the_last_sentence_of_a_redo_replaces_nothing():
+    e, prints, _ = make()
+    e.begin(parse_command("learn my voice"), reading())
+    e.take("x", reading(embedding=MINE))
+    e.take("x", reading(embedding=MINE_AGAIN))
+    assert e.take("x", reading(score=0.1, embedding=SOMEONE_ELSE)) == (
+        f"That didn't sound like you. Please say it again: {SENTENCES[2]}")
+    assert prints.saved == []
+
+
+def test_the_new_mic_level_holds_for_each_reading_too():
+    e, prints, _ = make()
+    e.begin(parse_command("learn my voice"), reading(mic="new", score=0.35))
+    assert e.take("x", reading(mic="new", score=0.25)).startswith("That didn't sound like you.")
+    for _ in range(3):
+        e.take("x", reading(mic="new", score=0.31))
+    assert len(prints.saved) == 1
+
+
+@pytest.mark.parametrize("words", ["this is Carrie", "learn my voice"])
+def test_readings_by_two_voices_start_over(words):
+    # Nobody here has been scored: an introduction, and the very first enrolment.
+    e, prints, _ = make(FakePrints(anchors=words != "learn my voice"))
+    e.begin(parse_command(words), reading())
+    e.take("x", reading(embedding=MINE, person=None, score=None))
+    e.take("x", reading(embedding=MINE_AGAIN, person=None, score=None))
+    assert e.take("x", reading(embedding=SOMEONE_ELSE, person=None, score=None)) == START_OVER
+    assert prints.saved == [] and e.active
+    for _ in range(3):
+        e.take("x", reading(embedding=SOMEONE_ELSE, person=None, score=None))
+    assert prints.saved[0][2] == [list(SOMEONE_ELSE)] * 3
