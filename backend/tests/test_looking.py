@@ -2,7 +2,7 @@ import copy
 
 import pytest
 
-from app.looking import LOOK_AGAIN_SECONDS, STUB, apart_from_questions, asks_for_change, looks, names_a_file, names_a_picture, names_the_screen, without_pictures
+from app.looking import LOOK_AGAIN_SECONDS, STUB, apart_from_questions, asks_for_change, looks, names_a_file, names_a_picture, names_the_screen, tries_again, without_pictures
 from app.memory.corrections import wants_correction
 from app.server import _Said, forced_tool
 from app.skills import QWEN, skills_for
@@ -254,6 +254,22 @@ def test_orders_still_count_beside_a_document(name):
     ("Look at my screen size in the shop.", False), ("Can you put the clock on my screen?", False),
     ("Look at the screen of my phone.", False), ("What is Qwen doing on the screen?", False),
     ("There is a scratch on my screen. Is that bad?", False),
+    # As the user really asked, 2027-01-01.
+    ("Can you look on the left side of the screen, the Cat in the Hat story. What were Thing One and Thing Two Bumping on the wall in the hall?", True),
+    ("Hey Friday, can you look at the left side of the screen again and tell who the person in the image is and what he has in his hand. "
+     "If you don't know, taht if fine. Just describe it the best you can.", True),
+    ("The image in on the left side of my screen is in the browser. The character is a specific color that would not be a normal color for "
+     "someone's skin. The thing he is holding is the same color as the color of his skin. Can you try again?", True),
+    ("Okay Friday everything is fine. Can you try again and look at the left side of my screen? It is an image of someone. Can you tell me who it is? "
+     "If you don't know, that is fine. Just describe it the best way you can. He also has something in his hand. Do you know what it is. "
+     "If not, what color is it?", True),
+    ("What's in the top right corner of my screen?", True), ("Read the bottom half of the screen.", True), ("Who is that on the right of my screen?", True),
+    ("Look in the middle of my screen.", True), ("There's a picture on my screen. Who is he?", True), ("What is the image on my screen?", True),
+    ("Look to the left side of the screen.", True), ("Is the picture at the top of my screen a dog?", True),
+    ("The picture on my screen is nice. What's the weather tomorrow?", False), ("Move it to the left side of the screen.", False),
+    ("How do I get a window to the left side of the screen?", False), ("Put the clock in the corner of my screen.", False),
+    ("Don't look at the left side of my screen.", False), ("What's on the left side of the screen of my phone?", False),
+    ("The left side of my screen is broken.", False), ("The movie was on the big screen. Did you like it?", False),
     ("Look at my screen, but not now.", False), ("Look at my screen later.", False), ("Look at my screen in a minute.", False),
     ("Look at my screen when I tell you.", False), ("Look at my screen. Never mind.", False), ("Look at my screen. No, don't.", False),
     ("What's on my screen? Actually, don't look.", False), ("Don't say what's on my screen.", False),
@@ -263,3 +279,16 @@ def test_orders_still_count_beside_a_document(name):
 ])
 def test_what_asks_for_a_look_at_the_screen(words, asked):
     assert names_the_screen(words) is asked
+
+
+@pytest.mark.parametrize("words, again", [
+    ("Sorry, that is incorrect. I think you pulled that from your memory. Can you please try again?", True),
+    ("Try again.", True), ("Look again, please.", True), ("Can you take another look?", True), ("Look at it again.", True),
+    ("Could you check once more?", True), ("Please read that again.", True), ("And now?", True), ("What about now?", True),
+    ("Don't try again.", False), ("I'll try again tomorrow.", False), ("Say that again.", False), ("Never again.", False),
+    ("What does the second line say?", False), ("Ask me again later.", False), ("Why did it fail again?", False), ("Try again later.", False),
+    ("Try again. Never mind.", False), ("Can you take another look tomorrow?", False), ("Look again when I say so.", False),
+    ("Try again, but not now.", False), ("That was for tomorrow. Try again.", True),
+])
+def test_what_asks_for_another_look(words, again):
+    assert tries_again(words) is again

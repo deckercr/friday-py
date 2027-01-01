@@ -21,6 +21,11 @@ PROMISE_NOTE = (
     "You said you were doing something, but called no tool, so nothing happened. "
     "Call that tool now, then say in a few words what its result says. Don't repeat yourself."
 )
+LOOK_NOTE = (
+    "You said you looked at the user's screen or at a file, but in this turn you can't see any. Answer without saying or "
+    "hinting that you looked. If the answer depends on it, don't guess: ask them to say 'look at my screen', or to name the file."
+)
+NO_LOOK_TEXT = "I haven't looked at that just now. Say \"look at my screen\", or name the file, and I will."
 NOT_DONE_TEXT = "Actually, that hasn't happened yet."
 WORK_TEXT = "I'm not sure about that; I'd have to check on Qwen Code first."
 NOT_MADE_TEXT = "I haven't made that change."
@@ -120,6 +125,17 @@ _CONTEXT_RE = re.compile(
     re.IGNORECASE)
 _SAMPLE_RE = re.compile(r"\b(?:voice|learned)\s+samples?\b", re.IGNORECASE)
 _NAME_RE = re.compile(r"\bname\b", re.IGNORECASE)
+# "I've looked at your screen", said in a turn that shows her none.
+_SEEN = r"(?:screens?|screenshots?|pictures?|photos?|images?|documents?|pdfs?)"
+_THEIR = r"(?:your|their|his|her|the|that|this)\s+(?:\w+\s+){0,2}"
+_LOOK_CLAIM = re.compile(
+    rf"\bafter\s+(?:looking|checking|reading|viewing)\s+(?:again\s+)?(?:(?:at|through|over)\s+)?{_THEIR}(?:{_SEEN}|files?)\b"
+    rf"|(?:^|[,.;:]\s*)looking\s+(?:again\s+)?(?:at|through)\s+{_THEIR}(?:{_SEEN}|files?)\b"
+    r"|\bI(?:['’]ve|\s+have)?\s+(?:(?:just|now|also|already|again)\s+)*(?:looked|checked|read|viewed|examined)\s+(?:again\s+)?"
+    rf"(?:(?:at|through|over)\s+)?{_THEIR}(?:{_SEEN}|files?)\b"
+    rf"|\bI(?:\s+can)?\s+(?:now\s+)?(?:see|saw)\s+{_THEIR}{_SEEN}\b"
+    rf"|\b(?:on|in|from)\s+{_THEIR}{_SEEN},?\s+I\s+(?:can\s+)?see\b", re.IGNORECASE)
+_EARLIER = re.compile(r"\b(?:earlier|before|previously|last\s+time|ago)\b", re.IGNORECASE)
 _PAST = r"(?:I'?ve|I have|I just|I|has been|have been|was|were|is now|are now|now)"
 _CLAIMS = (
     ("propose_match_level", re.compile(
@@ -366,6 +382,13 @@ class TruthCheck:
                 self._ints.add(_round(x * 100))
                 self._decimals.add(f"{x:.2f}")
 
+    def claims_look(self, text: str) -> bool:
+        """She says she looked at a screen or a file, and there was none to see."""
+        if self.reads_picture or self.about_work or self.used_work():
+            return False
+        return any(not _NOT_CLAIMED.search(text[:m.start()]) and not _EARLIER.search(text) and not re.search(r"\bwhen\b", text[m.end():])
+                   for m in _LOOK_CLAIM.finditer(text))
+
     def _live_kind(self, sentence: str) -> str | None:
         """The weather or the time told without a source: no figure needed."""
         if sentence.rstrip().endswith("?") or _SUPPOSED.search(sentence):
@@ -393,7 +416,9 @@ class TruthCheck:
         """"weather", "time" or "voice" when the sentence holds a live figure that no
         source backs, "claim" when it says a voice change happened that no tool
         did this turn, "work" when it says something of Qwen Code's work that no
-        report backs, else None."""
+        report backs, "look" when she claims a look she didn't take, else None."""
+        if not sentence.rstrip().endswith("?") and self.claims_look(sentence):
+            return "look"
         live = self._live_kind(sentence) if not self.reads_picture else None
         if live is not None:
             return live

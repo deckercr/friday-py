@@ -63,6 +63,82 @@ def strip_tool_calls(text: str) -> str:
     return f.feed(text) + f.flush()
 
 
+# A note to herself, like those in her history: "[After looking at their file]".
+# A field to fill in, "[name of the file you read]", is none.
+_NOTE = re.compile(r"\s*(?:your\s+answer\s+about\b.*\bnot\s+shown\b"
+                   r"|(?:(?:after|while|now|still|just|again|I['’]m|I\s+am)\s+)*(?:looking|checking|reading|viewing|examining|seeing)\b"
+                   r".*\b(?:files?|documents?|pictures?|photos?|images?|screens?|screenshots?)\b"
+                   r"|I(?:['’]ve|\s+have)?\s+(?:(?:just|now|already)\s+)*(?:looked|checked|read|viewed|examined|saw|seen)\b"
+                   r".*\b(?:files?|documents?|pictures?|photos?|images?|screens?|screenshots?)\b)", re.IGNORECASE)
+_LONGEST_NOTE = 200
+
+
+class NoteFilter:
+    """Drops notes in brackets about looking at a file from the stream; other
+    brackets, links and `code` stay. `found` keeps what was dropped."""
+
+    def __init__(self):
+        self._pending = ""  # from a "[" on, until it is clear what it is
+        self.found: list[str] = []
+        self._code = False  # between backticks, on one line
+        self._last = ""
+
+    def feed(self, delta: str) -> str:
+        text, self._pending = self._pending + delta, ""
+        return self._scan(text, final=False)
+
+    def flush(self) -> str:
+        text, self._pending = self._pending, ""
+        return self._scan(text, final=True)
+
+    def _scan(self, text: str, final: bool) -> str:
+        out, at = [], 0
+        while (start := text.find("[", at)) != -1:
+            out.append(self._pass(text[at:start]))
+            if self._code:
+                out.append(self._pass("["))
+                at = start + 1
+                continue
+            inside = re.compile(r"[^\[\]\n]*").match(text, start + 1)
+            end, at = inside.end(), start
+            if end == len(text) and not final and end - start <= _LONGEST_NOTE:
+                break
+            closed = text[end:end + 1] == "]"
+            if closed and end + 1 == len(text) and not final:
+                break  # a link's address may follow
+            if closed and end - start <= _LONGEST_NOTE and text[end + 1:end + 2] != "(" and _NOTE.match(inside[0]):
+                self.found.append(inside[0])
+                at = end + 1
+                continue
+            out.append(self._pass("["))
+            at = start + 1
+        else:
+            return "".join([*out, self._pass(text[at:])])
+        self._pending = text[at:]
+        return "".join(out)
+
+
+    def _pass(self, text: str) -> str:
+        """Text that stays, watched for where `code` starts and ends."""
+        for char in text:
+            if char == "\n":
+                self._code = False
+            elif char == "`" and self._last != "`":  # a run of them counts once
+                self._code = not self._code
+            self._last = char
+        return text
+
+
+def strip_notes(text: str) -> str:
+    """The same for a whole reply; code stays as it is."""
+    def without(part: str) -> str:
+        notes = NoteFilter()
+        return notes.feed(part) + notes.flush()
+    parts = re.split(r"(^[ \t]*(`{3,}|~{3,}).*?(?:^[ \t]*\2|\Z))", text, flags=re.DOTALL | re.MULTILINE)
+    # Each fenced block comes as itself and its marker.
+    return "".join(without(part) if n % 3 == 0 else part if n % 3 == 1 else "" for n, part in enumerate(parts))
+
+
 class FenceFilter:
     """Drops fenced code blocks (``` or ~~~, three or more) from the stream.
 
