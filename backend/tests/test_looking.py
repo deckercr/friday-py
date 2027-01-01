@@ -10,6 +10,7 @@ from app.tools.levels import level_tools
 from app.tools.mute import mute_tool
 from app.tools.people import look_up_person_tool, people_tools
 from app.tools.qwen import QwenWork, qwen_tools
+from app.tools.reading import reading_tools
 from app.tools.voice import voice_tools
 
 
@@ -79,7 +80,7 @@ EXAMPLES = {
 
 def changing_tools() -> list[str]:
     tools = [*qwen_tools(QwenWork(), None), mute_tool(), *voice_tools(None, None, None),
-             look_up_person_tool(None), *people_tools(None, None)]
+             look_up_person_tool(None), *people_tools(None, None), *reading_tools()]
     return [tool.name for tool in tools if tool.changes_state or tool.proposes]
 
 
@@ -93,7 +94,7 @@ def test_these_are_all_the_tools_main_gives_her():
     import re
     made = set(re.findall(r"\b(\w+_tools?)\(", box))
     assert made == {"qwen_tools", "mute_tool", "current_time_tool", "weather_tool", "voice_tools",
-                    "look_up_person_tool", "people_tools"}
+                    "look_up_person_tool", "people_tools", "reading_tools"}
     assert {t.name for t in level_tools(None)} <= {t.name for t in voice_tools(None, None, None)}
 
 

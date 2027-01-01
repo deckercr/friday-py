@@ -38,6 +38,8 @@ class ToolContext:
     looking: bool = False
     # The documents among them, in the order she knows them by.
     files: "tuple[Document, ...]" = ()
+    # Puts pages that are pictures before her, each with its label.
+    show: "Callable[[list[tuple[str, bytes]]], None]" = lambda pages: None
     # Blocking (<= 1 s) look at this turn's voice match; None = not confirmed.
     speaker: Callable[[], "VoiceMatch | None"] | None = None
     session: object | None = None  # the VoiceSession

@@ -41,7 +41,7 @@ from app.protocol import (
     encode,
 )
 from app.files import MAX_WAITING, Document, Shelf, device_of
-from app.filetext import file_block
+from app.filetext import file_block, given_whole
 from app.guests import GuestTracker
 from app.llm import LlmInterrupted, LlmRefused, LlmUnavailable, ToolCall
 from app.looking import (
@@ -2485,9 +2485,10 @@ def _generate_and_synthesize(
     turn has committed (gate.committed) and never after a cancel."""
     cancel = cancel if cancel is not None else threading.Event()
     ctx = ctx if ctx is not None else ToolContext()
+    to_see: list[tuple[str, bytes]] = []  # pages a tool found that are pictures
     ctx = replace(ctx, window=lambda what: result_queue.put(("window", what, None)),
                   mute=lambda what, muted: result_queue.put(("mute", (what, muted), None)),
-                  back=truth.back if truth is not None else ctx.back)
+                  back=truth.back if truth is not None else ctx.back, show=lambda pages: to_see.extend(pages))
     schemas = (tools.schemas(ctx.typed, ctx.looking) or None) if tools is not None else None
     fences = FenceFilter()
     chunker = SentenceChunker(min_words=MIN_SPOKEN_WORDS)
@@ -2709,6 +2710,9 @@ def _generate_and_synthesize(
             messages.append({"role": "tool", "tool_call_id": call_id, "content": result})
             if cancel.is_set():
                 return False
+        if to_see:
+            messages.append({"role": "user", "content": [part for label, png in to_see for part in _picture_parts(png, label)]})
+            to_see.clear()
         return True
 
     def stop_caught_round(messages: list) -> None:
@@ -3183,6 +3187,8 @@ async def _handle_utterance(
         # The files come first in the request, before the date: so the model
         # has them read already when the next question about them comes.
         file_text, drawn = file_block(documents) if documents else (None, [])
+        if tools is not None and (not documents or given_whole(documents)):
+            tools = tools.without("read_pages").without("find_in_file")  # nothing is left to look up
         shown_pictures = [*(part for f in looked_at if not isinstance(f, Document) for part in _picture_parts(f.png)),
                           *(part for label, png in drawn for part in _picture_parts(png, label))]
         messages = [*with_calls(seen), {"role": "user", "content": transcript if not shown_pictures else [

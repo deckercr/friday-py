@@ -29,6 +29,7 @@ from app.tools import ToolBox
 from app.tools.clock import current_time_tool
 from app.tools.mute import mute_tool
 from app.tools.people import look_up_person_tool, people_tools
+from app.tools.reading import reading_tools
 from app.tools.qwen import QwenWork, qwen_tools
 from app.tools.voice import voice_tools
 from app.tools.weather import OpenMeteo, weather_tool
@@ -91,7 +92,7 @@ def build_app(pairing: Pairing | None = None):
         # Every tool is reasoned about before it is called: she fakes fewer of them that way.
         tools=ToolBox([replace(tool, thinks=True) for tool in (
             *qwen_tools(work, people),
-            mute_tool(), current_time_tool(), weather_tool(settings, open_meteo),
+            mute_tool(), *reading_tools(), current_time_tool(), weather_tool(settings, open_meteo),
             *(voice_tools(memory.voiceprints, memory.voicelevels, memory.voiceprints.person_name)
               if memory is not None and memory.voiceprints is not None
               and memory.voicelevels is not None else []),

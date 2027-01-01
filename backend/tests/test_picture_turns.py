@@ -587,8 +587,8 @@ RICK, CARRIE = _match(person_id=1, score=0.8), _match(person_id=2, score=0.7, na
 STRANGER = _match(person_id=1, score=0.05)
 
 
-def voices(shelf, llm, *matches):
-    return app(llm, shelf, stt=ScriptedStt(*["What is this in the picture?"] * len(matches)),
+def voices(shelf, llm, *matches, **more):
+    return app(llm, shelf, **more, stt=ScriptedStt(*["What is this in the picture?"] * len(matches)),
                voiceid=SequenceVoiceId(*matches), archive=PictureArchive(), store=Family())
 
 
