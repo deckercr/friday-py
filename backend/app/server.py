@@ -2006,13 +2006,16 @@ _PULL_NAMED = re.compile(r"\b(?:pull\s+request|p\.?r\.?)\b", re.IGNORECASE)
 # voice can be known. Nothing else may be in it.
 _REMOVAL_YES = re.compile(
     r"^\W*(?:friday\W+)?(?:yes|yeah|yep|yup|sure|ok(?:ay)?|confirm)\W+(?:friday\W+)?(?:please\W+)?(?:go\s+ahead\s+and\s+)?"
-    r"(?:remove|delete)\s+(?:(?:that|the)\s+)?[\w'-]+"
+    r"(?:remove|delete)\s+(?:(?:that|the)\s+)?[\w'-]+(?:\s+(?-i:[A-Z])[\w'-]*){0,2}"  # "Ann Marie"
     r"(?:\W+(?:and|with|all|everything|of|the|his|her|hers|their|theirs|messages|memories|please|friday))*\W*$", re.IGNORECASE)
+
+_NOT_NOW = re.compile(r"\b(?:tomorrow|tonight|later|soon|some\s?day|eventually|maybe|next|first|after|before|when|once|until|till|unless|if|"
+                      r"only|except|instead|keep|leave|think)\b", re.IGNORECASE)
 
 
 def agrees_to_removal(text: str) -> bool:
-    """A yes to a removal, in the user's own words and with nothing else in it."""
-    return "?" not in text and not _NEGATE.search(text) and (_plain_yes(text) or bool(_REMOVAL_YES.search(text)))
+    """A yes to a removal now, in the user's own words and with nothing else in it."""
+    return "?" not in text and not _NEGATE.search(text) and not _NOT_NOW.search(text) and (_plain_yes(text) or bool(_REMOVAL_YES.search(text)))
 
 
 # What a "yes" can carry out, and the words that name it.

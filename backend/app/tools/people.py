@@ -246,11 +246,13 @@ def people_tools(store, people, clock: Callable[[], float] = time.monotonic) -> 
             raise ToolFailed("They didn't say yes to it, so nobody was removed. If they do want it, ask them to say: "
                              f"{removal_yes(target)}")
         name = label(target)
-        for other in store.list_people():
-            if other.id not in (target, PRIMARY_PERSON_ID) and other.name \
-                    and re.search(rf"\b{re.escape(other.name)}\b", ctx.said or "", re.IGNORECASE):
-                raise ToolFailed(f"They named {other.name}, but it is {name} who waits to be removed. "
-                                 "Nobody was removed. Ask who they mean.")
+        # Whole names, the longest first: "Ann Marie" is not Ann.
+        names = sorted((p.name for p in store.list_people() if p.name), key=len, reverse=True)
+        named = re.findall(rf"\b(?:{'|'.join(map(re.escape, names))})\b", ctx.said or "", re.IGNORECASE) if names else []
+        other = next((n for n in named if n.lower() != name.lower()), None)
+        if other is not None:
+            raise ToolFailed(f"They named {other}, but it is {name} who waits to be removed. "
+                             "Nobody was removed. Ask who they mean.")
         if not ctx.may_write():
             raise ToolFailed(STOPPED_TEXT)
         try:

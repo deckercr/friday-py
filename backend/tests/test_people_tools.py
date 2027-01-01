@@ -194,7 +194,8 @@ def test_only_a_yes_in_their_own_words_removes_anybody(env):
 @pytest.mark.parametrize("words,agrees", [
     ("Yes.", True), ("Yes, do it.", True), ("Yes, remove Allie and all her memories.", True),
     ("What would be deleted?", False), ("Yes, but what would be deleted?", False), ("No, don't.", False), ("Tell me about Allie.", False),
-    ("Yes, remove Allie and all her memories?", False)])
+    ("Yes, remove Ann Marie and all their memories.", True), ("Yes, remove Ann Marie.", True),
+    ("Yes, remove Allie tomorrow.", False), ("Yes, remove Allie and all her memories?", False)])
 def test_what_counts_as_a_yes_to_a_removal(words, agrees):
     assert agrees_to_removal(words) is agrees
 
@@ -401,3 +402,20 @@ def test_a_short_turn_never_borrows_another_persons_earlier_voice():
     assert strong_speaker(ctx(1), people=people) == 1
     with pytest.raises(ToolFailed):
         strong_speaker(ctx(2), people=people)
+
+
+@pytest.mark.parametrize("target,said,removed", [
+    ("Allie", "Yes, remove Rick and all his memories.", False),  # the admin's own name counts too
+    ("Ann Marie", "Yes, remove Ann Marie and all their memories.", True),
+    ("Ann", "Yes, remove Ann Marie and all their memories.", False),
+    ("Ann Marie", "Yes, remove Ann and all their memories.", False),
+    ("Ann", "Yes, remove Ann and all their memories.", True)])
+def test_a_removal_takes_the_whole_name(env, monkeypatch, target, said, removed):
+    monkeypatch.setitem(PEOPLE, 21, PersonInfo(21, "Ann", "friend", False, True))
+    monkeypatch.setitem(PEOPLE, 22, PersonInfo(22, "Ann Marie", "friend", False, True))
+    monkeypatch.setattr(env.store, "list_people", lambda: list(PEOPLE.values()))
+    env.run("remove_person", {"person": target}, ident(1, STRONG))
+    env.session.turn_no = 2
+    text, status = env.run("confirm_remove_person", {}, ident(1, STRONG), said=said, agrees=agrees_to_removal(said))
+    assert (status == "ok") is removed, text
+    assert bool([c for c in env.store.calls if c[0] == "remove"]) is removed
