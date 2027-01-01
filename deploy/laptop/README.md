@@ -91,3 +91,11 @@ entry KDE shows a "W".
 
 The bar's colors are chosen in Settings, under Colors. The laptop keeps the last ones in
 `~/.config/friday/look.json`, for before Mindforge answers; without that file the bar starts out purple.
+
+## Look at my screen
+
+Asked to look at the screen, the tray takes one picture with KDE's Spectacle
+(`spectacle`, which must be installed) of the screen the mouse is on. It is a
+file only for a moment, in `$XDG_RUNTIME_DIR`, which is in memory. None is taken
+while the laptop is locked. `~/.local/state/friday/tray.log` says what happened:
+"Picture of the screen sent" or "No picture of the screen" with the reason.
