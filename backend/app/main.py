@@ -7,7 +7,7 @@ import uvicorn
 from fastapi.staticfiles import StaticFiles
 
 from app.activity import TurnActivity
-from app.avatar import AVATAR_PATH, avatar_router
+from app.avatar import AVATAR_PATH, Avatars, avatar_router
 from app.backups import Backups, backups_router, default_backup_dir
 from app.files import Shelf, files_router
 from app.heat import heat_router
@@ -124,7 +124,7 @@ def build_app(pairing: Pairing | None = None):
         home / ".config" / "friday" / "backup.env",
         home / ".local" / "state" / "friday" / "restore-status.json",
     )))
-    app.include_router(avatar_router(AVATAR_PATH))
+    app.include_router(avatar_router(Avatars(AVATAR_PATH.parent, AVATAR_PATH.name, settings)))
     app.include_router(devices_router(pairing or Pairing()))
     app.include_router(qwen_router(work=work))
     app.mount("/app", FreshPages(directory=str(BASE_DIR.parent / "frontend" / "app"), html=True), name="app")

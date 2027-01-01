@@ -1,21 +1,23 @@
 // Friday's avatar: a VRM model in the side panel. Her mouth follows the
-// speech level the tray sends; the rest is a gentle idle motion.
+// speech level the tray sends; how she moves is in motion.js.
 import * as THREE from "three";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { VRMLoaderPlugin, VRMUtils } from "@pixiv/three-vrm";
+import { Motion } from "./motion.js";
 
 const FRAME_SECONDS = 1 / 30;
-const LEVEL_GAIN = 6;
-const RELEASE_SECONDS = 0.08;
 const LEVEL_TIMEOUT_SECONDS = 0.3;
-const RELAX = 0.45;
-// Fingers curl toward the palm; the little finger curls most.
-const FINGERS = { Index: 0.8, Middle: 1.0, Ring: 1.1, Little: 1.2 };
-const JOINTS = { Proximal: 0.9, Intermediate: 1.0, Distal: 0.7 };
 
-export function startAvatar(canvas, { url }) {
-  const off = { setLevel() {} };
+// The same calls where she can't be shown.
+function noAvatar() {
+  return {
+    setLevel() {}, setState() {}, setMovement() {}, resetView() {}, onMoved() {}, onShown() {},
+    view: () => null, name: () => null, failed: () => null, show: () => Promise.reject(new Error("no avatar here")),
+  };
+}
+
+export function startAvatar(canvas, { settings }) {
   const loading = document.getElementById("avatar-loading");
   const box = document.getElementById("avatar-box");
   const fill = document.getElementById("avatar-fill");
@@ -32,41 +34,52 @@ export function startAvatar(canvas, { url }) {
       if (pct) pct.textContent = mb(ev.loaded || 0) + " MB";
     }
   };
-  const giveUp = () => {
-    showLoading(false);
-    if (box) box.hidden = true, box.style.display = "none";
-    canvas.hidden = true;
-    canvas.style.display = "none";
-    return off;
-  };
+  const showBox = (on) => { if (box) box.hidden = !on; };
 
   let renderer;
   try {
     renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
   } catch (e) {
-    return giveUp();
+    showBox(false);
+    return noAvatar();
   }
   renderer.setPixelRatio(window.devicePixelRatio);
   const scene = new THREE.Scene();
   const camera = new THREE.PerspectiveCamera(22, 230 / 340, 0.1, 20);
-  camera.position.set(0, 1.35, 1.9);
   const controls = new OrbitControls(camera, canvas);
-  controls.target.set(0, 1.3, 0);
   controls.minDistance = 0.3;
   controls.maxDistance = 8;
   controls.zoomSpeed = 1.2;
-  controls.update();
   scene.add(new THREE.AmbientLight(0xffffff, 0.9));
   const sun = new THREE.DirectionalLight(0xffffff, 1.6);
   sun.position.set(1, 2, 2);
   scene.add(sun);
 
-  let home = { pos: camera.position.clone(), target: controls.target.clone() };
-  canvas.addEventListener("dblclick", () => {
-    camera.position.copy(home.pos);
-    controls.target.copy(home.target);
+  let vrm = null, motion = null, worn = null, newest = 0;
+  let failed = null; // the chosen one, when it couldn't be shown at the start
+  const light = document.getElementById("light");
+  let idle = 1, mouth = 1, state = light && light.classList.contains("speaking") ? "speaking" : "idle"; // told before this started
+  let level = 0, lastLevelAt = -Infinity;
+  let moved = false;
+  const movedTold = [], shownTold = [];
+  const tellMoved = (on) => { moved = on; movedTold.forEach((fn) => fn(moved)); };
+
+  // Views are kept from her head, in metres, so they fit where it is.
+  const fromHead = (place) => place.toArray().map((n, i) => Math.round((n - motion.headAt.getComponent(i)) * 10000) / 10000);
+  const ownView = () => { const s = settings.get(); return (s && s.views && s.views[worn]) || null; };
+  function goHome() {
+    if (!motion) return;
+    const own = ownView(), standard = motion.standardView();
+    camera.position.copy(own ? new THREE.Vector3(...own.pos).add(motion.headAt) : standard.pos);
+    controls.target.copy(own ? new THREE.Vector3(...own.target).add(motion.headAt) : standard.target);
     controls.update();
-  });
+    tellMoved(false);
+  }
+  const seenFrom = () => [camera.position, controls.target].map((place) => fromHead(place).join()).join();
+  let heldFrom = "";
+  controls.addEventListener("start", () => { if (motion) heldFrom = seenFrom(); });
+  controls.addEventListener("end", () => { if (motion && seenFrom() !== heldFrom) tellMoved(true); }); // a mere click moves nothing
+  canvas.addEventListener("dblclick", goHome);
 
   function visible() {
     return !document.hidden && canvas.offsetParent !== null && canvas.clientWidth > 0 && canvas.clientHeight > 0;
@@ -82,65 +95,91 @@ export function startAvatar(canvas, { url }) {
     camera.updateProjectionMatrix();
   }
 
-  let vrm = null, flip = 1, failed = false;
-  showLoading(true);
   const loader = new GLTFLoader();
   loader.register((p) => new VRMLoaderPlugin(p));
-  loader.load(
-    url,
-    (gltf) => {
-      vrm = gltf.userData.vrm;
-      if (!vrm) { failed = true; giveUp(); return; }
-      flip = vrm.meta && vrm.meta.metaVersion === "0" ? -1 : 1; // VRM 0 mirrors x and z rotations
-      VRMUtils.rotateVRM0(vrm);
-      scene.add(vrm.scene);
-      showLoading(false);
-      const bone = (n) => vrm.humanoid.getNormalizedBoneNode(n);
-      const head = bone("head");
-      if (head) {
-        const p = new THREE.Vector3();
-        head.getWorldPosition(p);
-        camera.position.set(0, p.y - 0.05, 1.5);
-        controls.target.set(0, p.y - 0.1, 0);
-        controls.update();
-        home = { pos: camera.position.clone(), target: controls.target.clone() };
-      }
-      // Arms down from the T-pose.
-      const set = (n, z) => { const b = bone(n); if (b) b.rotation.z = z * flip; };
-      set("leftUpperArm", -1.2); set("rightUpperArm", 1.2);
-      set("leftLowerArm", -0.15); set("rightLowerArm", 0.15);
-      relaxHands();
-    },
-    showProgress,
-    () => { failed = true; giveUp(); }
-  );
 
-  function relaxHands() {
-    const h = vrm.humanoid;
-    for (const side of ["left", "right"]) {
-      const dir = (side === "left" ? -1 : 1) * flip;
-      for (const [f, fw] of Object.entries(FINGERS)) {
-        for (const [j, jw] of Object.entries(JOINTS)) {
-          const b = h.getNormalizedBoneNode(side + f + j);
-          if (b) b.rotation.z = dir * RELAX * fw * jw;
-        }
-      }
-      for (const j of ["Metacarpal", "Proximal", "Distal"]) {
-        const b = h.getNormalizedBoneNode(side + "Thumb" + j);
-        if (b) b.rotation.y = -dir * RELAX * 0.5;
-      }
-      const w = h.getNormalizedBoneNode(side + "Hand");
-      if (w) w.rotation.z = dir * RELAX * 0.25;
+  // Loads one beside the one she wears and swaps when it is ready, so a file
+  // that can't be shown changes nothing.
+  async function wear(name, url) {
+    const mine = ++newest;
+    showBox(true);
+    if (fill) fill.style.width = "0%";
+    if (pct) pct.textContent = "";
+    showLoading(true);
+    let scene2 = null;
+    try {
+      const gltf = await loader.loadAsync(url, (ev) => { if (mine === newest) showProgress(ev); });
+      const next = gltf.userData.vrm;
+      scene2 = next ? next.scene : gltf.scene;
+      if (!next) throw new Error("not a VRM");
+      if (mine !== newest) throw new Error("another one was chosen since");
+      VRMUtils.rotateVRM0(next);
+      const itsMotion = new Motion(next);
+      Object.assign(itsMotion, { idle, mouth, state });
+      if (vrm) { scene.remove(vrm.scene); VRMUtils.deepDispose(vrm.scene); }
+      vrm = next;
+      motion = itsMotion;
+      worn = name;
+      scene.add(vrm.scene);
+      goHome();
+    } catch (e) {
+      if (scene2) VRMUtils.deepDispose(scene2);
+      throw e;
+    } finally {
+      if (mine === newest) { showLoading(false); showBox(!!vrm); }
     }
   }
+  const address = (name) => "/api/avatars/" + encodeURIComponent(name);
+  async function show(name, file) {
+    const url = file ? URL.createObjectURL(file) : address(name);
+    try {
+      await wear(name, url);
+      failed = null;
+      shownTold.forEach((fn) => fn(name));
+    } catch (e) {
+      if (!vrm) first();  // it came before the first one was there
+      throw e;
+    } finally { if (file) URL.revokeObjectURL(url); }
+  }
+  // The chosen one, or else any that can be shown: she is never without a
+  // picture because of one bad file.
+  async function first() {
+    let at = newest, chosen = null;
+    try {
+      const { current, avatars } = await (await fetch("/api/avatars")).json();
+      chosen = current;
+      const others = avatars.map((a) => a.name).filter((name) => name !== current);
+      for (const name of [current, ...others].filter(Boolean)) {
+        if (vrm || newest !== at) return;  // the user has chosen one meanwhile
+        at += 1;
+        try {
+          await wear(name, address(name));
+          if (name !== chosen) failed = chosen;
+          shownTold.forEach((fn) => fn(name));
+          return;
+        } catch (e) { console.warn("Can't show " + name, e); }
+      }
+    } catch (e) { /* no answer, so none to show */ }
+    if (vrm || newest !== at) return;
+    failed = chosen;
+    showLoading(false);
+    showBox(false);
+    shownTold.forEach((fn) => fn(null));
+  }
+  showLoading(true);
+  first();
 
-  let target = 0, mouth = 0, lastLevelAt = -Infinity;
-  let nextBlink = 2, blinkT = -1;
-  let t = 0, last = performance.now() / 1000, sinceFrame = 0;
+  let seenView = null;
+  settings.on((s) => {
+    const view = JSON.stringify(s.views);
+    if (view !== seenView && !moved) goHome();
+    seenView = view;
+  });
+
+  let last = performance.now() / 1000, sinceFrame = 0;
 
   function frame() {
     requestAnimationFrame(frame);
-    if (failed) return;
     const now = performance.now() / 1000;
     const dt = Math.min(now - last, 0.1);
     last = now;
@@ -149,28 +188,10 @@ export function startAvatar(canvas, { url }) {
     if (!visible()) { sinceFrame = 0; return; }
     const step = Math.min(sinceFrame, 0.1);
     sinceFrame = 0;
-    t += step;
     fitToCanvas();
-    if (vrm) {
-      const h = vrm.humanoid;
-      const chest = h.getNormalizedBoneNode("chest") || h.getNormalizedBoneNode("spine");
-      if (chest) { chest.rotation.x = Math.sin(t * 1.6) * 0.02 * flip; chest.rotation.z = Math.sin(t * 0.5) * 0.015 * flip; }
-      const head = h.getNormalizedBoneNode("head");
-      if (head) { head.rotation.y = Math.sin(t * 0.37) * 0.12; head.rotation.x = Math.sin(t * 0.53) * 0.05 * flip; }
-      const em = vrm.expressionManager;
-      if (em) {
-        if (t > nextBlink && blinkT < 0) blinkT = 0;
-        if (blinkT >= 0) {
-          blinkT += step;
-          em.setValue("blink", Math.sin(Math.min(1, blinkT / 0.15) * Math.PI));
-          if (blinkT > 0.15) { blinkT = -1; em.setValue("blink", 0); nextBlink = t + 2 + Math.random() * 4; }
-        }
-        const goal = now - lastLevelAt > LEVEL_TIMEOUT_SECONDS ? 0 : target;
-        mouth = Math.max(goal, mouth - step / RELEASE_SECONDS); // instant attack, quick release
-        em.setValue("aa", mouth);
-      }
-      vrm.update(step);
-    }
+    if (!motion) return;
+    motion.level = now - lastLevelAt > LEVEL_TIMEOUT_SECONDS ? 0 : level;
+    motion.step(step);
     controls.update();
     renderer.render(scene, camera);
   }
@@ -179,16 +200,31 @@ export function startAvatar(canvas, { url }) {
   return {
     setLevel(value) {
       const v = Number(value);
-      target = Number.isFinite(v) ? Math.min(1, Math.max(0, v * LEVEL_GAIN)) : 0;
+      level = Number.isFinite(v) ? Math.max(0, v) : 0;
       lastLevelAt = performance.now() / 1000;
     },
+    setState(word) { state = word; if (motion) motion.state = word; },
+    setMovement(idlePercent, mouthPercent) {
+      idle = idlePercent / 50;
+      mouth = mouthPercent / 100;
+      if (motion) Object.assign(motion, { idle, mouth });
+    },
+    show,
+    name: () => worn,
+    failed: () => failed,
+    view: () => (motion ? { pos: fromHead(camera.position), target: fromHead(controls.target) } : null),
+    resetView: goHome,
+    onMoved(fn) { movedTold.push(fn); fn(moved); },
+    onShown(fn) { shownTold.push(fn); if (worn) fn(worn); },
+    get motion() { return motion; },
   };
 }
 
 try {
-  window.fridayAvatar = startAvatar(document.getElementById("avatar"), { url: "/api/avatar" });
+  window.fridayAvatar = startAvatar(document.getElementById("avatar"), { settings: window.fridaySettings });
 } catch (e) {
   const box = document.getElementById("avatar-box");
   if (box) box.hidden = true;
-  window.fridayAvatar = { setLevel() {} };
+  window.fridayAvatar = noAvatar();
 }
+document.dispatchEvent(new Event("friday-avatar"));

@@ -6,7 +6,10 @@ from fastapi.testclient import TestClient
 
 from app.settings import Settings, settings_router
 
-D = {"voice": "sovits", "speed": 0.9, "home": None, "units": "imperial"}
+COLORS = {"menu": "#6144a2", "top": "#9f82dc", "bottom": "#0d0f13", "bar": "gradient"}
+D = {"voice": "sovits", "speed": 0.9, "home": None, "temperature": "f", "wind": "mph",
+     "idle": 50, "mouth": 200, "colors": COLORS, "avatar": None, "views": {}}
+OPEN = {key: value for key, value in D.items() if key not in ("avatar", "views")}  # what the page may set directly
 
 
 def test_defaults_without_a_file(tmp_path):
@@ -63,7 +66,7 @@ def test_settings_routes_get_and_put(tmp_path):
     app.include_router(settings_router(Settings(tmp_path / "s.json")))
     client = TestClient(app)
     assert client.get("/api/settings").json() == D
-    response = client.put("/api/settings", json={**D, "voice": "piper", "speed": 1.1})
+    response = client.put("/api/settings", json={**OPEN, "voice": "piper", "speed": 1.1})
     assert response.status_code == 200 and response.json() == {**D, "voice": "piper", "speed": 1.1}
     bad = client.put("/api/settings", json={"speed": 0.93})
     assert bad.status_code == 400
@@ -76,8 +79,8 @@ HOME = {"name": "Chicago, Illinois, United States", "latitude": 41.85, "longitud
 
 def test_home_and_units_save(tmp_path):
     path = tmp_path / "s.json"
-    out = Settings(path).update({"home": HOME, "units": "metric"})
-    assert out["home"] == HOME and out["units"] == "metric"
+    out = Settings(path).update({"home": HOME, "temperature": "c", "wind": "mph"})
+    assert out["home"] == HOME and (out["temperature"], out["wind"]) == ("c", "mph")
     assert Settings(path).get()["home"] == HOME
     assert Settings(path).update({"home": None})["home"] is None
 
@@ -98,10 +101,66 @@ def test_rejects_bad_home(tmp_path, home):
         Settings(tmp_path / "s.json").update({"home": home})
 
 
-@pytest.mark.parametrize("units", ["kelvin", None, 1])
-def test_rejects_bad_units(tmp_path, units):
+@pytest.mark.parametrize("change", [
+    *({"idle": bad} for bad in (-1, 101, 50.5, True, "50", None)),
+    *({"mouth": bad} for bad in (49, 301, False)),
+    {"temperature": "k"}, {"temperature": None}, {"wind": "knots"}, {"units": "metric"},
+    {"colors": {"menu": "#6144a2", "top": "#9f82dc", "bottom": "#0d0f13"}},
+    {"colors": {**COLORS, "extra": "#000000"}}, {"colors": {**COLORS, "bar": "radial"}}, {"colors": "red"},
+    *({"colors": {**COLORS, "menu": bad}} for bad in ("#fff", "red", "#12345g", "#123456;}", "#123456\n", "#ABCDEF", 7, None)),
+])
+def test_rejects_bad_look(tmp_path, change):
     with pytest.raises(ValueError):
-        Settings(tmp_path / "s.json").update({"units": units})
+        Settings(tmp_path / "s.json").update(change)
+
+
+def test_an_old_file_keeps_its_units(tmp_path):
+    path = tmp_path / "s.json"
+    path.write_text('{"units": "metric"}')
+    assert (Settings(path).get()["temperature"], Settings(path).get()["wind"]) == ("c", "kmh")
+    path.write_text('{"units": "metric", "wind": "mph"}')
+    assert (Settings(path).get()["temperature"], Settings(path).get()["wind"]) == ("c", "mph")
+    Settings(path).update({"idle": 10})
+    kept = json.loads(path.read_text())
+    assert "units" not in kept and (kept["temperature"], kept["wind"]) == ("c", "mph")
+    path.write_text('{"units": ["metric"]}')
+    assert Settings(path).get() == D
+
+
+def test_one_bad_value_falls_back_alone(tmp_path):
+    path = tmp_path / "s.json"
+    path.write_text(json.dumps({"colors": {"menu": "red"}, "idle": 80}))
+    assert Settings(path).get() == {**D, "idle": 80}
+
+
+def test_the_defaults_cannot_be_changed_by_a_caller(tmp_path):
+    Settings(tmp_path / "s.json").get()["views"]["a.vrm"] = 1
+    Settings(tmp_path / "s.json").get()["colors"]["menu"] = "x"
+    assert Settings(tmp_path / "s.json").get() == D
+
+
+VIEW = {"pos": [0, 0.1, 1.6], "target": [0, 0.1, 0]}
+
+
+def test_views_are_checked(tmp_path):
+    settings = Settings(tmp_path / "s.json")
+    assert settings.update({"views": {"a.vrm": VIEW}})["views"] == {"a.vrm": VIEW}
+    for bad in ({"pos": [0, 1], "target": [0, 0, 0]}, {"pos": [0, 0, "1"], "target": [0, 0, 0]}, {"pos": [0, 0, 1]},
+                {"pos": [0, 0, float("inf")], "target": [0, 0, 0]}, {"pos": [0, 0, 11], "target": [0, 0, 0]}, 5):
+        with pytest.raises(ValueError):
+            settings.update({"views": {"a.vrm": bad}})
+    with pytest.raises(ValueError):
+        settings.update({"views": [VIEW]})
+    with pytest.raises(ValueError):
+        settings.update({"avatar": 5})
+
+
+def test_put_refuses_avatar_and_views(tmp_path):
+    app = FastAPI()
+    app.include_router(settings_router(Settings(tmp_path / "s.json")))
+    client = TestClient(app)
+    for change in ({"avatar": "a.vrm"}, {"views": {}}):
+        assert client.put("/api/settings", json=change).status_code == 400
 
 
 def _places_client(tmp_path, places):

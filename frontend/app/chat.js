@@ -90,6 +90,7 @@ function startChat({ chat, input, send, light, speaker, codeTab, mind = null, fi
       light.className = "light " + state;
       light.querySelector(".word").textContent = LIGHT_TEXT[state] || state;
       if (mind) mind.state(state);
+      window.fridayAvatar && window.fridayAvatar.setState(state);
     },
     speaker(ev) {
       // Under her light: who she hears. A too-short turn leaves the last line.

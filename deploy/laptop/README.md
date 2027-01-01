@@ -88,3 +88,6 @@ Friday's window draws its own title bar (`client/title_bar.py`). Its icon is a s
 and the app menu, the desktop entry must be named `friday.desktop` (in `~/.local/share/applications/`) and
 point at the same file by its full path: `Icon=/home/<you>/.config/friday/icon.png`. Without a matching
 entry KDE shows a "W".
+
+The bar's colors are chosen in Settings, under Colors. The laptop keeps the last ones in
+`~/.config/friday/look.json`, for before Mindforge answers; without that file the bar starts out purple.

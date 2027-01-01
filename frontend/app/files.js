@@ -89,11 +89,12 @@ function startFiles({ pick, add, chips, input, onDrop = () => {} }) {
   add.addEventListener("click", () => pick.click());
   pick.addEventListener("change", () => { take([...pick.files]); pick.value = ""; input.focus(); });
 
+  const popupOpen = () => !!document.querySelector("dialog[open]"); // the chat is behind it
   const elsewhere = (el) => el instanceof Element && el !== input && el.closest("input, textarea, [contenteditable], .qwen");
   document.addEventListener("paste", (e) => {
     const data = e.clipboardData;
     // Copied text often comes with a picture of itself: then the text is meant.
-    if (!data || !data.files.length || data.getData("text/plain") || elsewhere(e.target)) return;
+    if (!data || !data.files.length || data.getData("text/plain") || elsewhere(e.target) || popupOpen()) return;
     e.preventDefault();
     take([...data.files]);
   });
@@ -104,6 +105,7 @@ function startFiles({ pick, add, chips, input, onDrop = () => {} }) {
   window.addEventListener("dragover", (e) => {
     if (holdsText(e)) return;
     e.preventDefault();
+    if (popupOpen()) { e.dataTransfer.dropEffect = "none"; return; }
     e.dataTransfer.dropEffect = "copy";
     box.classList.add("dropping");
   });
@@ -112,6 +114,7 @@ function startFiles({ pick, add, chips, input, onDrop = () => {} }) {
     box.classList.remove("dropping");
     if (holdsText(e)) return;
     e.preventDefault();
+    if (popupOpen()) return;
     onDrop();
     if (e.dataTransfer.files.length) take([...e.dataTransfer.files]);
     else complain("Only files can be dropped here.");

@@ -1,5 +1,8 @@
 import json
+import re
 import subprocess
+import threading
+import time
 
 import pytest
 
@@ -236,3 +239,83 @@ def test_a_missing_or_broken_icon_is_only_left_out(tmp_path, capsys):
     for path in (tmp_path / "none.png", broken):
         assert title_bar._icon(path, None, None) is None
     assert capsys.readouterr().out.count("No icon in the title bar") == 2
+
+
+def light(color):
+    parts = [int(color[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+    r, g, b = (v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4 for v in parts)
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def contrast(a, b):
+    low, high = sorted((light(a), light(b)))
+    return (high + 0.05) / (low + 0.05)
+
+
+def test_the_standard_bar_is_as_it_was():
+    css = title_bar.css(*title_bar.STANDARD).decode()
+    assert "#9f82dc, #5b3f97 45%, #0d0f13" in css
+    assert "gradient" not in title_bar.css("#9f82dc", "#0d0f13", "solid").decode()
+
+
+@pytest.mark.parametrize("bar", ["gradient", "solid"])
+@pytest.mark.parametrize("top", ["#ffffff", "#000000", "#808080", "#797979", "#ffff00", "#9f82dc", "#0000ff"])
+def test_the_bars_words_and_buttons_can_be_read(top, bar):
+    css = title_bar.css(top, "#0d0f13", bar).decode()
+    for state in (".friday-bar", ".friday-bar:backdrop"):
+        rule = re.search(re.escape(state) + r" \{(.*?)\}", css, re.S).group(1)
+        behind = re.findall(r"#[0-9a-f]{6}", rule)
+        words = re.search(re.escape(state) + r" \.title, " + re.escape(state) + r" button \{ color: (#[0-9a-f]{6})", css).group(1)
+        assert contrast(words, behind[1] if bar == "gradient" else behind[0]) >= 4.5, (state, words, behind)
+
+
+def test_the_last_colors_are_kept(tmp_path):
+    path = tmp_path / "sub" / "look.json"
+    shown = []
+    bar = title_bar.Bar(path, show=shown.append)
+    assert bar.set_bar("#101112", "#0d0f13", "solid") is True
+    assert title_bar.load_look(path) == ("#101112", "#0d0f13", "solid")
+    assert shown == [title_bar.css("#101112", "#0d0f13", "solid")]
+
+
+@pytest.mark.parametrize("args", [("red", "#0d0f13", "solid"), ("#fff", "#0d0f13", "solid"), ("#123456; }", "#0d0f13", "solid"), ("#12345\n", "#0d0f13", "solid"),
+                                  (None, "#0d0f13", "solid"), (7, "#0d0f13", "solid"), ("#123456", ["#0d0f13"], "solid"), ("#123456", "#0d0f13", "x"),
+                                  ("#123456", "#0d0f13", {})])
+def test_only_plain_colors_reach_the_bar(tmp_path, args):
+    shown = []
+    assert title_bar.Bar(tmp_path / "look.json", show=shown.append).set_bar(*args) is False
+    assert shown == [] and not (tmp_path / "look.json").exists()
+
+
+@pytest.mark.parametrize("kept", [None, "not json", "[1]", "3", '{"top": "red", "bottom": "#0d0f13", "bar": "solid"}', '{"top": "#123456"}'])
+def test_a_broken_look_file_means_the_standard_colors(tmp_path, kept):
+    path = tmp_path / "look.json"
+    if kept is not None:
+        path.write_text(kept)
+    assert title_bar.load_look(path) == title_bar.STANDARD
+
+
+def test_colors_that_cannot_be_kept_still_show(tmp_path, capsys):
+    (tmp_path / "file").write_text("")
+    shown = []
+    assert title_bar.Bar(tmp_path / "file" / "look.json", show=shown.append).set_bar("#101112", "#0d0f13", "solid") is True
+    assert len(shown) == 1 and "Could not keep" in capsys.readouterr().out
+
+
+def test_two_changes_at_once_keep_and_show_the_same_one(tmp_path):
+    path, shown, begun = tmp_path / "look.json", [], []
+
+    def show(styles):
+        begun.append(styles)
+        if len(begun) == 1:
+            time.sleep(0.3)
+        shown.append(styles)
+
+    bar = title_bar.Bar(path, show=show)
+    calls = [threading.Thread(target=bar.set_bar, args=(color, "#0d0f13", "solid")) for color in ("#111111", "#222222")]
+    for call in calls:
+        call.start()
+        time.sleep(0.05)
+    for call in calls:
+        call.join()
+    assert shown[-1] == title_bar.css(*title_bar.load_look(path))

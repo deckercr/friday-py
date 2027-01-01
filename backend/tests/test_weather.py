@@ -21,8 +21,8 @@ HOME = {"name": "Chicago, Illinois, United States", "latitude": 41.85, "longitud
 
 
 class FakeSettings:
-    def __init__(self, home=HOME, units="imperial"):
-        self.data = {"home": home, "units": units}
+    def __init__(self, home=HOME, temperature="f", wind="mph"):
+        self.data = {"home": home, "temperature": temperature, "wind": wind}
 
     def get(self):
         return dict(self.data)
@@ -97,10 +97,22 @@ def test_week():
 
 def test_metric():
     client, requests = _client()
-    out = _run(FakeSettings(units="metric"), client)
+    out = _run(FakeSettings(temperature="c", wind="kmh"), client)
     assert out.endswith("°C (feels like 69°C), wind 8 km/h.")
     assert "temperature_unit" not in requests[0].url.params
     assert "wind_speed_unit" not in requests[0].url.params
+
+
+def test_degrees_and_wind_are_apart():
+    client, requests = _client()
+    out = _run(FakeSettings(temperature="c", wind="mph"), client)
+    assert out.endswith("°C (feels like 69°C), wind 8 mph.")
+    assert "temperature_unit" not in requests[0].url.params and requests[0].url.params["wind_speed_unit"] == "mph"
+    out = _run(FakeSettings(temperature="f", wind="kmh"), client)
+    assert out.endswith("°F (feels like 69°F), wind 8 km/h.")
+    assert requests[1].url.params["temperature_unit"] == "fahrenheit" and "wind_speed_unit" not in requests[1].url.params
+    _run(FakeSettings(temperature="c", wind="mph"), client)
+    assert len(requests) == 2  # each pair is kept apart
 
 
 def test_no_home():
@@ -121,7 +133,7 @@ def test_cache_window():
     clock.t = 601
     _run(settings, client)
     assert len(requests) == 2
-    _run(FakeSettings(units="metric"), client)
+    _run(FakeSettings(temperature="c", wind="kmh"), client)
     assert len(requests) == 3
 
 
