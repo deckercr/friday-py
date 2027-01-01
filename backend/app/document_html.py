@@ -2,6 +2,7 @@
 is ever fetched. Loaded by document_worker.py only."""
 import posixpath
 import re
+from functools import lru_cache
 from html.parser import HTMLParser
 from urllib.parse import unquote
 
@@ -53,7 +54,7 @@ def _says(style: str) -> dict:
         looks["veiled"] = said["visibility"] in ("hidden", "collapse")
     opacity = re.fullmatch(r"(\d+\.?\d*|\.\d+)(%?)", said.get("opacity", ""))
     if opacity:
-        looks["faint"] = float(opacity[1]) / (100 if opacity[2] else 1) < 0.12  # as unseen_ink has it
+        looks["opacity"] = min(1.0, float(opacity[1]) / (100 if opacity[2] else 1))
     size = said.get("font-size", "")
     number = re.fullmatch(r"(\d+\.?\d*|\.\d+)(px|pt|em|rem|%)?", size)
     if number:
@@ -71,40 +72,78 @@ def _says(style: str) -> dict:
     return looks
 
 
+@lru_cache(maxsize=64)  # the chapters of a book share theirs
+def _rules_of(css: str) -> list[tuple[str, set, dict]]:
+    rules = []
+    css = re.sub(r"/\*.*?\*/", "", css, flags=re.DOTALL)
+    css = re.sub(r"@[^{};]*\{(?:[^{}]*\{[^{}]*\})*[^{}]*\}|@[^{};]*;", "", css)  # for print, for phones
+    for selectors, style in _RULE.findall(css):
+        looks = _says(style)
+        for selector in selectors.split(",") if looks else ():
+            steps = selector.replace(">", " ").split()
+            last = steps[-1] if steps else ""
+            if not _SIMPLE.fullmatch(last) or not last:
+                continue
+            tag = re.match(r"[\w-]*", last)[0].lower()
+            # Only for an element inside another: what it hides isn't sure.
+            sure = looks if len(steps) == 1 else {"back": None} if "back" in looks else {}
+            rules.append((tag, set(re.findall(r"[.#][\w-]+", last)), sure))
+    return rules
+
+
+class Styles(HTMLParser):
+    """Gathers the styles of a page before its words are read: one further down
+    counts for what stands above it too."""
+
+    def __init__(self, sheet=None):
+        super().__init__(convert_charrefs=True)
+        self.css, self.far, self.tags = [], False, set()  # far: a style sheet that can't be read
+        self._sheet, self._inside = sheet or (lambda href: None), False
+
+    def handle_starttag(self, tag: str, attrs: list) -> None:
+        attributes = dict(attrs)
+        self.tags.add(tag)
+        on_screen = (attributes.get("media") or "").strip().lower() not in ("print", "speech")
+        self._inside = tag == "style" and on_screen
+        if tag == "link" and "stylesheet" in (attributes.get("rel") or "").lower() and on_screen:
+            css = self._sheet(attributes.get("href") or "")
+            self.far = self.far or css is None
+            self.css.append(css or "")
+
+    def handle_startendtag(self, tag: str, attrs: list) -> None:
+        self.handle_starttag(tag, attrs)
+        self._inside = False
+
+    def handle_endtag(self, tag: str) -> None:
+        self._inside = False
+
+    def handle_data(self, data: str) -> None:
+        if self._inside:
+            self.css.append(data)
+
+
 class Page(HTMLParser):
-    def __init__(self, css: str = "", far_styles: bool = False):
+    def __init__(self, css: list[str], far_styles: bool):
         super().__init__(convert_charrefs=True)
         self.hidden, self.pictures, self.title = False, 0, ""
-        self._rules: list[tuple[str, set, dict]] = []
+        self._rules = [rule for sheet in css for rule in _rules_of(sheet)]
+        self._said: dict[tuple, dict] = {}  # what the rules say, by tag, classes and id
         self._open: list[dict] = []
         self._root_pt = _BASE_PT
         self._out: list[list[str]] = [[]]  # the page, and in it the cell being read
         self._rows: list[list[str]] = []
-        self._far = far_styles  # a style sheet of its own that isn't read
-        self._css = css
-        self._add_rules(css)
-
-    def _add_rules(self, css: str) -> None:
-        css = re.sub(r"/\*.*?\*/", "", css, flags=re.DOTALL)
-        css = re.sub(r"@[^{};]*\{(?:[^{}]*\{[^{}]*\})*[^{}]*\}|@[^{};]*;", "", css)  # for print, for phones
-        for selectors, style in _RULE.findall(css):
-            looks = _says(style)
-            for selector in selectors.split(",") if looks else ():
-                steps = selector.replace(">", " ").split()
-                last = steps[-1] if steps else ""
-                if not _SIMPLE.fullmatch(last) or not last:
-                    continue
-                tag = re.match(r"[\w-]*", last)[0].lower()
-                # Only for an element inside another: what it hides isn't sure.
-                sure = looks if len(steps) == 1 else {"back": None} if "back" in looks else {}
-                self._rules.append((tag, set(re.findall(r"[.#][\w-]+", last)), sure))
+        self._far = far_styles
 
     def _looks(self, tag: str, attributes: dict) -> dict:
         marks = {f".{name}" for name in (attributes.get("class") or "").split()} | {f"#{attributes.get('id')}"}
-        looks = {"none": "hidden" in attributes}
-        for of, needed, said in self._rules:
-            if (not of or of == tag) and needed <= marks:
-                looks.update(said)
+        looks = {"none": "hidden" in attributes or tag == "dialog" and "open" not in attributes}
+        key = (tag, frozenset(marks))
+        if key not in self._said:
+            self._said[key] = {}
+            for of, needed, said in self._rules:
+                if (not of or of == tag) and needed <= marks:
+                    self._said[key].update(said)
+        looks.update(self._said[key])
         if attributes.get("bgcolor"):
             looks["back"] = _color(attributes["bgcolor"])
         if tag == "font" and attributes.get("color"):
@@ -114,8 +153,6 @@ class Page(HTMLParser):
 
     def handle_starttag(self, tag: str, attrs: list) -> None:
         attributes = dict(attrs)
-        if tag == "link" and "stylesheet" in (attributes.get("rel") or ""):
-            self._far = True
         if tag == "body" and self._far:
             self._open.append({"tag": "", "back": None})
         if tag in _CLOSED_BY:
@@ -126,7 +163,8 @@ class Page(HTMLParser):
         own = self._looks(tag, attributes)
         looks = {**{"back": WHITE}, **above, **own, "tag": tag}
         # Nothing inside brings these back; the other two hold until something inside says otherwise.
-        looks["lost"] = bool(above.get("lost") or own.get("none") or own.get("faint") or own.get("away"))
+        looks["opacity"] = above.get("opacity", 1.0) * own.get("opacity", 1.0)
+        looks["lost"] = bool(above.get("lost") or own.get("none") or own.get("away")) or looks["opacity"] < 0.12  # as unseen_ink has it
         looks["pt"] = above.get("pt", _BASE_PT)
         if "size" in own:  # a share of the size around it, or of the page's, or a size of its own
             size, of = own["size"]
@@ -208,9 +246,6 @@ class Page(HTMLParser):
         if tags and tags[-1] == "title" and "svg" not in tags:
             self.title += data
             return
-        if tags and tags[-1] == "style":
-            self._add_rules(data)
-            return
         now = self._open[-1] if self._open else {}
         text = seen(data)
         if now.get("silent"):
@@ -232,8 +267,14 @@ class Page(HTMLParser):
         return re.sub(r" +\n", "\n", "".join(self._out[0]))
 
 
-def _read(html: str) -> Page:
-    page = Page()
+def _read(html: str, sheet=None) -> Page:
+    """`sheet` gives the style sheet of a name, or None when it isn't there."""
+    styles = Styles(sheet)
+    styles.feed(html)
+    styles.close()
+    page = Page(styles.css, styles.far)
+    if "html" not in styles.tags:  # there all the same, and styles may speak of them
+        page.feed("<html>" if "body" in styles.tags else "<html><body>")
     page.feed(html)
     page.close()
     return page
@@ -260,10 +301,17 @@ def read_epub(pack: Pack) -> dict:
                   if local(e) == "CipherReference"}
         if locked & set(chapters):
             raise Refused(LOCKED)
-    parts, hidden, pictures = [], False, 0
+    parts, hidden, pictures, sheets = [], False, 0, {}
+
+    def sheet(href: str) -> str | None:
+        """A style sheet in the book itself; any other is never looked for."""
+        name = posixpath.normpath(posixpath.join(posixpath.dirname(chapter), unquote(href.partition("#")[0].partition("?")[0])))
+        if name not in sheets:
+            sheets[name] = pack.read(name).decode("utf-8", "replace") if name in pack else None
+        return sheets[name]
     for chapter in chapters:
         if chapter in pack:
-            page = _read(pack.read(chapter).decode("utf-8", "replace"))
+            page = _read(pack.read(chapter).decode("utf-8", "replace"), sheet)
             parts += in_parts(page.text())
             hidden, pictures = hidden or page.hidden, pictures + page.pictures
     parts = [[f"part {number}", text, None] for number, (_, text, _) in enumerate(parts, 1)]

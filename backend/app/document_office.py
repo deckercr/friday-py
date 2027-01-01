@@ -238,8 +238,12 @@ class Word:
         props = child(run, "rPr")
         style = child(props, "rStyle")
         looks = {**looks, **(self._of_style(attr(style, "val"), "looks") if style is not None else {}), **self._looks(props)}
+        if looks.get("gone"):  # and with it all that hangs on it: boxes, notes, pictures
+            self._hidden = self._hidden or any((t.text or "").strip() for t in every(run, "t")) \
+                or any(True for _ in every(run, "footnoteReference", "endnoteReference"))
+            return ""
         text = self._in_run(run)
-        if text.strip() and (looks.get("gone") or looks.get("size", 11) < SMALLEST_PT
+        if text.strip() and (looks.get("size", 11) < SMALLEST_PT
                              or unseen_ink(looks.get("ink"), looks.get("back", WHITE))):
             self._hidden = True
             return ""
@@ -352,7 +356,7 @@ class Word:
 
     def _edges(self, root) -> set[str]:
         """The headers and footers that some page shows."""
-        settings, names = self._member("settings.xml"), targets(self._pack, self._main)
+        settings, names = self._member("settings.xml"), self._targets
         two_sided = settings is not None and (even := child(settings, "evenAndOddHeaders")) is not None and on(even)
         used, latest = set(), {}  # a section without one of its own takes over the one before
         for section in every(root, "sectPr"):
@@ -377,15 +381,19 @@ class Word:
             note = notes.get(kind, {}).get(number)
             text += f"{kind.capitalize()} {at}: {one_line(self._blocks(note)) if note is not None else ''}\n"
         edges = []
+        self._targets = targets(self._pack, self._main)
         used, unused = self._edges(root), []
-        for name in sorted(self._pack.names):
-            kind = re.fullmatch(re.escape(self._folder) + r"/(header|footer)\d*\.xml", name)
-            if kind and name not in used:
+        edge_parts = {name: kind for kind, name in self._targets.values() if kind in ("header", "footer") and name in self._pack}
+        for name in self._pack.names:  # one that nothing points to is still in the file
+            if left := re.fullmatch(re.escape(self._folder) + r"/(header|footer)\d*\.xml", name):
+                edge_parts.setdefault(name, left[1])
+        for name, kind in sorted(edge_parts.items()):
+            if name not in used:
                 unused += [t.text or "" for t in every(fromstring(self._pack.read(name)), "t")]
-            elif kind:
-                line = one_line(self._blocks(fromstring(self._pack.read(name))))
-                if line and (kind[1], line) not in edges:
-                    edges.append((kind[1], line))
+                continue
+            line = one_line(self._blocks(fromstring(self._pack.read(name))))
+            if line and (kind, line) not in edges:
+                edges.append((kind, line))
         text += "".join(f"{kind.capitalize()}: {line}\n" for kind, line in edges)
         # Word leaves copies of a header in ordinary files; only other words are worth telling.
         self._hidden = self._hidden or not set(" ".join(unused).split()) <= set(text.split())
@@ -538,33 +546,50 @@ class Slides:
         filled = child(child(shape, "style"), "fillRef")
         return None if filled is not None and attr(filled, "idx", "0") != "0" else False
 
-    def _outside(self, shape) -> bool:
+    @staticmethod
+    def _numbers_of(place, *wanted: tuple[str, str]) -> list[int] | None:
+        found = [child(place, name) for name, _ in wanted]
+        return None if None in found else [int(attr(e, a, "0")) for e, (_, a) in zip(found, wanted)]
+
+    def _outside(self, shape, scale: tuple) -> bool:
         """It lies beside the slide, where nobody sees it."""
-        place = child(child(shape, "spPr"), "xfrm")
-        off, size = child(place, "off"), child(place, "ext")
-        if off is None or size is None:
+        place = child(shape, "xfrm") if child(shape, "xfrm") is not None else child(child(shape, "spPr"), "xfrm")
+        at = self._numbers_of(place, ("off", "x"), ("off", "y"), ("ext", "cx"), ("ext", "cy"))
+        if at is None:
             return False
-        x, y, wide, high = (int(attr(e, a, "0")) for e, a in ((off, "x"), (off, "y"), (size, "cx"), (size, "cy")))
+        by_x, to_x, by_y, to_y = scale
+        x, y, wide, high = at[0] * by_x + to_x, at[1] * by_y + to_y, at[2] * by_x, at[3] * by_y
         return x >= self._size[0] or y >= self._size[1] or x + wide <= 0 or y + high <= 0
 
-    def _shapes(self, tree, back, top: bool = True) -> str:
+    def _scale_in(self, group, scale: tuple) -> tuple:
+        """How places inside a group count on the slide: a group has measures of its own."""
+        at = self._numbers_of(child(child(group, "grpSpPr"), "xfrm"), ("off", "x"), ("off", "y"), ("ext", "cx"), ("ext", "cy"),
+                              ("chOff", "x"), ("chOff", "y"), ("chExt", "cx"), ("chExt", "cy"))
+        if at is None:
+            return scale
+        x, y, wide, high, in_x, in_y, in_wide, in_high = at
+        by_x, by_y = wide / in_wide if in_wide else 1, high / in_high if in_high else 1
+        return (scale[0] * by_x, scale[0] * (x - in_x * by_x) + scale[1],
+                scale[2] * by_y, scale[2] * (y - in_y * by_y) + scale[3])
+
+    def _shapes(self, tree, back, scale: tuple = (1, 0, 1, 0)) -> str:
         out = []
         for e in tree:
             name = name_of(e)
             if name == "AlternateContent":
                 chosen = child(e, "Choice") if child(e, "Choice") is not None else child(e, "Fallback")
-                out.append(self._shapes(chosen, back, top) if chosen is not None else "")
+                out.append(self._shapes(chosen, back, scale) if chosen is not None else "")
                 continue
             if name not in ("sp", "grpSp", "graphicFrame", "pic", "cxnSp"):
                 continue
             said = next(every(e, "cNvPr"), None)
-            if (said is not None and attr(said, "hidden", "0") in ("1", "true")) or top and self._outside(e):
+            if (said is not None and attr(said, "hidden", "0") in ("1", "true")) or name != "grpSp" and self._outside(e, scale):
                 self._hidden = self._hidden or any((t.text or "").strip() for t in every(e, "t"))
                 continue
             if name == "pic":
                 self._pictures += 1
             elif name == "grpSp":
-                out.append(self._shapes(e, back, top=False))
+                out.append(self._shapes(e, back, self._scale_in(e, scale)))
             elif name == "graphicFrame":
                 table = next(every(e, "tbl"), None)
                 if table is None:

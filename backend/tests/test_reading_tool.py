@@ -1,4 +1,5 @@
 import json
+import time
 
 import pytest
 
@@ -163,3 +164,17 @@ def test_a_page_is_chosen_and_shown_by_the_same_rule():
     assert "fıle" in said or "file target" in said
     both, _ = ask("find_in_file", document("fıle one"), document=1, words="FILE")
     assert "fıle one" in both
+
+
+def test_looking_for_words_never_takes_long():
+    row = document(*["a" * 1_600_000] * 2)
+    began = time.monotonic()
+    ask("find_in_file", row, document=1, words="a" * 4000 + "b")
+    ask("find_in_file", row, document=1, words=" ".join("a" * n + "b" for n in range(1, 400)))
+    assert time.monotonic() - began < 2
+
+
+@pytest.mark.parametrize("words, text", [
+    ("straße", "Die STRAẞE"), ("i", "İ"), ("σοφος", "ΣΟΦΟΣ"), ("rent", "İİİ the RENT"), ("Lease", "the leases")])
+def test_capitals_make_no_difference_to_a_search(words, text):
+    assert "page 1: ..." in ask("find_in_file", document(text), document=1, words=words)[0]

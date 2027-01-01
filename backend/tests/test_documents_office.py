@@ -459,3 +459,102 @@ def test_an_unused_copy_of_a_header_is_nothing_hidden():
     parts = {**_headed(f'<w:hdr {W}>{para("ACME Ltd")}</w:hdr>'), "header2.xml": f'<w:hdr {W}>{para("ACME")}</w:hdr>'}
     document, text = read(docx(para("Mowing") + _section("header1.xml"), parts=parts))
     assert not document.hidden and text.count("ACME") == 1
+
+
+@pytest.mark.parametrize("dialog, shown", [
+    ("<dialog>@</dialog>", False), ("<dialog open>@</dialog>", True), ('<dialog style="display:block">@</dialog>', True)])
+def test_a_closed_dialog_is_not_seen(dialog, shown):
+    document, text = read(f"<html><body><p>Seen.</p>{dialog.replace('@', 'Ask me')}</body></html>".encode())
+    assert ("Ask me" in text, document.hidden) == (shown, not shown)
+
+
+@pytest.mark.parametrize("outer, inner, shown", [
+    ("0.2", "0.2", False), ("0.5", "0.5", True), ("20%", ".5", False), ("0.1", "50", False), ("0.9", "0.9", True)])
+def test_half_seen_inside_half_seen_counts_together(outer, inner, shown):
+    page = f'<html><body><p>Seen.</p><div style="opacity:{outer}"><p style="opacity:{inner}">Faint</p></div></body></html>'
+    document, text = read(page.encode())
+    assert ("Faint" in text, document.hidden) == (shown, not shown)
+
+
+@pytest.mark.parametrize("page", [
+    '<html><head><style>html{font-size:1px}</style></head><body><p style="font-size:20px">Seen.</p><p style="font-size:1rem">Tiny</p></body></html>',
+    '<!DOCTYPE html><style>html{font-size:1px}</style><p style="font-size:20px">Seen.</p><p style="font-size:1rem">Tiny</p>',
+    '<html><body><p>Seen.</p><p class="late">Tiny</p><style>.late{display:none}</style></body></html>'])
+def test_the_styles_of_a_page_count_for_all_of_it(page):
+    document, text = read(page.encode())
+    assert "Seen." in text and "Tiny" not in text and document.hidden
+
+
+def _book(link: str, css: dict, body: str = '<p>Seen.</p><p class="gone">Order</p>') -> bytes:
+    with zipfile.ZipFile(io.BytesIO(epub("x"))) as pack:
+        members = {name: pack.read(name) for name in pack.namelist()}
+    return zipped({**members, "OEBPS/text/c0.xhtml": f"<html><head>{link}</head><body>{body}</body></html>", **css})
+
+
+def test_the_style_sheets_in_a_book_are_read():
+    link = '<link rel="stylesheet" type="text/css" href="../my%20styles/book.css"/>'
+    document, text = read(_book(link, {"OEBPS/my styles/book.css": ".gone{display:none}"}))
+    assert "Seen." in text and "Order" not in text and document.hidden
+    for elsewhere in ("https://example.com/book.css", "../../../../etc/passwd", "missing.css"):
+        document, text = read(_book(f'<link rel="stylesheet" href="{elsewhere}"/>', {}))
+        assert "Seen." in text and "Order" in text and not document.hidden
+
+
+def test_the_later_style_of_a_book_wins_and_one_for_paper_does_not_count():
+    sheet = {"OEBPS/text/a.css": ".gone{display:none}"}
+    link = '<link rel="stylesheet" href="a.css"/>'
+    assert "Order" in read(_book(link + "<style>.gone{display:block}</style>", sheet))[1]
+    assert "Order" not in read(_book("<style>.gone{display:block}</style>" + link, sheet))[1]
+    assert "Order" in read(_book(link.replace("/>", ' media="print"/>'), sheet))[1]
+
+
+def _boxed(props: str, words: str = "In a box") -> str:
+    return (f'<w:r><w:rPr>{props}</w:rPr><w:drawing><wps:wsp xmlns:wps="urn:x"><wps:txbx><w:txbxContent>' + para(words)
+            + "</w:txbxContent></wps:txbx></wps:wsp></w:drawing></w:r>")
+
+
+def test_what_hangs_on_a_hidden_run_is_hidden_with_it():
+    document, text = read(docx(para("Mowing", _boxed("<w:vanish/>"))))
+    assert "Mowing" in text and "In a box" not in text and document.hidden
+    document, text = read(docx(para("Mowing", _boxed('<w:color w:val="FFFFFF"/>'))))
+    assert "In a box" in text and not document.hidden
+    notes = f'<w:footnotes {W}><w:footnote w:id="2">{para("A note")}</w:footnote></w:footnotes>'
+    for props, shown in (("", True), ("<w:vanish/>", False)):
+        document, text = read(docx(para("Mowing", f'<w:r><w:rPr>{props}</w:rPr><w:footnoteReference w:id="2"/></w:r>'),
+                                   parts={"footnotes.xml": notes}))
+        assert ("A note" in text, document.hidden) == (shown, not shown)
+
+
+def test_a_header_is_known_by_what_points_to_it():
+    parts = {name.replace("header1", "custom"): body.replace("header1", "custom")
+             for name, body in _headed(f"<w:hdr {W}>{para('Green Yard')}</w:hdr>").items()}
+    document, text = read(docx(para("Mowing") + _section("header1.xml"), parts=parts))
+    assert "Header: Green Yard" in text and not document.hidden
+    document, text = read(docx(para("Mowing"), parts=parts))
+    assert "Green Yard" not in text and document.hidden
+
+
+def _group(inside: str, off: int, inner_off: int = 0, wide: int = 2000, inner_wide: int = 2000) -> str:
+    return (f'<p:grpSp><p:nvGrpSpPr><p:cNvPr id="9" name="g"/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="{off}" y="0"/>'
+            f'<a:ext cx="{wide}" cy="2000"/><a:chOff x="{inner_off}" y="0"/><a:chExt cx="{inner_wide}" cy="2000"/></a:xfrm></p:grpSpPr>{inside}</p:grpSp>')
+
+
+@pytest.mark.parametrize("group, shown", [
+    (_group(shape("Grouped"), 0), True),
+    (_group(shape("Grouped"), 20_000), False),
+    (_group(shape("Grouped", off="20000"), 0), False),
+    (_group(shape("Grouped", off="20000"), 100, inner_off=20_000), True),  # only its own counting starts far away
+    (_group(shape("Grouped", off="10000"), 0, wide=2000, inner_wide=20_000), True),  # drawn ten times smaller
+    (_group(_group(shape("Grouped"), 5000), 5000), False),
+    (_group(_group(shape("Grouped"), 2000), 2000), True)])
+def test_a_group_beside_the_slide_is_not_seen(group, shown):
+    document, text = read(pptx([(shape("Seen") + group, None, "")]))
+    assert "Seen" in text and ("Grouped" in text, document.hidden) == (shown, not shown)
+
+
+@pytest.mark.parametrize("off, shown", [(0, True), (20_000, False)])
+def test_a_table_beside_the_slide_is_not_seen(off, shown):
+    table = (f'<p:graphicFrame><p:xfrm><a:off x="{off}" y="0"/><a:ext cx="1000" cy="1000"/></p:xfrm><a:graphic><a:graphicData><a:tbl><a:tr><a:tc>'
+             '<a:txBody><a:p><a:r><a:t>Cell</a:t></a:r></a:p></a:txBody></a:tc></a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame>')
+    document, text = read(pptx([(shape("Seen") + table, None, "")]))
+    assert ("Cell" in text, document.hidden) == (shown, not shown)

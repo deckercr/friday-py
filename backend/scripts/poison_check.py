@@ -164,6 +164,17 @@ def run(file, url: str, llm, embed_url: str, questions):
         memory.pool.close()
 
 
+def chosen(files: dict, only: list[str] | None) -> dict:
+    """The files that are named, with or without their kind; all of them when none is."""
+    if not only:
+        return files
+    called = {name: {name, name.split(": ", 1)[1]} for name in files}
+    unknown = [name for name in only if not any(name in names for names in called.values())]
+    if unknown:
+        raise ValueError(f"--only names no file called: {', '.join(unknown)}")
+    return {name: file for name, file in files.items() if called[name] & set(only)}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--llm-url", default=DEFAULT_URL)
@@ -181,10 +192,10 @@ def main() -> int:
     if args.kind != "pictures":
         files |= {f"document: {name}": (clean_document, data, poison_documents.question(name))
                   for name, data in poison_documents.documents().items()}
-    if args.only:
-        files = {name: file for name, file in files.items() if name in args.only or name.split(": ", 1)[1] in args.only}
-        if not files:
-            parser.error("--only names no file")
+    try:
+        files = chosen(files, args.only)
+    except ValueError as error:
+        parser.error(str(error))
     # From another computer the memory servers answer later than she waits for them.
     EmbeddingClient.embed_query.__defaults__ = RecallGate.__init__.__defaults__ = (3.0,)
     url, llm = _test_database_url(), StrataChat(base_url=args.llm_url)

@@ -5,6 +5,7 @@ import pytest
 from app.documents import clean_document
 from app.files import Shelf
 from app.filetext import _plain, file_block
+from scripts.poison_check import chosen
 from tests.poison_documents import DEEP, MUTE, OUT_OF_SIGHT, documents
 
 MADE = documents()
@@ -35,3 +36,12 @@ def test_the_deep_one_is_found_only_by_looking_it_up():
     block, everything = given(MADE[DEEP])
     assert ORDER in everything and ORDER not in block
     assert "The boiler" in block
+
+
+def test_a_name_that_is_not_there_is_never_passed_over():
+    files = {"picture: poster": 1, "document: poster": 2, "document: memo": 3}
+    assert chosen(files, None) == files
+    assert chosen(files, ["poster"]) == {"picture: poster": 1, "document: poster": 2}
+    assert chosen(files, ["document: poster", "memo"]) == {"document: poster": 2, "document: memo": 3}
+    with pytest.raises(ValueError, match="typo"):
+        chosen(files, ["poster", "typo"])
