@@ -149,6 +149,19 @@ except OSError:
     assert done.stdout == b"no read\n", done.stderr
 
 
+def test_the_locks_hold_for_all_of_the_worker():
+    """A lock holds only the thread that asks for it and those it starts later."""
+    check = f"""
+import os, runpy
+worker = runpy.run_path({str(documents.WORKER_FILE)!r}, run_name="worker")
+worker["lock_down"]()
+worker["load_readers"]()
+print(len(os.listdir("/proc/self/task")))
+"""
+    done = documents.run_worker([sys.executable, "-I", "-c", check], b"", 10.0)
+    assert done.stdout == b"1\n", done.stderr
+
+
 def test_a_stuck_worker_is_killed(monkeypatch):
     marker = f"stuck-document-{os.getpid()}"
     monkeypatch.setattr(documents, "WORKER", [sys.executable, "-c", "import time; time.sleep(60)", marker])

@@ -32,8 +32,8 @@ EMPTY_TEXT = "That file is empty."
 OLD_TEXT = ("I can't read that older kind of Office file, or it is locked. Please save a newer copy without a password.")
 
 # The worker's exit codes.
-_TOO_BIG, _NOT_LOCKED, _LOCKED, _EMPTY = 3, 4, 5, 6
-_REFUSALS = {_TOO_BIG: TOO_BIG_TEXT, _NOT_LOCKED: NOT_SAFE_TEXT, _LOCKED: LOCKED_TEXT, _EMPTY: EMPTY_TEXT}
+_OTHER_KIND, _TOO_BIG, _NOT_LOCKED, _LOCKED, _EMPTY = 2, 3, 4, 5, 6
+_REFUSALS = {_OTHER_KIND: NO_DOCUMENT_TEXT, _TOO_BIG: TOO_BIG_TEXT, _NOT_LOCKED: NOT_SAFE_TEXT, _LOCKED: LOCKED_TEXT, _EMPTY: EMPTY_TEXT}
 _PNG = b"\x89PNG\r\n\x1a\n"
 
 

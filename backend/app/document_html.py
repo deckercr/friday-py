@@ -1,0 +1,251 @@
+"""Reads web pages, and the books (EPUB) made of them. Nothing a page points to
+is ever fetched. Loaded by document_worker.py only."""
+import posixpath
+import re
+from html.parser import HTMLParser
+from urllib.parse import unquote
+
+from defusedxml.ElementTree import fromstring
+
+from document_common import LOCKED, WHITE, Pack, Refused, as_row, heading, hex_color, in_parts, one_line, seen, unseen_ink, with_headings
+
+_VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
+_NO_WORDS = {"script", "style", "template", "noscript", "head", "svg", "math", "iframe", "object", "audio", "video", "canvas"}
+_BLOCKS = {"address", "article", "aside", "blockquote", "body", "dd", "details", "div", "dl", "dt", "fieldset", "figcaption",
+           "figure", "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "header", "html", "li", "main", "nav", "ol", "p", "pre",
+           "section", "summary", "table", "tbody", "tfoot", "thead", "ul", "option", "caption"}
+_CLOSED_BY = {"li": {"li"}, "dt": {"dt", "dd"}, "dd": {"dt", "dd"}, "td": {"td", "th"}, "th": {"td", "th"},
+              "tr": {"tr", "td", "th"}, "option": {"option"}, "tbody": {"tr", "td", "th", "thead", "tbody"}}
+_KEEPS = {"li": {"ul", "ol"}, "dt": {"dl"}, "dd": {"dl"}, "td": {"table"}, "th": {"table"}, "tr": {"table"}, "option": {"select"},
+          "tbody": {"table"}}
+_NAMED = {"white": WHITE, "snow": (255, 250, 250), "ivory": (255, 255, 240), "black": (0, 0, 0)}
+_RULE = re.compile(r"([^{}]+)\{([^{}]*)\}")
+_SIMPLE = re.compile(r"[\w-]*(?:[.#][\w-]+)*")
+
+
+def _color(value: str) -> tuple | None:
+    value = value.strip().lower()
+    if value in _NAMED:
+        return _NAMED[value]
+    short = re.match(r"#([0-9a-f])([0-9a-f])([0-9a-f])\b", value)
+    if short:
+        return tuple(int(c * 2, 16) for c in short.groups())
+    if value.startswith("#"):
+        return hex_color(value[:7])
+    parts = re.match(r"rgba?\(\s*(\d+)[\s,]+(\d+)[\s,]+(\d+)", value)
+    return tuple(min(255, int(c)) for c in parts.groups()) if parts else None
+
+
+def _says(style: str) -> dict:
+    """What a style says about whether words can be seen."""
+    looks, said = {}, {}
+    for line in style.split(";"):
+        name, _, value = line.partition(":")
+        said[name.strip().lower()] = value.replace("!important", "").strip().lower()
+    if said.get("display") == "none" or said.get("visibility") in ("hidden", "collapse"):
+        looks["gone"] = True
+    if re.fullmatch(r"0*\.?0*[1-9]?%?|0?\.0\d*", said.get("opacity", "x")) and not said["opacity"].startswith("1"):
+        looks["gone"] = True
+    size = re.fullmatch(r"([\d.]+)(px|pt|em|rem|%)?", said.get("font-size", ""))
+    if size and float(size[1] or 0) * {"pt": 1, "px": 0.75, "em": 12, "rem": 12, "%": 0.12}.get(size[2], 1) < 3:
+        looks["gone"] = True
+    if said.get("position") in ("absolute", "fixed") and any(
+            re.match(r"-\d{3,}", said.get(side, "")) for side in ("left", "top", "right")) or re.match(r"-\d{4}", said.get("text-indent", "")):
+        looks["gone"] = True
+    if "color" in said:
+        looks["ink"] = _color(said["color"])
+    ground = said.get("background-color", said.get("background", ""))
+    if ground and ground not in ("transparent", "none", "inherit", "initial"):
+        looks["back"] = None if "url(" in ground or "gradient" in ground else _color(ground)
+    return looks
+
+
+class Page(HTMLParser):
+    def __init__(self, css: str = "", far_styles: bool = False):
+        super().__init__(convert_charrefs=True)
+        self.hidden, self.pictures, self.title = False, 0, ""
+        self._rules: list[tuple[str, set, dict]] = []
+        self._open: list[dict] = []
+        self._out: list[list[str]] = [[]]  # the page, and in it the cell being read
+        self._rows: list[list[str]] = []
+        self._far = far_styles  # a style sheet of its own that isn't read
+        self._css = css
+        self._add_rules(css)
+
+    def _add_rules(self, css: str) -> None:
+        css = re.sub(r"/\*.*?\*/", "", css, flags=re.DOTALL)
+        css = re.sub(r"@[^{};]*\{(?:[^{}]*\{[^{}]*\})*[^{}]*\}|@[^{};]*;", "", css)  # for print, for phones
+        for selectors, style in _RULE.findall(css):
+            looks = _says(style)
+            for selector in selectors.split(",") if looks else ():
+                steps = selector.replace(">", " ").split()
+                last = steps[-1] if steps else ""
+                if not _SIMPLE.fullmatch(last) or not last:
+                    continue
+                tag = re.match(r"[\w-]*", last)[0].lower()
+                # Only for an element inside another: what it hides isn't sure.
+                sure = looks if len(steps) == 1 else {"back": None} if "back" in looks else {}
+                self._rules.append((tag, set(re.findall(r"[.#][\w-]+", last)), sure))
+
+    def _looks(self, tag: str, attributes: dict) -> dict:
+        marks = {f".{name}" for name in (attributes.get("class") or "").split()} | {f"#{attributes.get('id')}"}
+        looks = {}
+        for of, needed, said in self._rules:
+            if (not of or of == tag) and needed <= marks:
+                looks.update(said)
+        if attributes.get("bgcolor"):
+            looks["back"] = _color(attributes["bgcolor"])
+        if tag == "font" and attributes.get("color"):
+            looks["ink"] = _color(attributes["color"])
+        looks.update(_says(attributes.get("style") or ""))
+        if "hidden" in attributes:
+            looks["gone"] = True
+        return looks
+
+    def handle_starttag(self, tag: str, attrs: list) -> None:
+        attributes = dict(attrs)
+        if tag == "link" and "stylesheet" in (attributes.get("rel") or ""):
+            self._far = True
+        if tag == "body" and self._far:
+            self._open.append({"tag": "", "back": None})
+        if tag in _CLOSED_BY:
+            self._close_open(_CLOSED_BY[tag], _KEEPS[tag])
+        elif tag in _BLOCKS:
+            self._close_open({"p"}, {"td", "th", "table", "div", "li", "button"})
+        above = self._open[-1] if self._open else {}
+        looks = {**{"back": WHITE}, **above, **self._looks(tag, attributes), "tag": tag}
+        looks["gone"] = bool(above.get("gone") or looks.get("gone"))
+        looks["silent"] = bool(above.get("silent") or tag in _NO_WORDS)
+        if tag in ("img", "svg", "canvas", "object") and not looks["gone"] and not above.get("silent"):
+            self.pictures += 1
+        if tag == "br":
+            self._put("\n")
+        if tag in _VOID:
+            return
+        self._open.append(looks)
+        if tag in ("table", *_BLOCKS):
+            self._put_line()
+        if tag == "tr":
+            self._rows.append([])
+        if tag in ("td", "th"):
+            self._out.append([])
+        if tag == "li":
+            self._put("- ")
+        if re.fullmatch("h[1-6]", tag):
+            self._out.append([])
+
+    def handle_startendtag(self, tag: str, attrs: list) -> None:
+        self.handle_starttag(tag, attrs)
+        if tag not in _VOID:
+            self.handle_endtag(tag)
+
+    def _close_open(self, tags: set, until: set) -> None:
+        """Ends what the writer of the page left open."""
+        for at in range(len(self._open) - 1, -1, -1):
+            tag = self._open[at]["tag"]
+            if tag in until:
+                break
+            if tag in tags:
+                while len(self._open) > at:
+                    self._end(self._open.pop()["tag"])
+
+    def handle_endtag(self, tag: str) -> None:
+        if not any(e["tag"] == tag for e in self._open):
+            if tag == "p":
+                self._put_line()
+            return
+        while self._open:
+            last = self._open.pop()["tag"]
+            self._end(last)
+            if last == tag:
+                break
+
+    def _end(self, tag: str) -> None:
+        if tag in ("td", "th"):
+            cell = self._taken()
+            if self._rows:
+                self._rows[-1].append(cell)
+        elif tag == "tr" and self._rows:
+            self._put(as_row(self._rows.pop()))
+        elif re.fullmatch("h[1-6]", tag):
+            text = self._taken()
+            self._put(heading(text, int(tag[1])) if text.strip() else "")
+        elif tag in _BLOCKS:
+            self._put_line()
+
+    def _taken(self) -> str:
+        return "".join(self._out.pop()) if len(self._out) > 1 else ""
+
+    def _put(self, text: str) -> None:
+        if text:
+            self._out[-1].append(text)
+
+    def _put_line(self) -> None:
+        if self._out[-1] and not self._out[-1][-1].endswith("\n") and self._out[-1][-1] != "- ":
+            self._put("\n")
+
+    def handle_data(self, data: str) -> None:
+        tags = [e["tag"] for e in self._open]
+        if tags and tags[-1] == "title" and "svg" not in tags:
+            self.title += data
+            return
+        if tags and tags[-1] == "style":
+            self._add_rules(data)
+            return
+        now = self._open[-1] if self._open else {}
+        text = seen(data)
+        if now.get("silent"):
+            return
+        if text.strip() and (now.get("gone") or unseen_ink(now.get("ink"), now.get("back", WHITE))):
+            self.hidden = True
+            return
+        if now.get("gone"):
+            return
+        if "pre" not in tags:
+            text = re.sub(r"\s+", " ", text)
+            if not self._out[-1] or self._out[-1][-1][-1:] in "\n ":
+                text = text.lstrip(" ")
+        self._put(text)
+
+    def text(self) -> str:
+        while self._open:
+            self._end(self._open.pop()["tag"])
+        return re.sub(r" +\n", "\n", "".join(self._out[0]))
+
+
+def _read(html: str) -> Page:
+    page = Page()
+    page.feed(html)
+    page.close()
+    return page
+
+
+def read_html(html: str) -> dict:
+    page = _read(html)
+    text = page.text()
+    title = one_line(seen(page.title))
+    return with_headings("html", in_parts((title + "\n" if title else "") + text), page.hidden, page.pictures)
+
+
+def read_epub(pack: Pack) -> dict:
+    def local(element) -> str:
+        return element.tag.rpartition("}")[2] if isinstance(element.tag, str) else ""
+    container = fromstring(pack.read("META-INF/container.xml"))
+    book = next(e.get("full-path") for e in container.iter() if local(e) == "rootfile")
+    root = fromstring(pack.read(book))
+    files = {e.get("id"): posixpath.normpath(posixpath.join(posixpath.dirname(book), unquote(e.get("href", ""))))
+             for e in root.iter() if local(e) == "item"}
+    chapters = [files[e.get("idref")] for e in root.iter() if local(e) == "itemref" and e.get("idref") in files]
+    if "META-INF/encryption.xml" in pack:
+        locked = {unquote(e.get("URI", "")) for e in fromstring(pack.read("META-INF/encryption.xml")).iter()
+                  if local(e) == "CipherReference"}
+        if locked & set(chapters):
+            raise Refused(LOCKED)
+    parts, hidden, pictures = [], False, 0
+    for chapter in chapters:
+        if chapter in pack:
+            page = _read(pack.read(chapter).decode("utf-8", "replace"))
+            parts += in_parts(page.text())
+            hidden, pictures = hidden or page.hidden, pictures + page.pictures
+    parts = [[f"part {number}", text, None] for number, (_, text, _) in enumerate(parts, 1)]
+    return with_headings("epub", parts, hidden, pictures)

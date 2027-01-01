@@ -14,53 +14,14 @@ import sys
 
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))  # started with -I
 import filekinds  # noqa: E402
+from document_common import EMPTY, NO_DOCUMENT, NOT_LOCKED, TOO_BIG, Refused, found, in_parts, seen  # noqa: E402
 from locked import lock_down, shut_out_files  # noqa: E402
 
 MEMORY, CPU_SECONDS = 2 * 1024 ** 3, 20
 MAX_CHARACTERS, MAX_PARTS, MAX_HEADINGS = 2_000_000, 1000, 1000  # as in documents.py
-PART_CHARACTERS = 2500
-NO_DOCUMENT, TOO_BIG, NOT_LOCKED, LOCKED, EMPTY = 2, 3, 4, 5, 6
+BROKEN = 7  # as in documents.py, the others are in document_common.py
 
-# What nobody sees in a text: control characters, and those without a width or
-# that turn the direction of the words.
-_UNSEEN = re.compile("[\x00-\x08\x0e-\x1f\x7f-\x9f\xad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f"
-                     "\u202a-\u202e\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff0-\ufffb\ud800-\udfff"
-                     "\U000e0000-\U000e0fff]")
-_NEW_LINE = re.compile("\r\n|[\r\x0b\x0c\x85\u2028\u2029]")
 _MARKDOWN_HEADING = re.compile(r"^#{1,6}[ \t]+(\S.*?)[ \t#]*$", re.MULTILINE)
-
-
-class Refused(Exception):
-    """It can't be read, and why: an exit code."""
-
-    def __init__(self, code: int):
-        super().__init__(code)
-        self.code = code
-
-
-def seen(text: str) -> str:
-    """The text without what nobody sees in it."""
-    return _UNSEEN.sub("", _NEW_LINE.sub("\n", text))
-
-
-def in_parts(text: str) -> list[list]:
-    """Cut at line ends into parts of about PART_CHARACTERS."""
-    pieces, piece, size = [], [], 0
-    for line in text.splitlines(keepends=True):
-        while line:
-            if size and size + len(line) > PART_CHARACTERS:
-                pieces.append("".join(piece))
-                piece, size = [], 0
-            taken, line = line[:PART_CHARACTERS], line[PART_CHARACTERS:]
-            piece.append(taken)
-            size += len(taken)
-    if piece:
-        pieces.append("".join(piece))
-    return [[f"part {number}", piece, None] for number, piece in enumerate(pieces, 1)]
-
-
-def found(kind: str, parts: list, headings: list = (), hidden: bool = False, pictures: int = 0) -> dict:
-    return {"kind": kind, "parts": parts, "headings": list(headings), "hidden": hidden, "pictures": pictures, "cut": False}
 
 
 def read_text(text: str) -> dict:
@@ -71,18 +32,33 @@ def read_text(text: str) -> dict:
 
 def load_readers() -> None:
     """Everything that reads documents, while files can still be opened. Python
-    fetches each text encoding from its own file, the first time it is used."""
+    fetches each text encoding from its own file, the first time it is used.
+    numpy, which openpyxl would load, starts threads, and a lock holds only the
+    threads that come after it: so it is kept out."""
+    global document_html, document_office, document_rtf
+    sys.modules["numpy"] = None
+    import document_html
+    import document_office
+    import document_rtf
+
     for name in {*encodings.aliases.aliases.values(), "utf_8_sig"}:
         try:
             codecs.lookup(name)
         except LookupError:
             pass  # only there on Windows
+    document_office.warm_up()
 
 
 def read(data: bytes) -> dict:
     kind = filekinds.kind_of(data)
     if kind == filekinds.TEXT:
         return read_text(filekinds.decoded(data))
+    if kind == filekinds.HTML:
+        return document_html.read_html(filekinds.decoded(data))
+    if kind == filekinds.RTF:
+        return document_rtf.read_rtf(data)
+    if kind == filekinds.ZIP:
+        return document_office.read_office(data)
     raise Refused(NO_DOCUMENT)
 
 
@@ -120,7 +96,7 @@ def main() -> int:
     except MemoryError:
         return TOO_BIG
     except Exception:
-        return NO_DOCUMENT
+        return BROKEN
     pages = [png for *_, png in document["parts"] if png]
     document["parts"] = [[label, text, len(png or b"")] for label, text, png in document["parts"]]
     answer = json.dumps(document).encode()
