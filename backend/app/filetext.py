@@ -30,9 +30,14 @@ def label_of(number: int, label: str) -> str:
     return label if re.fullmatch(rf"\w+ {number}", label) else f"part {number}, {label}"
 
 
+def _plain(text: str) -> str:
+    """The signs by which the model tells turns and pictures apart, as mere words."""
+    return text.replace("<|", "< |").replace("|>", "| >")
+
+
 def part_text(number: int, part: Part, drawn: str = DRAWN) -> str:
     text = part.text if part.text.endswith("\n") or not part.text else part.text + "\n"
-    return f"[{label_of(number, part.label)}]\n{drawn + chr(10) if part.png else ''}{text}"
+    return f"[{label_of(number, part.label)}]\n{drawn + chr(10) if part.png else ''}{_plain(text)}"
 
 
 def whole_text(clean: CleanDocument) -> str:
@@ -40,6 +45,7 @@ def whole_text(clean: CleanDocument) -> str:
 
 
 def between_marks(mark: str, text: str) -> str:
+    text = _plain(text)  # also its headings and the labels of its parts
     while mark in text:
         text = text.replace(mark, "")
     return f"<<<file {mark}>>>\n{text}{'' if text.endswith(chr(10)) else chr(10)}<<<end {mark}>>>"

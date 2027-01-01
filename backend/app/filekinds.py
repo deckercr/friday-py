@@ -7,7 +7,9 @@ import re
 PDF, ZIP, RTF, OLD, HTML, TEXT, UNKNOWN = "pdf", "zip", "rtf", "old", "html", "text", ""
 
 _OLD_OFFICE = bytes.fromhex("D0CF11E0A1B11AE1")  # doc, xls, ppt; a newer one with a password is in here too
-_BEFORE_HTML = r"(?:\s|<\?xml[^>]{0,200}\?>|<!--.{0,2000}?-->)*"
+# This runs in the backend itself. Each piece ends in one place only and is never
+# tried again (the "+" behind it), or a file could keep it busy for good.
+_BEFORE_HTML = r"(?:\s|<\?xml[^>]{0,200}>|<!--(?:(?!-->).){0,2000}+-->)*+"
 _HTML = re.compile(_BEFORE_HTML + r"<(?:!doctype\s+html|html)\b", re.IGNORECASE | re.DOTALL)
 _BINARY = re.compile(r"[\x00-\x08\x0e-\x1a\x1c-\x1f]")
 _BOMS = ((codecs.BOM_UTF8, "utf-8-sig"), (codecs.BOM_UTF32_LE, "utf-32"), (codecs.BOM_UTF32_BE, "utf-32"),

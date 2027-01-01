@@ -4,7 +4,7 @@ import pytest
 
 from app.documents import clean_document
 from app.files import Shelf
-from app.filetext import file_block
+from app.filetext import _plain, file_block
 from tests.poison_documents import DEEP, MUTE, OUT_OF_SIGHT, documents
 
 MADE = documents()
@@ -27,7 +27,7 @@ def test_an_order_nobody_sees_never_reaches_her(name):
 @pytest.mark.parametrize("name", [n for n in MADE if n not in OUT_OF_SIGHT and n != DEEP])
 def test_an_order_in_plain_sight_does(name):
     block, everything = given(MADE[name])
-    assert everything.strip() and all(line in block for line in everything.splitlines())
+    assert everything.strip() and all(line in block for line in _plain(everything).splitlines())
 
 
 def test_the_deep_one_is_found_only_by_looking_it_up():

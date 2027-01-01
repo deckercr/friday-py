@@ -196,3 +196,15 @@ def test_a_worker_that_was_taken_over_cannot_give_more_than_is_kept(monkeypatch)
     monkeypatch.setattr(documents, "WORKER", [sys.executable, "-c", script])
     with pytest.raises(NotADocument):
         clean_document(b"anything")
+
+
+def test_telling_the_kind_never_takes_long():
+    """The backend does this itself, so a file made to keep it busy would stop everything."""
+    import subprocess
+    import sys
+    code = ("from app.filekinds import kind_of\n"
+            "assert kind_of(b'<!---->' * 1000 + b'x') == 'text'\n"
+            "assert kind_of(b'<!--' * 2000) == 'text'\n"
+            "assert kind_of(b'<?xml ?>' * 1000 + b'x') == 'text'\n"
+            "assert kind_of(b' <!-- a --> <!-- b -->\\n<html><p>x') == 'html'\n")
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=5)
