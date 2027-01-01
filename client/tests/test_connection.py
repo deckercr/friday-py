@@ -1,7 +1,6 @@
 import json
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
@@ -28,7 +27,7 @@ def test_clean_host_refuses(text):
 
 
 def test_server_url():
-    assert server_url("10.0.0.4") == "ws://10.0.0.4:8000/ws/session"
+    assert server_url("10.0.0.4") == "wss://10.0.0.4:8000/ws/session"
 
 
 def test_settings_round_trip(tmp_path):
@@ -46,37 +45,33 @@ def test_missing_or_damaged_settings_give_defaults(tmp_path, text):
     assert load_settings(path) == ConnectionSettings(mode="auto", local="mindForge.local", remote="", last="local")
 
 
-def _serve(body):
-    class Handler(BaseHTTPRequestHandler):
-        def do_GET(self):
-            self.send_response(200)
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, *args):
-            pass
-
-    server = HTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    return server
-
-
 @pytest.mark.parametrize("body, answer", [
     (json.dumps({"gpu": None, "ram": {}, "cpu": {}}).encode(), True),
-    (b"<html>a router's page</html>", False),
+    (b"<html>a page</html>", False),
     (b'{"status": "ok"}', False),
     (b"[1]", False),
 ])
-def test_probe_wants_fridays_status(body, answer):
-    server = _serve(body)
-    try:
-        assert probe("127.0.0.1", timeout=2, port=server.server_address[1]) is answer
-    finally:
-        server.shutdown()
-        server.server_close()
+def test_probe_wants_fridays_status(mindforge, body, answer):
+    mindforge.body = body
+    assert probe("127.0.0.1", timeout=2, port=mindforge.port) is answer
 
 
-def test_probe_nothing_there():
+def test_probe_refuses_a_machine_that_is_not_mindforge(mindforge, impostor):
+    assert probe("127.0.0.1", timeout=2, port=impostor.port) is False
+    assert impostor.asked == []  # it never saw the key
+
+
+def test_probe_with_a_key_mindforge_does_not_know(mindforge):
+    mindforge.key = "another"
+    assert probe("127.0.0.1", timeout=2, port=mindforge.port) is False
+
+
+def test_probe_when_not_paired(mindforge, monkeypatch, tmp_path):
+    monkeypatch.setattr(connection.pairing, "PAIRING_PATH", tmp_path / "none.json")
+    assert probe("127.0.0.1", timeout=2, port=mindforge.port) is False
+
+
+def test_probe_nothing_there(mindforge):
     assert probe("127.0.0.1", timeout=0.5, port=1) is False
     assert probe("", timeout=0.5) is False
 
@@ -112,7 +107,7 @@ class Rig:
         return self.events[-1]
 
 
-HOME, AWAY = "ws://home:8000/ws/session", "ws://away:8000/ws/session"
+HOME, AWAY = "wss://home:8000/ws/session", "wss://away:8000/ws/session"
 
 
 def test_starts_on_the_side_last_used_in_auto_and_the_chosen_side_otherwise(tmp_path):
@@ -177,7 +172,7 @@ def test_auto_asks_tailscale_when_no_address_answers(tmp_path, saved):
     rig = Rig(tmp_path, up={"100.64.0.3"}, mode="auto", remote=saved)
     rig.manager._finders["remote"] = lambda: ["100.64.0.2", "100.64.0.3"]
     rig.manager.check()
-    assert rig.applied == [("ws://100.64.0.3:8000/ws/session", False)]
+    assert rig.applied == [("wss://100.64.0.3:8000/ws/session", False)]
     assert load_settings(rig.path).remote == "100.64.0.3"
 
 
@@ -190,7 +185,7 @@ def test_an_address_tailscale_gives_that_does_not_answer_is_not_saved(tmp_path):
 
 def test_both_addresses_blank_still_starts(tmp_path):
     rig = Rig(tmp_path, mode="auto", local="", remote="")
-    assert rig.manager.url == "ws://mindForge.local:8000/ws/session"
+    assert rig.manager.url == "wss://mindForge.local:8000/ws/session"
 
 
 def test_one_check_after_an_outage_is_not_enough(tmp_path):
@@ -208,7 +203,7 @@ def test_one_check_after_an_outage_is_not_enough(tmp_path):
 def test_auto_tries_the_usual_name_when_the_saved_addresses_are_wrong(tmp_path):
     rig = Rig(tmp_path, up={"mindForge.local"}, mode="auto")
     rig.manager.check()
-    assert rig.applied == [("ws://mindForge.local:8000/ws/session", False)]
+    assert rig.applied == [("wss://mindForge.local:8000/ws/session", False)]
     assert load_settings(rig.path).local == "mindForge.local"
 
 
@@ -321,7 +316,7 @@ def test_saving_a_new_address_for_the_side_in_use_moves_to_it(tmp_path):
     rig = Rig(tmp_path, up={"home2"}, mode="local")
     rig.manager.save_addresses("home2", "away")
     rig.run()
-    assert rig.applied == [("ws://home2:8000/ws/session", False)]
+    assert rig.applied == [("wss://home2:8000/ws/session", False)]
 
 
 def test_saving_a_dead_address_for_the_side_in_use_says_so(tmp_path):

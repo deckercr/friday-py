@@ -25,7 +25,7 @@ def window_url(server_url: str, feed_port: str | None = None) -> str:
 
 
 def backend_url(argv: list[str], environ) -> str:
-    """The backend's address: the one the tray passes, for it knows which is in use."""
+    """Where the page is: at the address the tray passes (its own), or straight at the backend."""
     return argv[1] if len(argv) > 1 else environ.get("FRIDAY_SERVER_URL", SERVER_URL)
 
 

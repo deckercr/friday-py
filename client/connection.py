@@ -12,6 +12,8 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import pairing
+
 SETTINGS_PATH = Path.home() / ".config" / "friday" / "connection.json"
 PORT = 8000
 MODES = ("auto", "local", "remote")
@@ -61,7 +63,7 @@ def clean_host(text) -> str:
 
 
 def server_url(host: str) -> str:
-    return f"ws://{host}:{PORT}/ws/session"
+    return f"wss://{host}:{PORT}/ws/session"
 
 
 def load_settings(path: Path) -> ConnectionSettings:
@@ -116,15 +118,20 @@ def resolve(host: str, timeout: float = LOOKUP_TIMEOUT_SECONDS) -> str | None:
 
 
 def probe(host: str, timeout: float = PROBE_TIMEOUT_SECONDS, port: int = PORT) -> bool:
-    """True when Friday's backend answers at `host`; another device's web page doesn't count."""
-    if not host:
+    """True when Mindforge answers at `host` and lets this laptop in. The
+    certificate is checked before the key is sent, so nothing else can pass
+    for it or learn the key."""
+    paired = pairing.load() if host else None
+    if paired is None:
         return False
     address = resolve(host)
     if address is None:
         return False
     connection = http.client.HTTPConnection(address, port, timeout=timeout)
     try:
-        connection.request("GET", "/api/status")
+        connection.sock = paired.secure(socket.create_connection((address, port), timeout=timeout), timeout)
+        connection.sock.settimeout(timeout)
+        connection.request("GET", "/api/status", headers=paired.headers)
         response = connection.getresponse()
         status = json.loads(response.read(65536)) if response.status == 200 else None
         return isinstance(status, dict) and {"gpu", "ram", "cpu"} <= status.keys()

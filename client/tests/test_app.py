@@ -1,5 +1,6 @@
 import threading
 import time
+from types import SimpleNamespace
 
 import numpy as np
 
@@ -2269,47 +2270,36 @@ def test_app_publishes_speaker_to_the_feed(monkeypatch, capsys):
 # -- which address the backend is at
 
 
-class _MovingLauncher(_FakeLauncher):
-    url = None
-
-    def reopen(self, url):
-        self.events.append(url)
-
-
-class _MovingFeed(FakeFeed):
-    origin = None
-
-    def set_allowed_origin(self, origin):
-        self.origin = origin
-
-
-REMOTE_URL = "ws://100.64.0.9:8000/ws/session"
+REMOTE_URL = "wss://100.64.0.9:8000/ws/session"
 
 
 def _connected_app(tmp_path):
     path = tmp_path / "connection.json"
     path.write_text('{"mode": "local", "local": "10.0.0.4", "remote": "100.64.0.9"}')
-    app = FridayApp(server_url="ws://unused", wake_models=[], window_launcher=_MovingLauncher(), feed=_MovingFeed(),
-                    connection_path=path)
+    page = SimpleNamespace(origin="http://127.0.0.1:8766", target=None)
+    app = FridayApp(server_url="ws://unused", wake_models=[], window_launcher=_FakeLauncher(), feed=FakeFeed(),
+                    connection_path=path, page_proxy=page)
     app._icon.notify = lambda *args: None
     return app
 
 
 def test_the_saved_address_is_used_everywhere(tmp_path):
     app = _connected_app(tmp_path)
-    assert app._server_url == app._window.url == "ws://10.0.0.4:8000/ws/session"
-    assert app._feed.origin == "http://10.0.0.4:8000"
+    assert app._server_url == "wss://10.0.0.4:8000/ws/session"
+    assert app._page.target() == "10.0.0.4"
+    assert app._window.url == "http://127.0.0.1:8766"
+    assert app._make_feed(app._page.origin)._allowed_origin == "http://127.0.0.1:8766"
 
 
-def test_moving_drops_the_connection_and_reopens_the_window(tmp_path):
+def test_moving_drops_the_connection_and_keeps_the_window(tmp_path):
     app = _connected_app(tmp_path)
     closed = []
     app._client = type("Client", (), {"close": lambda self: closed.append(True)})()
     assert app._move_server(REMOTE_URL, quiet=True) is True
     assert closed and app._client is None
     assert app._server_url == REMOTE_URL
-    assert app._feed.origin == "http://100.64.0.9:8000"
-    assert app._window.events == [REMOTE_URL]
+    assert app._page.target() == "100.64.0.9"
+    assert app._window.events == []
     assert app._listener.begin_typed_turn()  # idle again
 
 
@@ -2317,7 +2307,7 @@ def test_moving_waits_while_she_is_busy(tmp_path):
     app = _connected_app(tmp_path)
     assert app._listener.begin_typed_turn()
     assert app._move_server(REMOTE_URL, quiet=False) is False
-    assert app._server_url != REMOTE_URL and app._window.events == []
+    assert app._server_url != REMOTE_URL
 
 
 def test_only_a_chosen_move_ends_an_open_conversation(tmp_path):
