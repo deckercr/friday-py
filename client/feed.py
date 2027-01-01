@@ -149,8 +149,8 @@ class LocalFeed:
         self._broadcast({"type": "state", "state": state})
 
     def _broadcast(self, event: dict) -> None:
-        if event.get("type") == "speaker" and event.get("reason") != "too_short":
-            self._speaker = event  # a too-short turn leaves the last line as it was
+        if event.get("type") == "speaker" and (event.get("reason") != "too_short" or event.get("name")):
+            self._speaker = event  # a short turn nobody was told from leaves the last line
         if event.get("type") == "voice":
             self._voice = event
         if event.get("type") == "server":

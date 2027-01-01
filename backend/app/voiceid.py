@@ -67,6 +67,19 @@ class VoiceIdClient:
 
 
 @dataclass(frozen=True)
+class ShortVoice:
+    """What a phrase too short to score sounded like (see shortvoice.py)."""
+    # "match": their voice. "probably": like theirs, but nobody was known before.
+    # "other": someone else's. "unclear": can't be told.
+    verdict: str
+    person_id: int | None
+    name: str | None
+    score: float
+    seconds: float
+    added_up: bool  # told from several phrases together
+
+
+@dataclass(frozen=True)
 class VoiceMatch:
     reason: str  # "scored" | "too_short" | "unavailable" | "no_prints"
     speech_seconds: float
@@ -81,10 +94,18 @@ class VoiceMatch:
     embedding: list[float] | None = None
     strong_level: float | None = None
     between_level: float | None = None
+    # Only for reason "too_short", which everything else treats as not scored.
+    short: ShortVoice | None = None
 
     def __post_init__(self):
         if self.scores is None:
             object.__setattr__(self, "scores", {})
+
+    @property
+    def someone_elses(self) -> bool:
+        """A short phrase in another voice than the last one: an earlier voice
+        must not vouch for it."""
+        return self.short is not None and self.short.verdict == "other"
 
     @property
     def known(self) -> bool:
@@ -176,6 +197,11 @@ class VoiceId:
         audio, seconds = voiced_audio(pcm, limit)
         if seconds < MIN_SCORE_SPEECH_SECONDS:
             return VoiceMatch("too_short", seconds, mic)
+        return self.compare(audio, seconds, mic)
+
+    def compare(self, audio: bytes, seconds: float, mic: str) -> VoiceMatch:
+        """How well voiced audio of any length (the service takes 0.5 s and up) fits
+        the voices she knows. Blocking; never raises."""
         try:
             embedding = self._client.embed(audio)
         except Exception as error:

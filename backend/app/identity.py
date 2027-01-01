@@ -33,6 +33,14 @@ class TurnIdentity:
     # A short turn soon after a family member's own sure voice, with no strange
     # voice between: it may use what the household shares, never private facts.
     household_carry: bool = False
+    # A short turn whose own voice fits the speaker (shortvoice.py): it may use their
+    # private memories. The tier stays in-between, so it can change nothing.
+    own_voice: bool = False
+    # A short turn in another voice than the last speaker's.
+    other_voice: bool = False
+    # A short turn that fits the speaker only together with the ones before it. One of
+    # those may be somebody else's, so it keeps them the speaker and opens nothing.
+    kept_voice: bool = False
 
 
 _NOBODY = TurnIdentity(None, UNKNOWN, None, False, "unknown_voice")
@@ -61,10 +69,28 @@ class IdentityCarry:
         if identity.tier == STRONG:
             self._strong = (identity, now)
 
+    def settle(self, identity: TurnIdentity) -> None:
+        """An answered short turn: in their own voice it keeps them the speaker for
+        another while, in someone else's it ends that. Never for a draft, whose
+        first half second may sound like anybody."""
+        if identity.own_voice:
+            self.stranger = False
+            self._scored = (replace(identity, tier=STRONG if identity.family else GUEST), self._clock())
+        elif identity.kept_voice:
+            last = self._scored[0] if self._scored is not None else None
+            self._scored = (last if last is not None and last.speaker_id == identity.speaker_id else identity, self._clock())
+        elif identity.other_voice:
+            self.end()
+
+    def end(self) -> None:
+        """Someone else has spoken: a short phrase is no longer the last speaker's."""
+        self._scored = None
+        self.stranger = True
+
     def heard(self, match: VoiceMatch | None) -> None:
         """A voice check finished, also for a turn that never got as far as
         `note` (a fixed reply, no words, an error): a stranger still counts."""
-        if match is None or match.reason == "unavailable" or match.reason == "scored" and (
+        if match is None or match.someone_elses or match.reason == "unavailable" or match.reason == "scored" and (
                 match.best_score is None or match.best_score < (match.between_level or DEFAULT_BETWEEN_LEVEL)
                 or self._scored is None or match.best_person_id != self._scored[0].speaker_id):
             self.stranger = True  # `note` comes after this and knows better, when it comes
@@ -76,6 +102,11 @@ class IdentityCarry:
         if within is not None and self._clock() - at > within:
             return None
         return identity
+
+    @property
+    def latest(self) -> tuple[TurnIdentity, float] | None:
+        """The last speaker and when; another object once that has changed."""
+        return self._scored
 
     def last_strong(self, within: float) -> TurnIdentity | None:
         return self._recent(self._strong, within)
@@ -118,13 +149,23 @@ def _in_between(carried: TurnIdentity | None, source: str) -> TurnIdentity:
                         sure_carry=carried.tier in (STRONG, GUEST))
 
 
+def _short_carry(last: TurnIdentity | None, carry: IdentityCarry) -> TurnIdentity:
+    return replace(_in_between(last, "short"), household_carry=(
+        last is not None and last.tier == STRONG and last.family and not carry.stranger))
+
+
 def decide_identity(match: VoiceMatch | None, *, typed: bool, finished: bool,
-                    carry: IdentityCarry, people: PeopleCache) -> TurnIdentity:
+                    carry: IdentityCarry, people: PeopleCache, laptop: bool = False) -> TurnIdentity:
+    """laptop: the session is the user's own paired laptop's."""
     if typed:
         strong = carry.last_strong(STRONG_CARRY_SECONDS)
         if strong is not None:
             return TurnIdentity(strong.speaker_id, STRONG, strong.name, strong.family, "typed")
-        return _in_between(carry.last_scored(None), "typed")
+        last = carry.last_scored(None)
+        if last is None and laptop and not carry.stranger:
+            info = people.get(PRIMARY_PERSON_ID)
+            return TurnIdentity(PRIMARY_PERSON_ID, BETWEEN, info.name if info else None, True, "typed")
+        return _in_between(last, "typed")
     if not finished:
         return _in_between(carry.last_strong(STRONG_CARRY_SECONDS), "unfinished")
     if match is None or match.reason == "unavailable":
@@ -134,9 +175,20 @@ def decide_identity(match: VoiceMatch | None, *, typed: bool, finished: bool,
         name = (info.name if info else None) or match.best_name
         return TurnIdentity(PRIMARY_PERSON_ID, STRONG, name, True, "no_prints")
     if match.reason == "too_short":
-        last = carry.last_scored(SHORT_CARRY_SECONDS)
-        return replace(_in_between(last, "short"), household_carry=(
-            last is not None and last.tier == STRONG and last.family and not carry.stranger))
+        if match.someone_elses:
+            return TurnIdentity(None, UNKNOWN, None, False, "short", other_voice=True)
+        if match.short is not None and match.short.verdict in ("match", "probably"):
+            info = people.get(match.short.person_id)
+            if info is None or info.relationship == "unknown":
+                return TurnIdentity(None, UNKNOWN, None, False, "short")
+            last = carry.last_scored(SHORT_CARRY_SECONDS)
+            if match.short.added_up and last is not None and last.speaker_id == info.id:
+                return replace(_short_carry(last, carry), kept_voice=True)
+            own = match.short.verdict == "match" and not match.short.added_up
+            return TurnIdentity(info.id, BETWEEN, info.name or match.short.name, info.family, "short",
+                                sure_carry=own, household_carry=own and info.family, own_voice=own,
+                                kept_voice=match.short.added_up)
+        return _short_carry(carry.last_scored(SHORT_CARRY_SECONDS), carry)
     # scored
     info = people.get(match.best_person_id) if match.best_person_id is not None else None
     if info is None or info.relationship == "unknown" or match.best_score is None:
@@ -168,6 +220,12 @@ def writable_layers(identity: TurnIdentity) -> frozenset[str]:
 
 
 def identity_line(identity: TurnIdentity) -> str:
+    if identity.own_voice:
+        unnamed = not identity.name and identity.speaker_id == PRIMARY_PERSON_ID
+        name = "you, the primary user" if unnamed else identity.name or "someone"
+        voice, whose = ("your", "your") if unnamed else ("their", f"{name}'s")
+        return (f"Speaker this turn: {name} (a short phrase in {voice} voice): may use {whose} private memories; "
+                "memories can't be changed this turn.")
     if not identity.name and identity.speaker_id == PRIMARY_PERSON_ID \
             and identity.tier in (STRONG, BETWEEN):
         if identity.tier == STRONG:

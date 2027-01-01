@@ -1,10 +1,10 @@
 from app.identity import (
     BETWEEN, GUEST, STRONG, UNKNOWN, IdentityCarry, PeopleCache, TurnIdentity,
-    decide_identity, identity_line, writable_layers,
+    decide_identity, identity_line, sees_household, writable_layers,
 )
 from app.memory.store import PersonInfo
 from app.memory.visibility import Visibility, visible_layers
-from app.voiceid import VoiceMatch
+from app.voiceid import ShortVoice, VoiceMatch
 
 
 class FakeStore:
@@ -283,3 +283,144 @@ def test_a_voice_that_never_got_a_turn_of_its_own_still_ends_the_household_carry
         assert decide(short(), carry, people).household_carry
         carry.heard(stranger)
         assert not decide(short(), carry, people).household_carry
+
+
+def heard(verdict, person=1, name="Rick"):
+    return VoiceMatch("too_short", 0.8, "mic", short=ShortVoice(verdict, person, name, 0.7, 0.8, False))
+
+
+def after_rick():
+    clock, carry, people = setup()
+    carry.note(decide(scored(), carry, people))
+    return clock, carry, people
+
+
+def test_a_matched_short_phrase_reads_but_never_writes():
+    _, carry, people = after_rick()
+    ident = decide(heard("match"), carry, people)
+    assert (ident.tier, ident.speaker_id, ident.source, ident.own_voice, ident.sure_carry) == (BETWEEN, 1, "short", True, True)
+    assert writable_layers(ident) == frozenset() and sees_household(ident)
+    assert visible_layers(1, ident.tier, True, own_voice=True) == Visibility((1,), True, True)
+
+
+def test_a_matched_guest_reads_only_their_own():
+    _, carry, people = setup()
+    ident = decide(heard("match", 3, "Sam"), carry, people)
+    assert ident.own_voice and not sees_household(ident) and not ident.household_carry
+    assert visible_layers(3, BETWEEN, False, own_voice=True) == Visibility((3,), False, True)
+
+
+def test_nobodys_own_voice_opens_nothing():
+    assert visible_layers(None, UNKNOWN, False, own_voice=True) == Visibility((), False, True)
+
+
+def test_a_matched_short_phrase_starts_the_two_minutes_again():
+    clock, carry, people = after_rick()
+    clock.t = 100
+    carry.settle(decide(heard("match"), carry, people))
+    clock.t = 200
+    ident = decide(short(), carry, people)
+    assert (ident.speaker_id, ident.own_voice, ident.household_carry) == (1, False, True)
+
+
+def test_an_unclear_short_phrase_doesnt():
+    clock, carry, people = after_rick()
+    clock.t = 100
+    ident = decide(heard("unclear"), carry, people)
+    assert (ident.speaker_id, ident.own_voice) == (1, False)
+    carry.settle(ident)
+    clock.t = 200
+    assert decide(short(), carry, people).tier == UNKNOWN
+
+
+def test_someone_elses_short_phrase_ends_them():
+    _, carry, people = after_rick()
+    ident = decide(heard("other", 2, "Allie"), carry, people)
+    assert (ident.tier, ident.speaker_id, ident.other_voice, ident.own_voice, ident.household_carry) == (UNKNOWN, None, True, False, False)
+    assert decide(short(), carry, people).speaker_id == 1  # deciding alone, as a draft does, ends nothing
+    carry.settle(ident)
+    assert decide(short(), carry, people).tier == UNKNOWN
+
+
+def test_a_strange_short_phrase_ends_the_household_carry_even_unanswered():
+    _, carry, people = after_rick()
+    carry.heard(heard("other"))
+    assert not decide(short(), carry, people).household_carry
+    carry.settle(decide(heard("match"), carry, people))
+    assert decide(short(), carry, people).household_carry
+
+
+def test_an_opening_match_is_only_probably_them():
+    _, carry, people = setup()
+    ident = decide(heard("probably"), carry, people)
+    assert (ident.tier, ident.speaker_id, ident.name, ident.own_voice, ident.sure_carry, ident.household_carry) == (
+        BETWEEN, 1, "Rick", False, False, False)
+
+
+def added_up(person=1, name="Rick"):
+    return VoiceMatch("too_short", 0.8, "mic", short=ShortVoice("match", person, name, 0.6, 1.6, True))
+
+
+def test_added_up_phrases_keep_the_speaker_but_open_nothing_private():
+    # Someone a little like him may be in the sum.
+    clock, carry, people = after_rick()
+    clock.t = 100
+    ident = decide(added_up(), carry, people)
+    assert (ident.speaker_id, ident.tier, ident.own_voice, ident.household_carry) == (1, BETWEEN, False, True)
+    assert visible_layers(1, ident.tier, True, ident.household_carry, ident.own_voice).person_ids == ()
+    carry.settle(ident)
+    clock.t = 200
+    assert decide(short(), carry, people).speaker_id == 1  # the two minutes began again
+
+
+def test_added_up_phrases_open_a_conversation_as_probably_them():
+    _, carry, people = setup()
+    ident = decide(added_up(), carry, people)
+    assert (ident.speaker_id, ident.own_voice, ident.sure_carry, ident.household_carry) == (1, False, False, False)
+    carry.settle(ident)
+    later = decide(short(), carry, people)
+    assert (later.speaker_id, later.sure_carry, later.household_carry) == (1, False, False)
+
+
+def test_added_up_phrases_dont_undo_a_stranger():
+    clock, carry, people = after_rick()
+    carry.heard(heard("other", 2, "Allie"))
+    ident = decide(added_up(), carry, people)
+    carry.settle(ident)
+    assert not ident.household_carry and not decide(short(), carry, people).household_carry
+
+
+def test_a_match_for_someone_removed_is_nobody():
+    for verdict in ("match", "probably"):
+        for person in (77, 9):  # gone, or never introduced
+            _, carry, people = after_rick()
+            assert decide(heard(verdict, person, None), carry, people).tier == UNKNOWN
+
+
+def test_typed_on_the_laptop_before_any_voice_is_probably_the_admin():
+    _, carry, people = setup()
+    ident = decide_identity(None, typed=True, finished=True, carry=carry, people=people, laptop=True)
+    assert (ident.tier, ident.speaker_id, ident.name, ident.source, ident.own_voice, ident.sure_carry) == (
+        BETWEEN, 1, "Rick", "typed", False, False)
+
+
+def test_typed_on_the_laptop_after_a_stranger_is_unknown():
+    _, carry, people = setup()
+    carry.stranger = True
+    assert decide_identity(None, typed=True, finished=True, carry=carry, people=people, laptop=True).tier == UNKNOWN
+
+
+def test_typed_on_the_laptop_after_someone_else_is_them():
+    _, carry, people = setup()
+    carry.note(decide(scored(2, 0.4, "Allie"), carry, people))
+    assert decide_identity(None, typed=True, finished=True, carry=carry, people=people, laptop=True).speaker_id == 2
+
+
+def test_the_line_for_a_short_phrase_in_their_voice():
+    t = TurnIdentity
+    assert identity_line(t(1, BETWEEN, "Rick", True, "short", own_voice=True)) == (
+        "Speaker this turn: Rick (a short phrase in their voice): may use Rick's private memories; "
+        "memories can't be changed this turn.")
+    assert identity_line(t(1, BETWEEN, None, True, "short", own_voice=True)) == (
+        "Speaker this turn: you, the primary user (a short phrase in your voice): may use your private memories; "
+        "memories can't be changed this turn.")

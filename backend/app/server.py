@@ -42,7 +42,7 @@ from app.llm import LlmInterrupted, LlmUnavailable, ToolCall
 from app.conscience import Conscience
 from app.live import CLOCK, GENERAL_HEAT, WEATHER, without_live
 from app.identity import (
-    BETWEEN, GUEST, STRONG, UNKNOWN, IdentityCarry, PeopleCache, TurnIdentity, decide_identity, sees_household,
+    BETWEEN, GUEST, SHORT_CARRY_SECONDS, STRONG, UNKNOWN, IdentityCarry, PeopleCache, TurnIdentity, decide_identity, sees_household,
     identity_line, writable_layers,
 )
 from app.memory.archive import PRIMARY_PERSON_ID, Archive, SessionInfo, client_type
@@ -58,6 +58,7 @@ from app.memory.recall import RecallResult
 from app.memory.store import PersonInfo
 from app.memory.visibility import Visibility, visible_layers
 from app.sentence_chunker import SentenceChunker
+from app.shortvoice import ShortVoices
 from app.skills import MUTE_ANSWER, MUTE_BARE, MUTE_ORDER, MUTING, QWEN, WAYS_OF_TALKING, is_check, skill_lines, skills_for, talk_skills
 from app.speech import FenceFilter, ToolCallFilter, strip_tool_calls, to_speech
 from app.enrolment import STOPPED_TEXT, Enrolment, parse_command
@@ -456,6 +457,8 @@ def _asks_her_something(text: str) -> bool:
 
 
 RECENT_RESULT_SECONDS = 600.0
+# A short phrase is compared in 10 to 40 ms; the reply never waits longer than this.
+SHORT_VOICE_WAIT_SECONDS = 0.4
 
 
 class VoiceSession:
@@ -491,6 +494,10 @@ class VoiceSession:
     def note_voice(self, match: VoiceMatch | None) -> None:
         if match is not None and match.reason == "scored":
             self.last_scored = (self._clock(), match)
+
+    def forget_voice(self) -> None:
+        """Someone else has spoken since: a quick "yes" isn't the earlier voice's."""
+        self.last_scored = None
 
     def previous_voice(self, within: float) -> VoiceMatch | None:
         """The latest scored voice of this session, if it came in the last
@@ -548,8 +555,9 @@ class _Session:
                  activity, reports_played: bool = False, partial_stt=None, voiceid=None,
                  enrolment: Enrolment | None = None, tools: ToolBox | None = None,
                  store=None, voiceprints=None, people: PeopleCache | None = None,
-                 conscience: Conscience | None = None, lights: bool = True):
+                 conscience: Conscience | None = None, lights: bool = True, laptop: bool = False):
         self._conscience = conscience
+        self._laptop = laptop  # the tray's session, on the user's own paired laptop
         self._lights = lights
         self.socket = _LockedSocket(websocket)
         self._tools = tools
@@ -611,6 +619,9 @@ class _Session:
         self._voices = Voices(voiceid) if hasattr(voiceid, "embed") and hasattr(voiceid, "scores") else None
         if self._voices is not None and enrolment is not None:
             enrolment.on_learned = self._voices.follow  # introduced: no need to call her first
+        self._short_voices = ShortVoices(voiceid) if hasattr(voiceid, "compare") else None
+        # Comparisons a turn's voice check didn't wait for, by that check.
+        self._late_short: dict[asyncio.Task, asyncio.Task] = {}
         self._judging: asyncio.Task | None = None
         # When a voice last stopped her reply, and whether it only said "stop".
         self._stopped_at: float | None = None
@@ -664,11 +675,17 @@ class _Session:
                         # Without voice ID every turn is the admin's, as before it.
                         identity_carry=self._identity_carry if self._voiceid is not None else None,
                         people=self._people, speech_ended_at=speech_ended_at,
-                        conscience=self._conscience, lights=self._lights,
+                        conscience=self._conscience, lights=self._lights, laptop=self._laptop,
                     )
+                late = self._late_short.pop(identify, None)
                 if pending is None and identify is not None:
                     identify.cancel()  # a cancelled draft or a dropped turn: no voice id to show
                 if pending is not None:
+                    self._identity_carry.settle(pending.identity)
+                    if pending.identity.other_voice:
+                        self._voice_session.forget_voice()
+                    if late is not None:
+                        self._heed_late(late)
                     self._pending = pending
                     if not self._reports_played:
                         self.finalize()
@@ -709,6 +726,11 @@ class _Session:
         except Exception:
             logger.exception("voice id failed")
             return None
+        if self._short_voices is not None:
+            if match.reason == "too_short":
+                match = await self._short_voice(match, raw_audio, mic, turn_id, *limit)
+            elif match.reason == "scored":
+                self._short_voices.clear()
         if match.known or match.best_score is not None:
             logger.info(
                 "voice id turn %s: %s %.2f (second %s %.2f), %.1f s speech, mic %s",
@@ -728,6 +750,46 @@ class _Session:
             if self._pieces_task is None or self._pieces_task.done():
                 self._pieces_task = self._track(asyncio.create_task(self._log_voice_pieces(mic)))
         return match
+
+    async def _short_voice(self, match: VoiceMatch, raw_audio: bytes, mic: str, turn_id: int | None,
+                           limit: float = TURN_SILENCE_RMS) -> VoiceMatch:
+        """The match with what so short a phrase sounded like, if that can be told."""
+        last = self._identity_carry.last_scored(SHORT_CARRY_SECONDS)
+        began = time.monotonic()
+        check = self._track(asyncio.create_task(asyncio.to_thread(
+            self._short_voices.check, raw_audio, mic, limit, turn_id, last.speaker_id if last is not None else None)))
+        done, _ = await asyncio.wait({check}, timeout=SHORT_VOICE_WAIT_SECONDS)
+        if not done:
+            # As if it had not been compared: a slow service must not make the turn wait,
+            # or carry the last speaker on for longer than a short phrase does.
+            logger.info("short voice turn %s: not compared within %.1f s", turn_id, SHORT_VOICE_WAIT_SECONDS)
+            self._late_short[asyncio.current_task()] = check
+            return match
+        short = check.result()
+        if short is None:
+            return match
+        logger.info("short voice turn %s: %s %s %.2f, %.1f s%s, %d ms", turn_id, short.verdict,
+                    short.name or short.person_id, short.score, short.seconds,
+                    " added up" if short.added_up else "", _elapsed_ms(began))
+        return replace(match, short=short)
+
+    def _heed_late(self, check: asyncio.Task) -> None:
+        """An answered turn's comparison came late: someone else's voice still ends
+        the earlier speaker's, unless a newer voice has been heard meanwhile."""
+        voice, carried = self._voice_session.last_scored, self._identity_carry.latest
+
+        def heed(task: asyncio.Task) -> None:
+            if task.cancelled() or task.exception() is not None or task.result() is None or task.result().verdict != "other":
+                return
+            if self._voice_session.last_scored is voice:
+                self._voice_session.forget_voice()
+            if self._identity_carry.latest is carried:
+                self._identity_carry.end()
+
+        if check.done():
+            heed(check)
+        else:
+            check.add_done_callback(heed)
 
     async def _log_voice_pieces(self, mic: str) -> None:
         """Measuring only: how well each second of the turn matches, once the reply is out."""
@@ -1623,6 +1685,7 @@ def create_app(stt, tts, llm, archive: Archive | None = None, recall=None,
             store=store, voiceprints=voiceprints, people=people,
             # Every client's turn ends the judging of the last answer; only some show the lights.
             conscience=conscience, lights=websocket.query_params.get("mind") == "1",
+            laptop=client_type(websocket.query_params.get("client")) == "tray",
         )
         try:
             while True:
@@ -1799,6 +1862,11 @@ def _finished_match(identify: asyncio.Task | None) -> tuple[bool, VoiceMatch | N
     return True, identify.result()
 
 
+def _short_name(match: VoiceMatch) -> str:
+    return match.short.name or ("you" if match.short.person_id == PRIMARY_PERSON_ID
+                                else f"person {match.short.person_id}")
+
+
 def voice_line(match: VoiceMatch | None, *, typed: bool, done: bool) -> str:
     """One line for her instructions: what voice ID made of this turn, so she
     never needs to guess a match number."""
@@ -1822,6 +1890,8 @@ def voice_line(match: VoiceMatch | None, *, typed: bool, done: bool) -> str:
                              f"in-between {between:.2f}.")
         return prefix + "unknown voice."
     if match.reason == "too_short":
+        if match.short is not None and match.short.verdict == "match":
+            return prefix + f"short, but it sounds like {_short_name(match)}."
         return prefix + "too short to score."
     if match.reason == "no_prints":
         return prefix + "no voices enrolled yet."
@@ -2107,7 +2177,7 @@ async def _voice_details(tools: ToolBox | None, match: VoiceMatch | None,
     within VOICE_DETAILS_SECONDS."""
     tool = tools.get("voice_id_status") if tools is not None else None
     known = match is not None and match.known
-    if match is not None and match.reason == "too_short" and session is not None:
+    if match is not None and match.reason == "too_short" and not match.someone_elses and session is not None:
         # The status tool reads the session's previous voice for a too-short turn.
         before = session.previous_voice(120)
         known = before is not None and before.known
@@ -2160,9 +2230,11 @@ def _said_by(message: dict, speaker_id: int | None) -> bool:
 
 
 def _voice_id_message(match: VoiceMatch, turn_id: int | None) -> VoiceIdMessage:
-    name = spoken_name(match)
+    name, score = spoken_name(match), match.best_score
+    if match.short is not None and match.short.verdict == "match":
+        name, score = _short_name(match), match.short.score
     return VoiceIdMessage(
-        turn_id=turn_id, reason=match.reason, name=name, score=match.best_score,
+        turn_id=turn_id, reason=match.reason, name=name, score=score,
         second_name=match.second_name, second_score=match.second_score, mic=match.mic,
     )
 
@@ -2687,7 +2759,7 @@ async def _run_correction(corrector, recorder, identity: TurnIdentity, transcrip
 
 async def _turn_identity(identify: asyncio.Task | None, *, typed: bool,
                          carry: IdentityCarry | None,
-                         people: PeopleCache | None) -> TurnIdentity:
+                         people: PeopleCache | None, laptop: bool = False) -> TurnIdentity:
     """Who spoke this turn: waits up to VOICE_ID_WAIT_SECONDS for its voice id,
     decides, and notes it in the carry. With neither a carry nor a voice id
     (no voice ID on this session) every turn is the admin's."""
@@ -2700,7 +2772,7 @@ async def _turn_identity(identify: asyncio.Task | None, *, typed: bool,
     carry = carry if carry is not None else IdentityCarry()
     identity = await asyncio.to_thread(
         decide_identity, match, typed=typed, finished=finished or identify is None,
-        carry=carry, people=people)
+        carry=carry, people=people, laptop=laptop)
     carry.note(identity)
     logger.info("turn identity: %s, person %s (%s)", identity.tier, identity.speaker_id,
                 identity.source)
@@ -2722,7 +2794,7 @@ async def _handle_utterance(
     identity_carry: IdentityCarry | None = None,
     people: PeopleCache | None = None,
     speech_ended_at: float | None = None,
-    conscience: Conscience | None = None, lights: bool = True,
+    conscience: Conscience | None = None, lights: bool = True, laptop: bool = False,
 ) -> PendingTurn | None:
     """Answer one utterance. Returns the finished reply as a PendingTurn for the
     session to finalize once it knows how much played, or None when there is
@@ -2827,7 +2899,7 @@ async def _handle_utterance(
             # The enrolment lapsed while waiting and this is no command: ordinary turn.
 
         identity = await _turn_identity(identify, typed=not raw_audio, carry=identity_carry,
-                                        people=people)
+                                        people=people, laptop=laptop)
 
         outcome = None
         # A draft never corrects: a correction writes memory, which a cancelled
@@ -2864,7 +2936,7 @@ async def _handle_utterance(
         block = MemoryBlock(None, False)
         if gate is not None:
             block = await gate.memory_block(
-                visible_layers(identity.speaker_id, identity.tier, identity.family, identity.household_carry), transcript,
+                visible_layers(identity.speaker_id, identity.tier, identity.family, identity.household_carry, identity.own_voice), transcript,
                 recorder.conversation_id if recorder is not None else None,
             )
 

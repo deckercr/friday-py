@@ -12,7 +12,7 @@ from app.memory.voicelevels import Levels
 from app.memory.voiceprints import VoicePrints
 from app.tools import ToolBox, ToolContext, ToolFailed
 from app.tools.voice import NOT_CONFIRMED_TEXT, voice_tools
-from app.voiceid import VoiceMatch
+from app.voiceid import ShortVoice, VoiceMatch
 
 PROMPT = "Okay. Please repeat three sentences after me. First: something."
 
@@ -382,3 +382,9 @@ def test_status_on_a_too_short_turn_without_a_previous_voice_is_as_before():
     short = match(known=False, reason="too_short")
     text, _ = run("voice_id_status", {}, m=short, session=PrevSession(None))
     assert "This turn's voice wasn't scored (too short)." in text and "the household's" in text
+
+
+def test_status_on_someone_elses_short_phrase_tells_nothing_of_the_previous_voice():
+    theirs = VoiceMatch("too_short", 0.8, "yeti", short=ShortVoice("other", 2, "Allie", 0.55, 0.8, False))
+    text, _ = run("voice_id_status", {}, m=theirs, session=PrevSession(match()))
+    assert "from your last scored turn" not in text and "wasn't scored (too short)" in text

@@ -7,7 +7,7 @@ from app.llm import ToolCall
 from app.memory.voicelevels import Levels, LevelRow
 from app.tools import ToolBox, ToolContext
 from app.tools.levels import Proposal, check_change, level_tools
-from app.voiceid import VoiceMatch
+from app.voiceid import ShortVoice, VoiceMatch
 
 
 class FakeLevels:
@@ -443,3 +443,14 @@ def test_propose_reads_a_percent_as_a_fraction(lv, caplog):
     assert "propose_match_level asked: strong person 2 -> 0.51 (sent 51.0)" in caplog.text
     text, status = run(tools, "propose_match_level", {"level": "strong", "value": 60}, match(), session)
     assert status != "ok" and "0.05" in text  # the 5% step limit still applies after conversion
+
+
+@pytest.mark.parametrize("tool", ["confirm_match_level", "undo_match_level"])
+def test_someone_elses_short_yes_never_uses_the_previous_voice(lv, tool):
+    tools, session, _ = make(lv)
+    propose(tools, session, match())
+    session.turn_no = 2
+    session.previous_voice = lambda within: match()
+    theirs = VoiceMatch("too_short", 0.8, "yeti", short=ShortVoice("other", 1, "Rick", 0.55, 0.8, False))
+    text, status = run(tools, tool, {}, theirs, session)
+    assert status == "error" and "couldn't confirm" in text and not lv.applied and not lv.undone
