@@ -85,6 +85,13 @@ def test_app_page_has_code_list():
     assert 'id="code-list"' in make_client().get("/app/").text
 
 
+def test_her_panel_can_be_resized():
+    c = make_client()
+    page = c.get("/app/").text
+    assert 'id="side-edge" role="separator"' in page and 'src="panel.js"' in page
+    assert c.get("/app/panel.js").status_code == 200
+
+
 def test_avatar_page_and_vendored_modules_are_served():
     c = make_client()
     page = c.get("/app/").text

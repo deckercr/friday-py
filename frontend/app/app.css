@@ -27,7 +27,11 @@ body { background: var(--page); color: var(--text); font: 13px system-ui, sans-s
 .lg { font-size: 10px; margin-top: 3px; display: flex; gap: 8px; }
 .ax { display: flex; justify-content: space-between; font-size: 9px; color: var(--faint); }
 .empty { flex: 1; padding: 12px 14px; color: var(--faint); overflow: hidden; }
-.side { width: 200px; background: var(--panel); border-left: 1px solid var(--line); display: flex; flex-direction: column; align-items: center; padding: 14px 10px; gap: 10px; }
+.side { position: relative; width: 200px; background: var(--panel); border-left: 1px solid var(--line); display: flex; flex-direction: column; align-items: center; padding: 14px 10px; gap: 10px; }
+.side .edge { position: absolute; left: -4px; top: 0; bottom: 0; width: 9px; z-index: 2; cursor: ew-resize; touch-action: none; }
+.side .edge::after { content: ""; position: absolute; left: 3px; top: 0; bottom: 0; width: 3px; background: var(--menu-edge); opacity: 0; transition: opacity .15s; }
+.side .edge:hover::after, .side .edge:focus-visible::after, .side .edge.held::after { opacity: 1; }
+.side .edge:focus-visible { outline: none; }
 .side .name { font-size: 20px; font-weight: 700; letter-spacing: 1px; }
 .side #avatar { width: 100%; aspect-ratio: 230 / 340; display: block; cursor: grab; border-radius: 10px; background: linear-gradient(#2b3350, #1c2133); }
 .avatar-box { position: relative; width: 100%; }
