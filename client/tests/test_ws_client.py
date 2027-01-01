@@ -6,7 +6,7 @@ import time
 import pytest
 
 from turn_outbox import TurnOutbox
-from ws_client import FridayClient
+from ws_client import FridayClient, connect_to_server
 
 
 class FakeConnection:
@@ -59,7 +59,7 @@ def test_connect_uses_an_ipv4_socket_when_the_name_has_one():
     ws_client.connect_to_server("ws://mindForge.local:8000/ws/session", open_ipv4=open_ipv4, connector=connector)
 
     assert seen["target"] == ("mindforge.local", 8000)  # host names are case-insensitive
-    assert seen["url"] == "ws://mindForge.local:8000/ws/session?client=tray&played=1&mind=1&mutes=1&files=1&readings=1"
+    assert seen["url"] == "ws://mindForge.local:8000/ws/session?client=tray&played=1&mind=1&mutes=1&files=1&readings=1&screens=1"
     assert seen["kwargs"] == {"sock": sentinel, "max_queue": None, "close_timeout": 2.0}
 
 
@@ -157,7 +157,7 @@ def test_connect_adds_client_tray():
 
     ws_client.connect_to_server("ws://h:8000/ws/session", open_ipv4=lambda h, p, t: None, connector=connector)
 
-    assert seen["url"] == "ws://h:8000/ws/session?client=tray&played=1&mind=1&mutes=1&files=1&readings=1"
+    assert seen["url"] == "ws://h:8000/ws/session?client=tray&played=1&mind=1&mutes=1&files=1&readings=1&screens=1"
 
 
 def test_connect_keeps_existing_client_param():
@@ -173,7 +173,7 @@ def test_connect_keeps_existing_client_param():
         "ws://h:8000/ws/session?client=x", open_ipv4=lambda h, p, t: None, connector=connector
     )
 
-    assert seen["url"] == "ws://h:8000/ws/session?client=x&played=1&mind=1&mutes=1&files=1&readings=1"
+    assert seen["url"] == "ws://h:8000/ws/session?client=x&played=1&mind=1&mutes=1&files=1&readings=1&screens=1"
 
 
 def test_keepalive_still_answered_while_a_long_reply_waits_unread():
@@ -240,7 +240,7 @@ def test_connect_adds_played_opt_in_to_an_existing_query():
         "ws://h:8000/ws/session?client=x&played=1", open_ipv4=lambda h, p, t: None, connector=connector
     )
 
-    assert seen["url"] == "ws://h:8000/ws/session?client=x&played=1&mind=1&mutes=1&files=1&readings=1"
+    assert seen["url"] == "ws://h:8000/ws/session?client=x&played=1&mind=1&mutes=1&files=1&readings=1&screens=1"
 
 
 # --- streaming a turn ---------------------------------------------------------
@@ -564,3 +564,17 @@ def test_a_sentence_to_read_is_passed_on_whole():
     told = {"type": "reading", "note": "First:", "sentence": "One.", "done": 0, "of": 3}
     client = ws_client.FridayClient(FakeConnection([json.dumps(told), json.dumps({"type": "response_complete"})]))
     assert ("reading", told) in list(client._read_reply())
+
+
+def test_read_reply_passes_on_a_wish_for_the_screen():
+    connection = FakeConnection([json.dumps({"type": "screen", "ticket": "abcdefghijklmnop_-1234"}),
+                                 json.dumps({"type": "screen"}),
+                                 json.dumps({"type": "response_complete"})])
+    assert list(FridayClient(connection)._read_reply()) == [("screen", "abcdefghijklmnop_-1234"), ("screen", None)]
+
+
+@pytest.mark.parametrize("screens, said", [(True, "&screens=1"), (False, "")])
+def test_only_a_tray_with_a_way_to_send_it_offers_the_screen(screens, said):
+    seen = []
+    connect_to_server("ws://h:8000/ws/session", open_ipv4=lambda *a: None, connector=lambda url, **kw: seen.append(url), screens=screens)
+    assert seen[0].endswith("readings=1" + said)

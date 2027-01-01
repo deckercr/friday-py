@@ -20,6 +20,7 @@ from PIL import Image, ImageDraw
 from websockets.exceptions import WebSocketException
 
 import pairing
+import screenshot
 from audio import MicStalled, Player, listen_chunks
 from connection import SETTINGS_PATH, ConnectionManager, renew_key
 from feed import FEED_PORT, LocalFeed, origin_of
@@ -39,6 +40,7 @@ PRETEND_TEMP_PATH = Path.home() / ".local" / "state" / "friday" / "pretend-temp"
 MAX_TYPED_CHARS = 4000  # the backend ignores longer typed messages
 MAX_PICTURES = 4  # with one message
 _PICTURE_ID = re.compile(r"[A-Za-z0-9_-]{22}")
+_TICKET = re.compile(r"[A-Za-z0-9_-]{16,64}")
 
 MODELS_DIR = os.path.join(os.path.dirname(__file__), "models")
 # A barge-in probe the backend never answers (e.g. the connection dropped)
@@ -410,6 +412,23 @@ class FridayApp:
         if "mic" in whats:
             self._set_muted(False)
 
+    def _send_screen(self, ticket) -> None:
+        """The user asked her to look at the screen; the ticket lets one picture in."""
+        if not isinstance(ticket, str) or not _TICKET.fullmatch(ticket) or self._page is None:
+            return
+        method, shot = "POST", None
+        try:
+            shot = screenshot.take()
+        except screenshot.NoScreenshot as exc:
+            print(f"No picture of the screen: {exc}")
+            method = "DELETE"  # so that she needn't wait for it
+        try:
+            status = self._page.send(method, f"/api/screen/{ticket}", shot)
+            if shot is not None:
+                print(f"Picture of the screen sent ({len(shot) // 1000} kB, answer {status})")
+        except Exception as exc:  # noqa: BLE001 - she says herself that none came
+            print(f"The picture of the screen didn't reach Mindforge ({exc})")
+
     def _apply_mutes(self, stopped: bool) -> None:
         """Her reply is over. When the user stopped her, the mic stays on until
         their words are answered: muting it now would throw them away."""
@@ -591,7 +610,7 @@ class FridayApp:
         if getattr(self._client, "closed", False):
             self._discard_client(recheck=False)
         if self._client is None:
-            self._client = connect_to_server(self._server_url)
+            self._client = connect_to_server(self._server_url, screens=self._page is not None)
             with self._barge_lock:
                 self._late_answers = 0
         return self._client
@@ -859,6 +878,10 @@ class FridayApp:
                     continue
                 if kind == "mute":
                     self._ask_mute(*payload)
+                    continue
+                if kind == "screen":
+                    # On its own, so that a "stop" is still heard meanwhile.
+                    threading.Thread(target=self._send_screen, args=(payload,), daemon=True).start()
                     continue
                 if self._barge_state() == "confirmed":
                     continue  # she stopped: drain the rest of the reply unplayed
