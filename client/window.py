@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import title_bar
 from ws_client import SERVER_URL
 
 SIZE_PATH = Path.home() / ".config" / "friday" / "window.json"
@@ -48,7 +49,7 @@ def save_size(path: Path, width: int, height: int) -> None:
 
 
 class SizeTracker:
-    """Remembers the window's size from resize events and saves it on close.
+    """Remembers the page's size as it changes and saves it on close.
 
     The closing handler runs on the GTK thread, and asking pywebview for the
     window's size from there waits on that same thread: the window freezes
@@ -98,6 +99,17 @@ class PaneRoom:
             self._resize(max(now - extra, MIN_SIZE[0]), height)
 
 
+def dress(native, tracker: SizeTracker, put_on=title_bar.put_on) -> None:
+    """The GTK window just before it is shown: gets Friday's title bar, or
+    keeps the desktop's if that fails. The size kept is the page's: with the
+    bar, the window's own counts bar and shadow too and would grow each time."""
+    native.get_child().connect("size-allocate", lambda page, room: tracker.resized(room.width, room.height))
+    try:
+        put_on(native)
+    except Exception as exc:  # noqa: BLE001 - a plain bar is better than no window
+        print(f"Could not put on the title bar ({exc})")
+
+
 def start_options(storage_path: Path) -> dict:
     """Keep the webview's cache between openings (the avatar model is 25 MB)."""
     return {"gui": "gtk", "private_mode": False, "storage_path": str(storage_path)}
@@ -106,6 +118,8 @@ def start_options(storage_path: Path) -> dict:
 def main() -> None:
     import webview  # imported here so tests need no display
 
+    title_bar.name_the_app()
+
     url = window_url(backend_url(sys.argv, os.environ), os.environ.get("FRIDAY_FEED_PORT"))
     width, height = load_size(SIZE_PATH)
     window = webview.create_window("Friday", url, width=width, height=height, min_size=MIN_SIZE)
@@ -113,7 +127,7 @@ def main() -> None:
     # The narrowest screen: which one the window is on can't be told on Wayland.
     room = PaneRoom(tracker, window.resize, lambda: min((s.width for s in webview.screens), default=0))
     window.expose(room.pane_open, room.pane_close)
-    window.events.resized += tracker.resized
+    window.events.before_show += lambda: dress(window.native, tracker)
     window.events.closing += tracker.closing
     STORAGE_PATH.mkdir(parents=True, exist_ok=True)
     webview.start(**start_options(STORAGE_PATH))

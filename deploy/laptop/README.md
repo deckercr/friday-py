@@ -80,3 +80,11 @@ first ~3.5 s of a reply while the canceller re-locks (up to 3 chunks above 150,
 chunks. A cough or clap can still pause her; the backend then checks the
 1-second sample and counts only text Whisper rates under 0.15 "no speech"
 (words scored 0.00-0.02, coughs and claps 0.27-0.79), so she resumes.
+
+## Window icon
+
+Friday's window draws its own title bar (`client/title_bar.py`). Its icon is a square PNG at
+`~/.config/friday/icon.png`, kept only on the laptop; without it the bar simply has none. For the taskbar
+and the app menu, the desktop entry must be named `friday.desktop` (in `~/.local/share/applications/`) and
+point at the same file by its full path: `Icon=/home/<you>/.config/friday/icon.png`. Without a matching
+entry KDE shows a "W".
