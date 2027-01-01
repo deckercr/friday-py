@@ -5911,6 +5911,18 @@ def test_a_skill_turn_carries_the_how_to_and_thinks():
     assert llm.thinks[0] is True
 
 
+def test_a_problem_gets_its_way_of_talking_without_a_wait():
+    llm = ScriptedToolLlm(["It may be the battery. Does it click?", "Then charge the battery."])
+    stt = ScriptedStt("My car won't start.", "It just clicks.")
+    client = TestClient(create_app(stt, FakeTts(), llm, tools=_weather_box()))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _one_turn(ws)
+        _one_turn(ws)
+    for call in llm.calls[:2]:
+        assert "Skill: helping with a problem" in " ".join(m["content"] for m in call if m["role"] == "system")
+    assert llm.thinks == [False, False]
+
+
 def test_an_ordinary_turn_neither_loads_a_skill_nor_thinks():
     llm = ScriptedToolLlm(["Hello there, nice to hear you."])
     client = TestClient(create_app(ScriptedStt("Hello, how are you?"), FakeTts(), llm,
