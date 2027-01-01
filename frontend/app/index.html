@@ -291,6 +291,15 @@
     </div>
   </section>
 </div>
+<div id="reading">
+  <dialog id="popup-reading" class="popup" aria-label="Read this aloud">
+    <h2>Read this aloud</h2>
+    <div class="steps"><span class="step"></span><span class="step"></span><span class="step"></span></div>
+    <div class="note" role="status"></div>
+    <div class="sentence" aria-live="polite"></div>
+    <div class="row"><span class="hears light idle"><span class="dot"></span><span class="word"></span></span><span class="muted howto">Say “stop” to end it.</span><button type="button" data-close>Close</button></div>
+  </dialog>
+</div>
 <script src="vendor/highlight.min.js"></script>
 <script src="store.js"></script>
 <script src="status.js"></script>
@@ -311,6 +320,7 @@
 <script src="settings/devices.js"></script>
 <script src="settings/backups.js"></script>
 <script src="settings.js"></script>
+<script src="reading.js"></script>
 <script src="vendor/xterm/xterm.js"></script>
 <script src="vendor/xterm/addon-fit.js"></script>
 <script src="qwen.js"></script>

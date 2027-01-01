@@ -124,6 +124,8 @@ class FridayClient:
                 yield ("sample_rate", int(parsed.get("sample_rate", 16000)))
             elif kind == "mind":
                 yield ("mind", parsed)
+            elif kind == "reading":
+                yield ("reading", parsed)
             elif kind == "files":
                 if isinstance(parsed.get("ids"), list):
                     yield ("files", [i for i in parsed["ids"] if isinstance(i, str)])
@@ -226,6 +228,8 @@ def connect_to_server(url: str = SERVER_URL, open_ipv4=_ipv4_socket, connector=c
         extra.append("mutes=1")  # and has switches for her voice and the mic
     if "files" not in query:
         extra.append("files=1")  # and shows the pictures given to her
+    if "readings" not in query:
+        extra.append("readings=1")  # and shows the sentences to read when she learns a voice
     if extra:
         url = parts._replace(query="&".join(filter(None, [parts.query, *extra]))).geturl()
     port = parts.port or (443 if parts.scheme == "wss" else 80)

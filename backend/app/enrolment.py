@@ -32,6 +32,7 @@ NOT_SURE_TEXT = "I'm not sure that's you, so I won't change how I know your voic
 THATS_YOU_TEXT = "That's you. Say: Friday, learn my voice."
 CHECK_SENTENCE = "Today is a good day to check that this is really me."
 STOPPED_TEXT = "Okay, I've stopped."
+_TO_READ = re.compile("|".join(re.escape(sentence) for sentence in (*SENTENCES, CHECK_SENTENCE)))
 
 _SELF = re.compile(
     r"^(friday[,.!]?\s+)?(please\s+)?(learn|remember|enrol|enroll)\s+my\s+voice\s*[.!?]*\s*$", re.I)
@@ -43,6 +44,18 @@ _NOT_NAMES = frozenset(
     "a an the it is it's that this what my me your our great fine good okay ok not just so"
     " really very actually you them everyone everybody why how where when who there here".split())
 _STOP = re.compile(r"^\s*(friday[,.!]?\s+)?(stop|cancel|never\s*mind)\s*[.!]?\s*$", re.I)
+
+
+def on_screen(text: str) -> str:
+    """Her words as the chat gets them: a sentence to read out is marked, which
+    the window shows in bold and in parentheses. She speaks the plain words."""
+    return _TO_READ.sub(lambda found: f"**({found[0]})**", text)
+
+
+def split_to_read(text: str) -> tuple[str, str]:
+    """(what she says before the sentence to read out, that sentence or "")."""
+    found = _TO_READ.search(text)
+    return (text[:found.start()].strip(), found[0]) if found else (text, "")
 
 
 def is_plausible_name(name: str) -> bool:
@@ -86,6 +99,7 @@ class Enrolment:
         self._seconds: list[float] = []
         self._checking = False
         self._last = 0.0
+        self._learned = False  # the last one went through to the end
         self.on_learned: Callable[[int], None] = lambda person_id: None
 
     @property
@@ -93,6 +107,18 @@ class Enrolment:
         if self._command is not None and self._clock() - self._last > LAPSE_SECONDS:
             self.end()
         return self._command is not None
+
+    @property
+    def done(self) -> int:
+        """How many of the sentences are read."""
+        return len(SENTENCES) if self._learned else len(self._embeddings)
+
+    @property
+    def sentence(self) -> str:
+        """The one to read now."""
+        if not self.active:
+            return ""
+        return CHECK_SENTENCE if self._checking else SENTENCES[len(self._embeddings)]
 
     def end(self) -> None:
         self._command = None
@@ -146,7 +172,7 @@ class Enrolment:
     def _start_readings(self, command: EnrolCommand) -> str:
         opening = f"Hi {command.name}." if command.kind == "introduce" else "Okay."
         self._command = command
-        self._checking = False
+        self._checking = self._learned = False
         self._embeddings, self._seconds = [], []
         self._last = self._clock()
         return f"{opening} Please repeat three sentences after me. First: {SENTENCES[0]}"
@@ -163,7 +189,7 @@ class Enrolment:
         if match.reason != "scored" or not match.embedding:
             # Too short to score: ask for a longer sentence to check instead.
             self._command = command
-            self._checking = True
+            self._checking, self._learned = True, False
             self._embeddings, self._seconds = [], []
             self._last = self._clock()
             return f"To make sure it's you, please say: {CHECK_SENTENCE}"
@@ -236,6 +262,7 @@ class Enrolment:
             self.end()
             return SAVE_FAILED_TEXT
         self.end()
+        self._learned = True
         self.on_learned(person_id)
         if command.kind == "self":
             return "Thanks. I'll know your voice now."

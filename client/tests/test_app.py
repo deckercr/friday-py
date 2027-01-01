@@ -2447,6 +2447,14 @@ def test_her_lights_reach_the_window(monkeypatch):
     assert told in feed.events
 
 
+def test_a_sentence_to_read_reaches_the_window(monkeypatch):
+    app, feed = _feed_app(monkeypatch)
+    told = {"type": "reading", "note": "First:", "sentence": "One.", "done": 0, "of": 3}
+    app._client = FakeClient([("transcript", "hi"), ("reading", told), ("response_text", "First: One."), ("sample_rate", 16000), ("audio", b"\x01")])
+    _send(app)
+    assert told in feed.events
+
+
 def test_a_connection_that_closed_meanwhile_is_replaced_before_the_turn(monkeypatch):
     app, client, player, listener = _idle_app(monkeypatch)
     old, new = FakeClient([]), FakeClient([])

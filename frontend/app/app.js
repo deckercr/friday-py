@@ -42,6 +42,8 @@ settingsPane = startSettings({
   tray: window.fridayTray,
 });
 
+startReading({ root: document.getElementById("reading"), tray: window.fridayTray });
+
 window.fridayQwen = startQwen({
   pane: document.getElementById("qwen"),
   button: document.getElementById("qwen-toggle"),

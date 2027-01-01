@@ -158,6 +158,15 @@ body { background: var(--page); color: var(--text); font: 13px system-ui, sans-s
 @container (max-width: 560px) { .cards { grid-template-columns: minmax(0, 1fr); } .card { grid-column: 1 / -1; } }
 .popup { width: min(540px, calc(100vw - 40px)); max-height: calc(100vh - 40px); overflow-y: auto; background: var(--card); color: inherit; border: 1px solid #3a4150; border-radius: 12px; padding: 16px; }
 .popup[open] { display: flex; flex-direction: column; gap: 10px; }
+#popup-reading { width: min(620px, calc(100vw - 40px)); gap: 16px; padding: 24px; }
+#popup-reading .sentence { font-size: 26px; line-height: 1.4; font-weight: 700; min-height: 2.8em; }
+#popup-reading .sentence:empty { display: none; }
+#popup-reading .steps { display: flex; gap: 10px; }
+#popup-reading .step { width: 28px; height: 28px; border-radius: 50%; border: 2px solid #3a4150; display: grid; place-items: center; font-size: 13px; }
+#popup-reading .step.now { border-color: var(--menu-edge); background: var(--menu); color: var(--menu-text); }
+#popup-reading .step.done { border-color: #98c379; color: #98c379; }
+#popup-reading .row { display: flex; align-items: center; gap: 12px; }
+#popup-reading [data-close] { margin-left: auto; }
 .popup::backdrop { background: rgba(8, 10, 14, .75); }
 .popup h2 { margin: 0; font-size: 15px; }
 #avatar-list { display: flex; flex-direction: column; gap: 8px; }
