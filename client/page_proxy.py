@@ -27,6 +27,7 @@ AVATAR_UPLOAD_PATH = "/api/avatars"  # with ?name=
 MAX_AVATAR_BYTES = 100 * 1024 * 1024
 _REQUEST_HEADERS = ("Accept", "Content-Type", "If-None-Match", "If-Modified-Since")
 _ANSWER_HEADERS = ("Content-Type", "Content-Length", "ETag", "Last-Modified", "Cache-Control", "Allow", "X-Content-Type-Options")
+SHOT_PATH = "/api/screen/"  # with a ticket: a picture of this laptop's screen
 SCREEN_PATH = "/api/qwen/screen"  # Qwen Code's screen, the one WebSocket the page may open here
 SCREEN_STARTS = ("attach", "new", "continue")
 SCREEN_QUIET_SECONDS = 90.0  # the page and Mindforge both say they are there every 20 s
@@ -102,6 +103,13 @@ class PageProxy:
             raise ValueError(f"Mindforge answered {response.status}")
         return answer
 
+    def send(self, method: str, path: str, body: bytes | None = None, timeout: float = 10.0) -> int:
+        """The tray's own bytes to Mindforge, and the status it answers. Errors as in ask()."""
+        headers = {"Content-Type": "application/octet-stream"} if body is not None else {}
+        connection, response = self.ask(method, path, headers, body, timeout)
+        connection.close()
+        return response.status
+
 
 class _Coming:
     """A body handed on while the page still sends it, so the progress the page
@@ -161,10 +169,12 @@ class _Handler(BaseHTTPRequestHandler):
         if not self.path.startswith(("/app/", "/api/")):
             self._answer(404, "application/json", b'{"detail":"Not Found"}')
             return
-        if "#" in self.path or unquote(self.path.split("?")[0]).rstrip("/") == "/api/devices/new-key":
+        plain = unquote(self.path.split("?")[0]).rstrip("/")
+        if "#" in self.path or plain == "/api/devices/new-key" or f"{plain}/".startswith(SHOT_PATH):
             # Its answer is a key: the tray asks for that itself. Decoded first,
             # as Mindforge does, or %6eew-key would slip past. Mindforge drops
             # what follows a "#", which no browser sends: new-key#x would too.
+            # A picture of the screen comes from the tray alone as well.
             self._answer(403, "application/json", b'{"detail":"Only the tray app may do that"}')
             return
         body = None

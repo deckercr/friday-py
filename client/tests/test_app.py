@@ -10,6 +10,7 @@ import pytest
 from audio import MicStalled
 
 from app import FridayApp, _create_icon_image, _ICON_COLORS
+from screenshot import NoScreenshot
 from turn_outbox import CANCEL, END, TurnOutbox
 
 
@@ -2542,3 +2543,73 @@ def test_the_pictures_of_a_turn_are_shown_in_the_chat(monkeypatch):
     _send(app)
     assert feed.events[:3] == [{"type": "user", "text": "what is this", "typed": False},
                                {"type": "files", "ids": [ID_A]}, {"type": "reply", "text": "A cat."}]
+
+
+class FakePage:
+    """Stands in for the page proxy, which has the way to Mindforge."""
+
+    def __init__(self, fails=None):
+        self.sent, self.fails = [], fails
+
+    def send(self, method, path, body=None):
+        self.sent.append((method, path, body))
+        if self.fails:
+            raise self.fails
+        return 204
+
+
+TICKET = "abcdefghijklmnop_-1234"
+
+
+def _screen_app(monkeypatch, *events, page=None, take=lambda: b"png"):
+    client = ScriptedClient([*events, ("response_text", "One."), ("sample_rate", 16000), ("audio", b"\x01")])
+    app, player, _ = _barge_app(monkeypatch, client)
+    app._page = page or FakePage()
+    monkeypatch.setattr("app.screenshot.take", take)
+    return app
+
+
+def test_the_screen_goes_to_mindforge_under_its_ticket(monkeypatch):
+    app = _screen_app(monkeypatch, ("screen", TICKET))
+    _send(app)
+    _wait_for(lambda: app._page.sent)
+    assert app._page.sent == [("POST", f"/api/screen/{TICKET}", b"png")]
+
+
+def test_mindforge_hears_that_there_is_no_picture(monkeypatch):
+    def take():
+        raise NoScreenshot("the laptop is locked")
+    app = _screen_app(monkeypatch, ("screen", TICKET), take=take)
+    _send(app)
+    _wait_for(lambda: app._page.sent)
+    assert app._page.sent == [("DELETE", f"/api/screen/{TICKET}", None)]
+
+
+@pytest.mark.parametrize("ticket", [None, 7, "", "short", "../../api/devices/new-key", "a" * 65, TICKET + "\n"])
+def test_what_is_no_ticket_takes_no_picture(monkeypatch, ticket):
+    taken = []
+    app = _screen_app(monkeypatch, take=lambda: taken.append(1) or b"png")
+    app._send_screen(ticket)
+    assert taken == [] and app._page.sent == []
+
+
+def test_she_can_be_stopped_while_the_picture_is_taken(monkeypatch):
+    held, taken = threading.Event(), threading.Event()
+
+    def take():
+        taken.set()
+        held.wait(5)
+        return b"png"
+    app = _screen_app(monkeypatch, ("screen", TICKET), take=take)
+    turn = _run_in_thread(_send, app)
+    assert taken.wait(2)
+    turn.join(2)  # the reply is read on while the picture is still being taken
+    assert not turn.is_alive()
+    held.set()
+    _wait_for(lambda: app._page.sent)
+
+
+def test_mindforge_out_of_reach_does_no_harm(monkeypatch):
+    app = _screen_app(monkeypatch, page=FakePage(OSError("gone")))
+    app._send_screen(TICKET)
+    assert len(app._page.sent) == 1

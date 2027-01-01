@@ -200,3 +200,15 @@ def test_an_avatar_with_mindforge_away_gets_an_answer(proxy):
     proxy._target_port = 1
     response, data = ask(proxy, "/api/avatars?name=a.vrm", "POST", bytes(30 * MB), Origin=proxy.origin)
     assert response.status == 502 and "answering" in json.loads(data)["detail"]
+
+
+@pytest.mark.parametrize("path", ["/api/screen/abc", "/api/%73creen/abc", "/api/screen%2Fabc", "/api/screen"])
+@pytest.mark.parametrize("method", ["POST", "DELETE", "GET"])
+def test_the_page_sends_no_screen(proxy, mindforge, path, method):
+    assert ask(proxy, path, method, b"png", Origin=proxy.origin)[0].status == 403
+    assert mindforge.asked == []
+
+
+def test_the_tray_sends_the_screen_itself(proxy, mindforge):
+    assert proxy.send("POST", "/api/screen/abc", b"png") == 200
+    assert mindforge.asked[0][:2] == ("POST", "/api/screen/abc") and mindforge.asked[0][3] == b"png"
