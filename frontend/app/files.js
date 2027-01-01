@@ -1,9 +1,35 @@
-// Pictures for her: the "+", pasting and dropping, the previews above the
-// message field, and the pictures inside the chat. What is shown is always the
-// clean copy Mindforge made, which is also what she sees.
-const MAX_PICTURES = 4;
-const MAX_PICTURE_BYTES = 25 * 1024 * 1024;
-const pictureUrl = (id) => "/api/files/" + encodeURIComponent(id);
+// Pictures and documents for her: the "+", pasting and dropping, the previews
+// above the message field, and the files inside the chat. What is shown is always
+// the clean copy Mindforge made, which is also what she gets: of a picture its
+// pixels, of a document its words.
+const MAX_FILES = 4;
+const MAX_FILE_BYTES = 25 * 1024 * 1024;
+const fileUrl = (id) => "/api/files/" + encodeURIComponent(id);
+
+const knownFiles = new Map(); // id -> {id, kind, name, label}
+// What a file is; null when it is no longer kept.
+async function aboutFile(id) {
+  if (!knownFiles.has(id)) {
+    try {
+      const answer = await fetch(fileUrl(id) + "/about");
+      if (!answer.ok) return null;
+      knownFiles.set(id, await answer.json());
+    } catch (e) { return null; }
+  }
+  return knownFiles.get(id);
+}
+function namedOnly(text) { // a name may hold half a letter, which can't be sent
+  try { return encodeURIComponent(text); } catch (e) { return ""; }
+}
+function documentTile(el, told) {
+  for (const [part, text] of [["name", told.name || "Document"], ["what", told.label]]) {
+    const line = document.createElement("span");
+    line.className = part;
+    line.textContent = text;
+    el.appendChild(line);
+  }
+  el.title = told.name;
+}
 
 function startFiles({ pick, add, chips, input, onDrop = () => {} }) {
   let items = []; // {id, el, upload}: id is null until Mindforge has it
@@ -28,7 +54,7 @@ function startFiles({ pick, add, chips, input, onDrop = () => {} }) {
     draw();
   }
   async function forget(id) {
-    try { await fetch(pictureUrl(id), { method: "DELETE" }); } catch (e) { /* it lapses by itself */ }
+    try { await fetch(fileUrl(id), { method: "DELETE" }); } catch (e) { /* it lapses by itself */ }
   }
   function chip() {
     const item = { id: null, el: document.createElement("div"), upload: null };
@@ -39,7 +65,7 @@ function startFiles({ pick, add, chips, input, onDrop = () => {} }) {
     x.type = "button";
     x.className = "x";
     x.textContent = "×";
-    x.title = "Remove this picture";
+    x.title = "Remove this file";
     x.setAttribute("aria-label", x.title);
     x.addEventListener("click", () => {
       complain("");
@@ -52,21 +78,31 @@ function startFiles({ pick, add, chips, input, onDrop = () => {} }) {
     draw();
     return item;
   }
-  function show(item, id) {
-    item.id = id;
+  function show(item, told) {
+    const id = item.id = told.id;
+    knownFiles.set(id, told);
+    item.kind = told.kind;
+    if (told.kind === "document") {
+      const tile = document.createElement("span");
+      tile.className = "tile";
+      documentTile(tile, told);
+      item.el.classList.add("doc");
+      item.el.firstChild.replaceWith(tile);
+      return;
+    }
     const img = document.createElement("img");
     img.alt = "Picture to send";
-    img.src = pictureUrl(id);
-    img.addEventListener("error", () => { if (items.includes(item)) { drop(item); complain("A picture is no longer kept."); } });
+    img.src = fileUrl(id);
+    img.addEventListener("error", () => { if (items.includes(item)) { drop(item); complain("A file is no longer kept."); } });
     item.el.firstChild.replaceWith(img);
   }
   async function upload(item, file) {
-    let problem = "Couldn't add that picture. Is Mindforge reachable?";
+    let problem = "Couldn't add that file. Is Mindforge reachable?";
     try {
-      const answer = await fetch("/api/files", { method: "POST", body: file, headers: { "Content-Type": "application/octet-stream" } });
+      const answer = await fetch("/api/files", { method: "POST", body: file, headers: { "Content-Type": "application/octet-stream", "X-File-Name": namedOnly(file.name) } });
       const told = await answer.json();
       if (answer.ok) {
-        if (items.includes(item)) show(item, told.id); else forget(told.id);
+        if (items.includes(item)) show(item, told); else forget(told.id);
         return;
       }
       if (typeof told.detail === "string") problem = told.detail;
@@ -79,8 +115,8 @@ function startFiles({ pick, add, chips, input, onDrop = () => {} }) {
   function take(list) {
     complain("");
     for (const file of list) {
-      if (items.length >= MAX_PICTURES) { complain("Four pictures at a time."); break; }
-      if (file.size > MAX_PICTURE_BYTES) { complain("That file is too big, 25 MB is the most."); continue; }
+      if (items.length >= MAX_FILES) { complain("Four files at a time."); break; }
+      if (file.size > MAX_FILE_BYTES) { complain("That file is too big, 25 MB is the most."); continue; }
       const item = chip();
       item.upload = Promise.race([upload(item, file), item.gone]);
     }
@@ -120,16 +156,23 @@ function startFiles({ pick, add, chips, input, onDrop = () => {} }) {
     else complain("Only files can be dropped here.");
   });
 
-  function put(ids) { // previews for pictures Mindforge already has
-    for (const id of ids) {
-      if (items.length >= MAX_PICTURES || used.has(id) || items.some((item) => item.id === id)) continue;
-      show(chip(), id);
+  function put(list) { // previews for files Mindforge already has
+    for (const told of list) {
+      if (items.length >= MAX_FILES || used.has(told.id) || items.some((item) => item.id === told.id)) continue;
+      show(chip(), told);
     }
   }
 
   return {
     busy() { return items.some((item) => !item.id); },
     count() { return items.length; },
+    // What to ask when no words come with them.
+    question() {
+      const one = items.length === 1, documents = items.filter((item) => item.kind === "document").length;
+      if (!documents) return one ? "What do you see in this picture?" : "What do you see in these pictures?";
+      if (documents === items.length) return one ? "What is in this document?" : "What is in these documents?";
+      return "What is in these files?";
+    },
     // The ids once every upload is through; null when one of them failed.
     async ready() {
       const before = failures;
@@ -146,7 +189,7 @@ function startFiles({ pick, add, chips, input, onDrop = () => {} }) {
     // Their message didn't get through: back above the field.
     back(ids, live) {
       ids.forEach((id) => used.delete(id));
-      if (live) put(ids);
+      if (live) Promise.all(ids.map(aboutFile)).then((all) => put(all.filter((told) => told && !used.has(told.id))));
     },
     async sync() { // a window opened again
       try {
@@ -163,7 +206,7 @@ function showFullSize(id, from) {
   cover.className = "fullsize";
   cover.tabIndex = -1;
   const img = document.createElement("img");
-  img.src = pictureUrl(id);
+  img.src = fileUrl(id);
   img.alt = "The picture, full size";
   cover.appendChild(img);
   const close = () => { cover.remove(); from.focus(); };
@@ -173,7 +216,42 @@ function showFullSize(id, from) {
   cover.focus();
 }
 
-// The pictures of a message, inside its bubble; those already there are left alone.
+// The words of a document, just as she gets them.
+async function showDocument(id, from) {
+  const box = document.getElementById("popup-document"), told = knownFiles.get(id);
+  let text = null;
+  try {
+    const answer = await fetch(fileUrl(id));
+    if (answer.ok) text = await answer.text();
+  } catch (e) { /* as if it were gone */ }
+  if (text === null) { from.replaceWith(goneFile(id)); return; }
+  box.querySelector("h2").textContent = told.name || "Document";
+  box.querySelector(".what").textContent = told.label + ". This is what Friday reads.";
+  const words = box.querySelector("pre");
+  words.textContent = text;
+  box.addEventListener("close", () => { words.textContent = ""; from.focus(); }, { once: true });
+  openPopup("document");
+  words.scrollTop = 0;
+}
+function startDocuments({ root }) {
+  startPopups({ root });
+  // Without its look: as plain text.
+  root.querySelector("pre").addEventListener("copy", (e) => {
+    e.preventDefault();
+    e.clipboardData.setData("text/plain", String(getSelection()));
+  });
+}
+
+function goneFile(id) {
+  const gone = document.createElement("span");
+  gone.className = "gone";
+  gone.dataset.id = id;
+  gone.textContent = "file no longer kept";
+  return gone;
+}
+function grew(el) { el.dispatchEvent(new Event("load")); } // its height changed, as when a picture comes in
+
+// The files of a message, inside its bubble; those already there are left alone.
 function addPictures(bubble, ids) {
   let row = bubble.querySelector(".pics");
   for (const id of ids) {
@@ -186,20 +264,25 @@ function addPictures(bubble, ids) {
     const open = document.createElement("button");
     open.type = "button";
     open.dataset.id = id;
-    open.title = "Show it full size";
-    const img = document.createElement("img");
-    img.alt = "Picture";
-    img.src = pictureUrl(id);
-    img.addEventListener("error", () => {
-      const gone = document.createElement("span");
-      gone.className = "gone";
-      gone.dataset.id = id;
-      gone.textContent = "picture no longer kept";
-      open.replaceWith(gone);
-      gone.dispatchEvent(new Event("load")); // its height changed, as when a picture comes in
-    });
-    open.addEventListener("click", () => showFullSize(id, open));
-    open.appendChild(img);
+    const gone = () => { const el = goneFile(id); open.replaceWith(el); grew(el); };
+    const fill = (told) => {
+      if (!told) { gone(); return; }
+      if (told.kind === "document") {
+        open.className = "doctile";
+        documentTile(open, told);
+        open.addEventListener("click", () => showDocument(id, open));
+        if (open.isConnected) grew(open);
+        return;
+      }
+      open.title = "Show it full size";
+      const img = document.createElement("img");
+      img.alt = "Picture";
+      img.src = fileUrl(id);
+      img.addEventListener("error", gone);
+      open.addEventListener("click", () => showFullSize(id, open));
+      open.appendChild(img);
+    };
     row.appendChild(open);
+    if (knownFiles.has(id)) fill(knownFiles.get(id)); else aboutFile(id).then(fill);
   }
 }

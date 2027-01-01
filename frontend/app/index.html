@@ -58,8 +58,8 @@
         <div class="chat" id="chat"></div>
         <div class="chips" id="file-chips" hidden></div>
         <form class="composer" id="chat-form">
-          <input type="file" id="file-pick" accept="image/*" multiple hidden>
-          <button type="button" class="add" id="file-add" title="Add pictures" aria-label="Add pictures" disabled>+</button>
+          <input type="file" id="file-pick" multiple hidden>
+          <button type="button" class="add" id="file-add" title="Add a picture or document" aria-label="Add a picture or document" disabled>+</button>
           <textarea id="chat-input" rows="2" maxlength="4000" placeholder="Type a message…" disabled></textarea>
           <button type="submit" id="chat-send" disabled>Send</button>
         </form>
@@ -290,6 +290,14 @@
       </div>
     </div>
   </section>
+</div>
+<div id="documents">
+  <dialog id="popup-document" class="popup" aria-label="What is in the document">
+    <h2></h2>
+    <div class="what"></div>
+    <pre tabindex="0"></pre>
+    <div class="row"><button type="button" data-close>Close</button></div>
+  </dialog>
 </div>
 <div id="reading">
   <dialog id="popup-reading" class="popup" aria-label="Read this aloud">

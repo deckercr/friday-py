@@ -238,12 +238,16 @@ def test_app_page_can_take_pictures():
         assert needle in page
     assert page.index('src="files.js"') < page.index('src="chat.js"') < page.index('src="app.js"')
     assert c.get("/app/files.js").status_code == 200
+    assert "Add a picture or document" in page and 'accept="image' not in page
+    assert 'id="popup-document"' in page
 
 
 def test_pictures_go_nowhere_but_to_friday():
     script = (FRONTEND / "app" / "files.js").read_text()
     assert "http:" not in script and "https:" not in script
-    assert ".name" not in script  # a file's name stays on this computer
+    # The name of a file goes along for the window alone, never as a part of the address.
+    assert script.count("file.name") == 1 and re.search(r'"X-File-Name": \w+\(file\.name\)', script)
+    assert "innerHTML" not in script
 
 CARDS = ["sound", "avatar", "backups", "weather", "colors", "voice", "system"]
 
