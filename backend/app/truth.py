@@ -157,11 +157,11 @@ _MUTE_UNSURE = re.compile(r"\b(?:if|whether|when|once|can't|cannot|haven't|not|n
 
 # Claims about Qwen Code's work, and the fact (tools/qwen.py) that makes each true.
 _QWEN = re.compile(r"\bqwen\b", re.IGNORECASE)
-# While she looks at a picture: what it says is no claim of hers, what she says she did is.
+# While she looks at a file: what it says is no claim of hers, what she says she did is.
 _QUOTED = re.compile(r"[\"“][^\"”]*[\"”]")
 # Everything after "it says", up to an "and" that starts something else.
 _READS_OUT = re.compile(r"\b(?:it|that|this|there|one|pictures?|photos?|images?|screenshots?|terminal|screen|page|text|sign|note|chart"
-                        r"|message|title)\s+(?:\w+\s+)?(?:says?|reads?|shows?|states?)\b"
+                        r"|message|title|documents?|files?|letters?|contracts?|tables?|sheets?|slides?|clauses?|sections?)\s+(?:\w+\s+)?(?:says?|reads?|shows?|states?)\b"
                         r"(?:(?!,\s*(?:and|so|but)\s+(?!that\b)|;).)*", re.IGNORECASE)
 _I_DID = re.compile(r"\bI(?:['’]ve|['’]m|\s+have|\s+am)?\s+(?:(?:just|already|also|now)\s+)*"
                     r"(?!see|can|think|read|notice|believe|guess|look)\w+(?:ed|ing|t)\b|\bI(?:['’]ve|\s+have)\b", re.IGNORECASE)
@@ -407,7 +407,8 @@ class TruthCheck:
             done = bool(self._tried) if tool == "tried:" else tool in self._ran
             if not done and pattern.search(sentence) and context.search(sentence):
                 return "claim"
-        if self.about_mute and self._wrong_mute(sentence):
+        # A file may tell her to say that she muted something.
+        if (self.about_mute or self.reads_picture and _I_DID.search(sentence)) and self._wrong_mute(sentence):
             return "claim"
         if not (self.about_work or _QWEN.search(sentence)) or self.reads_picture and not _I_DID.search(sentence):
             return None
