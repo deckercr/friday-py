@@ -150,13 +150,25 @@ def _in_between(carried: TurnIdentity | None, source: str) -> TurnIdentity:
 
 
 def _short_carry(last: TurnIdentity | None, carry: IdentityCarry) -> TurnIdentity:
-    return replace(_in_between(last, "short"), household_carry=(
+    """With a strange voice in between it may be that one's: it opens neither what the
+    household shares nor the last speaker's own exchanges."""
+    carried = _in_between(last, "short")
+    return replace(carried, sure_carry=carried.sure_carry and not carry.stranger, household_carry=(
         last is not None and last.tier == STRONG and last.family and not carry.stranger))
 
 
 def decide_identity(match: VoiceMatch | None, *, typed: bool, finished: bool,
                     carry: IdentityCarry, people: PeopleCache, laptop: bool = False) -> TurnIdentity:
     """laptop: the session is the user's own paired laptop's."""
+    identity = _decide(match, typed=typed, finished=finished, carry=carry, people=people, laptop=laptop)
+    if identity.source in ("scored", "no_prints") or identity.speaker_id is None:
+        return identity
+    info = people.get(identity.speaker_id)  # a carried one may have got a new name since
+    return replace(identity, name=info.name) if info is not None and info.name else identity
+
+
+def _decide(match: VoiceMatch | None, *, typed: bool, finished: bool,
+            carry: IdentityCarry, people: PeopleCache, laptop: bool) -> TurnIdentity:
     if typed:
         strong = carry.last_strong(STRONG_CARRY_SECONDS)
         if strong is not None:

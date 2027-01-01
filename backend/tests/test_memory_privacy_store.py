@@ -116,3 +116,12 @@ def test_conversation_messages_carry_speaker_and_flags(store):
     store.add_turn(cid, 1, "a", "b", AT, confirmed=False, no_extract=True)
     msg = store.conversation_messages(cid, None, 10)[0]
     assert (msg.speaker_id, msg.confirmed, msg.no_extract) == (1, False, True)
+
+
+def test_recall_tells_which_exchanges_may_not_be_learned_from(store, pool):
+    cid = store.start_conversation(1, "tray", AT)
+    for n, marked in enumerate((True, False)):
+        at = AT + timedelta(seconds=n)
+        embed(pool, store.add_turn(cid, 1, f"q{n}", f"a{n}", at, no_extract=marked), unit(0))
+    found = store.search_exchanges(unit(0), (1,), None, 5, 0.3)
+    assert {e.user_text: e.no_extract for e in found} == {"q0": True, "q1": False}

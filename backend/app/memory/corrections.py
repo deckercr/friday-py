@@ -1,6 +1,6 @@
 import logging
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import datetime
 
@@ -373,10 +373,11 @@ def _term_regex(term: str) -> re.Pattern | None:
 
 
 def drop_exchanges_mentioning(history: list[dict], terms: tuple[str, ...],
-                              turns: Iterable[datetime] = ()) -> None:
+                              turns: Iterable[datetime] = (),
+                              theirs: Callable[[dict], bool] = lambda message: True) -> None:
     """Remove, in place, each user message with the assistant message right after
     it when either of the two mentions a term, or when its turn is one of `turns`
-    (when they ended: those the archive blanked)."""
+    (when they ended: those the archive blanked). Only exchanges that are `theirs`."""
     turns = set(turns)
     patterns = [p for t in terms if (p := _term_regex(t))]
     if not patterns and not turns:
@@ -389,7 +390,7 @@ def drop_exchanges_mentioning(history: list[dict], terms: tuple[str, ...],
             nxt = history[i + 1] if i + 1 < len(history) else None
             reply = nxt if nxt is not None and nxt.get("role") == "assistant" else None
             texts = [str(m.get("content", ""))] + ([str(reply.get("content", ""))] if reply else [])
-            if getattr(m, "at", None) in turns or any(p.search(t) for p in patterns for t in texts):
+            if theirs(m) and (getattr(m, "at", None) in turns or any(p.search(t) for p in patterns for t in texts)):
                 i += 2 if reply else 1
                 continue
         kept.append(m)

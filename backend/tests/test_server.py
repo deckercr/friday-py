@@ -12,7 +12,8 @@ import pytest
 from fastapi import WebSocketDisconnect
 from fastapi.testclient import TestClient
 
-from app.identity import BETWEEN, STRONG, UNKNOWN, IdentityCarry, TurnIdentity
+from app.identity import BETWEEN, STRONG, UNKNOWN, IdentityCarry, PeopleCache, TurnIdentity
+from app.memory.store import PersonInfo
 from app.memory.visibility import Visibility, visible_layers
 from app.server import _Session
 from app.server import MAX_HISTORY_MESSAGES, MAX_UTTERANCE_BYTES, _handle_utterance, create_app
@@ -5715,6 +5716,8 @@ def test_history_for_drops_only_other_speakers_private_exchanges():
 
 
 def test_memory_block_private_flag():
+    from dataclasses import replace as _replace
+
     from app.memory.recall import RecallResult
     from app.memory.store import Exchange, Fact
     from app.server import RecallGate
@@ -5739,7 +5742,9 @@ def test_memory_block_private_flag():
     ]
     for result, private in cases:
         block = asyncio.run(RecallGate(Fixed(result)).memory_block(visible_layers(1), "hi", None))
-        assert block.text is not None and block.private is private
+        assert block.text is not None and block.private is private and not block.no_extract
+    marked = RecallResult([], [], [snippet, _replace(snippet, no_extract=True)])
+    assert asyncio.run(RecallGate(Fixed(marked)).memory_block(visible_layers(1), "hi", None)).no_extract
 
 
 def test_archive_tier_names_match_identity():
@@ -7398,3 +7403,56 @@ def test_a_late_check_doesnt_end_a_voice_heard_since(monkeypatch, late):
         for _ in range(4):
             _turn_and_voice_id(ws, wait_for_voice_id=False)
     assert voiceid.told == [late] and _filed(archive)[2:] == [(1, STRONG), (1, BETWEEN)]
+
+
+# ---- What the live turn passes on
+
+
+def test_an_answer_from_an_exchange_nobody_may_learn_from_is_marked_too():
+    from app.memory.store import Exchange
+
+    class Marked(FakeRecall):
+        mark = True
+
+        def recall(self, vis, utterance, exclude_conversation_id):
+            result = super().recall(vis, utterance, exclude_conversation_id)
+            result.snippets = [Exchange(1, _datetime(2026, 12, 1, tzinfo=_timezone.utc), "q", "a", 0.9, self.mark)]
+            return result
+
+    recall = Marked()
+    assert _direct_turn(_match(person_id=1, score=0.8), recall=recall)[0].no_extract is True
+    recall.mark = False
+    assert _direct_turn(_match(person_id=1, score=0.8), recall=recall)[0].no_extract is False
+
+
+@pytest.mark.parametrize("words, agrees", [("What would be deleted?", False), ("Yes, do it.", True)])
+def test_a_tool_is_told_whether_they_said_yes(words, agrees):
+    told = []
+    tool = Tool("look", "Look.", {"type": "object", "properties": {}}, lambda args, ctx: told.append(ctx.agrees) or "ok")
+    llm = ScriptedToolLlm([[ToolCall("c1", "look", "{}")]], ["Done."])
+    client = TestClient(create_app(TextStt(words), FakeTts(), llm, tools=ToolBox([tool])))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _one_turn(ws)
+    assert told == [agrees]
+
+
+def test_a_guests_forget_leaves_the_others_exchanges_in_the_talk():
+    corrector = FakeCorrector(_outcome(forgot_exchanges=1, forget_requested=True, terms=("Apollo",)))
+    history = [*_said_pair("Apollo is my secret", "Noted.", 1, True), *_said_pair("I like Apollo", "Nice.", 3, False)]
+
+    class Recorder:
+        conversation_id = 1
+
+        async def run(self, job):
+            return job()
+
+    async def go():
+        identify = asyncio.get_running_loop().create_future()
+        identify.set_result(_match(person_id=3, score=0.8))
+        await _handle_utterance(
+            RecordingWebSocket(), b"\x00\x00" * 100, FakeStt(), FakeTts(), FakeLlm(["Ok."]), asyncio.Lock(), history,
+            transcript="Forget about Apollo.", identify=identify, identity_carry=IdentityCarry(), corrector=corrector, recorder=Recorder(),
+            people=PeopleCache(type("S", (), {"person_info": lambda self, pid: PersonInfo(pid, "P", "friend", True, True)})()))
+
+    asyncio.run(go())
+    assert [m["content"] for m in history] == ["Apollo is my secret", "Noted."]

@@ -189,7 +189,8 @@ def people_tools(store, people, clock: Callable[[], float] = time.monotonic) -> 
         source_info = people.get(source)
         if source_info is None or source_info.relationship != "guest":
             raise ToolFailed("Only a guest can be merged into someone.")
-        if target == PRIMARY_PERSON_ID and not source_info.admin_can_see:
+        into = people.get(target)
+        if not source_info.admin_can_see and (into is None or into.admin_can_see):
             raise ToolFailed(PRIVATE_TEXT)
         if not ctx.may_write():
             raise ToolFailed(STOPPED_TEXT)
@@ -241,12 +242,21 @@ def people_tools(store, people, clock: Callable[[], float] = time.monotonic) -> 
                 "That was too short to be sure of your voice, and a removal can't be undone. "
                 f"Please say: {removal_yes(target)}")) != PRIMARY_PERSON_ID:
             raise ToolFailed("Only the admin can confirm that.")
+        if not ctx.agrees:
+            raise ToolFailed("They didn't say yes to it, so nobody was removed. If they do want it, ask them to say: "
+                             f"{removal_yes(target)}")
         name = label(target)
-        for other in store.list_people():
-            if other.id not in (target, PRIMARY_PERSON_ID) and other.name \
-                    and re.search(rf"\b{re.escape(other.name)}\b", ctx.said or "", re.IGNORECASE):
-                raise ToolFailed(f"They named {other.name}, but it is {name} who waits to be removed. "
-                                 "Nobody was removed. Ask who they mean.")
+        # Whole names: "Ann Marie" is not Ann, and in "Ann Marie Smith" a Marie
+        # Smith may be meant. Only a name inside the waiting person's own is fine.
+        def spans(who: str) -> list[tuple[int, int]]:
+            return [m.span() for m in re.finditer(rf"\b{re.escape(who)}\b", ctx.said or "", re.IGNORECASE)]
+
+        own = spans(name)
+        other = next((p.name for p in store.list_people() if p.name and any(
+            not any(a <= start and end <= b for a, b in own) for start, end in spans(p.name))), None)
+        if other is not None:
+            raise ToolFailed(f"They named {other}, but it is {name} who waits to be removed. "
+                             "Nobody was removed. Ask who they mean.")
         if not ctx.may_write():
             raise ToolFailed(STOPPED_TEXT)
         try:

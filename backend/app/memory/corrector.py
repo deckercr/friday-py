@@ -5,6 +5,7 @@ comes after every earlier write of the conversation."""
 import logging
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import datetime, timezone
 
 from app.llm import LlmInterrupted
@@ -37,7 +38,7 @@ QUERY_MAX_CHARS = 500
 
 
 def _only_writable(plan: CorrectionPlan, offered: dict[int, Fact],
-                   writable: frozenset[str]) -> CorrectionPlan:
+                   writable: frozenset[str], speaker_id: int) -> CorrectionPlan:
     """Drop adds, fixes and moves that touch a layer this speaker may not write."""
     def ok(layer: str | None) -> bool:
         if layer in writable:
@@ -46,7 +47,7 @@ def _only_writable(plan: CorrectionPlan, offered: dict[int, Fact],
         return False
 
     adds = [a for a in plan.adds if ok(a.owner_layer)]
-    fixes = [f for f in plan.fixes if ok(offered[f.fact_id].owner_layer)]
+    fixes = [replace(f, writer=(speaker_id, writable)) for f in plan.fixes if ok(offered[f.fact_id].owner_layer)]
     moves = [m for m in plan.moves
              if ok(offered[m.fact_id].owner_layer) and ok(m.to_layer)]
     forget = plan.forget
@@ -137,7 +138,7 @@ class Corrector:
                     op.subject.name, op.subject.relationship
                 )
         plan = plan_correction(ops, speaker_id, offered, people, subject_ids)
-        plan = _only_writable(plan, offered, writable)
+        plan = _only_writable(plan, offered, writable, speaker_id)
 
         outcome = CorrectionOutcome(attempted=True)
         if should_stop():

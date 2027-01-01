@@ -1,3 +1,4 @@
+from app.server import history_speaker
 from app.identity import (
     BETWEEN, GUEST, STRONG, UNKNOWN, IdentityCarry, PeopleCache, TurnIdentity,
     decide_identity, identity_line, sees_household, writable_layers,
@@ -424,3 +425,22 @@ def test_the_line_for_a_short_phrase_in_their_voice():
     assert identity_line(t(1, BETWEEN, None, True, "short", own_voice=True)) == (
         "Speaker this turn: you, the primary user (a short phrase in your voice): may use your private memories; "
         "memories can't be changed this turn.")
+
+
+def test_an_unclear_short_phrase_after_a_strange_voice_opens_no_private_exchanges():
+    _, carry, people = setup()
+    carry.note(decide(scored(), carry, people))
+    assert decide(short(), carry, people).sure_carry
+    carry.note(decide(scored(None, 0.1, None), carry, people))  # somebody else spoke
+    ident = decide(short(), carry, people)
+    assert not ident.sure_carry and history_speaker(ident) is None
+
+
+def test_a_new_name_shows_at_once_in_short_and_typed_turns():
+    _, carry, people = setup()
+    carry.note(decide(scored(), carry, people))
+    people._store = FakeStore({**PEOPLE, 1: PersonInfo(1, "Zoe", "self", True, True)})
+    people.invalidate()
+    assert decide(short(), carry, people).name == "Zoe"
+    assert decide(None, carry, people, typed=True).name == "Zoe"
+    assert decide(None, carry, people, finished=False).name == "Zoe"

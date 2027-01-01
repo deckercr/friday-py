@@ -12,5 +12,6 @@ UPDATE people SET family = true
 ALTER TABLE people ADD COLUMN admin_can_see boolean NOT NULL DEFAULT true;
 
 -- One shared "unknown" person for voices that match nobody.
+UPDATE people SET relationship = 'acquaintance' WHERE relationship = 'unknown';
 INSERT INTO people (relationship, family) VALUES ('unknown', false);
 CREATE UNIQUE INDEX people_unknown_key ON people (relationship) WHERE relationship = 'unknown';

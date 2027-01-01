@@ -1,3 +1,4 @@
+import json
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -157,3 +158,34 @@ def test_person_facts_are_current_private_facts_only(store, pool):
         conn.execute("UPDATE memories SET replaced_by=%s WHERE id=%s", (new, old))
         conn.execute("INSERT INTO memories (owner_layer, text) VALUES ('household', 'shared')")
     assert store.person_facts(1, 20) == ["new"]
+
+
+def test_merge_never_opens_what_a_guest_hid(store, pool):
+    _, guest = _guest_with_data(store, pool)
+    other = store.find_or_create_person("Allie", "family")
+    store.set_admin_can_see(guest, False)
+    with pytest.raises(ValueError):
+        store.merge_person(guest, other)
+    assert q(pool, "SELECT count(*) FROM people WHERE id = %s", (guest,)) == [(1,)]
+    store.set_admin_can_see(other, False)
+    store.merge_person(guest, other)
+    assert q(pool, "SELECT count(*) FROM people WHERE id = %s", (guest,)) == [(0,)]
+
+
+def test_merge_moves_the_guest_inside_everybodys_scores(store, pool):
+    _, guest = _guest_with_data(store, pool)
+    other = store.find_or_create_person("Allie", "family")
+    with pool.connection() as conn:
+        for scores in ({"1": 0.9, str(guest): 0.6}, {"1": 0.9, str(guest): 0.6, str(other): 0.4}, {"1": 0.9, str(guest): 0.2, str(other): 0.4}, {"1": 0.8}):
+            conn.execute("INSERT INTO voice_scores (at, mic, reason, speech_seconds, best_person_id, best_score, scores, model) "
+                         "VALUES (%s, 'tray', 'scored', 3, 1, 0.9, %s, 'm')", (AT, json.dumps(scores)))
+    store.merge_person(guest, other)
+    assert [s for (s,) in q(pool, "SELECT scores FROM voice_scores ORDER BY id")] == [
+        {"1": 0.9, str(other): 0.6}, {"1": 0.9, str(other): 0.6}, {"1": 0.9, str(other): 0.4}, {"1": 0.8}]
+
+
+@pytest.mark.parametrize("word", ["unknown", "Unknown "])
+def test_a_named_person_never_takes_the_unknown_ones_place(store, word):
+    unknown = store.unknown_person_id()
+    pat = store.find_or_create_person("Pat", word)
+    assert pat != unknown and [p.name for p in store.list_people() if p.id == pat] == ["Pat"]

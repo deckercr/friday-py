@@ -51,6 +51,8 @@ class ToolContext:
     asked: str | None = None
     # Those words alone, when `asked` also holds her question that a "yes" answers.
     said: str | None = None
+    # Those words are a plain yes to a removal she proposed (server.py decides).
+    agrees: bool = False
     # What she said last, which a short answer is to; None = not known.
     hers: str | None = None
     # A fact this turn may now state (see truth.py).
