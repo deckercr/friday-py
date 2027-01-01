@@ -45,6 +45,36 @@ systemctl --user enable --now friday-strata friday-voice friday-backend
 
 `friday-strata` reads its settings from `~/.config/friday/strata-profile.json` (see below).
 
+## Friday's box
+
+Two more services give Friday a machine of her own to write, run and test code in:
+
+| Unit | What |
+|---|---|
+| `friday-gate` | The box's only ways out, as two sockets: chat requests to the model (one at a time), and public websites. Nothing at home can be reached through it. |
+| `friday-workshop` | The box: Qwen Code and her own copy of the code, in a rootless Podman container without a network |
+
+Strata answers two requests at once and the gate gives the box one of them, so the other is always free for talking.
+
+```bash
+sudo pacman -S podman jq                    # once
+cd ~/Projects/friday
+(cd workshop && ~/.local/bin/uv sync --no-dev)
+ln -sf $PWD/deploy/mindforge/friday-gate.service $PWD/deploy/mindforge/friday-workshop.service ~/.config/systemd/user/
+ln -sf $PWD/deploy/mindforge/workshop/workshop ~/.local/bin/
+workshop build                              # again after changing the Containerfile
+systemctl --user daemon-reload
+systemctl --user restart friday-strata      # so it answers two at once (about 20 s without her)
+systemctl --user enable --now friday-gate friday-workshop
+deploy/mindforge/workshop/test-workshop.sh  # tries to get out; add a laptop's address to try that too
+```
+
+`workshop qwen` opens Qwen Code, `workshop shell` a prompt, `workshop status` shows its use and the work that
+exists only there, `workshop reset` starts clean (it asks first). The system part is read-only: she can add node and
+Python packages herself, but system packages go in the `Containerfile`. Over 50 GB, or with
+less than 50 GB left on the disk, the gate stops the box; `status` and `reset` work then too.
+`journalctl --user -u friday-gate` lists the sites it visited and what was refused.
+
 ## Everyday commands
 
 ```bash
@@ -64,12 +94,12 @@ curl -s http://127.0.0.1:8080/v1/models     # is the model up?
 ```bash
 systemctl --user stop friday-strata
 strata launch --model-path ~/models/qwen4-strata/Qwen4-35B-A3B-Balanced.strata \
-  --context 33792 --kv fp16 --mtp off --drafting off --effort off --vision off --ple q4 \
+  --context 262144 --kv fp16 --mtp off --drafting off --effort off --vision off --ple q4 \
   --tune skip --set vram-reserve-mib=8192 --access local --port 8080 --no-tui --yes
 strata launch --stop
 mkdir -p ~/.config/friday
-cp ~/.local/state/strata/launch/balanced-33k.json ~/.config/friday/strata-profile.json
-strata serve --profile ~/.config/friday/strata-profile.json --host 127.0.0.1 --port 8080 --plan
+cp "$(ls -t ~/.local/state/strata/launch/balanced-*k.json | head -1)" ~/.config/friday/strata-profile.json
+strata serve --profile ~/.config/friday/strata-profile.json --host 127.0.0.1 --port 8080 --parallel 2 --plan
 systemctl --user start friday-strata
 ```
 
