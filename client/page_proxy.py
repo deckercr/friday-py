@@ -21,7 +21,7 @@ PAGE_PORT = 8766
 CONNECT_TIMEOUT_SECONDS = 5.0
 ANSWER_TIMEOUT_SECONDS = 300.0  # a backup or restore check takes a while
 MAX_BODY_BYTES = 1024 * 1024
-UPLOAD_PATH = "/api/files"  # a picture for her
+UPLOAD_PATH = "/api/files"  # a picture or document for her
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 AVATAR_UPLOAD_PATH = "/api/avatars"  # with ?name=
 MAX_AVATAR_BYTES = 100 * 1024 * 1024
@@ -173,11 +173,12 @@ class _Handler(BaseHTTPRequestHandler):
                 size = int(self.headers.get("Content-Length") or 0)
             except ValueError:
                 size = -1
+            upload = self.command == "POST" and self.path == UPLOAD_PATH
             most, too_much = MAX_BODY_BYTES, b'{"detail":"Too much"}'
             avatar = self.command == "POST" and self.path.partition("?")[0] == AVATAR_UPLOAD_PATH
             if avatar:
                 most, too_much = MAX_AVATAR_BYTES, b'{"detail":"That file is too big, 100 MB is the most."}'
-            elif self.command == "POST" and self.path == UPLOAD_PATH:
+            elif upload:
                 most, too_much = MAX_UPLOAD_BYTES, b'{"detail":"That file is too big, 25 MB is the most."}'
             if not 0 <= size <= most:
                 self.close_connection = True  # what it still sends is not another request
@@ -185,6 +186,8 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             body = _Coming(self.rfile, size) if avatar else self.rfile.read(size)
         headers = {name: self.headers[name] for name in _REQUEST_HEADERS if self.headers.get(name)}
+        if changes and upload and self.headers.get("X-File-Name"):
+            headers["X-File-Name"] = self.headers["X-File-Name"]
         if isinstance(body, _Coming):
             headers["Content-Length"] = str(size)
         try:

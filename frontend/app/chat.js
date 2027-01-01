@@ -26,10 +26,10 @@ function startChat({ chat, input, send, light, speaker, codeTab, mind = null, fi
   const pending = new Map(); // id -> typed bubble not yet sent
   const sentById = new Map(); // id -> sent typed bubble, so a late `failed` can find it
   const sentQueue = [];      // sent typed bubbles still waiting for their `user` echo
-  const picturesOf = new Map(); // id -> the pictures of a typed message
-  const looked = new Set();  // pictures that were part of an answer
+  const picturesOf = new Map(); // id -> the files of a typed message
+  const looked = new Set();  // files that were part of an answer
   let lastUser = null;       // the bubble of the turn she is answering
-  let sending = false;       // a message waits for its pictures
+  let sending = false;       // a message waits for its files
 
   // A picture gets its height only once it is there, which would push the
   // newest message out of sight.
@@ -282,7 +282,7 @@ function startChat({ chat, input, send, light, speaker, codeTab, mind = null, fi
     if (sending || !connected() || (!input.value.trim() && !files.count())) return;
     let ids = [];
     if (files.count()) {
-      if (files.busy()) { // it never goes without its pictures
+      if (files.busy()) { // it never goes without its files
         sending = true;
         setEnabled(true);
         send.textContent = "Adding…";
@@ -296,7 +296,7 @@ function startChat({ chat, input, send, light, speaker, codeTab, mind = null, fi
       }
       if (!ids || !connected()) return; // the words stay in the field
     }
-    const text = input.value.trim() || (ids.length > 1 ? "What do you see in these pictures?" : ids.length ? "What do you see in this picture?" : "");
+    const text = input.value.trim() || (ids.length ? files.question() : "");
     if (!text) return;
     ws.send(JSON.stringify({ type: "say", text, ...(ids.length ? { files: ids } : {}) }));
     input.value = "";

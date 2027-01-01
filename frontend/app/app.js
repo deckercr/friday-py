@@ -15,6 +15,7 @@ const codeTab = startCodeTab(document.getElementById("code-list"), { showTab });
 
 startStatus(document.getElementById("status"), { url: "/api/status", intervalMs: 1000, samples: 60 });
 
+startDocuments({ root: document.getElementById("documents") });
 const files = startFiles({
   pick: document.getElementById("file-pick"),
   add: document.getElementById("file-add"),

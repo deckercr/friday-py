@@ -1,16 +1,22 @@
-"""The pictures given to her, kept in memory only: never on disk, and each
-device's apart from another's. What is kept is the clean copy pictures.py made,
-never the file as it came, and never its name."""
+"""The pictures and documents given to her, kept in memory only: never on disk,
+and each device's apart from another's. What is kept is the clean copy pictures.py
+or documents.py made, never the file as it came. The name of a document is for
+the window alone: it reaches neither her, nor the log, nor the archive."""
 import asyncio
 import secrets
 import threading
 import time
+import unicodedata
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from urllib.parse import unquote
 
 from fastapi import APIRouter, HTTPException, Request, Response
 
+from app.documents import CleanDocument, NotADocument, clean_document
+from app.filekinds import UNKNOWN, is_picture, kind_of
+from app.filetext import whole_text
 from app.pictures import CleanPicture, NotAPicture, clean_picture
 
 MAX_WAITING = 4  # given and not sent yet
@@ -18,9 +24,10 @@ MAX_KEPT = 12
 KEEP_SECONDS = 1800
 MAX_FILE_BYTES = 25 * 1024 * 1024
 AT_ONCE = 2  # opened at the same time
+MAX_NAME = 120
 TOO_BIG_TEXT = "That file is too big, 25 MB is the most."
-FULL_TEXT = "Four pictures at a time."
-GONE_TEXT = "That picture is no longer kept."
+FULL_TEXT = "Four files at a time."
+GONE_TEXT = "That file is no longer kept."
 
 
 class ShelfFull(Exception):
@@ -39,11 +46,28 @@ class Picture:
     used_at: float
 
 
+@dataclass(frozen=True)
+class Document:
+    id: str
+    name: str  # for the window only
+    clean: CleanDocument
+    mark: str  # tells her where its words begin and end; the file can't know it
+    owner: int | None  # these four as in Picture
+    shown: bool
+    by_unknown: bool
+    used_at: float
+    # The numbers of the parts she looked up, the newest last; every copy of this shares it.
+    looked_up: list[int] = field(default_factory=list, compare=False)
+
+
+File = Picture | Document
+
+
 class Shelf:
     def __init__(self, clock: Callable[[], float] = time.monotonic):
         self._clock = clock
         self._lock = threading.Lock()
-        self._kept: dict[str, dict[str, Picture]] = {}  # by device, then id, oldest first
+        self._kept: dict[str, dict[str, File]] = {}  # by device, then id, oldest first
         # By device: who a message typed there now would come from. Set by its session.
         self.typist: dict[str, Callable[[], int | None]] = {}
         self._coming: dict[str, int] = {}  # by device: uploads on their way
@@ -67,26 +91,29 @@ class Shelf:
         asked = self.typist.get(device)
         return asked() if asked is not None else None
 
-    def _of(self, device: str) -> dict[str, Picture]:
-        """The device's pictures, everybody's lapsed ones dropped. With the lock held."""
+    def _of(self, device: str) -> dict[str, File]:
+        """The device's files, everybody's lapsed ones dropped. With the lock held."""
         now = self._clock()
         self._kept = {name: fresh for name, kept in self._kept.items()
                       if (fresh := {i: p for i, p in kept.items() if now - p.used_at <= KEEP_SECONDS})}
         return self._kept.get(device, {})
 
-    def add(self, device: str, clean: CleanPicture, owner: int | None = None) -> Picture:
+    def add(self, device: str, clean: CleanPicture | CleanDocument, owner: int | None = None, name: str = "") -> File:
         with self._lock:
             kept = self._of(device)
             if sum(not p.shown for p in kept.values()) >= MAX_WAITING:
                 raise ShelfFull
             if len(kept) >= MAX_KEPT:
                 del kept[min((p for p in kept.values() if p.shown), key=lambda p: p.used_at).id]
-            picture = Picture(secrets.token_urlsafe(16), clean.png, clean.width, clean.height, owner, False, False,
-                              self._clock())
-            self._kept.setdefault(device, {})[picture.id] = picture
-            return picture
+            file_id, now = secrets.token_urlsafe(16), self._clock()
+            if isinstance(clean, CleanDocument):
+                file = Document(file_id, name, clean, secrets.token_hex(8), owner, False, False, now)
+            else:
+                file = Picture(file_id, clean.png, clean.width, clean.height, owner, False, False, now)
+            self._kept.setdefault(device, {})[file.id] = file
+            return file
 
-    def get(self, device: str, picture_id: str) -> Picture | None:
+    def get(self, device: str, picture_id: str) -> File | None:
         with self._lock:
             return self._of(device).get(picture_id)
 
@@ -94,16 +121,16 @@ class Shelf:
         with self._lock:
             return self._of(device).pop(picture_id, None) is not None
 
-    def waiting(self, device: str) -> list[Picture]:
+    def waiting(self, device: str) -> list[File]:
         with self._lock:
             return [p for p in self._of(device).values() if not p.shown]
 
-    def waiting_for(self, device: str, speaker_id: int | None) -> list[Picture]:
+    def waiting_for(self, device: str, speaker_id: int | None) -> list[File]:
         """Those that go with this speaker's question: not what somebody else
         added. A voice nobody knows may just not have been recognised."""
         return [p for p in self.waiting(device) if speaker_id is None or p.owner in (None, speaker_id)]
 
-    def shown_to(self, device: str, speaker_id: int | None) -> list[Picture]:
+    def shown_to(self, device: str, speaker_id: int | None) -> list[File]:
         """What this speaker may be reminded of, the last used at the end. What
         an unknown voice showed is not for whoever is known next."""
         with self._lock:
@@ -143,9 +170,40 @@ async def _body(request: Request) -> bytes:
     return bytes(data)
 
 
-def files_router(shelf: Shelf, clean: Callable[[bytes], CleanPicture] = clean_picture) -> APIRouter:
+def _name(request: Request) -> str:
+    """What the file is called, for the window: no line breaks, nothing unseen."""
+    name = unquote(request.headers.get("x-file-name", ""))
+    return "".join(c for c in name if unicodedata.category(c)[0] != "C")[:MAX_NAME]
+
+
+def _about(file: File) -> dict:
+    """What the window says of it."""
+    if isinstance(file, Document):
+        return {"id": file.id, "kind": "document", "name": file.name, "label": file.clean.label}
+    return {"id": file.id, "kind": "picture", "name": "", "label": "Picture"}
+
+
+def files_router(shelf: Shelf, clean: Callable[[bytes], CleanPicture] = clean_picture,
+                 read: Callable[[bytes], CleanDocument] = clean_document) -> APIRouter:
     router = APIRouter()
     opening = asyncio.Semaphore(AT_ONCE)
+
+    def opened(data: bytes) -> CleanPicture | CleanDocument:
+        """By what it is, so that a refusal speaks of the right thing."""
+        if is_picture(data):
+            return clean(data)
+        if kind_of(data) == UNKNOWN:
+            try:
+                return clean(data)
+            except NotAPicture:
+                pass  # no document either, and that says so
+        return read(data)
+
+    def kept(file_id: str, request: Request) -> File:
+        file = shelf.get(device_of(request.scope), file_id)
+        if file is None:
+            raise HTTPException(404, GONE_TEXT)
+        return file
 
     @router.post("/api/files")
     async def add(request: Request) -> dict:
@@ -156,29 +214,35 @@ def files_router(shelf: Shelf, clean: Callable[[bytes], CleanPicture] = clean_pi
                 owner = await asyncio.to_thread(shelf.who, device)
                 data = await _body(request)
                 async with opening:
-                    picture = shelf.add(device, await asyncio.to_thread(clean, data), owner)
-        except NotAPicture as problem:
+                    file = shelf.add(device, await asyncio.to_thread(opened, data), owner, _name(request))
+        except (NotAPicture, NotADocument) as problem:
             raise HTTPException(415, str(problem)) from None
         except ShelfFull:
             raise HTTPException(409, FULL_TEXT) from None
-        return {"id": picture.id, "width": picture.width, "height": picture.height}
+        return _about(file)
 
     @router.get("/api/files")
     def waiting(request: Request) -> dict:
         """For a window opened again: these still go with the next question."""
-        return {"waiting": [p.id for p in shelf.waiting(device_of(request.scope))]}
+        return {"waiting": [_about(file) for file in shelf.waiting(device_of(request.scope))]}
 
-    @router.get("/api/files/{picture_id}")
-    def look(picture_id: str, request: Request) -> Response:
-        picture = shelf.get(device_of(request.scope), picture_id)
-        if picture is None:
-            raise HTTPException(404, GONE_TEXT)
-        return Response(picture.png, media_type="image/png",
+    @router.get("/api/files/{file_id}/about")
+    def about(file_id: str, request: Request) -> dict:
+        """For a message in the chat, which knows only the ids."""
+        return _about(kept(file_id, request))
+
+    @router.get("/api/files/{file_id}")
+    def look(file_id: str, request: Request) -> Response:
+        """A picture, or the words of a document just as she gets them."""
+        file = kept(file_id, request)
+        document = isinstance(file, Document)
+        return Response(whole_text(file.clean) if document else file.png,
+                        media_type="text/plain; charset=utf-8" if document else "image/png",
                         headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store"})
 
-    @router.delete("/api/files/{picture_id}", status_code=204)
-    def remove(picture_id: str, request: Request) -> None:
-        if not shelf.remove(device_of(request.scope), picture_id):
+    @router.delete("/api/files/{file_id}", status_code=204)
+    def remove(file_id: str, request: Request) -> None:
+        if not shelf.remove(device_of(request.scope), file_id):
             raise HTTPException(404, GONE_TEXT)
 
     return router

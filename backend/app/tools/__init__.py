@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Callable
 from app.llm import ToolCall
 
 if TYPE_CHECKING:
+    from app.files import Document
     from app.identity import TurnIdentity
     from app.voiceid import VoiceMatch
 
@@ -33,8 +34,12 @@ class HandOver(Exception):
 class ToolContext:
     typed: bool = False
     draft: bool = False
-    # She has the user's pictures before her: nothing that changes something may run.
+    # She has the user's files before her: nothing that changes something may run.
     looking: bool = False
+    # The documents among them, in the order she knows them by.
+    files: "tuple[Document, ...]" = ()
+    # Puts pages that are pictures before her, each with its label.
+    show: "Callable[[list[tuple[str, bytes]]], None]" = lambda pages: None
     # Blocking (<= 1 s) look at this turn's voice match; None = not confirmed.
     speaker: Callable[[], "VoiceMatch | None"] | None = None
     session: object | None = None  # the VoiceSession
@@ -171,7 +176,7 @@ class ToolBox:
         if reason:
             return f"Invalid arguments for {name}: {reason}.", "error"
         if ctx.looking and self._leads_to_change(tool):
-            return "Nothing can be changed or started while you look at a picture.", "refused"
+            return "Nothing can be changed or started while you look at a file.", "refused"
         if tool.changes_state and ctx.typed and not tool.typed_ok:
             return "That can't be done from a typed message.", "refused"
 

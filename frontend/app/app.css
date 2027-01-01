@@ -70,6 +70,16 @@ body { background: var(--page); color: var(--text); font: 13px system-ui, sans-s
 .pics { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }
 .pics button { padding: 0; border: 0; background: none; cursor: zoom-in; border-radius: 6px; }
 .pics img { display: block; max-width: 180px; max-height: 140px; border-radius: 6px; }
+.chip.doc, .pics .doctile { width: 168px; justify-content: flex-start; text-align: left; }
+.chip .tile, .pics .doctile { display: flex; flex-direction: column; justify-content: center; gap: 4px; min-width: 0; padding: 8px 10px; }
+.chip .tile { width: 100%; }
+.pics .doctile { height: 60px; background: var(--card); border: 1px solid #3a4150; color: var(--text); font: inherit; cursor: pointer; }
+.chip .name, .pics .name { font-size: 12px; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.chip .what, .pics .what { font-size: 11px; color: var(--dim); }
+#popup-document { width: min(820px, calc(100vw - 40px)); overflow: hidden; }
+#popup-document h2 { overflow-wrap: anywhere; }
+#popup-document .what { color: var(--dim); font-size: 12px; }
+#popup-document pre { flex: 1; min-height: 0; margin: 0; overflow-y: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: 13px/1.5 ui-monospace, monospace; user-select: text; -webkit-user-select: text; }
 .pics .gone { color: var(--dim); font-size: 11px; font-style: italic; }
 .fullsize { position: fixed; inset: 0; z-index: 50; background: rgba(10, 12, 16, .9); display: flex; align-items: center; justify-content: center; cursor: zoom-out; }
 .fullsize img { max-width: 96vw; max-height: 96vh; }

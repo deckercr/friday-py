@@ -114,6 +114,13 @@ def test_a_picture_may_be_big(proxy, mindforge):
     assert response.status == 200 and len(mindforge.asked[0][3]) == 20 * MB
 
 
+def test_the_name_of_a_file_goes_with_it_and_with_nothing_else(proxy, mindforge):
+    for path in ("/api/files", "/api/settings"):
+        ask(proxy, path, "POST", b"x", Origin=proxy.origin, **{"X-File-Name": "a%20b.pdf"})
+    sent = [{k.lower(): v for k, v in dict(asked[2]).items()} for asked in mindforge.asked]
+    assert sent[0]["x-file-name"] == "a%20b.pdf" and "x-file-name" not in sent[1]
+
+
 @pytest.mark.parametrize("path, size", [("/api/files", 26), ("/api/settings", 2), ("/api/files/../settings", 2),
                                         ("/api/files/", 2), ("/api/files?x=1", 2), ("/api/files/abc", 2)])
 def test_nothing_else_may(proxy, mindforge, path, size):

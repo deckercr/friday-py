@@ -315,7 +315,7 @@ def test_the_same_question_without_a_picture_still_works(shelf):
 def test_remember_that_after_a_picture_gives_the_corrector_no_picture_words(shelf):
     corrector = FakeCorrector(_outcome(remembered=("The warranty ends in May.",)))
     llm = ScriptedToolLlm([SAID_OF_IT], ["Okay."])
-    stt = ScriptedStt("What does it say?", "Remember that.")
+    stt = ScriptedStt("What does it say?", "Remember that my warranty ends in May.")
     with app(llm, shelf, stt=stt, corrector=corrector, archive=PictureArchive()).websocket_connect(TRAY) as ws:
         give(shelf)
         spoken(ws)
@@ -323,6 +323,18 @@ def test_remember_that_after_a_picture_gives_the_corrector_no_picture_words(shel
     recent = corrector.calls[0][3]
     assert [m["content"] for m in recent] == ["What does it say?", STUB]
     assert SAID_OF_IT not in str(llm.calls[1])
+
+
+def test_a_bare_remember_that_after_a_picture_files_nothing(shelf):
+    """The corrector would see only that there was an answer, and file a note about that."""
+    corrector = FakeCorrector(_outcome(remembered=("The user confirmed a summary.",)))
+    llm = ScriptedToolLlm([SAID_OF_IT], ["Yes to what?"], ["Tell me in words."])
+    stt = ScriptedStt("What does it say?", "Yes.", "Okay Friday, please remember that.")
+    with app(llm, shelf, stt=stt, corrector=corrector, archive=PictureArchive()).websocket_connect(TRAY) as ws:
+        give(shelf)
+        for _ in range(3):
+            spoken(ws)
+        assert corrector.calls == [] and CANT_LOOK_NOTE in system_of(llm.calls[2])
 
 
 def test_the_archive_is_told_which_turns_were_about_a_picture(shelf, clock):
@@ -587,8 +599,8 @@ RICK, CARRIE = _match(person_id=1, score=0.8), _match(person_id=2, score=0.7, na
 STRANGER = _match(person_id=1, score=0.05)
 
 
-def voices(shelf, llm, *matches):
-    return app(llm, shelf, stt=ScriptedStt(*["What is this in the picture?"] * len(matches)),
+def voices(shelf, llm, *matches, **more):
+    return app(llm, shelf, **more, stt=ScriptedStt(*["What is this in the picture?"] * len(matches)),
                voiceid=SequenceVoiceId(*matches), archive=PictureArchive(), store=Family())
 
 
@@ -608,7 +620,7 @@ def test_a_picture_belongs_to_who_was_there_when_it_was_added(shelf):
     client.app.include_router(files_router(shelf, clean=lambda data: CleanPicture(PNG, 64, 32)))
     with client.websocket_connect(TRAY) as ws:
         spoken(ws)
-        assert client.post("/api/files", content=b"x").status_code == 200
+        assert client.post("/api/files", content=PNG).status_code == 200
         assert "files" not in kinds(spoken(ws))  # Carrie's turn: it stays above the field
         spoken(ws)
     assert [pictures_in(call) for call in llm.calls] == [[], [], [PNG]]

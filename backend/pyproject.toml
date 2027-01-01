@@ -16,11 +16,15 @@ dependencies = [
     "websockets>=14",
     "pillow>=12",
     "pillow-heif>=1",
+    "pypdfium2==5.16.1",
+    "openpyxl==3.1.5",
+    "defusedxml==0.7.1",
 ]
 
 [dependency-groups]
 dev = [
     "pytest>=8.0",
+    "reportlab>=4",
 ]
 
 [tool.pytest.ini_options]

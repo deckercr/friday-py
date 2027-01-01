@@ -67,6 +67,16 @@ def is_deictic_forget(text: str) -> bool:
     return _DEICTIC_FORGET.search(text.replace("’", "'")) is not None
 
 
+_BARE_REMEMBER = re.compile(
+    r"\W*((ok(ay)?|so|well|hey|and|yes|friday|please|(can|could|will|would) you)\W+)*"
+    r"(remember|don'?t forget) (that|this)(\W+(for me|please|friday|okay))*\W*", re.IGNORECASE)
+
+
+def is_bare_remember(text: str) -> bool:
+    """"Remember that.": what to keep stands in the last answer, not in the words."""
+    return _BARE_REMEMBER.fullmatch(text.replace("’", "'")) is not None
+
+
 CORRECTION_SYSTEM_PROMPT = """\
 You change the long-term memory of Friday, a voice assistant, when the user asks her to. You
 will see the last exchanges, the facts she remembers and the user's latest request. Reply with
