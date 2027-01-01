@@ -21,7 +21,7 @@ git config --global user.email >/dev/null || git config --global user.email "fri
 NEW=$HOME/.friday-py.new
 until [ -e "$HOME/friday-py" ]; do
   rm -rf "$NEW"
-  { git clone -q --branch "${FRIDAY_BRANCH:-mindforge/remote-backend}" https://github.com/deckercr/friday-py.git "$NEW" \
+  { git clone -q --branch "${FRIDAY_BRANCH:-main}" https://github.com/deckercr/friday-py.git "$NEW" \
       && mv -T "$NEW" "$HOME/friday-py"; } \
     || { echo "couldn't fetch the code yet; trying again in 15 seconds"; sleep 15; }
 done

@@ -7269,3 +7269,83 @@ def test_a_slow_comparison_is_like_none_at_all(monkeypatch):
     _, archive = _carry_turns(ScriptedStt("tell me a story", "tell me more"),
                               SlowShortVoiceId(RICK, HER_SHORT, clock=now, gap=150.0))
     assert _filed(archive)[1] == (None, UNKNOWN)  # two minutes, never the ten of a voice still being scored
+
+
+class LateVoiceId(ShortVoiceId):
+    """The second turn's check takes `late` seconds, and its comparison `compare` more; the
+    turn `waits` starts once both are done. None for late: not before `let_go` is set."""
+
+    def __init__(self, *matches, late, compare=0.0, waits=3, **kw):
+        super().__init__(*matches, **kw)
+        self.late, self.takes, self.waits, self.turns = late, compare, waits, 0
+        self.let_go, self.over, self.told = threading.Event(), threading.Event(), []
+
+    def identify(self, pcm, mic):
+        self.turns += 1
+        turn = self.turns
+        if turn == self.waits:
+            self.let_go.set()
+            assert self.over.wait(5)
+            time.sleep(0.1)  # for the session to hear of it
+        found = super().identify(pcm, mic)
+        if turn == 2:
+            own = self.now
+            if self.late is None:
+                assert self.let_go.wait(5)
+            else:
+                time.sleep(self.late)
+            self.now = own  # a later turn has put its own there
+            self.told.append(own or found)
+            if found.reason != "too_short":
+                self.over.set()
+        return found
+
+    def compare(self, audio, seconds, mic):
+        found = super().compare(audio, seconds, mic)
+        if not self.over.is_set():
+            time.sleep(self.takes)
+            self.over.set()
+        return found
+
+
+def test_a_phrase_known_to_be_short_never_gets_the_long_carry(monkeypatch):
+    import app.server as server
+    from app.identity import IdentityCarry as Carry
+
+    monkeypatch.setattr(server, "VOICE_ID_WAIT_SECONDS", 0.5)
+    now = [0.0]
+    monkeypatch.setattr(server, "IdentityCarry", lambda: Carry(clock=lambda: now[0]))
+    # Told to be short within the wait, but still being compared when that ends.
+    _, archive = _carry_turns(ScriptedStt("tell me a story", "tell me more"),
+                              LateVoiceId(RICK, HER_SHORT, late=0.3, compare=1.0, clock=now, gap=150.0))
+    assert _filed(archive)[1] == (None, UNKNOWN)
+
+
+@pytest.mark.parametrize("second,compare,third", [
+    (HER_SHORT, 0.0, (None, UNKNOWN)),
+    (HER_SHORT, 0.6, (None, UNKNOWN)),  # the comparison is later still
+    (CARRIE, 0.0, (None, UNKNOWN)),
+    (HIS_SHORT, 0.0, (1, BETWEEN)),
+    (RICK, 0.0, (1, BETWEEN)),
+])
+def test_a_check_that_ends_after_her_reply_still_counts(monkeypatch, second, compare, third):
+    import app.server as server
+
+    monkeypatch.setattr(server, "VOICE_ID_WAIT_SECONDS", 0.6)
+    _, archive = _carry_turns(ScriptedStt("tell me a story", "tell me more", "yes"),
+                              LateVoiceId(RICK, second, SHORT, late=1.0, compare=compare))
+    assert _filed(archive)[2] == third
+
+
+@pytest.mark.parametrize("late", [HER_SHORT, CARRIE])
+def test_a_late_check_doesnt_end_a_voice_heard_since(monkeypatch, late):
+    import app.server as server
+
+    monkeypatch.setattr(server, "VOICE_ID_WAIT_SECONDS", 0.6)
+    archive, voiceid = FormArchive(), LateVoiceId(RICK, late, RICK, SHORT, late=None, waits=4)
+    client = TestClient(create_app(ScriptedStt("tell me a story", "tell me more", "and now the end", "yes"), FakeTts(),
+                                   FakeLlm(["Hi there."]), archive, voiceid=voiceid))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        for _ in range(4):
+            _turn_and_voice_id(ws, wait_for_voice_id=False)
+    assert voiceid.told == [late] and _filed(archive)[2:] == [(1, STRONG), (1, BETWEEN)]

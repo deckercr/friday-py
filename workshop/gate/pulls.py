@@ -63,7 +63,7 @@ class Refused(Exception):
 @dataclass
 class Places:
     repo: str = os.environ.get("FRIDAY_PR_REPO", "deckercr/friday-py")
-    base: str = os.environ.get("FRIDAY_PR_BASE", "mindforge/remote-backend")
+    base: str = os.environ.get("FRIDAY_PR_BASE", "main")
     git: str = "https://github.com"
     api: str = "https://api.github.com"
     store: Path = Path.home() / ".local/share/friday/pulls"
