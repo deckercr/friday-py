@@ -116,7 +116,9 @@ async def reviews() -> dict:
             with contextlib.suppress(ProcessLookupError):
                 process.kill()
             await process.wait()
-    lines = told[:TALK_BYTES].decode(errors="replace").splitlines()
+    if len(told) > TALK_BYTES:  # half a list would name a finished pass as the next one
+        return {"ok": False, "why": "My box listed more reviews than I can read."}
+    lines = told.decode(errors="replace").splitlines()
     sections = next((int(m[1]) for line in lines if (m := re.fullmatch(r"sections ([0-9]{1,3})", line))), 0)
     if not sections:
         return {"ok": False, "why": "My box didn't say which reviews are done."}

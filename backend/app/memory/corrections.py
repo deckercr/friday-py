@@ -171,7 +171,9 @@ def _parse_forget(raw: dict, offered: dict[int, Fact]) -> ForgetOp | str:
             terms.append(t)
         if len(terms) >= MAX_TERMS:
             break
-    if not ids and not terms:
+    # Words too common to search for leave an empty one: "forget that" still means
+    # the last exchange (corrector.py), anything else forgets nothing.
+    if not ids and not terms and not any(isinstance(t, str) and t.strip() for t in terms_raw):
         return "nothing to forget"
     return ForgetOp(ids, tuple(terms))
 

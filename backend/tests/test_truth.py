@@ -55,7 +55,8 @@ def test_a_weather_question_keeps_every_figure_checked(sentence):
     "It's 45 degrees.", "It\u2019s about 45 degrees.", "It will be around 60 degrees.", "It feels like 38 degrees.", "It's cold, 45 degrees.",
     "Sunday looks like 65 degrees.", "The wind is 12 mph.", "Gusts up to 30 mph.", "Expect a high of 70.", "The low will be 31.",
     "Right now, 52 degrees in Ames.", "The temperature is 45 degrees.", "Temperatures near 50 degrees.", "Cloudy and 50 degrees.",
-    "A 40% chance of storms.", "The air is at 40% humidity.",
+    "A 40% chance of storms.", "The air is at 40% humidity.", "There is a 40% chance of precipitation.", "Expect 45 degrees.",
+    "Expect around 45 degrees.",
 ])
 def test_a_reading_is_weather_whatever_was_asked(sentence):
     assert TruthCheck([]).check(sentence) == "weather"
@@ -64,7 +65,7 @@ def test_a_reading_is_weather_whatever_was_asked(sentence):
 def test_it_is_a_figure_answers_a_question_about_an_oven_or_a_fever():
     t = TruthCheck([])
     t.general_heat = True
-    for s in ["It's about 98.6 degrees.", "The temperature is 98.6 degrees.", "That's 375 degrees.", "A hot oven, about 350 degrees, is right."]:
+    for s in ["It's about 98.6 degrees.", "The temperature is 98.6 degrees.", "That's 375 degrees.", "A hot oven, about 350 degrees, is right.", "Expect 165 degrees inside."]:
         assert t.check(s) is None, s
     for s in ["It's 45 degrees outside.", "It's cloudy and 45 degrees.", "Sunday looks like 65 degrees."]:
         assert t.check(s) == "weather", s

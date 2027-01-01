@@ -628,6 +628,9 @@ def test_a_review_pass_gets_a_session_nothing_was_asked_in(report, seen, says):
     ("Disprove section 5.", "Friday, disapprove section five", True),
     # Her words left it out, the user's hold it.
     ("Check the folder's instructions and start on it.", "Start the initial pass on section five", True),
+    ("Tell Qwen Code to review section five.", None, True),
+    ("Review section five.", "Friday, can you tell Qwen Code to review section five?", True),
+    ("Tell me what the review of section five found.", None, False),
     ("Fix the findings from the second pass on section 5.", None, False),
     ("Tell me what the second pass on section 5 found.", None, False),
     ("Summarise the review of section 4.", None, False),
@@ -640,6 +643,31 @@ def test_which_jobs_are_review_passes(request_, said, new):
     gate = Gate(USED, {"ok": True, "started": True})
     run(box(gate), "ask_qwen_code", ToolContext(typed=True, said=said, asked=said), request=request_)
     assert (("/begin/fresh", "") in gate.seen) is new and gate.seen[-1] == ("/ask", request_)
+
+
+@pytest.mark.parametrize("words,new", [
+    ("Start another pass", True), ("Start the second pass.", True), ("Do the next review pass now.", True),
+    ("Do another pass on the README", False), ("Make a second pass over that function", False)])
+def test_a_pass_without_its_section_is_one_too(words, new):
+    gate = Gate(USED, {"ok": True, "started": True})
+    run(box(gate), "ask_qwen_code", ToolContext(typed=True, said=words, asked=words), request=words)
+    assert (("/begin/fresh", "") in gate.seen) is new
+
+
+def test_a_pass_waits_for_a_job_that_was_just_given():
+    gate = Gate({**UNUSED, "jobs": [{"id": "a", "state": "waiting", "asked": "Fix the clock"}]})
+    text, status = run(box(gate), "ask_qwen_code", request=PASS)
+    assert status == "error" and gate.seen == [] and "Fix the clock" in text
+
+
+@pytest.mark.parametrize("asked,ended", [
+    ("No, stop it and review section five", True), ("Stop it, it's not working, and review section five", True),
+    ("Stop it? No. Review section five later.", False), ("No, don't stop it, review section five", False),
+    ("Stop it, but not now. Review section five.", False)])
+def test_an_order_to_stop_holds_with_another_no_in_it(asked, ended):
+    gate = Gate(WORKING, {"ok": True, "started": True})
+    status = run(box(gate), "ask_qwen_code", ToolContext(typed=True, said=asked, asked=asked), request=PASS)[1]
+    assert (status == "ok") is ended and (("/stop", "") in gate.seen) is ended
 
 
 def test_a_review_pass_never_ends_work_unasked():

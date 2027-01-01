@@ -357,3 +357,15 @@ def test_a_forget_names_the_turns_it_blanked(store, pool):
     llm = FakeLlm(ops({"op": "forget", "ids": [fid], "terms": []}))
     outcome = corrector(store, llm).correct(1, cid, "forget my new job", [])
     assert outcome.forgot_facts == 1 and outcome.blanked_turns == [NOW]
+
+
+@pytest.mark.parametrize("request_,blanked", [("forget that", True), ("forget about Friday", False)])
+def test_forget_that_works_when_its_only_word_is_too_common(store, pool, request_, blanked):
+    cid = store.start_conversation(1, "tray", NOW)
+    store.add_turn(cid, 1, "a secret", "noted", NOW)
+    llm = FakeLlm(ops({"op": "forget", "ids": [], "terms": ["Friday"]}))
+    outcome = corrector(store, llm).correct(1, cid, request_, [])
+    assert outcome.forgot_last_exchange is blanked and outcome.forget_requested is blanked
+    with pool.connection() as conn:
+        left = conn.execute("SELECT count(*) FROM messages WHERE content IN ('a secret', 'noted')").fetchone()[0]
+    assert left == (0 if blanked else 2)
