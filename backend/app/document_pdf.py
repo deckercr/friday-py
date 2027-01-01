@@ -105,7 +105,8 @@ def _words(page) -> tuple[str, bool]:
         kept = [n for n in range(count) if not any(_inside(words.get_charbox(n), area) for area in unseen)]
         units = "".join(chr(pdfium.FPDFText_GetUnicode(words.raw, n)) for n in kept)
         text = units.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
-        return text, len(text.split()) < len(_letters(words, 0, count).split())
+        # Blanks that go with it are nothing hidden.
+        return text, sum(not c.isspace() for c in text) < sum(not c.isspace() for c in _letters(words, 0, count))
     finally:
         words.close()
 

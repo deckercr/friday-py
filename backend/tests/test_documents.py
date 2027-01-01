@@ -208,3 +208,48 @@ def test_telling_the_kind_never_takes_long():
             "assert kind_of(b'<?xml ?>' * 1000 + b'x') == 'text'\n"
             "assert kind_of(b' <!-- a --> <!-- b -->\\n<html><p>x') == 'html'\n")
     subprocess.run([sys.executable, "-c", code], check=True, timeout=5)
+
+
+def test_a_page_behind_a_long_comment_is_still_a_page():
+    from app.filekinds import kind_of
+    page = b"<!--" + b"licence " * 2000 + b"-->\n<html><body><p>Shop</p></body></html>"
+    assert kind_of(page) == "html"
+    assert "licence" not in "".join(p.text for p in clean_document(page).parts)
+
+
+def test_one_very_long_line_is_read_quickly():
+    import time
+    from app.document_common import in_parts
+    started = time.monotonic()
+    parts = in_parts("x" * 25_000_000)
+    assert sum(len(p[1]) for p in parts) == 25_000_000 and time.monotonic() - started < 1.5
+
+
+def _worker(monkeypatch, code: str):
+    import sys
+    monkeypatch.setattr("app.documents.WORKER", [sys.executable, "-c", "import sys,struct\n" + code])
+
+
+@pytest.mark.parametrize("pictures", ["Infinity", "-1", "1.5", '"3"', "true"])
+def test_an_answer_with_a_senseless_count_is_refused(monkeypatch, pictures):
+    body = '{"kind":"text","parts":[["part 1","x",0]],"headings":[],"hidden":false,"cut":false,"pictures":%s}' % pictures
+    _worker(monkeypatch, f"b={body.encode()!r}\nsys.stdout.buffer.write(struct.pack('<I',len(b))+b)")
+    with pytest.raises(NotADocument, match="damaged"):
+        clean_document(b"words")
+
+
+def test_an_answer_without_end_is_cut_off_and_refused(monkeypatch):
+    """A reader a file took over could fill the backend's memory."""
+    import time
+    monkeypatch.setattr("app.documents.MAX_ANSWER", 1_000_000)
+    _worker(monkeypatch, "while True: sys.stdout.buffer.write(b'x'*65536)")
+    started = time.monotonic()
+    with pytest.raises(NotADocument, match="too big"):
+        clean_document(b"words", timeout_s=20)
+    assert time.monotonic() - started < 5
+
+
+def test_a_reader_that_hangs_is_stopped(monkeypatch):
+    _worker(monkeypatch, "import time\nsys.stdout.close()\ntime.sleep(30)")
+    with pytest.raises(NotADocument, match="too long"):
+        clean_document(b"words" * 100_000, timeout_s=0.5)

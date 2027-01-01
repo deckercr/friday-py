@@ -350,6 +350,19 @@ class Word:
                 self._hidden = True
         return "".join(out)
 
+    def _edges(self, root) -> set[str]:
+        """The headers and footers that some page shows."""
+        settings, names = self._member("settings.xml"), targets(self._pack, self._main)
+        two_sided = settings is not None and (even := child(settings, "evenAndOddHeaders")) is not None and on(even)
+        used = set()
+        for section in every(root, "sectPr"):
+            first = child(section, "titlePg")
+            for e in every(section, "headerReference", "footerReference"):
+                kind = attr(e, "type", "default")
+                if kind == "default" or kind == "even" and two_sided or kind == "first" and first is not None and on(first):
+                    used.add(names.get(attr(e, "id"), ("", ""))[1])
+        return used
+
     def read(self) -> dict:
         root = fromstring(self._pack.read(self._main))
         back = None if child(root, "background") is not None else WHITE
@@ -363,9 +376,12 @@ class Word:
             note = notes.get(kind, {}).get(number)
             text += f"{kind.capitalize()} {at}: {one_line(self._blocks(note)) if note is not None else ''}\n"
         edges = []
+        used = self._edges(root)
         for name in sorted(self._pack.names):
             kind = re.fullmatch(re.escape(self._folder) + r"/(header|footer)\d*\.xml", name)
-            if kind:
+            if kind and name not in used:
+                self._hidden = self._hidden or any((t.text or "").strip() for t in every(fromstring(self._pack.read(name)), "t"))
+            elif kind:
                 line = one_line(self._blocks(fromstring(self._pack.read(name))))
                 if line and (kind[1], line) not in edges:
                     edges.append((kind[1], line))

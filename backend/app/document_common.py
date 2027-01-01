@@ -54,7 +54,13 @@ def as_row(cells: list[str]) -> str:
     filled = [cell for cell in cells if cell.strip()]
     if len(filled) <= 1:
         return filled[0].strip("\n") + "\n" if filled else ""
-    return " | ".join(map(one_line, cells)).rstrip(" |") + "\n"
+    return joined(cells) + "\n"
+
+
+def joined(cells: list[str]) -> str:
+    """Side by side, without the empty ones at the end."""
+    last = max((n for n, cell in enumerate(cells, 1) if cell.strip()), default=0)
+    return " | ".join(map(one_line, cells[:last]))
 
 
 def heading(text: str, level: int = 1) -> str:
@@ -65,11 +71,11 @@ def in_parts(text: str) -> list[list]:
     """Cut at line ends into parts of about PART_CHARACTERS."""
     pieces, piece, size = [], [], 0
     for line in text.splitlines(keepends=True):
-        while line:
-            if size and size + len(line) > PART_CHARACTERS:
+        for at in range(0, len(line), PART_CHARACTERS):
+            if size and size + len(line) - at > PART_CHARACTERS:
                 pieces.append("".join(piece))
                 piece, size = [], 0
-            taken, line = line[:PART_CHARACTERS], line[PART_CHARACTERS:]
+            taken = line[at:at + PART_CHARACTERS]
             piece.append(taken)
             size += len(taken)
     if piece:
@@ -90,6 +96,7 @@ def with_headings(kind: str, parts: list, hidden: bool, pictures: int) -> dict:
 def sheet_parts(name: str, rows) -> list[list]:
     """A sheet's rows, each (its number, its words), some hundreds to a part."""
     parts, lines, first, last, size = [], [], 0, 0, 0
+    name = name[:100]  # a label is cut at 200, and its rows have to stay on it
 
     def close() -> None:
         if lines:

@@ -20,6 +20,7 @@ MAX_CHARACTERS = 2_000_000  # of one document; the worker stops there too
 MAX_PARTS = 1000
 MAX_HEADINGS = 1000
 MAX_DRAWN = 40
+MAX_ANSWER = 300_000_000  # bytes: that much text and as many pages, and no more is taken from the reader
 _LABELS = {"pdf": ("PDF", "page"), "docx": ("Word", ""), "odt": ("OpenDocument", ""), "rtf": ("RTF", ""), "text": ("Text", ""),
            "xlsx": ("Excel", "sheet"), "ods": ("Spreadsheet", "sheet"), "pptx": ("PowerPoint", "slide"),
            "odp": ("Presentation", "slide"), "epub": ("Book", ""), "html": ("Web page", "")}
@@ -90,7 +91,10 @@ def _parsed(answer: bytes) -> CleanDocument:
             or sum(len(p.text) for p in parts) > MAX_CHARACTERS or sum(p.png is not None for p in parts) > MAX_DRAWN:
         raise ValueError("not as agreed")
     headings = tuple((str(title)[:200], str(label)[:200]) for title, label in found["headings"][:MAX_HEADINGS])
-    return CleanDocument(found["kind"], tuple(parts), headings, bool(found["hidden"]), int(found["pictures"]), bool(found["cut"]))
+    pictures = found["pictures"]
+    if type(pictures) is not int or pictures < 0:
+        raise ValueError("no count")
+    return CleanDocument(found["kind"], tuple(parts), headings, bool(found["hidden"]), pictures, bool(found["cut"]))
 
 
 def clean_document(data: bytes, timeout_s: float = 30.0) -> CleanDocument:
@@ -101,7 +105,7 @@ def clean_document(data: bytes, timeout_s: float = 30.0) -> CleanDocument:
     if kind == UNKNOWN:
         raise NotADocument(NO_DOCUMENT_TEXT)
     try:
-        done = run_worker(WORKER, data, timeout_s)
+        done = run_worker(WORKER, data, timeout_s, MAX_ANSWER)
     except subprocess.TimeoutExpired:
         logger.warning("a document took more than %.1f s to read", timeout_s)
         raise NotADocument(TOO_SLOW_TEXT) from None
@@ -115,5 +119,5 @@ def clean_document(data: bytes, timeout_s: float = 30.0) -> CleanDocument:
         if done.returncode != 0:
             raise ValueError("it gave up")
         return _parsed(done.stdout)
-    except (ValueError, KeyError, TypeError, struct.error):
+    except (ValueError, KeyError, TypeError, RecursionError, struct.error):
         raise NotADocument(BROKEN_TEXT) from None

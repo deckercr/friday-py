@@ -42,16 +42,21 @@ def _says(style: str) -> dict:
     for line in style.split(";"):
         name, _, value = line.partition(":")
         said[name.strip().lower()] = value.replace("!important", "").strip().lower()
-    if said.get("display") == "none" or said.get("visibility") in ("hidden", "collapse"):
-        looks["gone"] = True
-    if re.fullmatch(r"0*\.?0*[1-9]?%?|0?\.0\d*", said.get("opacity", "x")) and not said["opacity"].startswith("1"):
-        looks["gone"] = True
+    if "display" in said:
+        looks["none"] = said["display"] == "none"
+    if "visibility" in said:
+        looks["veiled"] = said["visibility"] in ("hidden", "collapse")
+    opacity = re.fullmatch(r"(\d+\.?\d*|\.\d+)(%?)", said.get("opacity", ""))
+    if opacity:
+        looks["faint"] = float(opacity[1]) / (100 if opacity[2] else 1) < 0.12  # as unseen_ink has it
     size = re.fullmatch(r"([\d.]+)(px|pt|em|rem|%)?", said.get("font-size", ""))
     if size and float(size[1] or 0) * {"pt": 1, "px": 0.75, "em": 12, "rem": 12, "%": 0.12}.get(size[2], 1) < 3:
-        looks["gone"] = True
+        looks["tiny"] = True
+    elif size:
+        looks["tiny"] = False
     if said.get("position") in ("absolute", "fixed") and any(
             re.match(r"-\d{3,}", said.get(side, "")) for side in ("left", "top", "right")) or re.match(r"-\d{4}", said.get("text-indent", "")):
-        looks["gone"] = True
+        looks["away"] = True
     if "color" in said:
         looks["ink"] = _color(said["color"])
     ground = said.get("background-color", said.get("background", ""))
@@ -89,7 +94,7 @@ class Page(HTMLParser):
 
     def _looks(self, tag: str, attributes: dict) -> dict:
         marks = {f".{name}" for name in (attributes.get("class") or "").split()} | {f"#{attributes.get('id')}"}
-        looks = {}
+        looks = {"none": "hidden" in attributes}
         for of, needed, said in self._rules:
             if (not of or of == tag) and needed <= marks:
                 looks.update(said)
@@ -98,8 +103,6 @@ class Page(HTMLParser):
         if tag == "font" and attributes.get("color"):
             looks["ink"] = _color(attributes["color"])
         looks.update(_says(attributes.get("style") or ""))
-        if "hidden" in attributes:
-            looks["gone"] = True
         return looks
 
     def handle_starttag(self, tag: str, attrs: list) -> None:
@@ -113,8 +116,11 @@ class Page(HTMLParser):
         elif tag in _BLOCKS:
             self._close_open({"p"}, {"td", "th", "table", "div", "li", "button"})
         above = self._open[-1] if self._open else {}
-        looks = {**{"back": WHITE}, **above, **self._looks(tag, attributes), "tag": tag}
-        looks["gone"] = bool(above.get("gone") or looks.get("gone"))
+        own = self._looks(tag, attributes)
+        looks = {**{"back": WHITE}, **above, **own, "tag": tag}
+        # Nothing inside brings these back; the other two hold until something inside says otherwise.
+        looks["lost"] = bool(above.get("lost") or own.get("none") or own.get("faint") or own.get("away"))
+        looks["gone"] = looks["lost"] or bool(looks.get("veiled") or looks.get("tiny"))
         looks["silent"] = bool(above.get("silent") or tag in _NO_WORDS)
         if tag in ("img", "svg", "canvas", "object") and not looks["gone"] and not above.get("silent"):
             self.pictures += 1

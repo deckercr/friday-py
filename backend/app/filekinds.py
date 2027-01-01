@@ -7,10 +7,9 @@ import re
 PDF, ZIP, RTF, OLD, HTML, TEXT, UNKNOWN = "pdf", "zip", "rtf", "old", "html", "text", ""
 
 _OLD_OFFICE = bytes.fromhex("D0CF11E0A1B11AE1")  # doc, xls, ppt; a newer one with a password is in here too
-# This runs in the backend itself. Each piece ends in one place only and is never
-# tried again (the "+" behind it), or a file could keep it busy for good.
-_BEFORE_HTML = r"(?:\s|<\?xml[^>]{0,200}>|<!--(?:(?!-->).){0,2000}+-->)*+"
-_HTML = re.compile(_BEFORE_HTML + r"<(?:!doctype\s+html|html)\b", re.IGNORECASE | re.DOTALL)
+_HTML = re.compile(r"<(?:!doctype\s+html|html)\b", re.IGNORECASE)
+_BLANKS = re.compile(r"\s*")
+MOST_BEFORE_HTML = 10_000  # comments and the like
 _BINARY = re.compile(r"[\x00-\x08\x0e-\x1a\x1c-\x1f]")
 _BOMS = ((codecs.BOM_UTF8, "utf-8-sig"), (codecs.BOM_UTF32_LE, "utf-32"), (codecs.BOM_UTF32_BE, "utf-32"),
          (codecs.BOM_UTF16_LE, "utf-16"), (codecs.BOM_UTF16_BE, "utf-16"))
@@ -48,6 +47,22 @@ def decoded(data: bytes) -> str | None:
     return None if _BINARY.search(text) else text
 
 
+def _is_html(text: str) -> bool:
+    """Whether a page starts here, behind blanks and comments. This runs in the
+    backend itself, so it goes through the text once and never back."""
+    at = 0
+    for _ in range(MOST_BEFORE_HTML):
+        at = _BLANKS.match(text, at).end()
+        end = {"<!--": "-->", "<?xm": ">"}.get(text[at:at + 4])
+        if end is None:
+            return _HTML.match(text, at) is not None
+        found = text.find(end, at + 4)
+        if found < 0:
+            return False
+        at = found + len(end)
+    return False
+
+
 def is_picture(data: bytes) -> bool:
     return data.startswith(_PICTURES) or (data[:4] == b"RIFF" and data[8:12] == b"WEBP") \
         or data[4:8] == b"ftyp" or (data[:2] == b"BM" and b"\0" in data[:30])
@@ -66,4 +81,4 @@ def kind_of(data: bytes) -> str:
     text = decoded(data)
     if text is None:
         return UNKNOWN
-    return HTML if _HTML.match(text[:8192]) else TEXT
+    return HTML if _is_html(text) else TEXT

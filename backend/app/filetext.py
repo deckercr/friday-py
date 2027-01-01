@@ -103,6 +103,8 @@ def file_block(documents: "list[Document]", room: int = ROOM) -> tuple[str, list
         if clean.cut:
             told.append(f"Only its first {len(clean.parts)} {piece}s could be kept: tell the user when it matters.")
         if share is not None:
+            if last == 1 and len(part_text(1, clean.parts[0])) > share:
+                told.append(f"Of {piece} 1 you have only the first {share} characters: read_pages with skip={share} gives the next.")
             text += _contents(clean)
             told.append(f"This is only its start: {piece}s 1 to {last} of {len(clean.parts)}. If the answer isn't in it, don't guess: use "
                         f"find_in_file to find the {piece}s that hold certain words, and read_pages to read them.")

@@ -5,7 +5,7 @@ import re
 from defusedxml.ElementTree import fromstring
 
 from document_common import (
-    LOCKED, NO_DOCUMENT, SMALLEST_PT, WHITE, Pack, Refused, as_row, heading, hex_color, in_parts, one_line, seen,
+    LOCKED, NO_DOCUMENT, SMALLEST_PT, WHITE, Pack, Refused, as_row, heading, hex_color, in_parts, joined, one_line, seen,
     sheet_parts, unseen_ink, with_headings)
 
 _KINDS = {"text": "odt", "spreadsheet": "ods", "presentation": "odp"}
@@ -39,6 +39,7 @@ class Reader:
         self._kind, self._hidden, self._pictures = kind, False, 0
         self._root = fromstring(pack.read("content.xml"))
         self._styles: dict[tuple[str, str], dict] = {}
+        self._cells: dict = {}  # the looks of the cell being read
         self._painted = False  # some shape or page has a colour or a picture of its own
         for tree in ([fromstring(pack.read("styles.xml"))] if "styles.xml" in pack else []) + [self._root]:
             for style in tree.iter():
@@ -64,8 +65,8 @@ class Reader:
                     self._painted = True
         self._styles[attr(style, "family", ""), attr(style, "name", "")] = looks
 
-    def _looks(self, family: str, name: str | None) -> dict:
-        looks, before = dict(self._styles.get((family, ""), {})), set()
+    def _looks(self, family: str, name: str | None, default: bool = True) -> dict:
+        looks, before = dict(self._styles.get((family, ""), {})) if default else {}, set()
         chain = []
         while name and (family, name) in self._styles and name not in before:
             before.add(name)
@@ -119,7 +120,8 @@ class Reader:
         return self._blocks(shape, back)
 
     def _paragraph(self, element, back) -> str:
-        looks = {"back": back, **self._looks("paragraph", attr(element, "style-name"))}
+        looks = {"back": back, **self._styles.get(("paragraph", ""), {}), **self._cells,
+                 **self._looks("paragraph", attr(element, "style-name"), default=False)}
         return self._inline(element, looks).strip(" ")
 
     def _blocks(self, element, back=WHITE) -> str:
@@ -183,11 +185,12 @@ class Reader:
                 shown = 0 if unseen else sum(place not in gone for place in range(column, column + again))
                 cells += [text] * (shown if text.strip() else min(shown, 20))
                 column += again
-            line = (" | ".join(map(one_line, cells)).rstrip(" |") + "\n" if any(c.strip() for c in cells) else "") \
-                if sheet else as_row(cells)
+            line = (joined(cells) + "\n" if any(c.strip() for c in cells) else "") if sheet else as_row(cells)
             if line:
                 for n in range(min(many, _MAX_REPEATED)):
                     yield number + n + 1, line
+                if many > _MAX_REPEATED:
+                    yield number + _MAX_REPEATED + 1, f"[The same row, {many - _MAX_REPEATED} more times.]\n"
             number += many
 
     def _cell(self, cell, back) -> str:
@@ -198,10 +201,10 @@ class Reader:
             return text
         if any(name_of(e) == "annotation" for e in cell):
             self._hidden = True
+        # What the cell says holds until a paragraph or some words say otherwise.
+        outside, self._cells = self._cells, {key: value for key, value in looks.items() if key in ("ink", "size")}
         text = self._blocks(cell, looks.get("back", back))
-        if text.strip() and (looks.get("size", 12) < SMALLEST_PT or unseen_ink(looks.get("ink"), looks.get("back", back))):
-            self._hidden = True
-            return ""
+        self._cells = outside
         return text
 
     def _sheets(self, body) -> dict:

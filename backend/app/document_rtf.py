@@ -1,7 +1,7 @@
 """Reads RTF files, with what they hide left out. Loaded by document_worker.py only."""
 import re
 
-from document_common import SMALLEST_PT, WHITE, in_parts, one_line, seen, unseen_ink, with_headings
+from document_common import SMALLEST_PT, WHITE, in_parts, joined, seen, unseen_ink, with_headings
 
 _TOKEN = re.compile(r"\\([a-zA-Z]{1,32})(-?\d{1,10})? ?|\\'([0-9a-fA-F]{2})|\\(.)|([{}])|([\r\n]+)|([^\\{}\r\n]+)", re.DOTALL)
 _CODE_PAGES = {0: "cp1252", 77: "mac_roman", 128: "cp932", 129: "cp949", 134: "gbk", 136: "big5", 161: "cp1253", 162: "cp1254",
@@ -159,7 +159,7 @@ def read_rtf(data: bytes) -> dict:
     lines = []
     for line in text.split("\n"):
         if _CELL in line:
-            line = " | ".join(one_line(cell) for cell in line.split(_CELL)).rstrip(" |")
+            line = joined(line.split(_CELL))
         if line.strip():
             lines.append(line.rstrip(" ") + "\n")
     return with_headings("rtf", in_parts("".join(lines)), hidden, pictures)

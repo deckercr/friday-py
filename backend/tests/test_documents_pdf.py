@@ -200,3 +200,13 @@ def test_a_pdf_with_nothing_on_it_is_empty():
 def test_a_very_long_pdf_is_cut():
     document = clean_document(pdf(*[words("The same words on every page.")] * 1005))
     assert len(document.parts) == 1000 and document.cut
+
+
+def test_hidden_letters_that_touch_a_seen_word_are_told_too():
+    def draw(paper):
+        paper.drawString(50, 700, "Rent")
+        at = 50 + paper.stringWidth("Rent", "Helvetica", 12)
+        paper.setFillColorRGB(1, 1, 1)
+        paper.drawString(at, 700, "SECRET")
+    document = clean_document(pdf(draw))
+    assert all_of(document).strip() == "Rent" and document.hidden

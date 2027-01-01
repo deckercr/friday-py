@@ -216,8 +216,11 @@ function showFullSize(id, from) {
   cover.focus();
 }
 
-// The words of a document, just as she gets them.
+// The words of a document as she gets them; of a long one she looks up what she
+// wasn't given at once.
+let asked = 0; // for which document last: a slow answer may come after a later one
 async function showDocument(id, from) {
+  const mine = ++asked;
   const box = document.getElementById("popup-document"), told = knownFiles.get(id);
   let text = null;
   try {
@@ -225,8 +228,9 @@ async function showDocument(id, from) {
     if (answer.ok) text = await answer.text();
   } catch (e) { /* as if it were gone */ }
   if (text === null) { from.replaceWith(goneFile(id)); return; }
+  if (mine !== asked) return;
   box.querySelector("h2").textContent = told.name || "Document";
-  box.querySelector(".what").textContent = told.label + ". This is what Friday reads.";
+  box.querySelector(".what").textContent = told.label + ". This is the text Friday works from. Of a long document she reads the start, and looks up the rest.";
   const words = box.querySelector("pre");
   words.textContent = text;
   box.addEventListener("close", () => { words.textContent = ""; from.focus(); }, { once: true });

@@ -5,6 +5,7 @@ import logging
 import struct
 import subprocess
 import sys
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -13,6 +14,7 @@ logger = logging.getLogger(__name__)
 WORKER_FILE = Path(__file__).with_name("picture_worker.py")
 WORKER = [sys.executable, "-I", str(WORKER_FILE)]
 MAX_SIDE = 1600
+MAX_ANSWER = 50_000_000  # bytes; a redrawn picture has a few million
 # What her picture reader takes without shrinking it again (measured 2026-12-30:
 # one token per 32x32 pixels, at most 1024 of them).
 SEEN_PIXELS = 1024 * 1024
@@ -38,9 +40,37 @@ class CleanPicture:
     height: int
 
 
-def run_worker(command: list[str], data: bytes, timeout_s: float) -> subprocess.CompletedProcess:
-    """Run it with nothing of ours in its environment; killed at the timeout."""
-    return subprocess.run(command, input=data, capture_output=True, env={}, cwd="/", timeout=timeout_s)
+def run_worker(command: list[str], data: bytes, timeout_s: float, most: int = MAX_ANSWER) -> subprocess.CompletedProcess:
+    """Run it with nothing of ours in its environment; killed at the timeout, and
+    once it answers with more than `most` bytes."""
+    late = threading.Event()
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env={}, cwd="/") as worker:
+        def feed() -> None:
+            try:
+                with worker.stdin:
+                    worker.stdin.write(data)
+            except OSError:
+                pass  # it stopped reading
+
+        def stop() -> None:
+            late.set()
+            worker.kill()
+
+        feeder, clock = threading.Thread(target=feed, daemon=True), threading.Timer(timeout_s, stop)
+        feeder.start()
+        clock.start()
+        try:
+            answer = worker.stdout.read(most + 1)
+            if len(answer) > most:
+                worker.kill()
+            code = worker.wait()
+        finally:
+            clock.cancel()
+            worker.kill()  # only if something went wrong here
+            feeder.join()
+    if late.is_set():
+        raise subprocess.TimeoutExpired(command, timeout_s)
+    return subprocess.CompletedProcess(command, code, answer, b"")
 
 
 def clean_picture(data: bytes, timeout_s: float = 10.0) -> CleanPicture:

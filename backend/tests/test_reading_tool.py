@@ -40,7 +40,7 @@ def test_too_much_is_cut_at_a_page():
 
 def test_one_enormous_page_is_cut_and_says_so():
     said, _ = ask("read_pages", document("x" * 90_000, "y"), document=1, first=1, last=2)
-    assert len(said) < MOST_READ + 500 and "The rest of this page is left out." in said and "Ask for page 2 on." in said
+    assert len(said) < MOST_READ + 500 and "The rest of page 1 is left out" in said and "Ask for page 2 on." in said
 
 
 @pytest.mark.parametrize("first, last", [(213, 220), (0, 0), (-4, -1)])
@@ -141,3 +141,18 @@ def test_another_person_reaches_nothing_of_it(shelf):  # noqa: F811
         lay(shelf, *([WORDS] * 3000), owner=1)
         spoken(ws)
     assert WORDS not in str(llm.calls)
+
+
+def test_a_page_longer_than_an_answer_can_be_read_on():
+    long = document("".join(f"word{n} " for n in range(8000)), "the next")
+    said, _ = ask("read_pages", long, document=1, first=1, last=2)
+    assert "word0 " in said and "word7999" not in said and "skip=30000" in said
+    said, _ = ask("read_pages", long, document=1, first=1, last=1, skip=30000)
+    assert "word0 " not in said and "word4000 " in said
+    said, _ = ask("read_pages", long, document=1, first=1, last=1, skip=60000)
+    assert "word7999 " in said and "skip=" not in said
+
+
+def test_a_found_word_is_shown_also_behind_letters_that_grow():
+    said, _ = ask("find_in_file", document("İSTANBUL " * 200 + " notice " + "a" * 600), document=1, words="notice")
+    assert " notice " in said

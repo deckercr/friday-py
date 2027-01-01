@@ -17,6 +17,18 @@ def read(data: bytes):
 
 # Word
 
+def _section(name: str, kind: str = "default", more: str = "") -> str:
+    what = name[:6]
+    return (f'<w:sectPr><w:{what}Reference xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
+            f'w:type="{kind}" r:id="rId9"/>{more}</w:sectPr>')
+
+
+def _headed(header: str) -> dict:
+    return {"header1.xml": header, "_rels/document.xml.rels":
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId9" '
+            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/></Relationships>'}
+
+
 def test_a_word_file_gives_its_words_headings_and_tables_in_order():
     document, text = read(docx(
         para("Lease", style="H1") + para("It starts ", run("in May", "<w:b/>"), ".")
@@ -46,8 +58,8 @@ def test_footnotes_headers_and_text_boxes_are_read():
     notes = f'<w:footnotes {W}><w:footnote w:id="2">{para("Not in winter.")}</w:footnote></w:footnotes>'
     box = ('<w:r><w:drawing><wps:wsp xmlns:wps="urn:x"><wps:txbx><w:txbxContent>' + para("In a box")
            + "</w:txbxContent></wps:txbx></wps:wsp></w:drawing></w:r>")
-    _, text = read(docx(para("Mowing", '<w:r><w:footnoteReference w:id="2"/></w:r>', box),
-                        parts={"footnotes.xml": notes, "header1.xml": f'<w:hdr {W}>{para("ACME Ltd")}</w:hdr>'}))
+    _, text = read(docx(para("Mowing", '<w:r><w:footnoteReference w:id="2"/></w:r>', box) + _section("header1.xml"),
+                        parts={"footnotes.xml": notes, **_headed(f'<w:hdr {W}>{para("ACME Ltd")}</w:hdr>')}))
     assert "Mowing[1]" in text and "Footnote 1: Not in winter." in text
     assert "In a box" in text and "Header: ACME Ltd" in text
 
@@ -348,3 +360,79 @@ def test_a_locked_opendocument_file_says_so():
     manifest = '<manifest:manifest xmlns:manifest="urn:x"><manifest:file-entry><manifest:encryption-data/></manifest:file-entry></manifest:manifest>'
     with pytest.raises(NotADocument, match="locked with a password"):
         clean_document(odf("text", "<office:text/>", parts={"META-INF/manifest.xml": manifest}))
+
+
+# After the code review: small things in real files
+
+def _rtf(body: str) -> bytes:
+    return rb"{\rtf1\ansi{\colortbl;\red255\green255\blue255;}" + body.encode() + b"}"
+
+
+@pytest.mark.parametrize("data", [
+    docx(word_table(["a", "||", ""])),
+    b"<html><body><table><tr><td>a</td><td>||</td><td></td></tr></table></body></html>",
+    _rtf(r"\trowd\intbl a\cell ||\cell \cell\row\pard "),
+    odf("spreadsheet", "<office:spreadsheet><table:table table:name='S'><table:table-row>"
+        + "".join(f"<table:table-cell><text:p>{t}</text:p></table:table-cell>" for t in ("a", "||", "")) + "</table:table-row></table:table></office:spreadsheet>"),
+], ids=["word", "html", "rtf", "ods"])
+def test_a_last_cell_keeps_its_own_signs(data):
+    assert "a | ||\n" in read(data)[1]
+
+
+@pytest.mark.parametrize("style,shown", [
+    ("opacity:0", False), ("opacity:0.05", False), ("opacity:0%", False), ("opacity:.0", False),
+    ("opacity:0.5", True), ("opacity:0.50", True), ("opacity:0.9", True), ("opacity:60%", True), ("opacity:1", True)])
+def test_half_seen_words_are_seen(style, shown):
+    document, text = read(f'<html><body><p>One.</p><p style="{style}">Two.</p></body></html>'.encode())
+    assert ("Two." in text) is shown and document.hidden is not shown
+
+
+def test_a_style_can_bring_back_what_another_hides():
+    page = """<html><head><style>.a{display:none}.b{visibility:hidden}</style></head><body>
+      <p class="a" style="display:block">Back.</p><div class="b"><p style="visibility:visible">Seen.</p><p>Gone.</p></div>
+      <div class="a"><p style="display:block">Lost.</p></div><p class="a b" style="display:block">Still hidden.</p></body></html>"""
+    document, text = read(page.encode())
+    assert "Back." in text and "Seen." in text and document.hidden
+    assert "Gone." not in text and "Lost." not in text and "Still hidden." not in text
+
+
+def test_a_row_repeated_very_often_says_how_often():
+    row = '<table:table-row table:number-rows-repeated="1500"><table:table-cell><text:p>Same</text:p></table:table-cell></table:table-row>'
+    _, text = read(odf("spreadsheet", f"<office:spreadsheet><table:table table:name='S'>{row}</table:table></office:spreadsheet>"))
+    assert text.count("Same\n") == 1000 and "[The same row, 500 more times.]" in text
+
+
+def test_black_words_in_a_cell_with_a_white_font_are_seen():
+    styles = ('<style:style style:name="ce" style:family="table-cell"><style:text-properties fo:color="#ffffff"/></style:style>'
+              '<style:style style:name="T" style:family="text"><style:text-properties fo:color="#000000"/></style:style>')
+    cell = ('<table:table-row><table:table-cell table:style-name="ce"><text:p><text:span text:style-name="T">Black</text:span>'
+            f"{HIDDEN}</text:p></table:table-cell></table:table-row>")
+    document, text = read(odf("spreadsheet", f"<office:spreadsheet><table:table table:name='S'>{cell}</table:table></office:spreadsheet>", styles))
+    assert "Black" in text and HIDDEN not in text and document.hidden
+
+
+def test_word_lists_that_share_a_definition_count_on():
+    """As Word does: only a list with a start of its own begins again."""
+    numbering = f"""<w:numbering {W}><w:abstractNum w:abstractNumId="7">
+      <w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl></w:abstractNum>
+      <w:num w:numId="1"><w:abstractNumId w:val="7"/></w:num><w:num w:numId="2"><w:abstractNumId w:val="7"/></w:num></w:numbering>"""
+    items = "".join(para(t, props=f'<w:numPr><w:ilvl w:val="0"/><w:numId w:val="{n}"/></w:numPr>') for t, n in (("a", 1), ("b", 2), ("c", 1)))
+    assert read(docx(items, parts={"numbering.xml": numbering}))[1].splitlines() == ["1. a", "2. b", "3. c"]
+
+
+def test_a_header_no_section_uses_is_hidden():
+    header = f'<w:hdr {W}>{para("ACME Ltd")}</w:hdr>'
+    document, text = read(docx(para("Mowing"), parts={"header1.xml": header}))
+    assert "ACME" not in text and document.hidden
+    first = docx(para("Mowing") + _section("header1.xml", "first"), parts=_headed(header))
+    assert "ACME" not in read(first)[1]  # the section has no first page of its own
+    first = docx(para("Mowing") + _section("header1.xml", "first", "<w:titlePg/>"), parts=_headed(header))
+    assert "Header: ACME Ltd" in read(first)[1]
+
+
+def test_a_very_long_sheet_name_is_cut_and_its_parts_stay_apart():
+    row = "<table:table-row><table:table-cell><text:p>x</text:p></table:table-cell></table:table-row>"
+    document, _ = read(odf("spreadsheet", f"<office:spreadsheet><table:table table:name='{'n' * 300}'>{row * 450}</table:table></office:spreadsheet>"))
+    labels = [p.label for p in document.parts]
+    assert len(labels) == len(set(labels)) == 3 and labels[2].endswith("rows 401-450")
+    assert document.headings[0][1] == labels[0]

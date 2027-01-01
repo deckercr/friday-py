@@ -24,18 +24,21 @@ def _document(args: dict, ctx: ToolContext):
 def _read(args: dict, ctx: ToolContext) -> str:
     number, document = _document(args, ctx)
     parts, piece = document.clean.parts, piece_of(document.clean)
-    first = args["first"]
+    first, skip = args["first"], max(0, args.get("skip", 0))
     last = min(max(first, args["last"]), len(parts))
     if not 1 <= first <= len(parts):
         raise ToolFailed(f"It has {len(parts)} {piece}{'' if len(parts) == 1 else 's'}.")
-    text, drawn, end = "", [], first
+    text, drawn, end, rest = "", [], first, ""
     for n in range(first, last + 1):
         part = parts[n - 1]
         more = part_text(n, part, DRAWN_HERE)
         if text and (len(text) + len(more) > MOST_READ or part.png is not None and len(drawn) == MOST_DRAWN):
             break
+        if n == first and skip:
+            more = more[skip:]
         if len(more) > MOST_READ:
-            more = more[:MOST_READ] + f"\n[The rest of this {piece} is left out.]\n"
+            rest = f"The rest of {piece} {n} is left out: for it, ask for first={n}, last={n}, skip={(skip if n == first else 0) + MOST_READ}."
+            more = more[:MOST_READ]
         text, end = text + more, n
         document.looked_up.append(n)
         if part.png is not None:
@@ -43,7 +46,7 @@ def _read(args: dict, ctx: ToolContext) -> str:
     ctx.show(drawn)
     where = f"{piece}s {first} to {end}" if end > first else f"{piece} {first}"
     return f"Document {number}, {where}. {NO_ORDER}\n{between_marks(document.mark, text)}" \
-        + (f"\nAsk for {piece} {end + 1} on." if end < last else "")
+        + (f"\n{rest}" if rest else "") + (f"\nAsk for {piece} {end + 1} on." if end < last else "")
 
 
 def _find(args: dict, ctx: ToolContext) -> str:
@@ -64,7 +67,9 @@ def _find(args: dict, ctx: ToolContext) -> str:
     lines = []
     for _, n, part, held in found[:MOST_FOUND]:
         # Around the spot with the rarest of the words: the longest, mostly.
-        at = part.text.lower().find(max(held, key=len))
+        word = max(held, key=len)
+        place = re.search(re.escape(word), part.text, re.IGNORECASE)  # a small letter may be longer than its capital
+        at = place.start() if place else part.text.lower().find(word)
         piece_of_text = " ".join(part.text[max(0, at - AROUND):at + AROUND].split())
         lines.append(f"{label_of(n, part.label)}: ...{piece_of_text}...\n")
     more = f"\n{len(found) - MOST_FOUND} more {piece}s hold some of them." if len(found) > MOST_FOUND else ""
@@ -80,7 +85,8 @@ def reading_tools() -> list[Tool]:
                         "they are numbered in the document.",
             parameters={"type": "object", "properties": {
                 "document": which, "first": {"type": "integer", "description": "The first page."},
-                "last": {"type": "integer", "description": "The last page."}}, "required": ["document", "first", "last"]},
+                "last": {"type": "integer", "description": "The last page."},
+                "skip": {"type": "integer", "description": "Only for a page that was cut: how many of its characters to skip."}}, "required": ["document", "first", "last"]},
             handler=_read, note="read further in the file", backs_figures=False),
         Tool(
             name="find_in_file",
