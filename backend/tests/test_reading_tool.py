@@ -175,6 +175,7 @@ def test_looking_for_words_never_takes_long():
 
 
 @pytest.mark.parametrize("words, text", [
-    ("straße", "Die STRAẞE"), ("i", "İ"), ("σοφος", "ΣΟΦΟΣ"), ("rent", "İİİ the RENT"), ("Lease", "the leases")])
+    ("straße", "Die STRAẞE"), ("i", "İ"), ("σοφος", "ΣΟΦΟΣ"), ("rent", "İİİ the RENT"), ("Lease", "the leases"),
+    ("μg", "50 µg"), ("ΜG", "50 µg"), ("µg", "50 ΜG"), ("µg", "Maß 50 μg")])
 def test_capitals_make_no_difference_to_a_search(words, text):
     assert "page 1: ..." in ask("find_in_file", document(text), document=1, words=words)[0]

@@ -91,6 +91,16 @@ def _rules_of(css: str) -> list[tuple[str, set, dict]]:
     return rules
 
 
+def _for_screen(media: str) -> bool:
+    """Any of its kinds can be a screen; what else it asks for, such as a width, isn't known here."""
+    for kind in media.lower().split(","):
+        said = re.match(r"\s*(not\s|only\s)?\s*([a-z]*)", kind)
+        screen = said[2] in ("", "all", "screen")
+        if screen != ((said[1] or "").strip() == "not"):
+            return True
+    return False
+
+
 class Styles(HTMLParser):
     """Gathers the styles of a page before its words are read: one further down
     counts for what stands above it too."""
@@ -103,12 +113,12 @@ class Styles(HTMLParser):
     def handle_starttag(self, tag: str, attrs: list) -> None:
         attributes = dict(attrs)
         self.tags.add(tag)
-        on_screen = (attributes.get("media") or "").strip().lower() not in ("print", "speech")
+        on_screen = _for_screen(attributes.get("media") or "")
         self._inside = tag == "style" and on_screen
         if tag == "link" and "stylesheet" in (attributes.get("rel") or "").lower() and on_screen:
             css = self._sheet(attributes.get("href") or "")
             self.far = self.far or css is None
-            self.css.append(css or "")
+            self._add(css or "")
 
     def handle_startendtag(self, tag: str, attrs: list) -> None:
         self.handle_starttag(tag, attrs)
@@ -119,7 +129,11 @@ class Styles(HTMLParser):
 
     def handle_data(self, data: str) -> None:
         if self._inside:
-            self.css.append(data)
+            self._add(data)
+
+    def _add(self, css: str) -> None:
+        self.css.append(css)
+        self.far = self.far or "@import" in css.lower()  # not read either
 
 
 class Page(HTMLParser):

@@ -51,12 +51,12 @@ def _read(args: dict, ctx: ToolContext) -> str:
 
 
 def _small(text: str) -> str:
-    """In small letters, each in its old place: some capitals would grow."""
-    text = text.replace("İ", "i").replace("ı", "i").replace("ſ", "s")
-    small = text.lower()
-    if len(small) != len(text):
-        small = "".join(c.lower() if len(c.lower()) == 1 else c for c in text)
-    return small.replace("ς", "σ")
+    """In small letters, each in its old place: some would become two."""
+    def small(c: str) -> str:
+        if c in "İı":
+            return "i"
+        return next((s for s in (c.casefold(), c.lower()) if len(s) == 1), c)
+    return text.translate({ord(c): small(c) for c in set(text)})
 
 
 def _find(args: dict, ctx: ToolContext) -> str:

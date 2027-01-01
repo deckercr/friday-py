@@ -558,3 +558,22 @@ def test_a_table_beside_the_slide_is_not_seen(off, shown):
              '<a:txBody><a:p><a:r><a:t>Cell</a:t></a:r></a:p></a:txBody></a:tc></a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame>')
     document, text = read(pptx([(shape("Seen") + table, None, "")]))
     assert ("Cell" in text, document.hidden) == (shown, not shown)
+
+
+@pytest.mark.parametrize("media, counts", [
+    ("", True), ("all", True), ("screen", True), ("only screen and (min-width: 1px)", True), ("print, screen", True), ("not print", True),
+    ("(min-width: 1px)", True), ("print", False), ("PRINT and (color)", False), ("not all", False), ("not screen", False),
+    ("speech, print", False)])
+def test_only_styles_for_a_screen_count(media, counts):
+    sheet = {"OEBPS/text/a.css": ".gone{display:none}"}
+    for head in (f'<link rel="stylesheet" href="a.css" media="{media}"/>', f'<style media="{media}">.gone{{display:none}}</style>'):
+        document, text = read(_book(head, sheet))
+        assert ("Order" not in text, document.hidden) == (counts, counts)
+
+
+@pytest.mark.parametrize("head", ['<link rel="stylesheet" href="a.css"/>', '<style>@import "b.css";</style>'])
+def test_what_an_import_brings_is_not_known(head):
+    """It may colour the page, so white words may well be seen."""
+    sheets = {"OEBPS/text/a.css": '@import "b.css";', "OEBPS/text/b.css": "body{background:black}"}
+    document, text = read(_book(head, sheets, '<p style="color:white">Order</p>'))
+    assert "Order" in text and not document.hidden
