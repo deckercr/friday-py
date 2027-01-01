@@ -45,6 +45,7 @@ class Picture:
     by_unknown: bool  # of a turn whose voice nobody knew
     used_at: float
     closer: tuple[tuple[str, bytes], ...] = ()  # as in CleanPicture
+    added_at: float = 0.0
     shot: bool = False  # taken of the screen because of a question, so it waits for none
 
 
@@ -122,10 +123,15 @@ class Shelf:
         """A picture of the screen, for the turn that asked for it."""
         with self._lock:
             self._make_room(device)
+            now = self._clock()
             shot = Picture(secrets.token_urlsafe(16), clean.png, clean.width, clean.height, owner, False, False,
-                           self._clock(), clean.closer, shot=True)
+                           now, clean.closer, added_at=now, shot=True)
             self._kept.setdefault(device, {})[shot.id] = shot
             return shot
+
+    def age(self, shot: Picture) -> float:
+        """Seconds since the screen looked like that."""
+        return self._clock() - shot.added_at
 
     def _make_room(self, device: str) -> None:
         """Drops the one used longest ago when it is full. With the lock held."""

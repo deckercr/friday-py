@@ -119,13 +119,24 @@ def names_a_file(text: str) -> bool:
 # A look at the laptop's own screen. Not Qwen Code's, a phone's, or a thing that is bought.
 _SCREEN = (r"(?:my|the|this)\s+(?:(?:computer|laptop|whole|entire|desktop)\s+)?screen\b"
            r"(?!\s+(?:size|protector|saver|time|resolution|brightness|settings?)\b|\s+(?:of|on|from)\s+(?:qwen|(?:my|the|his|her)\s+(?:phone|tv|tablet|watch))\b)")
-_LOOK = r"(?:(?:take|have)\s+(?:a|another)\s+(?:\w+\s+)?look\s+at|look\s+at|see|check|read|explain|describe|view)"
+# "The left side of my screen", "the top right corner of the screen".
+_SIDE = (r"(?:(?:far|upper|lower|top|bottom|left|right|other)[\s-]+(?:hand\s+)?){0,3}"
+         r"(?:side|half|part|corner|edge|middle|cent(?:er|re)|top|bottom|left|right)")
+_SCREEN_SIDE = rf"(?:the\s+)?{_SIDE}\s+of\s+{_SCREEN}"
+_SCREEN = rf"(?:(?:the\s+)?{_SIDE}\s+of\s+)?{_SCREEN}"
+_LOOK = r"(?:(?:take|have)\s+(?:a|another)\s+(?:\w+\s+)?look\s+at|look\s+(?:at|on|in|to)|see|check|read|explain|describe|view)"
 _LOOK_AT_SCREEN = re.compile(
     rf"(?:{_ORDER}|\bdo\s+you\s+){_LOOK}\s+{_SCREEN}"
     rf"|{_ORDER}(?:take|grab|get)\s+(?:a|another|one\s+more)\s+(?:\w+\s+)?screenshot\b", _I)
-_ON_SCREEN = re.compile(rf"\bon\s+{_SCREEN}", _I)
+_ON_SCREEN = re.compile(rf"\b(?:(?:on|in)\s+{_SCREEN}|at\s+{_SCREEN_SIDE})", _I)
 _TELL = re.compile(rf"{_ORDER}(?:{_LOOK}|tell\s+me|translate|summari[sz]e|solve|answer|find|help\s+me)\b", _I)
-_SHOWN_THERE = re.compile(r"\b(?:errors?|messages?|warnings?|text|code|pop-?ups?|dialogs?|windows?)\b", _I)
+_SHOWN_THERE = re.compile(r"\b(?:errors?|messages?|warnings?|text|code|pop-?ups?|dialogs?|windows?"
+                          r"|images?|pictures?|photos?|videos?|pages?|websites?|browsers?|documents?|stor(?:y|ies)|emails?|charts?|tables?|persons?|characters?)\b", _I)
+_SOMEONE = re.compile(r"\b(?:he|she|him|her|his|they)\b", _I)
+_AGAIN = re.compile(
+    rf"{_ORDER}(?:try|look|check|read|see|describe)(?:\s+(?:at\s+)?(?:it|that|this|them|there))?\s+(?:again|once\s+more|one\s+more\s+time)\b"
+    r"(?!\s+(?:later|tomorrow|tonight|when|in\s+(?:a|an|\w+)\s+\w+))"
+    rf"|{_ORDER}(?:take|have)\s+another\s+(?:\w+\s+)?look\b|^\W*(?:and|(?:what|how)\s+about)\s+now\W*$", _I)
 _NO_LOOK = re.compile(
     r"\bhow\s+(?:do|can|could|would|should|did)\s+(?:i|you|we)\b"
     r"|\b(?:don'?t|do\s+not|never|not|without|stop|quit|no\s+need)\b[^,;]*$"
@@ -149,15 +160,24 @@ def names_the_screen(text: str) -> bool:
         asked = found or there
         if asked is None or _LATER.search(part[asked.end():]) or _TAKEN_BACK.search(" ".join([part[asked.start():], *parts[at + 1:]])):
             continue
-        if found is not None and not _NO_LOOK.search(part[:found.start()] + " ") and not _REPORTED.search(part[:found.start()]):
+        if found is not None:
+            if _NO_LOOK.search(part[:found.start()] + " ") or _REPORTED.search(part[:found.start()]):
+                continue
             return True
-        if there is None or _NO_LOOK.search(part[:there.start()]):
+        if _NO_LOOK.search(part[:there.start()]):
             continue
         # "There's an error on my screen. What does it mean?"
-        asked_next = bool(_SHOWN_THERE.search(part)) and any(p.rstrip().endswith("?") and points_back(p) for p in parts[at + 1:])
+        asked_next = bool(_SHOWN_THERE.search(part)) and any(
+            p.rstrip().endswith("?") and (points_back(p) or tries_again(p) or _SOMEONE.search(p)) for p in parts[at + 1:])
         if part.rstrip().endswith("?") or _QUESTION.search(part) or _TELL.search(part) or asked_next:
             return True
     return False
+
+
+def tries_again(text: str) -> bool:
+    """"Can you try again?", "and now?": while they talk of the screen that
+    means the screen as it is now."""
+    return bool(_AGAIN.search(text.replace("’", "'")))
 
 
 def points_back(text: str) -> bool:

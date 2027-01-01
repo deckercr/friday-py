@@ -1,4 +1,6 @@
-from app.speech import FenceFilter, ToolCallFilter, to_speech
+import pytest
+
+from app.speech import FenceFilter, NoteFilter, ToolCallFilter, strip_notes, to_speech
 
 
 def _run(deltas):
@@ -93,3 +95,34 @@ def test_tool_call_filter_leaves_other_angle_brackets_alone():
     out, dropped = _strip_tool_calls(["If a < b and b ", "> c then a < c. <b>bold</b>"])
     assert out == "If a < b and b > c then a < c. <b>bold</b>"
     assert not dropped
+
+
+NOTE = "[After looking at their file]"
+
+
+@pytest.mark.parametrize("text, kept", [
+    (NOTE + " Thing One flew a kite.", " Thing One flew a kite."),
+    ("[Your answer about their file is not shown here.] Yes.", " Yes."),
+    ("It is a cat. [Looking at the screen again] It is black.", "It is a cat.  It is black."),
+    ("Dear [Name], [your full address here]", "Dear [Name], [your full address here]"),
+    ("See [read the file here](https://example.com/file).", "See [read the file here](https://example.com/file)."),
+    ("Use prices[0] and [1, 2].", "Use prices[0] and [1, 2]."),
+    ("An open [bracket about looking at a file", "An open [bracket about looking at a file"),
+    ("[looking at the file\nnext line]", "[looking at the file\nnext line]"),
+])
+def test_notes_to_herself_are_left_out(text, kept):
+    for size in (1, 3, 1000):
+        notes = NoteFilter()
+        pieces = [notes.feed(text[i:i + size]) for i in range(0, len(text), size)]
+        assert "".join([*pieces, notes.flush()]) == kept
+    assert strip_notes(text) == kept
+
+
+def test_a_note_in_code_is_code():
+    code = f"{NOTE} Here:\n```python\nprint('{NOTE}')\n```\nDone."
+    assert strip_notes(code) == f" Here:\n```python\nprint('{NOTE}')\n```\nDone."
+
+
+def test_a_long_bracket_is_not_waited_for():
+    notes = NoteFilter()
+    assert notes.feed("[looking at the file " + "x" * 400).startswith("[looking")

@@ -48,7 +48,7 @@ from app.pictures import CleanPicture
 from app.screen import ScreenAsks
 from app.llm import LlmInterrupted, LlmRefused, LlmUnavailable, ToolCall
 from app.looking import (
-    LOOK_ON_SECONDS, STUB, apart_from_questions, asks_for_change, asks_on, changes_something, looks, names_a_file, names_a_picture, names_the_screen, points_back,
+    LOOK_ON_SECONDS, STUB, apart_from_questions, asks_for_change, asks_on, changes_something, looks, names_a_file, names_a_picture, names_the_screen, points_back, tries_again,
     without_pictures,
 )
 from app.conscience import Conscience
@@ -73,11 +73,11 @@ from app.memory.visibility import Visibility, visible_layers
 from app.sentence_chunker import SentenceChunker
 from app.shortvoice import ShortVoices
 from app.skills import MUTE_ANSWER, MUTE_BARE, MUTE_ORDER, MUTING, QWEN, WAYS_OF_TALKING, is_check, skill_lines, skills_for, talk_skills
-from app.speech import FenceFilter, ToolCallFilter, strip_tool_calls, to_speech
+from app.speech import FenceFilter, NoteFilter, ToolCallFilter, strip_notes, strip_tool_calls, to_speech
 from app.enrolment import SENTENCES, STOPPED_TEXT, Enrolment, on_screen, parse_command, split_to_read
 from app.tools import ToolBox, ToolContext
 from app.truth import (
-    CLAIM_NOTE, NOT_DONE_TEXT, NOT_MADE_TEXT, PROMISE_NOTE, TRUTH_NOTE, UNCHECKED_TEXT, WORK_NOTE, WORK_TEXT, TruthCheck,
+    CLAIM_NOTE, LOOK_NOTE as LOOK_CLAIM_NOTE, NO_LOOK_TEXT, NOT_DONE_TEXT, NOT_MADE_TEXT, PROMISE_NOTE, TRUTH_NOTE, UNCHECKED_TEXT, WORK_NOTE, WORK_TEXT, TruthCheck,
 )
 from app.tools.clock import now_line
 from app.tools.levels import EXPIRES_SECONDS, Proposal
@@ -522,14 +522,21 @@ class VoiceSession:
         self.last_guest_id: int | None = None
         self._looked_at: float | None = None
         self._asked_of_picture: float | None = None  # last given or named
+        self._of_screen = False  # the last she looked at was the screen
 
-    def looked(self, how: str) -> None:
+    def looked(self, how: str, of_screen: bool | None = None) -> None:
         """She just spoke of a picture: "anew" when it was given or named,
         "on" when they asked on about it, "" when it was only still there."""
+        if of_screen is not None:
+            self._of_screen = of_screen
         if how == "anew":
             self._asked_of_picture = self._clock()
         if how:
             self._looked_at = self._clock()
+
+    def wants_new_screen(self, text: str) -> bool:
+        """"Try again" in a talk about the screen: as it is now, not as it was."""
+        return self._of_screen and self.since_look() is not None and tries_again(text)
 
     def since_look(self) -> float | None:
         """None: no talk about a picture goes on, or it has for long enough."""
@@ -1316,7 +1323,7 @@ class _Session:
                 why = "transcript unfinished"
             elif wants_correction(text):
                 why = "transcript is a correction"
-            elif names_the_screen(text):
+            elif self._asks_for_screen(text):
                 why = "transcript asks for the screen"
             else:
                 draft.confirmed.set_result(text)
@@ -1381,6 +1388,9 @@ class _Session:
             return None
         return task
 
+    def _asks_for_screen(self, text: str) -> bool:
+        return names_the_screen(text) or self._voice_session.wants_new_screen(text)
+
     def _maybe_draft(self, stream: TurnStream) -> None:
         """Draft the reply when the open stream has gone quiet for
         QUICK_SILENCE_SECONDS and its words sound finished: from the current
@@ -1422,7 +1432,7 @@ class _Session:
                 t is not None and self._enrolment.wants_draft_blocked(t)
                 for t in (accurate, fast)):
             return
-        if any(done and t is not None and (wants_correction(t) or names_the_screen(t))
+        if any(done and t is not None and (wants_correction(t) or self._asks_for_screen(t))
                for done, t in ((accurate_done, accurate), (fast_done, fast))):
             return
         logger.info("turn %d drafted after %.2f s silence (%s)", stream.turn_id,
@@ -2412,7 +2422,8 @@ GONE_NOTE = (
 )
 PICTURE_WORDS_NOTE = (
     "You can't see the pictures and documents from earlier now, and what you said about them isn't shown. If they ask about one, don't "
-    "guess: say they can ask about 'the picture' or 'the document' to have you look again."
+    "guess, and don't say that you looked, are looking or will look: nothing is there to see now. Say they can ask about 'the picture' or "
+    "'the document' to have you look again, or say 'look at my screen' for the screen as it is now."
 )
 OTHERS_NOTE = (
     "A file waits above the message field, but it was added while somebody else was talking, so you don't see it. Only if "
@@ -2421,6 +2432,11 @@ OTHERS_NOTE = (
 SCREEN_NOTE = (
     "One of them is the user's screen: it comes whole and then, if it is large, in close-ups. Read small text from the close-ups, and say "
     "so when you can't make it out; never guess it."
+)
+NEW_SCREEN_SECONDS = 30.0
+OLD_SCREEN_NOTE = (
+    "The picture of the screen is from a while ago, as it says, and the screen may look different by now. If what they ask about isn't in "
+    "it, or may have changed, say how old the picture is and that they can say 'look at my screen' for a new one."
 )
 LOOK_FAILED_TEXT = "I can't open that right now."
 NO_TOOLS_NOTE = (
@@ -2440,8 +2456,10 @@ def _is_shot(file) -> bool:
     return isinstance(file, Picture) and file.shot
 
 
-def _screen_parts(shot: Picture) -> list[dict]:
-    return [*_picture_parts(shot.png, "The user's screen"),
+def _screen_parts(shot: Picture, age: float) -> list[dict]:
+    minutes = max(1, round(age / 60))
+    when = "just now" if age < NEW_SCREEN_SECONDS else "a minute ago" if minutes == 1 else f"{minutes} minutes ago"
+    return [*_picture_parts(shot.png, f"The user's screen, {when}"),
             *(part for where, png in shot.closer for part in _picture_parts(png, f"Closer, {where}"))]
 
 
@@ -2521,7 +2539,7 @@ def _generate_and_synthesize(
                   mute=lambda what, muted: result_queue.put(("mute", (what, muted), None)),
                   back=truth.back if truth is not None else ctx.back, show=lambda pages: to_see.extend(pages))
     schemas = (tools.schemas(ctx.typed, ctx.looking) or None) if tools is not None else None
-    fences = FenceFilter()
+    fences, notes = FenceFilter(), NoteFilter()
     chunker = SentenceChunker(min_words=MIN_SPOKEN_WORDS)
     spoken: list[str] = []
     # Everything the model wrote, code included, for the archive: one list of
@@ -2536,6 +2554,7 @@ def _generate_and_synthesize(
             result_queue.put(("mind", what, None))
 
     caught = False
+    claimed_look = False  # once already, and was told
     # One sentence's voice at a time: a filler and the first real sentence
     # never interleave on result_queue.
     voice_lock = threading.Lock()
@@ -2552,6 +2571,8 @@ def _generate_and_synthesize(
             if kind is not None:
                 if kind == "claim":
                     logger.info("truth check caught a change claim no tool made")
+                elif kind == "look":
+                    logger.info("truth check caught a look she didn't take")
                 elif kind == "work":
                     logger.info("truth check caught a claim about Qwen Code nothing backs")
                 else:
@@ -2565,6 +2586,16 @@ def _generate_and_synthesize(
             with voice_lock:
                 voice(sentence, "sentence", "audio")
                 spoken.append(sentence)
+
+    def heed(text: str) -> None:
+        """Speak it, unless a note to herself before it claims a look she didn't take."""
+        nonlocal caught
+        if truth is not None and any(map(truth.claims_look, notes.found)):
+            logger.info("truth check caught a look she didn't take, in a note")
+            truth.caught += 1
+            caught = "look"
+            return
+        speak(chunker.feed(text))
 
     def voice(sentence: str, kind: str, audio_kind: str) -> None:
         """Announce the sentence with its first piece's sample rate, then pass
@@ -2675,20 +2706,20 @@ def _generate_and_synthesize(
             if thinking and not text:
                 doing("answering")
             text.append(delta)
-            speak(chunker.feed(fences.feed(tool_calls.feed(delta))))
+            heed(notes.feed(fences.feed(tool_calls.feed(delta))))
             if cancel.is_set():
                 return False, []
             if caught:
                 return False, []
-        speak(chunker.feed(fences.feed(tool_calls.flush())))
+        heed(notes.feed(fences.feed(tool_calls.flush())))
         if not caught:
-            speak(chunker.feed(fences.flush()))
+            heed(notes.feed(fences.flush()) + notes.flush())
         if not caught:
             remainder = chunker.flush()
             speak([remainder] if remainder else [])
         if caught:
             return False, []
-        return tool_calls.dropped and len(spoken) == spoken_before, calls
+        return (tool_calls.dropped or bool(notes.found)) and len(spoken) == spoken_before, calls
 
     def may_run(tool) -> bool:
         """A draft runs a state-changing tool only once the turn commits."""
@@ -2764,13 +2795,13 @@ def _generate_and_synthesize(
     def stop_caught_round(messages: list) -> None:
         """A round was stopped by the truth check: what was spoken stays as the
         round's text (code blocks too are dropped), with fresh splitters."""
-        nonlocal chunker, fences, caught
-        note = {"claim": CLAIM_NOTE, "work": WORK_NOTE}.get(caught, TRUTH_NOTE)
+        nonlocal chunker, fences, notes, caught
+        note = {"claim": CLAIM_NOTE, "work": WORK_NOTE, "look": LOOK_CLAIM_NOTE}.get(caught, TRUTH_NOTE)
         close_stream()
         said = " ".join(spoken[spoken_before_round:])
         rounds[-1] = [said] if said else []
         chunker = SentenceChunker(min_words=MIN_SPOKEN_WORDS)
-        fences = FenceFilter()
+        fences, notes = FenceFilter(), NoteFilter()
         caught = False
         if said:
             messages.append({"role": "assistant", "content": said})
@@ -2778,13 +2809,13 @@ def _generate_and_synthesize(
             lead.append({"role": "system", "content": note})
 
     def say_unchecked(kind) -> None:
-        text = {"claim": NOT_MADE_TEXT, "work": WORK_TEXT}.get(kind, UNCHECKED_TEXT)
+        text = {"claim": NOT_MADE_TEXT, "work": WORK_TEXT, "look": NO_LOOK_TEXT}.get(kind, UNCHECKED_TEXT)
         speak([text], check=False)
         rounds.append([text])
 
     def done() -> None:
         stop_filler()
-        written = _join_rounds([strip_tool_calls("".join(text)) for text in rounds])
+        written = _join_rounds([strip_notes(strip_tool_calls("".join(text))) for text in rounds])
         result_queue.put(("done", (list(spoken), written), None))
 
     try:
@@ -2821,11 +2852,12 @@ def _generate_and_synthesize(
                 kind = caught
                 # The retry thinks: it must look it up or own up, not guess again.
                 think = True
-                force_tool = kind not in ("claim", "work")
+                force_tool = kind not in ("claim", "work", "look")
                 stop_caught_round(messages)
-                if offer is None:
+                if offer is None or kind == "look" and claimed_look:
                     say_unchecked(kind)
                     break
+                claimed_look = kind == "look"
                 round_no += 1
                 continue
             if calls and offer is not None and not thinking and not isinstance(choice, dict) \
@@ -3175,12 +3207,15 @@ async def _handle_utterance(
         looked_at: list = []
         look = ""  # see VoiceSession.looked
         screen = names_the_screen(transcript)
+        known = typed or (identity.tier == STRONG and identity.speaker_id is not None and identity.source != "no_prints")
         if shelf is not None:
             given = [p for p in map(lambda i: shelf.get(device, i), files) if p is not None] if typed \
                 else shelf.waiting_for(device, identity.speaker_id)
             lost = len(given) < len(files)
             others = not typed and len(shelf.waiting(device)) > len(given)
             kept = shelf.shown_to(device, identity.speaker_id)
+            screen = screen or (not given and known and screen_asks is not None and voice_session is not None
+                                and voice_session.wants_new_screen(transcript))
             old_shots = [p for p in kept if _is_shot(p)][:-1]
             kept = [p for p in kept if p not in old_shots]  # an older screen would only confuse her
             named = names_a_picture(transcript) or any(isinstance(f, Document) for f in given + kept) and names_a_file(transcript)
@@ -3198,7 +3233,6 @@ async def _handle_utterance(
         if screen and not change:
             if not await commit():  # a backstop: these words are never drafted
                 return None
-            known = typed or (identity.tier == STRONG and identity.speaker_id is not None and identity.source != "no_prints")
             if not known or screen_asks is None:
                 await _speak_fixed(websocket, tts, NO_SCREEN_TEXT if known else SCREEN_UNKNOWN_TEXT)
                 return None
@@ -3289,7 +3323,7 @@ async def _handle_utterance(
             tools = tools.without("read_pages").without("find_in_file")  # nothing is left to look up
         shots = [f for f in looked_at if _is_shot(f)]
         shown_pictures = [*(part for f in looked_at if not isinstance(f, Document) and f not in shots for part in _picture_parts(f.png)),
-                          *(part for f in shots for part in _screen_parts(f)),
+                          *(part for f in shots for part in _screen_parts(f, shelf.age(f))),
                           *(part for label, png in drawn for part in _picture_parts(png, label))]
         messages = [*with_calls(seen), {"role": "user", "content": transcript if not shown_pictures else [
             *shown_pictures, {"type": "text", "text": transcript}]}]
@@ -3334,7 +3368,8 @@ async def _handle_utterance(
             logger.info("skills loaded: %s", ", ".join(sk.name for sk in skills))
         about_pictures = None
         if looking:
-            about_pictures = "\n\n".join([*([LOOK_NOTE] if shown_pictures else []), *([SCREEN_NOTE] if shots else []), *([READ_NOTE] if documents else [])])
+            about_pictures = "\n\n".join([*([LOOK_NOTE] if shown_pictures else []), *([SCREEN_NOTE] if shots else []),
+                                           *([OLD_SCREEN_NOTE] if any(shelf.age(f) >= NEW_SCREEN_SECONDS for f in shots) else []), *([READ_NOTE] if documents else [])])
         elif screen or change and (given and typed or names_a_picture(transcript) or named or after_picture and points_back(transcript)):
             about_pictures = CANT_LOOK_NOTE
         elif any(getattr(m, "pictures", False) for m in seen):
@@ -3403,7 +3438,7 @@ async def _handle_utterance(
             if look:  # talk that only came along doesn't keep it
                 shelf.show(device, using, identity.speaker_id)
             if voice_session is not None:
-                voice_session.looked(look)
+                voice_session.looked(look, of_screen=any(map(_is_shot, looked_at or given)))
             given = []
             if new:
                 await websocket.send_text(encode(FilesMessage(ids=new)))

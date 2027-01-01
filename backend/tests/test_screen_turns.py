@@ -12,7 +12,7 @@ from app.looking import STUB
 from app.pictures import CleanPicture
 from app.screen import ScreenAsks, screen_router
 from app.server import (
-    CANT_LOOK_NOTE, LOOK_NOTE, NO_SCREEN_TEXT, SCREEN_FILLER, SCREEN_NOTE, SCREEN_UNKNOWN_TEXT,
+    CANT_LOOK_NOTE, LOOK_NOTE, NO_LOOK_TEXT, NO_SCREEN_TEXT, OLD_SCREEN_NOTE, SCREEN_FILLER, SCREEN_NOTE, SCREEN_UNKNOWN_TEXT,
 )
 from tests.test_picture_turns import (  # noqa: F401 - fixtures among them
     CARRIE, CHANGING, PNG, RICK, STRANGER, Family, PictureArchive, app, box, clock, give, kinds, pictures_in, ran, shelf, system_of,
@@ -89,7 +89,7 @@ def check_looked(llm, told):
     assert kinds(told).count("screen") == 1
     call = llm.calls[0]
     assert pictures_in(call) == [PNG + b"whole1", PNG + b"tl", PNG + b"br"]
-    assert words_in(call) == ["The user's screen:", "Closer, top left:", "Closer, bottom right:", LOOK]
+    assert words_in(call) == ["The user's screen, just now:", "Closer, top left:", "Closer, bottom right:", LOOK]
     assert LOOK_NOTE in system_of(call) and SCREEN_NOTE in system_of(call)
     assert not set(_tool_names(llm.tools[0])) & set(CHANGING)
     (files,) = [m for kind, m in told if kind == "files"]
@@ -334,3 +334,106 @@ def test_what_she_says_first_is_no_sentence_of_her_answer(shelf):
         laptop.typed(ws, "What does that say?")
     heard = [m["content"] for m in llm.calls[1] if m["role"] == "assistant"]
     assert len(heard) == 1 and "One of the keys" in heard[0] and "Two" not in heard[0]
+
+
+LEFT = "Can you look on the left side of the screen, the Cat in the Hat story. What were Thing One and Thing Two Bumping on the wall in the hall?"
+WHO = "Hey Friday, can you look at the left side of the screen again and tell who the person in the image is and what he has in his hand."
+TRY_AGAIN = "Sorry, that is incorrect. I think you pulled that from your memory. Can you please try again?"
+COLOR = ("The image in on the left side of my screen is in the browser. The character is a specific color that would not be a normal color "
+         "for someone's skin. Can you try again?")
+
+
+def whole_ones(llm) -> list[list[bytes]]:
+    return [[p for p in pictures_in(call) if b"whole" in p] for call in llm.calls]
+
+
+def test_the_talk_that_kept_looking_at_an_old_screen(shelf, clock):
+    """2027-01-01: one picture was taken, and three questions later she still looked at it."""
+    llm = ScriptedToolLlm([SAID], ["Kites."], ["Nobody."], ["Nobody."], ["It is Yoda."])
+    laptop = Laptop(llm, shelf)
+    with laptop.client.websocket_connect(TRAY) as ws:
+        for words, pause in ((LOOK, 212), (LEFT, 1343), (WHO, 130), (TRY_AGAIN, 198), (COLOR, 0)):
+            assert "screen" in kinds(laptop.typed(ws, words)), words
+            clock.now += pause
+    assert whole_ones(llm) == [[PNG + b"whole%d" % n] for n in range(1, 6)]
+
+
+def test_try_again_takes_none_when_the_talk_isnt_of_the_screen(shelf):
+    llm = ScriptedToolLlm(["A cat."], ["A dog."], ["Seven."])
+    laptop = Laptop(llm, shelf)
+    with laptop.client.websocket_connect(TRAY) as ws:
+        laptop.typed(ws, "What is it?", give(shelf))
+        laptop.typed(ws, "Try again.")
+        assert pictures_in(llm.calls[1]) == [PNG]
+    with Laptop(ScriptedToolLlm(["Five."], ["Six."]), shelf).client.websocket_connect(TRAY) as ws:
+        laptop.typed(ws, "Pick a number.")
+        laptop.typed(ws, "Try again.")
+    assert laptop.tickets == []
+
+
+def test_try_again_after_a_file_given_since_is_about_the_file(shelf):
+    llm = ScriptedToolLlm([SAID], ["A cat."], ["A dog."])
+    laptop = Laptop(llm, shelf)
+    with laptop.client.websocket_connect(TRAY) as ws:
+        laptop.typed(ws, LOOK)
+        laptop.typed(ws, "What is it?", give(shelf))
+        laptop.typed(ws, "Try again.")
+    assert len(laptop.tickets) == 1 and PNG in pictures_in(llm.calls[2])
+
+
+def test_a_voice_she_isnt_sure_of_gets_no_new_one_by_trying_again(shelf):
+    llm = ScriptedToolLlm([SAID], ["I can't tell."])
+    laptop = Laptop(llm, shelf, stt=ScriptedStt(LOOK, "Try again."), **voices(RICK, IN_BETWEEN))
+    with laptop.client.websocket_connect(TRAY) as ws:
+        laptop.spoken(ws)
+        assert said(laptop.spoken(ws)) == ["I can't tell."]  # an ordinary turn
+    assert len(laptop.tickets) == 1
+
+
+def test_try_again_about_the_screen_is_never_drafted(shelf):
+    llm = FakeLlm([SAID])
+    laptop = Laptop(llm, shelf, stt=TextStt("Can you try again?"), partial_stt=FixedPartialStt("Can you try again?"), **voices(RICK))
+    with laptop.client.websocket_connect(TRAY) as ws:
+        laptop.typed(ws, LOOK)
+        _stream_start(ws, 1)
+        ws.send_bytes(_pcm(1000, VOICED))
+        _send_chunks(ws, 0, 26, gap=0.005)
+        assert _next_message(ws)["type"] == "turn_end"
+        told = laptop.read(ws)
+    assert kinds(told).count("screen") == 1 and whole_ones(llm) == [[PNG + b"whole1"], [PNG + b"whole2"]]
+
+
+def test_she_is_told_how_old_the_picture_is(shelf, clock):
+    llm = ScriptedToolLlm([SAID], ["The second says so."])
+    laptop = Laptop(llm, shelf)
+    with laptop.client.websocket_connect(TRAY) as ws:
+        laptop.typed(ws, LOOK)
+        clock.now += 100
+        assert "screen" not in kinds(laptop.typed(ws, "What does the second line say?"))
+    first, second = llm.calls
+    assert "just now" in words_in(first)[0] and OLD_SCREEN_NOTE not in system_of(first)
+    assert words_in(second)[0] == "The user's screen, 2 minutes ago:" and OLD_SCREEN_NOTE in system_of(second)
+
+
+def test_a_look_she_only_claims_is_stopped(shelf, box):
+    llm = ScriptedToolLlm(["[After looking at their file] They were bumping kites."], ["I've looked at your screen, and it was kites."])
+    laptop = Laptop(llm, shelf, tools=box)
+    with laptop.client.websocket_connect(TRAY) as ws:
+        told = laptop.typed(ws, "What were Thing One and Thing Two bumping?")
+    assert said(told) == [NO_LOOK_TEXT] and "looking" not in json.dumps(told[-1][1])
+
+
+def test_she_may_answer_without_claiming_a_look(shelf, box):
+    llm = ScriptedToolLlm(["I've looked at your screen, and it was kites."], ["In the book they fly kites in the hall."])
+    laptop = Laptop(llm, shelf, tools=box)
+    with laptop.client.websocket_connect(TRAY) as ws:
+        told = laptop.typed(ws, "What were Thing One and Thing Two bumping?")
+    assert said(told) == ["In the book they fly kites in the hall."]
+
+
+def test_a_note_never_reaches_the_chat_when_she_did_look(shelf):
+    llm = ScriptedToolLlm(["[After looking at their screen] It is a browser."])
+    laptop = Laptop(llm, shelf)
+    with laptop.client.websocket_connect(TRAY) as ws:
+        told = laptop.typed(ws, LOOK)
+    assert said(told) == [SCREEN_FILLER, "It is a browser."] and told[-1][1]["written"].strip() == "It is a browser."

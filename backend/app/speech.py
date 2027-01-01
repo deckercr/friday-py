@@ -63,6 +63,61 @@ def strip_tool_calls(text: str) -> str:
     return f.feed(text) + f.flush()
 
 
+# A note to herself, like those in her history: "[After looking at their file]".
+_NOTE = re.compile(r"(?=.*\b(?:files?|documents?|pictures?|photos?|images?|screens?|screenshots?)\b)"
+                   r"(?=.*\b(?:look(?:ed|ing)?|shown|see(?:ing|n)?|read(?:ing)?|view(?:ed|ing)?|check(?:ed|ing)?|examin\w+)\b)", re.IGNORECASE)
+_LONGEST_NOTE = 200
+
+
+class NoteFilter:
+    """Drops notes in brackets about looking at a file from the stream; other
+    brackets and links stay. `found` keeps what was dropped."""
+
+    def __init__(self):
+        self._pending = ""  # from a "[" on, until it is clear what it is
+        self.found: list[str] = []
+
+    def feed(self, delta: str) -> str:
+        text, self._pending = self._pending + delta, ""
+        return self._scan(text, final=False)
+
+    def flush(self) -> str:
+        text, self._pending = self._pending, ""
+        return self._scan(text, final=True)
+
+    def _scan(self, text: str, final: bool) -> str:
+        out, at = [], 0
+        while (start := text.find("[", at)) != -1:
+            out.append(text[at:start])
+            inside = re.compile(r"[^\[\]\n]*").match(text, start + 1)
+            end, at = inside.end(), start
+            if end == len(text) and not final and end - start <= _LONGEST_NOTE:
+                break
+            closed = text[end:end + 1] == "]"
+            if closed and end + 1 == len(text) and not final:
+                break  # a link's address may follow
+            if closed and end - start <= _LONGEST_NOTE and text[end + 1:end + 2] != "(" and _NOTE.match(inside[0]):
+                self.found.append(inside[0])
+                at = end + 1
+                continue
+            out.append("[")
+            at = start + 1
+        else:
+            return "".join([*out, text[at:]])
+        self._pending = text[at:]
+        return "".join(out)
+
+
+def strip_notes(text: str) -> str:
+    """The same for a whole reply; code stays as it is."""
+    def without(part: str) -> str:
+        notes = NoteFilter()
+        return notes.feed(part) + notes.flush()
+    parts = re.split(r"(^[ \t]*(`{3,}|~{3,}).*?(?:^[ \t]*\2|\Z))", text, flags=re.DOTALL | re.MULTILINE)
+    # Each fenced block comes as itself and its marker.
+    return "".join(without(part) if n % 3 == 0 else part if n % 3 == 1 else "" for n, part in enumerate(parts))
+
+
 class FenceFilter:
     """Drops fenced code blocks (``` or ~~~, three or more) from the stream.
 

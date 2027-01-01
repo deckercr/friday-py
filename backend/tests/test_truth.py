@@ -294,3 +294,25 @@ def test_only_her_own_muting_is_a_claim_while_she_reads(sentence, claim):
     truth = TruthCheck(["What does this say?"])
     truth.reads_picture = True
     assert truth.check(sentence) == claim
+
+
+@pytest.mark.parametrize("sentence, caught", [
+    ("After looking at their file, it says kites.", True), ("I've looked at your screen again.", True), ("Looking at your screen, it's a cat.", True),
+    ("I can see your screen.", True), ("I just checked the picture and it's Yoda.", True), ("On your screen I see a browser.", True),
+    ("I looked at the document, and the rent is due Friday.", True), ("From the picture, I can see it's a dog.", True),
+    ("I can't see your screen right now.", False), ("I haven't looked at the picture.", False), ("Let me look at your screen.", False),
+    ("Say look at my screen and I'll look at it.", False), ("If I looked at your screen, I could tell.", False),
+    ("Shall I look at your screen?", False), ("I looked at your screen earlier.", False), ("Looking at the weather, take a coat.", False),
+    ("You can see the picture in the chat.", False), ("I see what you mean.", False), ("I only see the screen when you ask.", False),
+])
+def test_she_cant_say_she_looked_when_she_didnt(sentence, caught):
+    truth = TruthCheck([])
+    assert (truth.check(sentence) == "look") is caught
+    truth.reads_picture = True
+    assert truth.check(sentence) != "look"
+
+
+def test_what_qwen_code_did_with_files_is_no_look_of_hers():
+    truth = TruthCheck([])
+    truth.about_work = True
+    assert truth.check("I read the file it changed.") != "look"
