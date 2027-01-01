@@ -12,6 +12,8 @@ from app.memory.corrections import (
     CORRECTION_MAX_TOKENS,
     CORRECTION_SYSTEM_PROMPT,
     CorrectionOutcome,
+    CorrectionPlan,
+    ForgetOp,
     build_correction_request,
     is_deictic_forget,
     parse_correction,
@@ -22,7 +24,7 @@ from app.memory.extraction import AddOp
 from app.memory.prompt import strip_code
 from app.memory.recall import CORE_LIMIT
 from app.memory.store import Fact, Store
-from app.memory.visibility import visible_layers
+from app.memory.visibility import Visibility
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +34,27 @@ FORGET_MESSAGE_MIN_SIMILARITY = 0.75
 RECENT_EXCHANGES = 2
 CORRECTION_TIMEOUT_SECONDS = 20  # the server waits this long for a correction
 QUERY_MAX_CHARS = 500
+
+
+def _only_writable(plan: CorrectionPlan, offered: dict[int, Fact],
+                   writable: frozenset[str]) -> CorrectionPlan:
+    """Drop adds, fixes and moves that touch a layer this speaker may not write."""
+    def ok(layer: str | None) -> bool:
+        if layer in writable:
+            return True
+        logger.info("correction dropped: layer not allowed")
+        return False
+
+    adds = [a for a in plan.adds if ok(a.owner_layer)]
+    fixes = [f for f in plan.fixes if ok(offered[f.fact_id].owner_layer)]
+    moves = [m for m in plan.moves
+             if ok(offered[m.fact_id].owner_layer) and ok(m.to_layer)]
+    forget = plan.forget
+    if forget is not None:
+        forget = ForgetOp(tuple(i for i in forget.fact_ids
+                                if i not in offered or ok(offered[i].owner_layer)),
+                          forget.terms)
+    return CorrectionPlan(forget, adds, fixes, moves)
 
 
 class Corrector:
@@ -49,6 +72,7 @@ class Corrector:
 
     def correct(
         self, speaker_id: int, conversation_id: int | None, request: str, recent: list[dict],
+        *, vis: Visibility, writable: frozenset[str],
         should_stop: Callable[[], bool] = lambda: False,
     ) -> CorrectionOutcome:
         """should_stop is passed to the model request and checked before anything is
@@ -58,7 +82,8 @@ class Corrector:
         started = time.monotonic()
         try:
             return self._correct(
-                speaker_id, conversation_id, request, recent, started, should_stop
+                speaker_id, conversation_id, request, recent, started, should_stop,
+                vis, writable,
             )
         except Exception as exc:
             logger.warning(
@@ -69,9 +94,9 @@ class Corrector:
 
     def _correct(
         self, speaker_id: int, conversation_id: int | None, request: str, recent: list[dict],
-        started: float, should_stop: Callable[[], bool],
+        started: float, should_stop: Callable[[], bool], vis: Visibility,
+        writable: frozenset[str],
     ) -> CorrectionOutcome:
-        vis = visible_layers(speaker_id)
         offered: dict[int, Fact] = {}
         for fact in self._store.core_facts(vis, CORE_LIMIT):
             offered.setdefault(fact.id, fact)
@@ -112,6 +137,7 @@ class Corrector:
                     op.subject.name, op.subject.relationship
                 )
         plan = plan_correction(ops, speaker_id, offered, people, subject_ids)
+        plan = _only_writable(plan, offered, writable)
 
         outcome = CorrectionOutcome(attempted=True)
         if should_stop():

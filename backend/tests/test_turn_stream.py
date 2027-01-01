@@ -174,3 +174,21 @@ def test_sounds_finished_rejects_ellipsis_and_fillers():
     for text in ["I had a...", "I was thinking and", "So um.", "Tell me about the.",
                  "Did you hear me", "", "   "]:
         assert not sounds_finished(text), text
+
+
+@pytest.mark.parametrize("text", [
+    "Yes.", "yes", "Yeah", "Yep!", "No.", "Nope", "Confirm", "confirmed.", "Do it.",
+    "Go ahead", "Okay", "OK.", "O.K.", "Sure.", "Undo that", "Undo.", "Put it back.",
+    "Go on", "Why?",
+])
+def test_a_lone_answer_word_sounds_finished(text):
+    from app.turn_stream import is_answer
+    assert is_answer(text)
+    assert sounds_finished(text)
+
+
+@pytest.mark.parametrize("text", ["Thank you", "Yes and", "Confirm the", "Why don't we"])
+def test_other_unpunctuated_words_do_not_count_as_answers(text):
+    from app.turn_stream import is_answer
+    assert not is_answer(text)
+    assert not sounds_finished(text)

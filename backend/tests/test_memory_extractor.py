@@ -482,3 +482,101 @@ def test_live_turn_log_names_the_conversation(store, caplog):
     with caplog.at_level("INFO"):
         make_worker(store, llm, activity=activity).run_once()
     assert f"extraction yielded to a live turn (conversation {cid})" in caplog.text
+
+
+def make_person(pool, name, family):
+    with pool.connection() as conn:
+        return conn.execute(
+            "INSERT INTO people (name, relationship, family) VALUES (%s, 'friend', %s) RETURNING id",
+            (name, family),
+        ).fetchone()[0]
+
+
+def mixed_conversation(store, turns):
+    """turns: (speaker, user, assistant, confirmed, no_extract)."""
+    cid = store.start_conversation(PRIMARY_PERSON_ID, "tray", NOW)
+    for speaker, user, assistant, confirmed, no_extract in turns:
+        store.add_turn(cid, speaker, user, assistant, NOW, confirmed=confirmed, no_extract=no_extract)
+    store.end_conversation(cid)
+    return cid
+
+
+def test_unconfirmed_and_no_extract_exchanges_are_skipped(pool, store):
+    cid = mixed_conversation(store, [
+        (PRIMARY_PERSON_ID, "keepme one", "ok", True, False),
+        (PRIMARY_PERSON_ID, "unsure two", "ok", False, False),
+        (PRIMARY_PERSON_ID, "private three", "ok", True, True),
+    ])
+    llm = FakeLlm(ops())
+    make_worker(store, llm).run_once()
+    request = llm.calls[0][1][0]["content"]
+    assert "keepme one" in request and "unsure two" not in request and "private three" not in request
+    assert row(pool, "SELECT extracted_at FROM conversations WHERE id = %s", cid)[0] is not None
+
+
+def test_window_with_no_eligible_pairs_just_advances(pool, store):
+    cid = mixed_conversation(store, [(PRIMARY_PERSON_ID, "unsure", "ok", False, False)])
+    llm = FakeLlm(ops())
+    make_worker(store, llm).run_once()
+    assert llm.calls == []
+    through, at = row(pool, "SELECT extracted_through, extracted_at FROM conversations WHERE id = %s", cid)
+    assert through is not None and at is not None
+
+
+def test_each_speaker_is_extracted_with_their_own_exchanges_and_visibility(pool, store):
+    sam = make_person(pool, "Sam", True)
+    add_fact(pool, "Rick keeps a rickzebra secret.", owner=PRIMARY_PERSON_ID)
+    add_fact(pool, "Sam keeps a samzebra secret.", owner=sam)
+    mixed_conversation(store, [
+        (PRIMARY_PERSON_ID, "rick says hello", "hi", True, False),
+        (sam, "sam says hello", "hi", True, False),
+    ])
+    llm = FakeLlm(ops())
+    make_worker(store, llm).run_once()
+    assert len(llm.calls) == 2
+    first, second = (c[1][0]["content"] for c in llm.calls)
+    assert "rick says hello" in first and "sam says hello" not in first
+    assert "rickzebra" in first and "samzebra" not in first
+    assert "sam says hello" in second and "rick says hello" not in second
+    assert "samzebra" in second and "rickzebra" not in second
+
+
+def test_guest_household_add_is_filed_private(pool, store):
+    guest = make_person(pool, "Gus", False)
+    mixed_conversation(store, [(guest, "i like gusberries", "ok", True, False)])
+    llm = FakeLlm(ops({
+        "op": "add", "text": "The user likes gusberries.",
+        "subject": {"name": "user"}, "layer": "household",
+    }))
+    make_worker(store, llm).run_once()
+    assert row(pool, "SELECT owner_layer, owner_person_id FROM memories WHERE text LIKE '%%gusberries%%'") \
+        == ("person", guest)
+
+
+def test_guest_cannot_update_a_household_fact(pool, store):
+    guest = make_person(pool, "Gus", False)
+    fid = add_fact(pool, "The household owns a cat named Tom.", layer="household", core=True)
+    mixed_conversation(store, [(guest, "the cat is gone", "oh", True, False)])
+    llm = FakeLlm(ops({"op": "update", "fact_id": fid, "text": "The household has no cat."}))
+    make_worker(store, llm).run_once()
+    assert row(pool, "SELECT text FROM memories WHERE id = %s", fid)[0] == "The household owns a cat named Tom."
+
+
+def test_interrupted_second_speaker_writes_nothing_for_the_window(pool, store):
+    sam = make_person(pool, "Sam", True)
+    cid = mixed_conversation(store, [
+        (PRIMARY_PERSON_ID, "rick fact", "ok", True, False),
+        (sam, "sam fact", "ok", True, False),
+    ])
+
+    class SecondInterrupts(FakeLlm):
+        def complete(self, system, messages, max_tokens, should_stop=None):
+            self.calls.append(messages)
+            if len(self.calls) == 2:
+                raise LlmInterrupted()
+            return ops({"op": "add", "text": "The user likes tea.", "subject": {"name": "user"}, "layer": "private"})
+
+    llm = SecondInterrupts()
+    assert make_worker(store, llm).run_once() is True
+    assert row(pool, "SELECT count(*) FROM memories WHERE text LIKE '%%tea%%'")[0] == 0
+    assert row(pool, "SELECT extracted_at FROM conversations WHERE id = %s", cid)[0] is None

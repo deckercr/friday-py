@@ -317,3 +317,17 @@ def test_forget_does_not_warn_for_a_few(store, pool, caplog):
     with caplog.at_level("WARNING"):
         store.forget(1, VIS, [], ["new job"], T0, 0.75)
     assert caplog.text == ""
+
+
+def test_forget_blanks_only_the_speakers_exchanges_in_a_shared_conversation(store, pool):
+    with pool.connection() as conn:
+        other = conn.execute(
+            "INSERT INTO people (relationship) VALUES ('family') RETURNING id"
+        ).fetchone()[0]
+    cid = store.start_conversation(1, "tray", T0)
+    mine, _ = store.add_turn(cid, 1, "my new job is secret", "ok", T0)
+    theirs, _ = store.add_turn(cid, other, "my new job is exciting", "ok", T0 + timedelta(seconds=5))
+    result = store.forget(1, VIS, [], ["new job"], T0, 0.75)
+    assert mine in result.message_ids and theirs not in result.message_ids
+    assert message(pool, mine)[0] is None
+    assert message(pool, theirs)[0] == "my new job is exciting"

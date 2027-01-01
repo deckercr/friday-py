@@ -48,6 +48,7 @@ class EmbedWorker:
         A plain EmbeddingUnavailable (server unreachable, timeout, 5xx) propagates
         and marks nothing, so the whole batch is retried on a later pass."""
         self._store.close_idle(self._clock() - timedelta(seconds=self._idle_seconds))
+        self._store.purge_unknown(self._clock() - timedelta(days=7))
         return self._embed_batch("messages") + self._embed_batch("memories")
 
     def _embed_batch(self, table: str) -> int:

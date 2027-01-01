@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Callable
 from app.llm import ToolCall
 
 if TYPE_CHECKING:
+    from app.identity import TurnIdentity
     from app.voiceid import VoiceMatch
 
 logger = logging.getLogger(__name__)
@@ -35,6 +36,8 @@ class ToolContext:
     # Blocking (<= 1 s) look at this turn's voice match; None = not confirmed.
     speaker: Callable[[], "VoiceMatch | None"] | None = None
     session: object | None = None  # the VoiceSession
+    # This turn's TurnIdentity (who is speaking, at which tier); None = unknown.
+    identity: Callable[[], "TurnIdentity | None"] | None = None
     # A state-changing handler calls this right before its write; False means
     # the call was already given up on and it must write nothing.
     may_write: Callable[[], bool] = lambda: True

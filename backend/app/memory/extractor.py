@@ -30,7 +30,8 @@ from app.memory.extraction import (
     resolve_add,
 )
 from app.memory.recall import CORE_LIMIT
-from app.memory.store import FactUpdate, Store
+from app.identity import GUEST, STRONG, TurnIdentity, writable_layers
+from app.memory.store import FactUpdate, NewFact, Store
 from app.memory.visibility import visible_layers
 
 logger = logging.getLogger(__name__)
@@ -41,6 +42,7 @@ OUTAGE_RETRY_SECONDS = 60
 INVALID_RETRY_SECONDS = 300  # times the attempt number
 EXTRACT_EMBED_TIMEOUT_SECONDS = 10.0
 QUERY_MAX_CHARS = 500
+_DONE = object()
 
 
 class ExtractionWorker:
@@ -99,10 +101,82 @@ class ExtractionWorker:
             return True
         started = time.monotonic()
         finished = len(messages) < 2 * WINDOW_EXCHANGES
-        vis = visible_layers(job.speaker_id)
 
-        user_text = "\n".join(m.content for m in messages if m.role == "user" and m.content.strip())
-        query = (user_text or "\n".join(m.content for m in messages)).strip()[:QUERY_MAX_CHARS]
+        # Only confirmed exchanges, and never ones that used private recall,
+        # are read; each speaker's are read alone, with that speaker's view.
+        groups: dict[int, list] = {}
+        for m in messages:
+            if m.confirmed and not m.no_extract:
+                groups.setdefault(m.speaker_id, []).append(m)
+        people = self._store.list_people()
+        planned = []  # (identity, vis, offered, ops, known_names)
+        for speaker_id, group in groups.items():
+            info = self._store.person_info(speaker_id)
+            if info is None:
+                logger.warning("Skipped extraction of a speaker with no person row (conversation %d)", cid)
+                continue
+            identity = TurnIdentity(speaker_id, STRONG if info.family else GUEST, info.name, info.family, "scored")
+            vis = visible_layers(speaker_id, identity.tier, identity.family)
+            outcome = self._plan_group(job, now, identity, vis, group, people)
+            if outcome is _DONE:
+                return True
+            if outcome is not None:
+                planned.append(outcome)
+
+        adds, updates = [], []
+        for identity, offered, group_ops, known_names in planned:
+            allowed = writable_layers(identity)
+            seen = {normalize(f.text) for f in offered.values()}
+            for op in group_ops:
+                if isinstance(op, UpdateOp):
+                    old = offered[op.fact_id]
+                    if old.owner_layer not in allowed:
+                        logger.warning(
+                            "Dropped an extraction operation (update): the speaker may not change that layer"
+                        )
+                        continue
+                    if old.owner_layer == "friday" and not friday_update_allowed(
+                        old.text, op.text, known_names
+                    ):
+                        logger.warning(
+                            "Dropped an extraction operation (update): it would put a person "
+                            "into one of Friday's own facts"
+                        )
+                        continue
+                    updates.append(FactUpdate(op.fact_id, op.text))
+                    continue
+                assert isinstance(op, AddOp)
+                key = normalize(op.text)
+                if key in seen:
+                    continue
+                seen.add(key)
+                person_id = None
+                if op.subject.kind == "person":
+                    person_id = self._store.find_or_create_person(op.subject.name, op.subject.relationship)
+                fact = resolve_add(op, identity.speaker_id, person_id, known_names)
+                if fact.owner_layer not in allowed:
+                    if "person" not in allowed:
+                        logger.warning("Dropped an extraction operation (add): the speaker may not file there")
+                        continue
+                    fact = NewFact("person", identity.speaker_id, fact.subject_person_id, fact.text, fact.core)
+                adds.append(fact)
+
+        added, updated = self._store.apply_extraction(
+            cid, messages[-1].id, adds, updates, finished
+        )
+        logger.info(
+            "extracted conversation %d (messages %d-%d): %d added, %d updated in %d ms",
+            cid, messages[0].id, messages[-1].id, added, updated,
+            (time.monotonic() - started) * 1000,
+        )
+        return True
+
+    def _plan_group(self, job, now, identity, vis, group, people):
+        """One speaker's model call. Returns (identity, offered, ops, known_names),
+        _DONE if the window must stop (yielded, deferred or invalid), or None."""
+        cid = job.conversation_id
+        user_text = "\n".join(m.content for m in group if m.role == "user" and m.content.strip())
+        query = (user_text or "\n".join(m.content for m in group)).strip()[:QUERY_MAX_CHARS]
         related = []
         try:
             if query:
@@ -120,7 +194,7 @@ class ExtractionWorker:
         except EmbeddingUnavailable as exc:
             self._store.defer_extraction(cid, now + timedelta(seconds=OUTAGE_RETRY_SECONDS))
             logger.warning("Extraction of conversation %d deferred, embedder unavailable: %s", cid, exc)
-            return True
+            return _DONE
         core = self._store.core_facts(vis, CORE_LIMIT)
         # Earlier windows' facts may not be embedded yet; offer them so they aren't added twice.
         shown = {f.id for f in (*core, *related)}
@@ -128,9 +202,8 @@ class ExtractionWorker:
             f for f in self._store.conversation_facts(cid, vis, CONVERSATION_FACT_LIMIT)
             if f.id not in shown
         ]
-        people = self._store.list_people()
 
-        request = build_request(job.started_at.astimezone().date(), messages, core, related, people)
+        request = build_request(job.started_at.astimezone().date(), group, core, related, people)
         try:
             text = self._llm.complete(
                 EXTRACTION_SYSTEM_PROMPT,
@@ -140,55 +213,22 @@ class ExtractionWorker:
             )
         except LlmInterrupted:
             logger.info("extraction yielded to a live turn (conversation %d)", cid)
-            return True
+            return _DONE
         except LlmUnavailable as exc:
             self._store.defer_extraction(cid, now + timedelta(seconds=OUTAGE_RETRY_SECONDS))
             logger.warning("Extraction of conversation %d deferred, model unavailable: %s", cid, exc)
-            return True
+            return _DONE
 
         offered = {f.id: f for f in (*core, *related)}
         try:
-            ops = parse_operations(text, set(offered))
+            group_ops = parse_operations(text, set(offered))
         except ExtractionOutputInvalid as exc:
-            return self._invalid(cid, now, f"{exc}; output length {len(text)}")
-
+            self._invalid(cid, now, f"{exc}; output length {len(text)}")
+            return _DONE
         # Every name in the reply counts before any add is filed, so a
         # friday-layer fact can't slip past a person introduced later.
-        known_names = [p.name for p in people if p.name] + reply_names(ops)
-        seen = {normalize(f.text) for f in offered.values()}
-        adds, updates = [], []
-        for op in ops:
-            if isinstance(op, UpdateOp):
-                old = offered[op.fact_id]
-                if old.owner_layer == "friday" and not friday_update_allowed(
-                    old.text, op.text, known_names
-                ):
-                    logger.warning(
-                        "Dropped an extraction operation (update): it would put a person "
-                        "into one of Friday's own facts"
-                    )
-                    continue
-                updates.append(FactUpdate(op.fact_id, op.text))
-                continue
-            assert isinstance(op, AddOp)
-            key = normalize(op.text)
-            if key in seen:
-                continue
-            seen.add(key)
-            person_id = None
-            if op.subject.kind == "person":
-                person_id = self._store.find_or_create_person(op.subject.name, op.subject.relationship)
-            adds.append(resolve_add(op, job.speaker_id, person_id, known_names))
-
-        added, updated = self._store.apply_extraction(
-            cid, messages[-1].id, adds, updates, finished
-        )
-        logger.info(
-            "extracted conversation %d (messages %d-%d): %d added, %d updated in %d ms",
-            cid, messages[0].id, messages[-1].id, added, updated,
-            (time.monotonic() - started) * 1000,
-        )
-        return True
+        known_names = [p.name for p in people if p.name] + reply_names(group_ops)
+        return identity, offered, group_ops, known_names
 
     def _invalid(self, cid: int, now: datetime, detail: str) -> bool:
         gave_up = self._store.record_extraction_failure(

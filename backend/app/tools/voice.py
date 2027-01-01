@@ -56,8 +56,9 @@ def _known_match(ctx: ToolContext) -> VoiceMatch:
 
 def voice_tools(prints, levels, people_name: Callable[[int], str | None],
                 clock: Callable[[], float] = time.time) -> list[Tool]:
-    def level_line(levels_for) -> str:
-        whose = "your own" if levels_for.own else "the household's"
+    def level_line(levels_for, name: str | None = None) -> str:
+        whose = ((f"{name}'s own" if name else "your own") if levels_for.own
+                 else "the household's")
         return f"Levels ({whose}): strong {levels_for.strong:.2f}, in-between {levels_for.between:.2f}."
 
     def status(args: dict, ctx: ToolContext) -> str:
@@ -66,6 +67,13 @@ def voice_tools(prints, levels, people_name: Callable[[int], str | None],
             return ("I couldn't get a voice result for this turn. "
                     f"Using the household's levels: strong {levels.household().strong:.2f}, "
                     f"in-between {levels.household().between:.2f}.")
+        note = ""
+        if match.reason == "too_short" and ctx.session is not None:
+            earlier = getattr(ctx.session, "previous_voice", None)
+            before = earlier(120) if earlier is not None else None
+            if before is not None and before.known and before.best_person_id is not None:
+                match = before
+                note = "This turn was too short to score; from your last scored turn: "
         if not match.known or match.best_person_id is None:
             household = levels.household()
             if match.reason == "scored" and match.best_score is not None:
@@ -75,8 +83,12 @@ def voice_tools(prints, levels, people_name: Callable[[int], str | None],
             return (f"{heard} Using the household's levels: strong {household.strong:.2f}, "
                     f"in-between {household.between:.2f}.")
         pid = match.best_person_id
-        name = people_name(pid) or match.best_name or "you"
-        parts = [f"This turn: {name}, {_pct(match.best_score)} match."]
+        # The stored name first (it may have changed since the prints were read);
+        # only the matched speaker's own name is ever shown.
+        stored = people_name(pid) or match.best_name
+        name = stored or "you"
+        parts = [f"{note}{name}, {_pct(match.best_score)} match." if note
+                 else f"This turn: {name}, {_pct(match.best_score)} match."]
         average = levels.recent_average(pid)
         if average is not None:
             parts.append(f"Recent average {_pct(average)}.")
@@ -85,12 +97,12 @@ def voice_tools(prints, levels, people_name: Callable[[int], str | None],
             parts.append("Samples: " + "; ".join(
                 f"{mic}: {anchors} readings, {learned} learned"
                 for mic, (anchors, learned) in sorted(counts.items())) + ".")
-        parts.append(level_line(levels.for_person(pid)))
+        parts.append(level_line(levels.for_person(pid), stored))
         floor = levels.floor(pid)
         if floor is None:
             parts.append("No other voice measured yet.")
         else:
-            parts.append(f"The highest another voice reached against you is {floor:.2f}.")
+            parts.append(f"The highest another voice reached against {stored or 'you'} is {floor:.2f}.")
         ranges = []
         for level, label in (("strong", "strong"), ("between", "in-between")):
             lo, hi = allowed_range(levels, pid, level)
@@ -111,7 +123,8 @@ def voice_tools(prints, levels, people_name: Callable[[int], str | None],
                 f"{_LEVEL_LABEL[r.level]} {r.new_value:.2f} back to {r.old_value:.2f}"
                 for r in moved) + (f" (made {_when(last[0].at)[2:]})" if last[0].at else "") + ".")
         else:
-            parts.append("No level changes of yours to undo.")
+            parts.append(f"{stored} has no level changes to undo." if stored
+                         else "No level changes of yours to undo.")
         return " ".join(parts)
 
     def start_enrolment(args: dict, ctx: ToolContext) -> str:

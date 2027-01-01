@@ -88,10 +88,11 @@ def prints_with_people(pool, person2):
 
 
 def test_floor_counts_only_strong_rows_of_someone_else(levels, scores, prints_with_people):
-    scores(best=1, best_score=0.70, others={2: 0.41})
-    scores(best=1, best_score=0.40, others={2: 0.48})
-    scores(best=2, best_score=0.80, others={1: 0.30})
-    assert levels.floor(2) == pytest.approx(0.41)
+    p2 = prints_with_people[1]
+    scores(best=1, best_score=0.70, others={p2: 0.41})
+    scores(best=1, best_score=0.40, others={p2: 0.48})
+    scores(best=p2, best_score=0.80, others={1: 0.30})
+    assert levels.floor(p2) == pytest.approx(0.41)
     assert levels.floor(1) == pytest.approx(0.30)
     assert levels.household_floor() == pytest.approx(0.41)
 

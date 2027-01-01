@@ -11,6 +11,8 @@ import pytest
 from fastapi import WebSocketDisconnect
 from fastapi.testclient import TestClient
 
+from app.identity import BETWEEN, STRONG, IdentityCarry, TurnIdentity
+from app.memory.visibility import Visibility, visible_layers
 from app.server import MAX_HISTORY_MESSAGES, MAX_UTTERANCE_BYTES, _handle_utterance, create_app
 
 
@@ -45,13 +47,13 @@ class FakeLlm:
         self._deltas = deltas
         self.calls = []
 
-    def generate(self, history, should_stop=None, tools=None, tool_choice=None):
+    def generate(self, history, should_stop=None, tools=None, tool_choice=None, think=False):
         self.calls.append(_model_view(history))
         yield from self._deltas
 
 
 class FakeLlmThatFails:
-    def generate(self, history, should_stop=None, tools=None, tool_choice=None):
+    def generate(self, history, should_stop=None, tools=None, tool_choice=None, think=False):
         raise RuntimeError("model failed")
         yield  # pragma: no cover - unreachable; makes this a generator function
 
@@ -66,7 +68,7 @@ class LlmThatFailsFirstCallOnly:
         self.calls = []
         self._call_count = 0
 
-    def generate(self, history, should_stop=None, tools=None, tool_choice=None):
+    def generate(self, history, should_stop=None, tools=None, tool_choice=None, think=False):
         self._call_count += 1
         self.calls.append(_model_view(history))
         if self._call_count == 1:
@@ -109,7 +111,7 @@ class LlmThatBlocksMidStreamOnFirstCall:
         self.mid_stream_reached = threading.Event()
         self.release_mid_stream = threading.Event()
 
-    def generate(self, history, should_stop=None, tools=None, tool_choice=None):
+    def generate(self, history, should_stop=None, tools=None, tool_choice=None, think=False):
         self.call_count += 1
         call_number = self.call_count
         yield "First. "
@@ -491,7 +493,7 @@ class LlmUnavailableOnce:
         self._deltas = deltas
         self.calls = []
 
-    def generate(self, history, should_stop=None, tools=None, tool_choice=None):
+    def generate(self, history, should_stop=None, tools=None, tool_choice=None, think=False):
         self.calls.append(_model_view(history))
         if len(self.calls) == 1:
             raise LlmUnavailable("connection refused")
@@ -695,18 +697,20 @@ def _wait_until(predicate, timeout=5.0):
 class FakeArchive:
     def __init__(self):
         self.calls = []
+        self.identities = []
 
-    def record_turn(self, session, user_text, assistant_text, forgotten=False,
-                    interrupted=False, at=None):
+    def record_turn(self, session, identity, user_text, assistant_text, forgotten=False,
+                    interrupted=False, at=None, no_extract=False):
         self.calls.append(("record", session.client, user_text, assistant_text))
+        self.identities.append(identity)
 
     def end_session(self, session):
         self.calls.append(("end", session.client))
 
 
 class FailingArchive:
-    def record_turn(self, session, user_text, assistant_text, forgotten=False,
-                    interrupted=False, at=None):
+    def record_turn(self, session, identity, user_text, assistant_text, forgotten=False,
+                    interrupted=False, at=None, no_extract=False):
         raise RuntimeError("database down")
 
     def end_session(self, session):
@@ -812,8 +816,8 @@ class SlowArchive:
         self.delay = delay
         self.calls = []
 
-    def record_turn(self, session, user_text, assistant_text, forgotten=False,
-                    interrupted=False, at=None):
+    def record_turn(self, session, identity, user_text, assistant_text, forgotten=False,
+                    interrupted=False, at=None, no_extract=False):
         time.sleep(self.delay)
         self.calls.append(("record", user_text))
 
@@ -856,11 +860,11 @@ class FakeRecall:
     def __init__(self):
         self.calls = []
 
-    def recall(self, speaker_id, utterance, exclude_conversation_id):
+    def recall(self, vis, utterance, exclude_conversation_id):
         from app.memory.recall import RecallResult
         from app.memory.store import Fact
 
-        self.calls.append((speaker_id, utterance, exclude_conversation_id))
+        self.calls.append((vis, utterance, exclude_conversation_id))
         fact = Fact(
             id=1, text=f"remembered {len(self.calls)}", owner_layer="friday", core=True,
             similarity=None,
@@ -914,10 +918,10 @@ class RecallThatBreaks:
 class ConversationArchive(FakeArchive):
     """Assigns conversation 42 on the first recorded turn, like the real archive."""
 
-    def record_turn(self, session, user_text, assistant_text, forgotten=False,
-                    interrupted=False, at=None):
+    def record_turn(self, session, identity, user_text, assistant_text, forgotten=False,
+                    interrupted=False, at=None, no_extract=False):
         session.conversation_id = 42
-        super().record_turn(session, user_text, assistant_text, forgotten, interrupted)
+        super().record_turn(session, identity, user_text, assistant_text, forgotten, interrupted)
 
 
 def _system_entries(call):
@@ -1017,15 +1021,15 @@ def test_cached_core_facts_are_kept_per_speaker():
     gate = RecallGate(RecallThatBreaks(then="fail"))
 
     async def turns():
-        first = await gate.memory_block(1, "hi", None)
-        other_speaker = await gate.memory_block(2, "hi", None)
-        same_speaker = await gate.memory_block(1, "hi", None)
+        first = await gate.memory_block(visible_layers(1), "hi", None)
+        other_speaker = await gate.memory_block(visible_layers(2), "hi", None)
+        same_speaker = await gate.memory_block(visible_layers(1), "hi", None)
         return first, other_speaker, same_speaker
 
     first, other_speaker, same_speaker = asyncio.run(turns())
-    assert IDENTITY in first
-    assert other_speaker is None
-    assert IDENTITY in same_speaker
+    assert IDENTITY in first.text
+    assert other_speaker.text is None
+    assert IDENTITY in same_speaker.text
 
 
 def test_without_recall_the_history_is_unchanged():
@@ -1045,8 +1049,6 @@ def test_without_recall_the_history_is_unchanged():
 
 
 def test_recall_excludes_the_current_conversation():
-    from app.memory.archive import PRIMARY_PERSON_ID
-
     recall = FakeRecall()
     archive = ConversationArchive()
     client = TestClient(create_app(FakeStt(), FakeTts(), FakeLlm(["Hi."]), archive, recall=recall))
@@ -1055,8 +1057,8 @@ def test_recall_excludes_the_current_conversation():
         assert _wait_until(lambda: any(c[0] == "record" for c in archive.calls))
         _one_turn(ws)
     assert recall.calls == [
-        (PRIMARY_PERSON_ID, "hello world", None),
-        (PRIMARY_PERSON_ID, "hello world", 42),
+        (visible_layers(1), "hello world", None),
+        (visible_layers(1), "hello world", 42),
     ]
 
 
@@ -1068,7 +1070,7 @@ def test_turn_is_marked_busy_while_the_model_answers():
     class BusyCheckingLlm(FakeLlm):
         saw_busy = False
 
-        def generate(self, history, should_stop=None, tools=None, tool_choice=None):
+        def generate(self, history, should_stop=None, tools=None, tool_choice=None, think=False):
             BusyCheckingLlm.saw_busy = activity.busy()
             yield from super().generate(history)
 
@@ -1108,7 +1110,8 @@ class FakeCorrector:
         self.delay = delay
         self.calls = []
 
-    def correct(self, speaker_id, conversation_id, request, recent, should_stop=None):
+    def correct(self, speaker_id, conversation_id, request, recent, should_stop=None, **kw):
+        self.kwargs = kw
         self.calls.append((speaker_id, conversation_id, request, list(recent)))
         if self.delay:
             time.sleep(self.delay)
@@ -1123,12 +1126,14 @@ class FormArchive:
     def __init__(self, first_delay=0.0):
         self.first_delay = first_delay
         self.calls = []
+        self.identities = []
 
-    def record_turn(self, session, user_text, assistant_text, forgotten=False,
-                    interrupted=False, at=None):
+    def record_turn(self, session, identity, user_text, assistant_text, forgotten=False,
+                    interrupted=False, at=None, no_extract=False):
         if self.first_delay and not self.calls:
             time.sleep(self.first_delay)
         self.calls.append(("record", user_text, forgotten))
+        self.identities.append(identity)
 
     def end_session(self, session):
         self.calls.append(("end",))
@@ -1278,9 +1283,9 @@ def test_forget_waits_for_earlier_archive_writes():
     corrector.correct = correct
 
     class OrderedArchive(FormArchive):
-        def record_turn(self, session, user_text, assistant_text, forgotten=False,
-                        interrupted=False, at=None):
-            super().record_turn(session, user_text, assistant_text, forgotten, interrupted)
+        def record_turn(self, session, identity, user_text, assistant_text, forgotten=False,
+                        interrupted=False, at=None, no_extract=False):
+            super().record_turn(session, identity, user_text, assistant_text, forgotten, interrupted)
             order.append(("record", user_text))
 
     archive = OrderedArchive(first_delay=0.3)
@@ -1315,7 +1320,8 @@ class StoppableCorrector:
         self.stopped = threading.Event()
         self.applied = False
 
-    def correct(self, speaker_id, conversation_id, request, recent, should_stop=None):
+    def correct(self, speaker_id, conversation_id, request, recent, should_stop=None, **kw):
+        self.kwargs = kw
         deadline = time.monotonic() + 3
         while time.monotonic() < deadline:
             if should_stop():
@@ -1353,11 +1359,11 @@ def test_failed_correction_clears_cached_core_facts():
 
 def test_corrector_gets_the_conversation_id_of_an_earlier_pending_write():
     class IdArchive(FormArchive):
-        def record_turn(self, session, user_text, assistant_text, forgotten=False,
-                        interrupted=False, at=None):
+        def record_turn(self, session, identity, user_text, assistant_text, forgotten=False,
+                        interrupted=False, at=None, no_extract=False):
             time.sleep(0.2)
             session.conversation_id = 42
-            super().record_turn(session, user_text, assistant_text, forgotten, interrupted)
+            super().record_turn(session, identity, user_text, assistant_text, forgotten, interrupted)
 
     corrector = FakeCorrector()
     client = _correction_app(
@@ -1493,7 +1499,7 @@ class GatedLlm:
         self.finished = False
         self.calls = []
 
-    def generate(self, history, should_stop=None, tools=None, tool_choice=None):
+    def generate(self, history, should_stop=None, tools=None, tool_choice=None, think=False):
         self.calls.append(_model_view(history))
         try:
             yield self.first
@@ -1513,8 +1519,8 @@ class FlagArchive:
         self.calls = []
         self.stamps = []
 
-    def record_turn(self, session, user_text, assistant_text, forgotten=False,
-                    interrupted=False, at=None):
+    def record_turn(self, session, identity, user_text, assistant_text, forgotten=False,
+                    interrupted=False, at=None, no_extract=False):
         self.calls.append(("record", user_text, assistant_text, forgotten, interrupted))
         self.stamps.append(at)
 
@@ -1866,7 +1872,7 @@ def test_cancel_before_the_first_delta_stops_generation():
     class ThinkingLlm:
         """Takes long to write its first word, stopping when asked, like Strata."""
 
-        def generate(self, history, should_stop=None, tools=None, tool_choice=None):
+        def generate(self, history, should_stop=None, tools=None, tool_choice=None, think=False):
             deadline = time.monotonic() + 5
             while time.monotonic() < deadline:
                 if should_stop():
@@ -2232,12 +2238,46 @@ def test_short_wake_turn_that_does_not_name_her_is_dropped(text):
     assert len(stt.seconds) == 1
 
 
-def test_short_follow_up_turn_is_dropped_without_transcribing():
-    stt = RecordingStt("Friday.")
+class NoSpeechStt:
+    """Like Whisper with a no-speech limit: text comes back only when the
+    segment's no-speech probability is under the limit."""
+
+    def __init__(self, text, prob):
+        self.text, self.prob, self.limits = text, prob, []
+
+    def transcribe(self, audio, max_no_speech_prob=None):
+        self.limits.append(max_no_speech_prob)
+        if max_no_speech_prob is not None and self.prob >= max_no_speech_prob:
+            return ""
+        return self.text
+
+
+def test_short_follow_up_that_is_speech_is_kept():
+    stt = NoSpeechStt("Yes.", 0.02)
+    turn_end, transcript, texts = _short_wake_turn(stt, follow_up=True)
+    assert turn_end["dropped"] is False
+    assert transcript == {"type": "transcript", "text": "Yes."}
+    assert stt.limits[0] == 0.15
+
+
+def test_short_follow_up_with_high_no_speech_is_dropped():
+    stt = NoSpeechStt("Yes.", 0.6)
     turn_end, complete, _ = _short_wake_turn(stt, follow_up=True)
     assert turn_end["dropped"] is True
     assert complete["type"] == "response_complete"
-    assert stt.seconds == []
+
+
+@pytest.mark.parametrize("text", ["Thank you.", "thanks", "Thank you"])
+def test_short_follow_up_thank_you_is_dropped(text):
+    stt = NoSpeechStt(text, 0.02)
+    turn_end, complete, _ = _short_wake_turn(stt, follow_up=True)
+    assert turn_end["dropped"] is True
+
+
+def test_short_non_follow_up_yes_is_still_dropped():
+    stt = NoSpeechStt("Yes.", 0.02)
+    turn_end, complete, _ = _short_wake_turn(stt, follow_up=False)
+    assert turn_end["dropped"] is True
 
 
 def test_cancelled_short_wake_turn_is_dropped_without_transcribing():
@@ -2364,7 +2404,7 @@ def test_draft_cancelled_before_commit_sends_nothing():
     cancel = threading.Event()
 
     class CancellingLlm:
-        def generate(self, history, should_stop=None, tools=None, tool_choice=None):
+        def generate(self, history, should_stop=None, tools=None, tool_choice=None, think=False):
             cancel.set()
             yield "Hello there, friend."
 
@@ -2382,7 +2422,7 @@ def test_draft_error_before_commit_commits_then_reports_unless_cancelled():
     cancel = threading.Event()
 
     class CancelThenFail:
-        def generate(self, history, should_stop=None, tools=None, tool_choice=None):
+        def generate(self, history, should_stop=None, tools=None, tool_choice=None, think=False):
             cancel.set()
             raise RuntimeError("boom")
             yield  # pragma: no cover
@@ -2437,7 +2477,7 @@ class HeldLlm:
         self.calls = []
         self.closed_early = 0
 
-    def generate(self, history, should_stop=None, tools=None, tool_choice=None):
+    def generate(self, history, should_stop=None, tools=None, tool_choice=None, think=False):
         self.calls.append(_model_view(history))
         try:
             deadline = time.monotonic() + 5
@@ -3506,13 +3546,14 @@ def test_unknown_voice_sends_null_name():
     assert voice_id["name"] is None and voice_id["score"] == 0.42
 
 
-def test_turn_sounding_like_another_enrolled_person_is_not_archived():
+def test_turn_sounding_like_another_enrolled_person_is_filed_under_them():
     archive = FakeArchive()
     voiceid = FakeVoiceId(_match(person_id=3, score=0.7, name="Sam"))
     with TestClient(_voice_app(voiceid, archive)).websocket_connect("/ws/session?client=tray") as ws:
         _turn_and_voice_id(ws)
     assert _wait_until(lambda: ("end", "tray") in archive.calls)
-    assert [c for c in archive.calls if c[0] == "record"] == []
+    assert [c[2] for c in archive.calls if c[0] == "record"] == ["hello world"]
+    assert [(i.speaker_id, i.tier) for i in archive.identities] == [(3, STRONG)]
 
 
 def test_turn_sounding_like_another_person_still_reaches_the_history():
@@ -3596,18 +3637,15 @@ def _correction_voice_app(voiceid, corrector, archive):
         stt, FakeTts(), FakeLlm(["Hi there."]), archive, corrector=corrector, voiceid=voiceid))
 
 
-def test_another_persons_correction_is_not_run_and_not_archived(caplog):
-    caplog.set_level(logging.INFO)
+def test_another_persons_correction_runs_for_that_person():
     corrector, archive = FakeCorrector(), FormArchive()
     voiceid = FakeVoiceId(_match(person_id=3, score=0.7, name="Sam"))
     with _correction_voice_app(voiceid, corrector, archive).websocket_connect(
             "/ws/session?client=tray") as ws:
         _turn_and_voice_id(ws)
     assert _wait_until(lambda: ("end",) in archive.calls)
-    assert corrector.calls == []
-    assert [c for c in archive.calls if c[0] == "record"] == []
-    assert any("correction skipped: sounded like person 3" in r.getMessage() for r in caplog.records)
-    assert any("turn not archived: sounded like person 3" in r.getMessage() for r in caplog.records)
+    assert [c[0] for c in corrector.calls] == [3]
+    assert [i.speaker_id for i in archive.identities] == [3]
 
 
 def test_the_users_correction_still_runs():
@@ -3619,16 +3657,19 @@ def test_the_users_correction_still_runs():
     assert len(corrector.calls) == 1 and corrector.calls[0][0] == 1
 
 
-def test_correction_runs_when_the_voice_id_is_not_ready(monkeypatch):
+def test_correction_is_skipped_when_the_voice_id_is_not_ready(monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger="app.server")
     monkeypatch.setattr("app.server.VOICE_ID_WAIT_SECONDS", 0.2)
     block = threading.Event()
     corrector, archive = FakeCorrector(), FormArchive()
-    voiceid = FakeVoiceId(_match(person_id=3, score=0.7, name="Sam"), block=block)
+    voiceid = FakeVoiceId(_match(person_id=1, score=0.9), block=block)
     try:
         with _correction_voice_app(voiceid, corrector, archive).websocket_connect(
                 "/ws/session?client=tray") as ws:
             _turn_and_voice_id(ws, wait_for_voice_id=False)
-        assert len(corrector.calls) == 1
+        assert corrector.calls == []
+        assert any("correction skipped: unknown speaker" in r.getMessage()
+                   for r in caplog.records)
     finally:
         block.set()
 
@@ -3819,39 +3860,45 @@ def _recorded(archive):
     return [c[1] for c in archive.calls if c[0] == "record"]
 
 
-def test_short_turn_after_a_known_other_person_is_not_archived():
+def _filed(archive):
+    time.sleep(0.3)
+    return [(i.speaker_id, i.tier) for i in archive.identities]
+
+
+def test_short_turn_after_a_known_other_person_is_filed_as_her_in_between():
     stt = ScriptedStt("tell me a story", "and another one")
     _, archive = _carry_turns(stt, SequenceVoiceId(CARRIE, SHORT))
-    assert _recorded(archive) == []
+    assert _recorded(archive) == ["tell me a story", "and another one"]
+    assert _filed(archive) == [(2, STRONG), (2, BETWEEN)]
 
 
-def test_short_turn_with_no_other_speaker_before_is_archived():
+def test_short_turn_after_the_user_is_filed_as_his_in_between():
     stt = ScriptedStt("tell me a story", "and another one")
     _, archive = _carry_turns(stt, SequenceVoiceId(RICK, SHORT))
-    assert _recorded(archive) == ["tell me a story", "and another one"]
+    assert _filed(archive) == [(1, STRONG), (1, BETWEEN)]
 
 
-def test_unavailable_voiceid_inherits_the_other_speaker():
+def test_unavailable_voiceid_is_the_last_strong_speaker_in_between():
     stt = ScriptedStt("tell me a story", "and another one")
     unavailable = VoiceMatch("unavailable", 3.0, "mic-a")
     _, archive = _carry_turns(stt, SequenceVoiceId(CARRIE, unavailable))
-    assert _recorded(archive) == []
+    assert _filed(archive) == [(2, STRONG), (2, BETWEEN)]
 
 
-def test_known_user_turn_ends_the_carry():
+def test_known_user_turn_moves_the_carry():
     stt = ScriptedStt("tell me a story", "hello again", "and another one")
     _, archive = _carry_turns(stt, SequenceVoiceId(CARRIE, RICK, SHORT))
-    assert _recorded(archive) == ["hello again", "and another one"]
+    assert _filed(archive) == [(2, STRONG), (1, STRONG), (1, BETWEEN)]
 
 
-def test_short_correction_after_another_person_is_skipped_and_never_sees_her_exchange(caplog):
+def test_short_correction_after_another_person_is_skipped(caplog):
     caplog.set_level(logging.INFO, logger="app.server")
     corrector = FakeCorrector()
     stt = ScriptedStt("my secret is blue", "Remember that.")
     _, archive = _carry_turns(stt, SequenceVoiceId(CARRIE, SHORT), corrector=corrector)
     assert corrector.calls == []
-    assert any("correction skipped" in r.getMessage() for r in caplog.records)
-    assert _recorded(archive) == []
+    assert any("correction skipped: between speaker" in r.getMessage() for r in caplog.records)
+    assert _filed(archive) == [(2, STRONG), (2, BETWEEN)]
 
 
 def test_skipped_exchange_is_not_in_the_correctors_recent_history():
@@ -3861,23 +3908,6 @@ def test_skipped_exchange_is_not_in_the_correctors_recent_history():
     assert len(corrector.calls) == 1
     recent = corrector.calls[0][3]
     assert all("secret is blue" not in m["content"] for m in recent)
-
-
-def test_speaker_carry_expires():
-    from app.server import SPEAKER_CARRY_SECONDS, SpeakerCarry
-
-    now = [100.0]
-    carry = SpeakerCarry(clock=lambda: now[0])
-    assert SPEAKER_CARRY_SECONDS == 600
-    assert carry.other_person() is None
-    carry.note(2)
-    now[0] += 599
-    assert carry.other_person() == 2
-    now[0] += 2
-    assert carry.other_person() is None
-    carry.note(2)
-    carry.note(1)
-    assert carry.other_person() is None
 
 
 def _recall_run(identify_match):
@@ -3899,10 +3929,9 @@ def _recall_run(identify_match):
     return recall, llm
 
 
-def test_other_person_turn_gets_no_memory_block():
+def test_other_person_turn_recalls_only_what_they_may_see():
     recall, llm = _recall_run(_match(person_id=3, score=0.7, name="Sam"))
-    assert recall.calls == []
-    assert _system_entries(llm.calls[0]) == []
+    assert [c[0] for c in recall.calls] == [visible_layers(3)]
 
 
 def test_user_turn_still_gets_the_memory_block():
@@ -3940,81 +3969,67 @@ def _late_identify(match, delay):
     return asyncio.ensure_future(finish())
 
 
-def test_draft_turn_identified_as_user_after_recall_is_archived():
-    from app.server import SpeakerCarry
-
-    carry = SpeakerCarry()
-    carry.note(2)
-
-    async def go():
-        pending = await _handle_utterance(
-            RecordingWebSocket(), b"\x00\x00" * 100, FakeStt(), FakeTts(), FakeLlm(["Hi."]),
-            asyncio.Lock(), [], transcript="hello.",
-            identify=_late_identify(_match(person_id=1, score=0.8), 0.2), carry=carry,
-        )
-        return pending
-
-    pending = asyncio.run(go())
-    assert pending.skip_archive is False
-    assert pending.other_person_id is None
-    assert carry.other_person() is None
-
-
-def test_unknown_identify_right_after_another_person_still_inherits():
-    from app.server import SpeakerCarry
-
-    carry = SpeakerCarry()
-    carry.note(2)
+def test_turn_waits_for_a_late_voice_id_before_deciding():
+    carry = IdentityCarry()
+    carry.note(TurnIdentity(2, STRONG, "Carrie", True, "scored"))
 
     async def go():
         return await _handle_utterance(
             RecordingWebSocket(), b"\x00\x00" * 100, FakeStt(), FakeTts(), FakeLlm(["Hi."]),
             asyncio.Lock(), [], transcript="hello.",
-            identify=_late_identify(SHORT, 0.0), carry=carry,
+            identify=_late_identify(_match(person_id=1, score=0.8), 0.2), identity_carry=carry,
         )
 
     pending = asyncio.run(go())
-    assert pending.other_person_id == 2
-    assert pending.skip_archive is True
+    assert (pending.identity.speaker_id, pending.identity.tier) == (1, STRONG)
+    assert carry.last_strong(600).speaker_id == 1
 
 
-def test_late_known_identify_updates_carry():
-    import app.server as server
-
-    server_wait = server.VOICE_ID_WAIT_SECONDS
-    carry = server.SpeakerCarry()
-    carry.note(2)
+def test_short_turn_right_after_another_person_is_her_in_between():
+    carry = IdentityCarry()
+    carry.note(TurnIdentity(2, STRONG, "Carrie", True, "scored"))
 
     async def go():
-        server.VOICE_ID_WAIT_SECONDS = 0.05
-        try:
-            identify = _late_identify(_match(person_id=1, score=0.8), 0.3)
-            server._note_when_known(identify, carry)
-            pending = await _handle_utterance(
-                RecordingWebSocket(), b"\x00\x00" * 100, FakeStt(), FakeTts(),
-                FakeLlm(["Hi."]), asyncio.Lock(), [], transcript="hello.",
-                identify=identify, carry=carry,
-            )
-            assert pending.other_person_id == 2  # not known within the wait
-            assert carry.other_person() == 2
-            await identify
-            await asyncio.sleep(0)
-        finally:
-            server.VOICE_ID_WAIT_SECONDS = server_wait
+        return await _handle_utterance(
+            RecordingWebSocket(), b"\x00\x00" * 100, FakeStt(), FakeTts(), FakeLlm(["Hi."]),
+            asyncio.Lock(), [], transcript="hello.",
+            identify=_late_identify(SHORT, 0.0), identity_carry=carry,
+        )
 
-    asyncio.run(go())
-    assert carry.other_person() is None
+    pending = asyncio.run(go())
+    assert (pending.identity.speaker_id, pending.identity.tier) == (2, BETWEEN)
+
+
+def test_voice_id_later_than_the_wait_is_the_carried_speaker_in_between(monkeypatch):
+    monkeypatch.setattr("app.server.VOICE_ID_WAIT_SECONDS", 0.05)
+    carry = IdentityCarry()
+    carry.note(TurnIdentity(2, STRONG, "Carrie", True, "scored"))
+
+    async def go():
+        identify = _late_identify(_match(person_id=1, score=0.8), 0.3)
+        pending = await _handle_utterance(
+            RecordingWebSocket(), b"\x00\x00" * 100, FakeStt(), FakeTts(),
+            FakeLlm(["Hi."]), asyncio.Lock(), [], transcript="hello.",
+            identify=identify, identity_carry=carry,
+        )
+        await identify
+        return pending
+
+    pending = asyncio.run(go())
+    assert (pending.identity.speaker_id, pending.identity.tier,
+            pending.identity.source) == (2, BETWEEN, "unfinished")
+    assert carry.last_strong(600).speaker_id == 2  # a late voice id never moves the carry
 
 
 def test_forget_that_skips_other_persons_exchange():
     from app.memory.archive import SessionInfo
-    from app.server import TurnRecorder, _SkippedMessage
+    from app.server import TurnRecorder, _Said
 
     history = [
-        {"role": "user", "content": "own question"},
-        {"role": "assistant", "content": "own answer"},
-        _SkippedMessage(role="user", content="her question"),
-        _SkippedMessage(role="assistant", content="her answer"),
+        _Said(role="user", content="own question", speaker_id=1),
+        _Said(role="assistant", content="own answer", speaker_id=1),
+        _Said(role="user", content="her question", speaker_id=2),
+        _Said(role="assistant", content="her answer", speaker_id=2),
     ]
     corrector = FakeCorrector(_outcome(forgot_exchanges=1, forgot_last_exchange=True,
                                        forget_requested=True))
@@ -4053,11 +4068,13 @@ class ScriptedToolLlm:
         self.calls = []
         self.tools = []
         self.choices = []
+        self.thinks = []
 
-    def generate(self, history, should_stop=None, tools=None, tool_choice=None):
+    def generate(self, history, should_stop=None, tools=None, tool_choice=None, think=False):
         self.calls.append([dict(m) for m in history])
         self.tools.append(tools)
         self.choices.append(tool_choice)
+        self.thinks.append(think)
         script = self.rounds.pop(0) if len(self.rounds) > 1 else self.rounds[0]
         yield from script
 
@@ -4298,7 +4315,8 @@ def test_typed_turn_voice_line():
     with client.websocket_connect("/ws/session") as ws:
         _type(ws, "hello")
         _drain_utterance(ws)
-    assert llm.calls[0][0]["content"].endswith("\nVoice ID this turn: typed message, no voice.")
+    assert "\nVoice ID this turn: typed message, no voice.\nSpeaker this turn: " \
+        in llm.calls[0][0]["content"]
 
 
 def _line_match(reason, score=None, person=None, name=None):
@@ -4520,13 +4538,13 @@ def test_follow_up_with_no_speech_past_its_opening_gets_no_early_transcript():
         _send_chunks(ws, 0, UNFINISHED_CHUNKS - 8)
         assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": True}
         assert _next_message(ws)["type"] == "response_complete"
-    assert stt.calls == 0
+    assert stt.calls == 1  # only the short-follow-up check at the end, none early
 
 
 def test_short_follow_up_that_asks_something_does_not_draft(caplog):
     caplog.set_level(logging.INFO, logger="app.server")
     llm = FakeLlm(["Unused."])
-    client = _quick_app(TextStt("Friday, are you there?"), llm,
+    client = _quick_app(NoSpeechStt("Friday, are you there?", 0.6), llm,
                         partial_stt=FixedPartialStt("Friday, are you there?"))
     with client.websocket_connect("/ws/session") as ws:
         _wake_start(ws, follow_up=True)
@@ -5146,6 +5164,53 @@ def test_voice_details_come_from_the_status_tool_for_a_known_voice():
     assert asyncio.run(_voice_details(None, known)) is None
 
 
+class _NamedPrints:
+    def sample_counts(self, pid):
+        return {}
+
+
+class _NamedLevels:
+    def household(self):
+        return Levels(0.50, 0.35, own=False)
+
+    def for_person(self, pid):
+        return Levels(0.50, 0.35, own=True)
+
+    def floor(self, pid):
+        return None
+
+    def recent_average(self, pid):
+        return None
+
+    def recent_changes(self, scopes, hours=24, limit=10):
+        return [], 0
+
+    def last_change(self, scope):
+        return None
+
+
+def test_voice_details_name_the_speaker_by_the_stored_name():
+    from app.server import _voice_details
+    from app.voiceid import VoiceMatch as VM
+    names = {1: "Rick"}
+    box = ToolBox(voice_tools(_NamedPrints(), _NamedLevels(), names.get))
+    rick = VM("scored", 3.0, "yeti", best_person_id=1, best_name=None, best_score=0.75,
+              strong_level=0.50)
+    details = asyncio.run(_voice_details(box, rick))
+    assert details.startswith("This turn: Rick, 75% match.")
+    assert "primary user" not in details
+    names.clear()
+    assert asyncio.run(_voice_details(box, rick)).startswith("This turn: you, 75% match.")
+
+    class Prev:
+        def previous_voice(self, within):
+            return rick
+    short = VM("too_short", 0.3, "yeti")
+    names[1] = "Rick"
+    assert asyncio.run(_voice_details(box, short, Prev())).startswith(
+        "This turn was too short to score; from your last scored turn: Rick, 75% match.")
+
+
 def test_level_intent_proposes_when_asked_to_set_a_level_to_a_number():
     from types import SimpleNamespace
     from app.server import level_intent
@@ -5191,3 +5256,1192 @@ def test_an_unchecked_voice_refusal_is_a_claim():
     assert t.check("I couldn't verify your voice clearly this time.") == "claim"
     t.tried("confirm_match_level")
     assert t.check("I couldn't verify your voice clearly this time.") is None
+
+
+# ---- Privacy by voice, step A: recall, archive and history by identity
+
+NOTHING_PRIVATE = Visibility((), False, True)
+
+
+class PrivateRecall(FakeRecall):
+    """Returns one private (person-layer) fact for a strong speaker, nothing private otherwise."""
+
+    def recall(self, vis, utterance, exclude_conversation_id):
+        from app.memory.store import Fact
+
+        result = super().recall(vis, utterance, exclude_conversation_id)
+        if vis.person_ids:
+            result.facts = [Fact(id=7, text="Rick's secret.", owner_layer="person", core=False,
+                                 similarity=0.9)]
+        return result
+
+
+def _said_pair(question, answer, speaker_id, private):
+    from app.server import _Said
+
+    return [_Said(role="user", content=question, speaker_id=speaker_id, private=private),
+            _Said(role="assistant", content=answer, speaker_id=speaker_id, private=private)]
+
+
+def _direct_turn(match, history=(), recall=None, llm=None, on_commit=None, carry=None):
+    from app.server import RecallGate
+
+    llm = llm or FakeLlm(["Hi."])
+
+    async def go():
+        identify = match if isinstance(match, asyncio.Future) else None
+        if identify is None:
+            identify = asyncio.get_running_loop().create_future()
+            identify.set_result(match)
+        return await _handle_utterance(
+            RecordingWebSocket(), b"\x00\x00" * 100, FakeStt(), FakeTts(), llm, asyncio.Lock(),
+            list(history), gate=RecallGate(recall) if recall is not None else None,
+            transcript="hello.", identify=identify, on_commit=on_commit,
+            identity_carry=carry if carry is not None else IdentityCarry(),
+        )
+
+    return asyncio.run(go()), llm
+
+
+def test_between_turn_gets_no_private_block():
+    recall = PrivateRecall()
+    pending, llm = _direct_turn(_match(person_id=1, score=0.4), recall=recall)
+    assert [c[0] for c in recall.calls] == [NOTHING_PRIVATE]
+    assert pending.identity.tier == BETWEEN and pending.private is False
+    assert all("Rick's secret." not in m["content"] for m in llm.calls[0])
+
+
+def test_voiceid_down_turn_gets_no_private_block():
+    recall = PrivateRecall()
+    pending, llm = _direct_turn(VoiceMatch("unavailable", 3.0, "mic-a"), recall=recall)
+    assert [c[0] for c in recall.calls] == [NOTHING_PRIVATE]
+    assert pending.identity.speaker_id is None and pending.private is False
+
+
+def test_voiceid_going_down_after_a_strong_turn_still_answers_without_private_memories():
+    recall = PrivateRecall()
+    llm = FakeLlm(["Hi there."])
+    stt = ScriptedStt("tell me a story", "and another one")
+    unavailable = VoiceMatch("unavailable", 3.0, "mic-a")
+    _carry_turns(stt, SequenceVoiceId(RICK, unavailable), recall=recall, llm=llm)
+    assert [c[0] for c in recall.calls] == [visible_layers(1), NOTHING_PRIVATE]
+    assert len(llm.calls) == 2
+
+
+def test_strong_turn_with_a_private_fact_is_marked_private():
+    pending, llm = _direct_turn(_match(person_id=1, score=0.8), recall=PrivateRecall())
+    assert pending.identity.tier == STRONG and pending.private is True
+    assert any("Rick's secret." in m["content"] for m in llm.calls[0])
+
+
+def test_a_tool_that_used_private_memories_marks_the_turn():
+    from app.server import RecallGate, VoiceSession
+
+    session = VoiceSession()
+    session.private_used = session.no_extract = True  # left over from an earlier turn
+
+    class MarkingLlm(FakeLlm):
+        def generate(self, history, should_stop=None, tools=None, tool_choice=None, think=False):
+            assert session.private_used is False and session.no_extract is False
+            session.private_used = session.no_extract = True  # what Task 7's tool will do
+            yield from super().generate(history)
+
+    async def go():
+        identify = asyncio.get_running_loop().create_future()
+        identify.set_result(_match(person_id=1, score=0.8))
+        return await _handle_utterance(
+            RecordingWebSocket(), b"\x00\x00" * 100, FakeStt(), FakeTts(), MarkingLlm(["Hi."]),
+            asyncio.Lock(), [], gate=RecallGate(FakeRecall()), transcript="hello.",
+            identify=identify, identity_carry=IdentityCarry(), voice_session=session,
+        )
+
+    pending = asyncio.run(go())
+    assert pending.private is True and pending.no_extract is True
+
+
+def test_other_speaker_does_not_see_private_exchanges():
+    history = [*_said_pair("my secret?", "It's blue.", 1, True),
+               *_said_pair("what time is it?", "Ten.", 1, False)]
+    _, llm = _direct_turn(_match(person_id=2, score=0.8, name="Carrie"), history=history)
+    assert [m["content"] for m in llm.calls[0] if m["role"] != "system"] == [
+        "what time is it?", "Ten.", "hello."]
+
+
+def test_same_speaker_sees_all_own_exchanges():
+    history = [*_said_pair("my secret?", "It's blue.", 1, True),
+               *_said_pair("what time is it?", "Ten.", 1, False)]
+    _, llm = _direct_turn(_match(person_id=1, score=0.8), history=history)  # strong Rick
+    assert [m["content"] for m in llm.calls[0] if m["role"] != "system"] == [
+        "my secret?", "It's blue.", "what time is it?", "Ten.", "hello."]
+
+
+def test_in_between_turn_does_not_see_its_own_private_exchanges():
+    history = [*_said_pair("my secret?", "It's blue.", 1, True),
+               *_said_pair("what time is it?", "Ten.", 1, False)]
+    pending, llm = _direct_turn(_match(person_id=1, score=0.4), history=history)  # in-between Rick
+    assert pending.identity.tier == BETWEEN
+    assert [m["content"] for m in llm.calls[0] if m["role"] != "system"] == [
+        "what time is it?", "Ten.", "hello."]
+    assert pending.private is False
+
+
+def test_turn_that_saw_a_private_exchange_is_marked_private():
+    history = [*_said_pair("my secret?", "It's blue.", 1, True)]
+    pending, _ = _direct_turn(_match(person_id=1, score=0.8), history=history)
+    assert pending.private is True
+    pending, _ = _direct_turn(_match(person_id=1, score=0.8),
+                              history=_said_pair("time?", "Ten.", 1, False))
+    assert pending.private is False
+
+
+def test_private_mark_carries_forward_to_the_next_speaker():
+    class FirstPrivate(PrivateRecall):
+        """Private only on the first recall."""
+
+        def recall(self, vis, utterance, exclude_conversation_id):
+            result = super().recall(vis, utterance, exclude_conversation_id)
+            if len(self.calls) > 1:
+                result.facts = []
+            return result
+
+    llm = FakeLlm(["Hi there."])
+    stt = ScriptedStt("what is my secret", "say that again", "what did he say")
+    _carry_turns(stt, SequenceVoiceId(RICK, RICK, CARRIE), recall=FirstPrivate(), llm=llm)
+    # The second Rick turn recalled nothing private but saw the first exchange,
+    # so it is private too: Carrie sees neither.
+    assert [m["content"] for m in llm.calls[2] if m["role"] != "system"] == ["what did he say"]
+
+
+def test_private_exchange_is_hidden_from_the_next_speaker():
+    llm = FakeLlm(["Hi there."])
+    stt = ScriptedStt("what is my secret", "what did he ask")
+    _carry_turns(stt, SequenceVoiceId(RICK, CARRIE), recall=PrivateRecall(), llm=llm)
+    assert [m["content"] for m in llm.calls[1] if m["role"] != "system"] == ["what did he ask"]
+
+
+def test_turn_is_archived_with_its_identity():
+    archive = FakeArchive()
+    voiceid = FakeVoiceId(_match(person_id=1, score=0.4))
+    with TestClient(_voice_app(voiceid, archive)).websocket_connect("/ws/session?client=tray") as ws:
+        _turn_and_voice_id(ws)
+    assert _wait_until(lambda: archive.identities)
+    identity = archive.identities[0]
+    assert (identity.speaker_id, identity.tier, identity.source) == (1, BETWEEN, "scored")
+
+
+def test_typed_turn_soon_after_a_strong_voice_is_that_speaker():
+    archive = FakeArchive()
+    voiceid = FakeVoiceId(_match(person_id=2, score=0.8, name="Carrie"))
+    with TestClient(_voice_app(voiceid, archive)).websocket_connect("/ws/session?client=tray") as ws:
+        _turn_and_voice_id(ws)
+        _type(ws, "hello")
+        _drain_utterance(ws)
+    assert _wait_until(lambda: len(archive.identities) == 2)
+    assert [(i.speaker_id, i.tier, i.source) for i in archive.identities] == [
+        (2, STRONG, "scored"), (2, STRONG, "typed")]
+
+
+def test_identity_line_in_system_block():
+    llm = ScriptedToolLlm(["Hi."])
+    _direct_turn(_match(person_id=1, score=0.4, name="Rick"), llm=llm)
+    lines = llm.calls[0][0]["content"].split("\n")
+    assert lines[1].startswith("Voice ID this turn: ")
+    assert lines[2] == ("Speaker this turn: probably Rick (not confirmed): no private memories "
+                        "this turn, and memories can't be changed.")
+
+
+def test_draft_waits_for_voice_id_before_recall():
+    from app.server import RecallGate
+
+    seen = []
+    tasks = []
+
+    class CheckingRecall(FakeRecall):
+        def recall(self, vis, utterance, exclude_conversation_id):
+            seen.append((tasks[0].done(), vis))
+            return super().recall(vis, utterance, exclude_conversation_id)
+
+    async def commit(_transcript):
+        pass
+
+    async def go():
+        tasks.append(_late_identify(_match(person_id=1, score=0.8), 0.2))
+        return await _handle_utterance(
+            RecordingWebSocket(), b"\x00\x00" * 100, FakeStt(), FakeTts(), FakeLlm(["Hi."]),
+            asyncio.Lock(), [], gate=RecallGate(CheckingRecall()), transcript="hello.",
+            identify=tasks[0], on_commit=commit, identity_carry=IdentityCarry(),
+        )
+
+    pending = asyncio.run(go())
+    assert seen == [(True, visible_layers(1))]
+    assert pending.identity.tier == STRONG
+
+
+def test_no_voice_id_turns_are_the_admins_at_strong():
+    archive = FakeArchive()
+    recall = FakeRecall()
+    client = TestClient(create_app(FakeStt(), FakeTts(), FakeLlm(["Hi."]), archive, recall=recall))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _one_turn(ws)
+    assert _wait_until(lambda: archive.identities)
+    assert [(i.speaker_id, i.tier) for i in archive.identities] == [(1, STRONG)]
+    assert recall.calls[0][0] == visible_layers(1)
+
+
+def test_history_for_drops_only_other_speakers_private_exchanges():
+    from app.server import history_for
+
+    history = [*_said_pair("a", "b", 1, True), *_said_pair("c", "d", 2, True),
+               *_said_pair("e", "f", 1, False), {"role": "user", "content": "plain"}]
+    assert [m["content"] for m in history_for(history, 2)] == ["c", "d", "e", "f", "plain"]
+    assert [m["content"] for m in history_for(history, None)] == ["e", "f", "plain"]
+
+
+def test_memory_block_private_flag():
+    from app.memory.recall import RecallResult
+    from app.memory.store import Exchange, Fact
+    from app.server import RecallGate
+
+    def fact(layer):
+        return Fact(id=1, text=f"a {layer} fact", owner_layer=layer, core=True, similarity=None)
+
+    class Fixed:
+        def __init__(self, result):
+            self.result = result
+
+        def recall(self, vis, utterance, exclude_conversation_id):
+            return self.result
+
+    snippet = Exchange(conversation_id=1, at=_datetime(2026, 12, 1, tzinfo=_timezone.utc),
+                       user_text="q", assistant_text="a", similarity=0.9)
+    cases = [
+        (RecallResult([fact("friday"), fact("household")], [], []), False),
+        (RecallResult([fact("person")], [], []), True),
+        (RecallResult([], [fact("person")], []), True),
+        (RecallResult([fact("friday")], [], [snippet]), True),
+    ]
+    for result, private in cases:
+        block = asyncio.run(RecallGate(Fixed(result)).memory_block(visible_layers(1), "hi", None))
+        assert block.text is not None and block.private is private
+
+
+def test_archive_tier_names_match_identity():
+    from app import identity
+    from app.memory import archive
+
+    assert (archive.STRONG, archive.GUEST) == (identity.STRONG, identity.GUEST)
+
+
+def test_history_for_none_hides_every_private_exchange_even_unmarked_speaker():
+    from app.server import history_for
+
+    history = [*_said_pair("a", "b", None, True), *_said_pair("c", "d", None, False)]
+    assert [m["content"] for m in history_for(history, None)] == ["c", "d"]
+
+
+def test_between_correction_is_refused_with_the_fixed_line():
+    from app.server import UNCONFIRMED_CORRECTION_NOTE
+
+    corrector = FakeCorrector()
+    llm = FakeLlm(["Ok."])
+    stt = ScriptedStt("my secret is blue", "Remember that.")
+    _carry_turns(stt, SequenceVoiceId(CARRIE, SHORT), corrector=corrector, llm=llm)
+    assert corrector.calls == []
+    assert any(UNCONFIRMED_CORRECTION_NOTE in str(m.get("content"))
+               for m in llm.calls[-1])
+    assert "I'm not sure it's you, so I can't change memories right now." \
+        in UNCONFIRMED_CORRECTION_NOTE
+
+
+def test_strong_correction_passes_identity_to_the_corrector():
+    corrector = FakeCorrector()
+    _carry_turns(ScriptedStt("Remember that I like tea."), SequenceVoiceId(CARRIE),
+                 corrector=corrector)
+    assert corrector.kwargs["writable"] == frozenset({"person", "household"})
+    assert corrector.kwargs["vis"] == visible_layers(2, "strong", True)
+
+
+class _GuestStore:
+    def __init__(self):
+        self.created = []
+
+    def person_info(self, person_id):
+        return None
+
+    def create_guest(self, conversation_id, turn_times):
+        self.created.append((conversation_id, list(turn_times)))
+        return 77
+
+
+class _GuestPrints:
+    def __init__(self):
+        self.calls = []
+
+    def replace_anchors(self, person_id, mic, embeddings, speech_seconds, model):
+        self.calls.append((person_id, mic, len(embeddings), sum(speech_seconds), model))
+
+
+def test_two_unknown_voice_turns_make_a_guest():
+    archive = ConversationArchive()
+    unknown = VoiceMatch(
+        "scored", 3.0, "mic-a", best_person_id=1, best_score=0.05, scores={1: 0.05},
+        embedding=[1.0, 0.0], strong_level=0.5, between_level=0.35,
+    )
+    voiceid = FakeVoiceId(unknown)
+    voiceid.model = "m1"
+    store, prints = _GuestStore(), _GuestPrints()
+    app = create_app(FakeStt(), FakeTts(), FakeLlm(["Hi there."]), archive,
+                     voiceid=voiceid, voiceprints=prints, store=store)
+    with TestClient(app).websocket_connect("/ws/session?client=tray") as ws:
+        _turn_and_voice_id(ws)
+        _turn_and_voice_id(ws)
+        assert _wait_until(lambda: len(prints.calls) == 1)
+    assert prints.calls == [(77, "mic-a", 2, 6.0, "m1")]
+    assert len(store.created) == 1 and store.created[0][0] == 42
+    assert len(store.created[0][1]) == 2
+
+
+# ---- Final-review fixes: carried follow-ups, no_extract and household marks
+
+
+def _rick_carry():
+    from app.identity import TurnIdentity
+
+    carry = IdentityCarry()
+    carry.note(TurnIdentity(1, STRONG, "Rick", True, "scored"))
+    return carry
+
+
+def test_short_yes_after_ricks_private_exchange_sees_that_exchange():
+    recall = PrivateRecall()
+    llm = FakeLlm(["Hi there."])
+    stt = ScriptedStt("what is my secret", "yes")
+    _carry_turns(stt, SequenceVoiceId(RICK, SHORT), recall=recall, llm=llm)
+    assert [c[0] for c in recall.calls] == [visible_layers(1), NOTHING_PRIVATE]
+    assert [m["content"] for m in llm.calls[1] if m["role"] != "system"] == [
+        "what is my secret", "Hi there.", "yes"]
+
+
+def test_carried_short_turn_sees_own_private_but_gets_no_private_recall():
+    history = _said_pair("my secret?", "It's blue.", 1, True)
+    recall = PrivateRecall()
+    pending, llm = _direct_turn(SHORT, history=history, recall=recall, carry=_rick_carry())
+    assert (pending.identity.tier, pending.identity.source) == (BETWEEN, "short")
+    assert [c[0] for c in recall.calls] == [NOTHING_PRIVATE]
+    assert [m["content"] for m in llm.calls[0] if m["role"] != "system"] == [
+        "my secret?", "It's blue.", "hello."]
+    assert pending.private is True  # it saw a private exchange
+
+
+def test_scored_in_between_turn_after_rick_does_not_see_his_private_exchange():
+    llm = FakeLlm(["Hi there."])
+    stt = ScriptedStt("what is my secret", "and again")
+    _carry_turns(stt, SequenceVoiceId(RICK, _match(person_id=1, score=0.4)),
+                 recall=PrivateRecall(), llm=llm)
+    assert [m["content"] for m in llm.calls[1] if m["role"] != "system"] == ["and again"]
+
+
+def test_unavailable_carried_turn_sees_own_private_exchanges():
+    history = _said_pair("my secret?", "It's blue.", 1, True)
+    pending, llm = _direct_turn(VoiceMatch("unavailable", 3.0, "mic-a"), history=history,
+                                carry=_rick_carry())
+    assert (pending.identity.speaker_id, pending.identity.source) == (1, "unavailable")
+    assert [m["content"] for m in llm.calls[0] if m["role"] != "system"] == [
+        "my secret?", "It's blue.", "hello."]
+
+
+def test_typed_in_between_turn_does_not_see_private_exchanges():
+    from app.identity import TurnIdentity
+    from app.server import history_for, history_speaker
+
+    typed = TurnIdentity(1, BETWEEN, "Rick", True, "typed")
+    history = _said_pair("my secret?", "It's blue.", 1, True)
+    assert history_speaker(typed) is None
+    assert history_for(history, history_speaker(typed)) == []
+
+
+def test_next_exchange_after_a_person_recall_is_no_extract():
+    from app.server import _Said
+
+    history = [_Said(role="user", content="what do you know about Allie?", speaker_id=1,
+                     private=True, no_extract=True),
+               _Said(role="assistant", content="She likes tea.", speaker_id=1,
+                     private=True, no_extract=True)]
+    pending, _ = _direct_turn(_match(person_id=1, score=0.8), history=history)
+    assert pending.no_extract is True
+    pending, _ = _direct_turn(_match(person_id=1, score=0.8),
+                              history=_said_pair("time?", "Ten.", 1, True))
+    assert pending.no_extract is False
+
+
+def test_finalize_marks_history_with_no_extract_and_household():
+    from app.identity import TurnIdentity
+    from app.server import PendingTurn, _Session
+
+    history = []
+    session = _Session(RecordingWebSocket(), FakeStt(), FakeTts(), FakeLlm([]), asyncio.Lock(),
+                       history, None, None, None, None)
+    session._pending = PendingTurn(
+        transcript="q", sentences=["a"], written="a", leave_no_trace=False, interrupted=False,
+        at=_datetime(2026, 12, 23, tzinfo=_timezone.utc),
+        identity=TurnIdentity(1, STRONG, "Rick", True, "scored"),
+        private=True, household=True, no_extract=True)
+    session.finalize()
+    assert [(m.no_extract, m.household) for m in history] == [(True, True)] * 2
+
+
+class HouseholdRecall(FakeRecall):
+    """A household fact for anyone whose visibility includes the household."""
+
+    def recall(self, vis, utterance, exclude_conversation_id):
+        from app.memory.store import Fact
+
+        result = super().recall(vis, utterance, exclude_conversation_id)
+        if vis.household:
+            result.facts = [Fact(id=8, text="The wifi password is cheese.",
+                                 owner_layer="household", core=False, similarity=0.9)]
+        return result
+
+
+def _household_pair(speaker_id):
+    from app.server import _Said
+
+    return [_Said(role="user", content="wifi password?", speaker_id=speaker_id, household=True),
+            _Said(role="assistant", content="It's cheese.", speaker_id=speaker_id,
+                  household=True)]
+
+
+def test_a_turn_that_recalled_a_household_fact_is_marked_household():
+    pending, _ = _direct_turn(_match(person_id=1, score=0.8), recall=HouseholdRecall())
+    assert pending.household is True and pending.private is False
+    pending, _ = _direct_turn(_match(person_id=1, score=0.8), history=_household_pair(2))
+    assert pending.household is True  # it saw one: the mark carries forward
+
+
+def test_household_exchanges_are_hidden_from_guest_between_and_unknown_turns():
+    from app.identity import GUEST, UNKNOWN, TurnIdentity
+    from app.server import history_for, history_speaker
+
+    history = [*_household_pair(1), *_said_pair("time?", "Ten.", 1, False)]
+
+    def seen(identity):
+        return [m["content"] for m in history_for(
+            history, history_speaker(identity),
+            household=identity.tier == STRONG and identity.family)]
+
+    everything = ["wifi password?", "It's cheese.", "time?", "Ten."]
+    assert seen(TurnIdentity(2, STRONG, "Carrie", True, "scored")) == everything
+    assert seen(TurnIdentity(1, BETWEEN, "Rick", True, "short", sure_carry=True)) \
+        == everything  # his own
+    for identity in (TurnIdentity(5, GUEST, None, False, "scored"),
+                     TurnIdentity(2, STRONG, "Sam", False, "scored"),
+                     TurnIdentity(1, BETWEEN, "Rick", True, "scored"),
+                     TurnIdentity(2, BETWEEN, "Carrie", True, "short"),
+                     TurnIdentity(None, UNKNOWN, None, False, "unknown_voice")):
+        assert seen(identity) == ["time?", "Ten."], identity
+
+
+def test_household_exchange_is_hidden_from_a_scored_in_between_turn_end_to_end():
+    history = _household_pair(1)
+    pending, llm = _direct_turn(_match(person_id=1, score=0.4), history=history)
+    assert [m["content"] for m in llm.calls[0] if m["role"] != "system"] == ["hello."]
+    assert pending.household is False
+
+
+# ---- Short confirmations while something waits for a yes
+
+
+def _confirm_app(monkeypatch, stt, llm, waiting):
+    import app.server as server
+    from app.tools.levels import Proposal
+
+    class Waiting(server.VoiceSession):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            if waiting:
+                self.pending = Proposal("p1", 1, "strong", 0.55, 0.50, 0, time.monotonic())
+
+    monkeypatch.setattr(server, "VoiceSession", Waiting)
+    confirm = Tool("confirm_match_level", "Confirms.", {"type": "object", "properties": {}},
+                   lambda args, ctx: "confirmed")
+    return create_app(stt, FakeTts(), llm, partial_stt=FixedPartialStt(),
+                      tools=ToolBox([confirm]))
+
+
+def _short_turn(ws):
+    _stream_start(ws, 1)
+    ws.send_bytes(_pcm(1000, 0.32))
+    ws.send_bytes(_pcm(0, SILENCE_TO_END))
+    return _next_message(ws)
+
+
+def test_short_confirm_while_a_proposal_waits_is_kept_and_forces_the_confirm(monkeypatch):
+    llm = ScriptedToolLlm(["Done."])
+    client = TestClient(_confirm_app(monkeypatch, RecordingStt("Confirm."), llm, waiting=True))
+    with client.websocket_connect("/ws/session") as ws:
+        assert _short_turn(ws) == {"type": "turn_end", "turn_id": 1, "dropped": False}
+        transcript, _ = _drain_reply(ws)
+    assert transcript["text"] == "Confirm."
+    assert llm.choices[0] == {"type": "function", "function": {"name": "confirm_match_level"}}
+
+
+def test_short_confirm_with_nothing_waiting_is_dropped(monkeypatch):
+    llm = ScriptedToolLlm(["Done."])
+    client = TestClient(_confirm_app(monkeypatch, RecordingStt("Confirm."), llm, waiting=False))
+    with client.websocket_connect("/ws/session") as ws:
+        assert _short_turn(ws) == {"type": "turn_end", "turn_id": 1, "dropped": True}
+        assert _next_message(ws)["type"] == "response_complete"
+    assert llm.calls == []
+
+
+def test_short_cough_while_a_proposal_waits_is_dropped(monkeypatch):
+    llm = ScriptedToolLlm(["Done."])
+    client = TestClient(_confirm_app(monkeypatch, RecordingStt("Thank you."), llm, waiting=True))
+    with client.websocket_connect("/ws/session") as ws:
+        assert _short_turn(ws) == {"type": "turn_end", "turn_id": 1, "dropped": True}
+        assert _next_message(ws)["type"] == "response_complete"
+    assert llm.calls == []
+
+
+def test_awaits_yes_and_confirms():
+    from types import SimpleNamespace
+    from app.server import awaits_yes, confirms
+
+    at = lambda: 150.0  # noqa: E731
+    assert awaits_yes(SimpleNamespace(pending=None, pending_removal=(4, 1, 100.0),
+                                      level_changed_at=None), at)
+    assert awaits_yes(SimpleNamespace(pending=None, pending_removal=None,
+                                      level_changed_at=0.0), at)
+    assert not awaits_yes(SimpleNamespace(pending=None, pending_removal=None,
+                                          level_changed_at=None), at)
+    assert not awaits_yes(None, at)
+    assert awaits_yes(SimpleNamespace(pending=None, pending_removal=None,
+                                      level_changed_at=0.0), at) == "undo"
+    assert confirms("Confirm.") and confirms("Yes.") and confirms("Undo that.")
+    assert not confirms("Thank you.") and not confirms("No, don't.")
+
+
+def test_short_carried_from_a_doubtful_voice_sees_no_private_exchange():
+    llm = FakeLlm(["Hi there."])
+    stt = ScriptedStt("what is my secret", "tell me more", "and?")
+    _carry_turns(stt, SequenceVoiceId(RICK, _match(person_id=1, score=0.4), SHORT),
+                 recall=PrivateRecall(), llm=llm)
+    assert [m["content"] for m in llm.calls[2] if m["role"] != "system"] == [
+        "tell me more", "Hi there.", "and?"]
+
+
+def test_short_carried_from_a_strong_voice_still_sees_the_private_exchange():
+    llm = FakeLlm(["Hi there."])
+    stt = ScriptedStt("what is my secret", "and?")
+    _carry_turns(stt, SequenceVoiceId(RICK, SHORT), recall=PrivateRecall(), llm=llm)
+    assert [m["content"] for m in llm.calls[1] if m["role"] != "system"] == [
+        "what is my secret", "Hi there.", "and?"]
+
+
+def test_only_undo_words_count_in_the_undo_only_window():
+    from app.server import confirms
+
+    assert confirms("Undo that.", "undo") and confirms("Put it back.", "undo")
+    assert not confirms("Yes.", "undo") and not confirms("Okay.", "undo")
+    assert not confirms("Confirm.", "undo") and not confirms("Undo.", None)
+
+
+def test_short_okay_in_the_undo_only_window_is_dropped(monkeypatch):
+    import app.server as server
+
+    class Undoable(server.VoiceSession):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.level_changed_at = time.monotonic()
+
+    monkeypatch.setattr(server, "VoiceSession", Undoable)
+    for text, dropped in (("Okay.", True), ("Undo that.", False)):
+        llm = ScriptedToolLlm(["Done."])
+        client = TestClient(create_app(RecordingStt(text), FakeTts(), llm,
+                                       partial_stt=FixedPartialStt()))
+        with client.websocket_connect("/ws/session") as ws:
+            assert _short_turn(ws) == {"type": "turn_end", "turn_id": 1, "dropped": dropped}
+            if not dropped:
+                _drain_reply(ws)
+
+
+def test_voice_details_use_the_previous_voice_for_a_too_short_turn():
+    from app.server import VoiceSession, _voice_details
+    from app.voiceid import VoiceMatch as VM
+    box = ToolBox([Tool("voice_id_status", "Status.", {"type": "object", "properties": {}},
+                        lambda args, ctx: "status")])
+    short = VM("too_short", 0.3, "yeti")
+    session = VoiceSession()
+    assert asyncio.run(_voice_details(box, short, session)) is None
+    session.note_voice(VM("scored", 3.0, "yeti", best_person_id=1, best_score=0.77, strong_level=0.50))
+    assert asyncio.run(_voice_details(box, short, session)) == "status"
+
+
+# --- Live fixes round 2: skills, thinking, filler, name backstops -------------
+
+from app.truth import CLAIM_NOTE, NOT_MADE_TEXT  # noqa: E402
+
+
+def _name_box(events=None):
+    def set_name(args, ctx):
+        if events is not None:
+            events.append(args)
+        return f"Your name is now {args['name']}."
+
+    return ToolBox([
+        Tool("set_my_name", "Set the speaker's own name.",
+             {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]},
+             set_name, changes_state=True),
+        Tool("weather", "Weather.", {"type": "object", "properties": {}},
+             lambda args, ctx: "Zion: 55F, overcast"),
+    ])
+
+
+def test_a_skill_turn_carries_the_how_to_and_thinks():
+    llm = ScriptedToolLlm(["Your strong level is fifty percent, as the details say."])
+    client = TestClient(create_app(ScriptedStt("Raise my strong level, please."), FakeTts(), llm,
+                                   tools=_weather_box()))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _one_turn(ws)
+    system = " ".join(m["content"] for m in llm.calls[0] if m["role"] == "system")
+    assert "Skill: changing a voice match level." in system
+    assert llm.thinks[0] is True
+
+
+def test_an_ordinary_turn_neither_loads_a_skill_nor_thinks():
+    llm = ScriptedToolLlm(["Hello there, nice to hear you."])
+    client = TestClient(create_app(ScriptedStt("Hello, how are you?"), FakeTts(), llm,
+                                   tools=_weather_box()))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _one_turn(ws)
+    assert "Skill:" not in " ".join(m["content"] for m in llm.calls[0] if m["role"] == "system")
+    assert llm.thinks == [False]
+
+
+def test_the_retry_after_a_truth_check_catch_thinks():
+    llm = ScriptedToolLlm(
+        [GUESS],
+        [[ToolCall("w", "weather", "{}")]],
+        ["It's 55 degrees and overcast out there."],
+    )
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, tools=_weather_box()))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _one_turn(ws)
+    assert llm.thinks == [False, True, True]
+
+
+def test_a_round_forced_to_a_named_tool_does_not_think():
+    from app.server import _generate_and_synthesize
+    from app.tools import ToolContext
+    llm = ScriptedToolLlm([[ToolCall("c", "set_my_name", '{"name": "Rick"}')]],
+                          ["Done, your name is set to Rick."])
+    q: queue.Queue = queue.Queue()
+    _generate_and_synthesize(llm, FakeTts(), [{"role": "user", "content": "Call me Rick."}], q,
+                             threading.Event(), _name_box(), ToolContext(), None, None,
+                             "set_my_name", True)
+    # The forced call returned ok: the wording round does not think either.
+    assert llm.thinks == [False, False]
+
+
+class _SlowThinker(ScriptedToolLlm):
+    """A thinking request waits `delay` before its first delta."""
+
+    def __init__(self, *rounds, delay=0.3):
+        super().__init__(*rounds)
+        self.delay = delay
+
+    def generate(self, history, should_stop=None, tools=None, tool_choice=None, think=False):
+        script = list(super().generate(history, should_stop, tools, tool_choice, think))
+        if think:
+            time.sleep(self.delay)
+        yield from script
+
+
+def _drain(q):
+    items = []
+    while True:
+        item = q.get(timeout=5)
+        items.append(item)
+        if item[0] in ("done", "error"):
+            return items
+
+
+def _run_worker(llm, *, think=True, ctx=None, gate=None, cancel=None, tools=None,
+                speech_ended=True):
+    from app.server import _generate_and_synthesize
+    from app.tools import ToolContext
+    q: queue.Queue = queue.Queue()
+    _generate_and_synthesize(llm, FakeTts(), [{"role": "user", "content": "hi"}], q,
+                             cancel or threading.Event(), tools, ctx or ToolContext(), gate, None,
+                             None, think, time.monotonic() if speech_ended else None)
+    return _drain(q)
+
+
+@pytest.fixture
+def quick_filler(monkeypatch):
+    import app.server as server
+    monkeypatch.setattr(server, "FILLER_AFTER_SPEECH_SECONDS", 0.05)
+
+
+@pytest.fixture
+def spoken_turns(monkeypatch):
+    """Turns through the socket carry the moment the user's speech ended."""
+    import app.server as server
+    real = server._handle_utterance
+
+    async def with_speech_end(*args, **kwargs):
+        kwargs["speech_ended_at"] = time.monotonic()
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(server, "_handle_utterance", with_speech_end)
+
+
+def test_a_slow_thinking_reply_gets_one_filler_first(quick_filler):
+    from app.server import FILLERS
+    items = _run_worker(_SlowThinker(["Here is the answer for you."]))
+    kinds = [k for k, _, _ in items]
+    assert kinds.count("filler") == 1
+    assert kinds.index("filler") < kinds.index("sentence")
+    assert all(k != "audio" for k in kinds[:kinds.index("sentence")])
+    filler = next(p for k, p, _ in items if k == "filler")
+    assert filler in FILLERS
+    spoken, written = items[-1][1]
+    assert spoken == ["Here is the answer for you."]
+    assert filler not in written
+
+
+def test_a_fast_thinking_reply_gets_no_filler(quick_filler):
+    items = _run_worker(_SlowThinker(["Here is the answer for you."], delay=0))
+    assert "filler" not in [k for k, _, _ in items]
+
+
+def test_a_slow_reply_gets_a_filler_whether_or_not_it_thinks(quick_filler):
+    items = _run_worker(_SlowThinker(["Here is the answer for you."], delay=0.3))
+    assert [k for k, _, _ in items].count("filler") == 1
+
+
+def test_a_turn_with_no_speech_end_gets_no_filler(quick_filler):
+    items = _run_worker(_SlowThinker(["Here is the answer for you."]), speech_ended=False)
+    assert "filler" not in [k for k, _, _ in items]
+
+
+def test_a_first_sentence_before_the_deadline_gets_no_filler(monkeypatch):
+    import app.server as server
+    monkeypatch.setattr(server, "FILLER_AFTER_SPEECH_SECONDS", 0.5)
+    items = _run_worker(_SlowThinker(["Here is the answer for you."], delay=0.1), think=False)
+    assert "filler" not in [k for k, _, _ in items]
+
+
+def test_a_turn_that_commits_late_says_its_filler_at_the_commit(quick_filler):
+    from app.server import _CommitGate
+    from app.tools import ToolContext
+    gate = _CommitGate()
+    threading.Timer(0.3, gate.committed.set).start()
+    items = _run_worker(_SlowThinker(["Here is the answer for you."], delay=0.5),
+                        ctx=ToolContext(draft=True), gate=gate)
+    kinds = [k for k, _, _ in items]
+    assert kinds.count("filler") == 1 and kinds.index("filler") < kinds.index("sentence")
+
+
+def test_a_late_commit_with_a_sentence_ready_gets_no_filler(quick_filler):
+    from app.server import _CommitGate
+    from app.tools import ToolContext
+    gate = _CommitGate()
+    threading.Timer(0.3, gate.committed.set).start()
+    items = _run_worker(_SlowThinker(["Here is the answer for you."], delay=0),
+                        ctx=ToolContext(draft=True), gate=gate)
+    assert "filler" not in [k for k, _, _ in items]
+
+
+def test_a_draft_that_never_commits_gets_no_filler(quick_filler):
+    from app.server import _CommitGate
+    from app.tools import ToolContext
+    items = _run_worker(_SlowThinker(["Here is the answer for you."]),
+                        ctx=ToolContext(draft=True), gate=_CommitGate())
+    assert "filler" not in [k for k, _, _ in items]
+
+
+def test_no_filler_after_a_cancel(quick_filler):
+    cancel = threading.Event()
+    cancel.set()
+    items = _run_worker(_SlowThinker(["Here is the answer for you."]), cancel=cancel)
+    assert "filler" not in [k for k, _, _ in items]
+
+
+def test_the_filler_comes_at_most_once_per_turn(quick_filler):
+    llm = _SlowThinker([[ToolCall("w", "weather", "{}")]], ["It's 55F and overcast out there."])
+    items = _run_worker(llm, tools=_name_box())
+    assert [k for k, _, _ in items].count("filler") == 1
+    assert llm.thinks == [True, True]
+
+
+def test_the_filler_rotates():
+    from app.server import FILLERS, next_filler
+    picks = {FILLERS[next_filler()] for _ in range(len(FILLERS))}
+    assert picks == set(FILLERS)
+
+
+def test_the_filler_is_heard_but_never_kept_in_history_or_archive(quick_filler, spoken_turns):
+    from app.server import FILLERS
+    archive = FlagArchive()
+    llm = _SlowThinker(THREE)
+    client = TestClient(create_app(ScriptedStt("Raise my strong level, please.", "utterance 2"),
+                                   FakeTts(), llm, archive, tools=_weather_box()))
+    with client.websocket_connect(TRAY_PLAYED) as ws:
+        messages = _one_turn(ws)
+        texts = _texts_of(messages)
+        assert texts[0] in FILLERS
+        assert texts[1:] == ["One two three four.", "Five six seven eight.",
+                             "Nine ten eleven twelve."]
+        # The client counts the filler as played: 2 = the filler and one sentence.
+        ws.send_text(json.dumps({"type": "played", "sentences": 2, "complete": False}))
+        assert _wait_until(lambda: _records(archive))
+        _one_turn(ws)
+    assert _records(archive)[0] == ("record", "Raise my strong level, please.",
+                                    "One two three four.", False, True)
+    said = [m["content"] for m in llm.calls[1] if m["role"] == "assistant"]
+    assert said == ["One two three four. (cut off)"]
+
+
+def test_name_intent_reads_plain_name_requests():
+    from app.server import name_intent
+    for words in ("Friday, call me Rick.", "My name is Rick.", "My name's Rick.",
+                  "Set my name to Rick.", "Change my name to Rick please.", "call me Rick"):
+        assert name_intent(words) == "set_my_name", words
+    for words in ("Call me back later.", "Can you call me when it's done?", "What's my name?",
+                  "Don't call me Rick.", "My name is not Rick.", "Call me I guess.",
+                  "Set the name of the function to parse.", "my name is rick"):
+        assert name_intent(words) is None, words
+
+
+def test_forced_tool_prefers_a_level_step_then_a_name():
+    from types import SimpleNamespace
+    from app.server import forced_tool
+    idle = SimpleNamespace(pending=None, pending_removal=None, level_changed_at=None)
+    assert forced_tool("Call me Rick.", idle) == "set_my_name"
+    assert forced_tool("Raise my strong level to 52%.", idle) == "propose_match_level"
+    assert forced_tool("What's the weather?", idle) is None
+
+
+def test_a_name_request_forces_set_my_name():
+    events = []
+    llm = ScriptedToolLlm([[ToolCall("n", "set_my_name", '{"name": "Rick"}')]],
+                          ["Got it, your name is set to Rick."])
+    client = TestClient(create_app(ScriptedStt("Friday, call me Rick."), FakeTts(), llm,
+                                   tools=_name_box(events)))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        messages = _one_turn(ws)
+    assert llm.choices[0] == {"type": "function", "function": {"name": "set_my_name"}}
+    assert events == [{"name": "Rick"}]
+    assert _texts_of(messages) == ["Got it, your name is set to Rick."]
+    system = " ".join(m["content"] for m in llm.calls[0] if m["role"] == "system")
+    assert "Skill: changing the speaker's name." in system
+
+
+def test_a_name_claim_without_set_my_name_is_caught_and_the_retry_thinks():
+    claim = "Done. Your name is set to Rick."
+    llm = ScriptedToolLlm([claim], [claim], [claim], [claim])
+    client = TestClient(create_app(ScriptedStt("Yes. Yes."), FakeTts(), llm, tools=_name_box()))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        messages = _one_turn(ws)
+    assert claim not in _texts_of(messages)
+    assert _texts_of(messages)[-1] == NOT_MADE_TEXT
+    assert llm.calls[1][0] == {"role": "system", "content": CLAIM_NOTE}
+    assert llm.thinks[1:] == [True] * (len(llm.thinks) - 1)
+
+
+def test_a_name_claim_after_an_ok_set_my_name_is_spoken():
+    from app.server import _generate_and_synthesize
+    from app.tools import ToolContext
+    from app.truth import TruthCheck
+    llm = ScriptedToolLlm([[ToolCall("n", "set_my_name", '{"name": "Rick"}')]],
+                          ["Done. Your name is set to Rick."])
+    q: queue.Queue = queue.Queue()
+    _generate_and_synthesize(llm, FakeTts(), [{"role": "user", "content": "Yes."}], q,
+                             threading.Event(), _name_box(), ToolContext(), None,
+                             TruthCheck(["Yes."]))
+    spoken, _ = _drain(q)[-1][1]
+    assert spoken == ["Done. Your name is set to Rick."]
+
+
+def test_name_intent_skips_days_months_abbreviations_and_reported_speech():
+    from app.server import name_intent
+    for words in ("Call me Monday.", "Call me in May.", "call me ASAP", "Call me ASAP, okay?",
+                  "He said call me Rick.", "She said, call me Allie.", "My boss told me \"call me Dave\"."):
+        assert name_intent(words) is None, words
+    assert name_intent("Call me Al.") == "set_my_name"
+    assert name_intent("He's here. Call me Rick.") == "set_my_name"
+
+
+FILLERS_ALL = ("One moment.", "Give me a second.", "Let me work on that.")
+
+
+def test_no_filler_follows_a_real_sentence(quick_filler, spoken_turns):
+    # The catch's retry thinks slowly, but a sentence already went out.
+    llm = _SlowThinker(["Sure, I can do that now. ", GUESS],
+                       [[ToolCall("w", "weather", "{}")]],
+                       ["It's 55 degrees and overcast out there."], delay=0)
+    client = TestClient(create_app(ScriptedStt("hello world"), FakeTts(), llm,
+                                   tools=_weather_box()))
+    with client.websocket_connect(TRAY_PLAYED) as ws:
+        texts = _texts_of(_one_turn(ws))
+    assert texts[0] == "Sure, I can do that now."
+    assert not set(texts) & set(FILLERS_ALL)
+
+
+# --- Live fixes round 3: fewer fillers, quick short answers -------------------
+
+
+def test_a_level_question_turn_loads_the_levels_skill_and_thinks():
+    llm = ScriptedToolLlm(["Your strong level is the one shown in your voice details."])
+    client = TestClient(create_app(ScriptedStt("What's my strong level?"), FakeTts(), llm,
+                                   tools=_weather_box()))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _one_turn(ws)
+    system = " ".join(m["content"] for m in llm.calls[0] if m["role"] == "system")
+    assert "Skill: changing a voice match level." in system
+    assert "never propose a change unless they asked for one" in system
+    assert llm.thinks == [True]
+
+
+def test_thanks_after_her_level_answer_loads_no_skill():
+    llm = ScriptedToolLlm(["Your strong level is the one shown in your voice details."],
+                          ["You're welcome."])
+    stt = TextStt("What's my strong level?", "Okay, thanks.")
+    client = TestClient(create_app(stt, FakeTts(), llm, tools=_weather_box()))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _one_turn(ws)
+        _one_turn(ws)
+    assert "Skill:" not in " ".join(m["content"] for m in llm.calls[1] if m["role"] == "system")
+    assert llm.thinks == [True, False]
+
+
+def test_confirm_while_a_proposal_waits_loads_the_levels_skill(monkeypatch):
+    llm = ScriptedToolLlm([[ToolCall("c", "confirm_match_level", "{}")]], ["Done."])
+    client = TestClient(_confirm_app(monkeypatch, ScriptedStt("Confirm."), llm, waiting=True))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _one_turn(ws)
+    system = " ".join(m["content"] for m in llm.calls[0] if m["role"] == "system")
+    assert "Skill: changing a voice match level." in system
+
+
+def test_filler_waits_three_and_a_half_seconds_after_speech_ended():
+    from app.server import FILLER_AFTER_SPEECH_SECONDS
+    assert FILLER_AFTER_SPEECH_SECONDS == 3.5
+
+
+def test_a_forced_tool_that_fails_leaves_thinking_on():
+    from app.server import _generate_and_synthesize
+    from app.tools import ToolContext, ToolFailed
+
+    def fail(args, ctx):
+        raise ToolFailed("no")
+
+    box = ToolBox([Tool("set_my_name", "Set the name.",
+                        {"type": "object", "properties": {"name": {"type": "string"}},
+                         "required": ["name"]}, fail, changes_state=True)])
+    llm = ScriptedToolLlm([[ToolCall("c", "set_my_name", '{"name": "Rick"}')]],
+                          ["Sorry, that didn't work this time."])
+    q: queue.Queue = queue.Queue()
+    _generate_and_synthesize(llm, FakeTts(), [{"role": "user", "content": "Call me Rick."}], q,
+                             threading.Event(), box, ToolContext(), None, None,
+                             "set_my_name", True)
+    assert llm.thinks == [False, True]
+
+
+def test_a_catch_after_an_ok_forced_tool_still_thinks_on_the_retry():
+    from app.server import _generate_and_synthesize
+    from app.tools import ToolContext
+    from app.truth import TruthCheck
+    llm = ScriptedToolLlm([[ToolCall("n", "set_my_name", '{"name": "Rick"}')]],
+                          [GUESS],
+                          [[ToolCall("w", "weather", "{}")]],
+                          ["It's 55 degrees and overcast out there."])
+    q: queue.Queue = queue.Queue()
+    _generate_and_synthesize(llm, FakeTts(), [{"role": "user", "content": "Call me Rick."}], q,
+                             threading.Event(), _name_box(), ToolContext(), None,
+                             TruthCheck(["Call me Rick."]), "set_my_name", True)
+    assert llm.thinks == [False, False, True, True]
+
+
+def _short_follow_up(ws, chunks=FALLBACK_CHUNKS - 1):
+    """A 0.32 s follow-up, then silence never long enough for the 1.5 s fallback."""
+    _stream_start(ws, 1, follow_up=True)
+    ws.send_bytes(_pcm(1000, 4 * CHUNK_SECONDS))
+    _send_chunks(ws, 0, chunks)
+
+
+def test_a_short_follow_up_yes_ends_after_the_quick_pause(caplog):
+    caplog.set_level(logging.INFO, logger="app.server")
+    stt = NoSpeechStt("Yes.", 0.02)
+    client = _quick_app(stt, FakeLlm(["Great, let's go."]), partial_stt=FixedPartialStt("Yes."))
+    with client.websocket_connect("/ws/session") as ws:
+        _short_follow_up(ws)
+        assert _wait_until(lambda: any("ended (quick)" in m for m in _messages(caplog)),
+                           timeout=1.0)
+        assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": False}
+        transcript, texts = _drain_reply(ws)
+    assert transcript == {"type": "transcript", "text": "Yes."}
+    assert texts == ["Great, let's go."]
+    assert 0.15 in stt.limits  # the quick check heard it as speech
+    assert any(m.startswith("turn 1 drafted after 0.") for m in _messages(caplog))
+
+
+def test_a_short_unpunctuated_confirm_with_a_proposal_waiting_ends_quickly(monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger="app.server")
+    llm = ScriptedToolLlm([[ToolCall("c", "confirm_match_level", "{}")]], ["Done, it's set."])
+    client = TestClient(_confirm_app(monkeypatch, NoSpeechStt("Confirm", 0.02), llm,
+                                     waiting=True))
+    with client.websocket_connect("/ws/session") as ws:
+        _short_follow_up(ws)
+        assert _wait_until(lambda: any("ended (quick)" in m for m in _messages(caplog)),
+                           timeout=1.0)
+        assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": False}
+        _drain_reply(ws)
+    assert llm.choices[0] == {"type": "function", "function": {"name": "confirm_match_level"}}
+
+
+@pytest.mark.parametrize("text,prob", [("Thank you.", 0.02), ("Yes.", 0.6)])
+def test_a_cough_or_noise_follow_up_takes_no_quick_path_and_drops(caplog, text, prob):
+    caplog.set_level(logging.INFO, logger="app.server")
+    llm = FakeLlm(["Unused."])
+    client = _quick_app(NoSpeechStt(text, prob), llm, partial_stt=FixedPartialStt(text))
+    with client.websocket_connect("/ws/session") as ws:
+        _short_follow_up(ws, chunks=UNFINISHED_CHUNKS)
+        assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": True}
+        assert _next_message(ws)["type"] == "response_complete"
+    assert llm.calls == []
+    assert not any("drafted" in m for m in _messages(caplog))
+
+
+def test_a_short_wake_turn_answer_word_keeps_todays_rules(caplog):
+    caplog.set_level(logging.INFO, logger="app.server")
+    llm = FakeLlm(["Unused."])
+    client = _quick_app(NoSpeechStt("Yes.", 0.02), llm, partial_stt=FixedPartialStt("Yes."))
+    with client.websocket_connect("/ws/session") as ws:
+        _stream_start(ws, 1)
+        ws.send_bytes(_pcm(1000, 4 * CHUNK_SECONDS))
+        _send_chunks(ws, 0, UNFINISHED_CHUNKS)
+        assert _next_message(ws) == {"type": "turn_end", "turn_id": 1, "dropped": True}
+    assert not any("drafted" in m for m in _messages(caplog))
+
+
+# --- Live fixes round 5: who's talking, one name, level checks, fitting fillers ---
+
+
+class _SlowLlm(ScriptedToolLlm):
+    """Every request waits `delay` before its first delta, thinking or not."""
+
+    def __init__(self, *rounds, delay=0.3):
+        super().__init__(*rounds)
+        self.delay = delay
+
+    def generate(self, history, should_stop=None, tools=None, tool_choice=None, think=False):
+        script = list(super().generate(history, should_stop, tools, tool_choice, think))
+        time.sleep(self.delay)
+        yield from script
+
+
+def test_fillers_are_neutral_lines_only():
+    from app.server import FILLERS
+    assert FILLERS == ("One moment.", "Give me a second.", "Just a second.")
+
+
+@pytest.mark.parametrize("words", [
+    "Okay, thank you.", "Thanks.", "Thank you, Friday.", "OK thanks", "Alright, thanks!",
+    "That's all.", "That's it.", "We're good.", "I'm good.", "Great, thanks.",
+    "Perfect, thanks.", "Cool thanks.", "Friday, thank you.",
+])
+def test_thanks_and_closings_are_recognised(words):
+    from app.server import is_closing
+    assert is_closing(words)
+
+
+@pytest.mark.parametrize("words", [
+    "Okay.", "What time is it?", "Thanks, what's the weather?", "Okay, check the weather.", "",
+    "Okay thank you, can you check my level?",
+])
+def test_other_turns_are_not_closings(words):
+    from app.server import is_closing
+    assert not is_closing(words)
+
+
+def test_a_slow_reply_to_thanks_gets_no_filler(quick_filler, spoken_turns):
+    llm = _SlowLlm(["You're welcome."])
+    client = TestClient(create_app(ScriptedStt("Okay, thank you."), FakeTts(), llm,
+                                   tools=_weather_box()))
+    with client.websocket_connect(TRAY_PLAYED) as ws:
+        texts = _texts_of(_one_turn(ws))
+    assert texts == ["You're welcome."]
+
+
+def test_a_slow_question_gets_a_neutral_filler(quick_filler, spoken_turns):
+    from app.server import FILLERS
+    llm = _SlowLlm(["It's a quarter past two in the afternoon."])
+    client = TestClient(create_app(ScriptedStt("What time is it?"), FakeTts(), llm,
+                                   tools=_weather_box()))
+    with client.websocket_connect(TRAY_PLAYED) as ws:
+        texts = _texts_of(_one_turn(ws))
+    assert texts[0] in FILLERS and texts[0] != "Let me work on that."
+    assert texts[1:] == ["It's a quarter past two in the afternoon."]
+
+
+def test_a_who_is_talking_question_loads_the_identity_skill_and_thinks():
+    llm = ScriptedToolLlm(["You're Rick."])
+    client = TestClient(create_app(
+        ScriptedStt("Can you verify that it actually says that I'm Rick and not the primary user?"),
+        FakeTts(), llm, tools=_weather_box()))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _one_turn(ws)
+    system = " ".join(m["content"] for m in llm.calls[0] if m["role"] == "system")
+    assert "Skill: saying who is talking." in system and "who_is_talking" in system
+    assert "Skill: changing the speaker's name." not in system
+    assert llm.thinks == [True]
+
+
+def test_a_level_check_loads_the_levels_skill_and_the_next_chat_turn_loads_nothing():
+    llm = ScriptedToolLlm(["Your strong level is 50 percent."], ["It's sunny out."])
+    stt = TextStt("can you check and make sure that the strong level is actually 50%",
+                  "Nice. What should I cook tonight?")
+    client = TestClient(create_app(stt, FakeTts(), llm, tools=_weather_box()))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _one_turn(ws)
+        _one_turn(ws)
+    first = " ".join(m["content"] for m in llm.calls[0] if m["role"] == "system")
+    second = " ".join(m["content"] for m in llm.calls[1] if m["role"] == "system")
+    assert "Skill: changing a voice match level." in first
+    assert "Skill:" not in second
+    assert llm.thinks == [True, False]
+
+
+@pytest.mark.parametrize("words", [
+    "Verify my name is Rick.", "Check that my name is Rick.", "Can you make sure my name is Rick?",
+    "Is my name Rick?", "Does it say my name is Rick?", "Confirm my name is Rick.",
+    "Friday, what's my name? Is it Rick?", "Can you double-check my name is Rick?",
+])
+def test_name_checks_force_no_name_change(words):
+    from types import SimpleNamespace
+    from app.server import forced_tool, name_intent
+    assert name_intent(words) is None
+    idle = SimpleNamespace(pending=None, pending_removal=None, level_changed_at=None)
+    assert forced_tool(words, idle) is None
+
+
+@pytest.mark.parametrize("words", [
+    "My name is Rick.", "Call me Rick.", "Change my name to Rick.", "Friday, call me Rick.",
+])
+def test_name_requests_still_force_set_my_name(words):
+    from app.server import name_intent
+    assert name_intent(words) == "set_my_name"
+
+
+def test_a_name_check_loads_the_identity_skill_and_forces_no_write():
+    events = []
+    llm = ScriptedToolLlm(["You're Rick."])
+    client = TestClient(create_app(ScriptedStt("Can you verify my name is Rick?"), FakeTts(), llm,
+                                   tools=_name_box(events)))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _one_turn(ws)
+    assert llm.choices[0] is None and events == []
+    system = " ".join(m["content"] for m in llm.calls[0] if m["role"] == "system")
+    assert "Skill: saying who is talking." in system

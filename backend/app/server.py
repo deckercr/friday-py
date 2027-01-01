@@ -30,7 +30,12 @@ from app.protocol import (
     decode,
     encode,
 )
+from app.guests import GuestTracker
 from app.llm import LlmInterrupted, LlmUnavailable, ToolCall
+from app.identity import (
+    BETWEEN, GUEST, STRONG, UNKNOWN, IdentityCarry, PeopleCache, TurnIdentity, decide_identity,
+    identity_line, writable_layers,
+)
 from app.memory.archive import PRIMARY_PERSON_ID, Archive, SessionInfo, client_type
 from app.memory.corrections import (
     CorrectionOutcome,
@@ -41,7 +46,10 @@ from app.memory.corrections import (
 from app.memory.corrector import CORRECTION_TIMEOUT_SECONDS, RECENT_EXCHANGES
 from app.memory.prompt import format_memory_block
 from app.memory.recall import RecallResult
+from app.memory.store import PersonInfo
+from app.memory.visibility import Visibility, visible_layers
 from app.sentence_chunker import SentenceChunker
+from app.skills import is_check, skill_lines, skills_for
 from app.speech import FenceFilter, ToolCallFilter, strip_tool_calls, to_speech
 from app.enrolment import STOPPED_TEXT, Enrolment, parse_command
 from app.tools import ToolBox, ToolContext
@@ -57,6 +65,7 @@ from app.turn_stream import (
     TURN_SILENCE_SECONDS,
     UNFINISHED_SILENCE_SECONDS,
     TurnStream,
+    is_answer,
     sounds_finished,
 )
 
@@ -69,10 +78,10 @@ WORKER_JOIN_TIMEOUT_SECONDS = 120
 UNAVAILABLE_TEXT = "I can't reach my model right now."
 NOT_CAUGHT_TEXT = "I didn't catch that."
 ARCHIVE_CLOSE_TIMEOUT_SECONDS = 5
-# How long a finished reply waits for the turn's voice id before it is filed without one.
+# How long a turn (a draft too) waits for its voice id before recall; later it
+# counts as unfinished.
 VOICE_ID_WAIT_SECONDS = 1.0
 ENROL_WAIT_SECONDS = 5.0
-SPEAKER_CARRY_SECONDS = 600  # a short or unscored turn inherits another person this long
 MAX_MIC_CHARS = 200
 NO_VOICES_TEXT = "Sorry, I can't learn voices right now."
 RECALL_TIMEOUT_SECONDS = 0.3
@@ -88,6 +97,50 @@ MAX_PROBE_BYTES = SAMPLE_RATE * 2 * 5
 CUT_OFF_MARK = "(cut off)"
 # Rounds of tool calls one reply may make; the request after the last offers no tools.
 MAX_TOOL_ROUNDS = 3
+# A spoken turn with no sentence of hers sent this long after the user's
+# speech ended says a filler, so the pause doesn't sound like she missed it.
+FILLER_AFTER_SPEECH_SECONDS = 3.5
+# Neutral lines only: "Let me work on that." sounded wrong after a thank-you.
+FILLERS = ("One moment.", "Give me a second.", "Just a second.")
+# A turn made only of thanks or closing words ("Okay, thank you.") gets no
+# filler: there is nothing to work on.
+_CLOSING_PHRASE = (r"(?:(?:ok(?:ay)?|alright|all right|great|perfect|cool)\s+)?"
+                   r"(?:thank\s+you(?:\s+(?:so|very)\s+much)?|thanks(?:\s+a\s+lot)?"
+                   r"|that'?s\s+(?:all|it)|(?:we'?re|i'?m)\s+good)")
+_CLOSING = re.compile(rf"(?:(?:{_CLOSING_PHRASE})(?:\s+friday)?\s*)+", re.IGNORECASE)
+
+
+def is_closing(transcript: str) -> bool:
+    """The words are only thanks or closing words (case and punctuation aside)."""
+    words = " ".join(re.sub(r"[^\w'\s]", " ", transcript or "").split()).lower()
+    words = re.sub(r"^(?:hey\s+)?friday\s+", "", words)
+    return bool(words) and _CLOSING.fullmatch(words + " ") is not None
+
+
+@dataclass
+class MemoryBlock:
+    """A turn's recalled memories as her instructions show them (None: nothing),
+    and whether they hold anything private: a person-layer fact or any earlier
+    exchange; and whether they hold a household-layer fact."""
+
+    text: str | None
+    private: bool
+    household: bool = False
+
+
+def _holds_private(result: RecallResult) -> bool:
+    return bool(result.snippets) or any(
+        f.owner_layer == "person" for f in (*result.core, *result.facts))
+
+
+def _holds_household(result: RecallResult) -> bool:
+    return any(f.owner_layer == "household" for f in (*result.core, *result.facts))
+
+
+def _block(result: RecallResult, text: str | None) -> MemoryBlock:
+    if text is None:
+        return MemoryBlock(None, False)
+    return MemoryBlock(text, _holds_private(result), _holds_household(result))
 
 
 class RecallGate:
@@ -96,25 +149,26 @@ class RecallGate:
     Recall and formatting run on the gate's own threads. The reply waits at
     most timeout_s; a slower recall keeps running in its thread and its
     result is thrown away. A recall that fails or runs late falls back to the
-    core facts (Friday's identity among them) from the speaker's last
-    successful recall; before any success the turn goes on without memories.
+    core facts (Friday's identity among them) from the last successful recall
+    with the same visibility; before any success the turn goes on without
+    memories.
     """
 
     def __init__(self, recall, timeout_s: float = RECALL_TIMEOUT_SECONDS):
         self._recall = recall
         self._timeout_s = timeout_s
         self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="recall")
-        # speaker_id -> core facts from that speaker's last successful recall.
+        # Visibility -> core facts from the last successful recall with it.
         # Only touched on the event loop, so it needs no lock.
-        self._last_core: dict = {}
+        self._last_core: dict[Visibility, list] = {}
 
     async def memory_block(
-        self, speaker_id: int | None, utterance: str, exclude_conversation_id: int | None
-    ) -> str | None:
+        self, vis: Visibility, utterance: str, exclude_conversation_id: int | None
+    ) -> MemoryBlock:
         started = time.monotonic()
 
         def run():
-            result = self._recall.recall(speaker_id, utterance, exclude_conversation_id)
+            result = self._recall.recall(vis, utterance, exclude_conversation_id)
             return result, format_memory_block(result, date.today())
 
         try:
@@ -127,30 +181,33 @@ class RecallGate:
                 raise TimeoutError(f"no answer within {self._timeout_s} s")
             result, block = future.result()
         except Exception as exc:
-            return self._fallback(speaker_id, started, exc)
-        self._last_core[speaker_id] = result.core
+            return self._fallback(vis, started, exc)
+        self._last_core[vis] = result.core
         logger.info(
             "recall took %d ms (%d core, %d facts, %d snippets)", _elapsed_ms(started),
             len(result.core), len(result.facts), len(result.snippets),
         )
-        return block
+        return _block(result, block)
 
-    def forget_cached(self, speaker_id: int | None) -> None:
-        """Drop the speaker's cached core facts, so a fallback never brings back
-        something a correction just changed or deleted."""
-        self._last_core.pop(speaker_id, None)
+    def forget_cached(self) -> None:
+        """Drop every cached core fact, so a fallback never brings back
+        something a correction just changed or deleted (a household or Friday
+        fact is cached under every visibility that sees it)."""
+        self._last_core.clear()
 
-    def _fallback(self, speaker_id: int | None, started: float, exc: Exception) -> str | None:
+    def _fallback(self, vis: Visibility, started: float, exc: Exception) -> MemoryBlock:
         reason = str(exc) or repr(exc)
-        core = self._last_core.get(speaker_id)
+        core = self._last_core.get(vis)
         if core is None:
             logger.warning("recall skipped after %d ms: %s", _elapsed_ms(started), reason)
-            return None
+            return MemoryBlock(None, False)
         logger.warning(
             "recall skipped after %d ms, using cached core facts: %s",
             _elapsed_ms(started), reason,
         )
-        return format_memory_block(RecallResult(core=core, facts=[], snippets=[]), date.today())
+        result = RecallResult(core=core, facts=[], snippets=[])
+        block = format_memory_block(result, date.today())
+        return _block(result, block)
 
 
 def _elapsed_ms(started: float) -> int:
@@ -186,12 +243,14 @@ class TurnRecorder:
         return self._info.conversation_id
 
     def record(
-        self, user_text: str, assistant_text: str, forgotten: bool = False,
-        interrupted: bool = False, at: datetime | None = None,
+        self, identity: TurnIdentity, user_text: str, assistant_text: str,
+        forgotten: bool = False, interrupted: bool = False, at: datetime | None = None,
+        no_extract: bool = False,
     ) -> None:
         def write() -> None:
             self._archive.record_turn(
-                self._info, user_text, assistant_text, forgotten, interrupted=interrupted, at=at
+                self._info, identity, user_text, assistant_text, forgotten,
+                interrupted=interrupted, at=at, no_extract=no_extract,
             )
 
         self._submit("Failed to record the turn in the archive", write)
@@ -244,12 +303,20 @@ class PendingTurn:
     leave_no_trace: bool
     interrupted: bool  # a barge-in was confirmed (or the client left) while it was being made
     at: datetime  # when the turn ended; the archive files it at this time
-    # The turn sounded like an enrolled person other than the user: kept in the
-    # session history, but neither archived nor extracted.
-    skip_archive: bool = False
-    other_person_id: int | None = None
+    # Who spoke and how sure (files it, and marks its history entries).
+    identity: TurnIdentity
+    # Her reply used private memories: another speaker's turns never see it.
+    private: bool = False
+    # Her reply used household facts: only family at a strong match sees it.
+    household: bool = False
+    # Archived but never extracted (a person-memory tool ran).
+    no_extract: bool = False
     # The turn's voice id task, to file its score once the conversation exists.
     identify: asyncio.Task | None = None
+    # How many real sentences went out before a filler (None: no filler). The
+    # client counts the filler as a played sentence, but it is not part of her
+    # answer.
+    filler_at: int | None = None
 
 
 class _LockedSocket:
@@ -314,6 +381,9 @@ def _running(task: asyncio.Task | None) -> bool:
     return task is not None and not task.done()
 
 
+# What Whisper makes of a cough or a tap.
+COUGH_TEXTS = frozenset({"thank you", "thanks"})
+
 NAME_CALL = re.compile(r"\bfriday\b", re.I)
 
 
@@ -347,6 +417,14 @@ class VoiceSession:
         # The latest turn whose voice was scored (whoever it matched), and when.
         self.last_scored: tuple[float, VoiceMatch] | None = None
         self.level_changed_at: float | None = None
+        # Set by a tool during a turn, reset as each turn starts: the reply
+        # used private memories / the exchange must never be extracted.
+        self.private_used = False
+        self.no_extract = False
+        # (person_id, turn_no, at) while a removal waits for a yes.
+        self.pending_removal: tuple[int, int, float] | None = None
+        # The latest guest heard or made this session (the admin may name them).
+        self.last_guest_id: int | None = None
 
     def note_voice(self, match: VoiceMatch | None) -> None:
         if match is not None and match.reason == "scored":
@@ -406,7 +484,8 @@ class _Session:
 
     def __init__(self, websocket, stt, tts, llm, llm_lock, history, recorder, gate, corrector,
                  activity, reports_played: bool = False, partial_stt=None, voiceid=None,
-                 enrolment: Enrolment | None = None, tools: ToolBox | None = None):
+                 enrolment: Enrolment | None = None, tools: ToolBox | None = None,
+                 store=None, voiceprints=None, people: PeopleCache | None = None):
         self.socket = _LockedSocket(websocket)
         self._tools = tools
         self._reports_played = reports_played
@@ -454,8 +533,14 @@ class _Session:
         self._enrolment = enrolment
         self._voice_session = VoiceSession(
             enrolment, lambda: recorder.conversation_id if recorder is not None else None)
-        self._carry = SpeakerCarry()
+        # Who spoke recently on this session, for short, typed and unchecked turns.
+        self._identity_carry = IdentityCarry()
+        self._people = people if people is not None else PeopleCache(
+            store if store is not None else _NoStore())
         self._mic = "unknown"  # the open streamed turn's microphone
+        self._store = store
+        self._voiceprints = voiceprints
+        self._guests = GuestTracker()
         self._identifies: set[asyncio.Task] = set()
 
     def _turn_running(self) -> bool:
@@ -468,6 +553,7 @@ class _Session:
         speculation: asyncio.Task | None = None,
         confirm: Callable[[], Awaitable[str | None]] | None = None,
         turn_id: int | None = None, mic: str = "browser",
+        speech_ended_at: float | None = None,
     ) -> threading.Event:
         """Answer a turn as a task; returns the event that cancels it. See
         _handle_utterance for transcript, on_commit (a draft), confirm and
@@ -482,7 +568,6 @@ class _Session:
             identify = asyncio.create_task(self._identify(raw_audio, mic, turn_id))
             self._identifies.add(identify)
             identify.add_done_callback(self._identifies.discard)
-            _note_when_known(identify, self._carry)
             identify.add_done_callback(self._note_voice)
 
         async def run() -> None:
@@ -498,8 +583,10 @@ class _Session:
                         gate=self._gate, corrector=self._corrector, cancel=cancel,
                         transcript=text, on_commit=on_commit, on_first_audio=on_first_audio,
                         confirm=confirm, identify=identify, enrolment=self._enrolment,
-                        carry=self._carry, tools=self._tools,
-                        voice_session=self._voice_session,
+                        tools=self._tools, voice_session=self._voice_session,
+                        # Without voice ID every turn is the admin's, as before it.
+                        identity_carry=self._identity_carry if self._voiceid is not None else None,
+                        people=self._people, speech_ended_at=speech_ended_at,
                     )
                 if pending is None and identify is not None:
                     identify.cancel()  # a cancelled draft or a dropped turn: no voice id to show
@@ -559,7 +646,7 @@ class _Session:
         for task in list(self._identifies):
             task.cancel()
 
-    def _score(self, identify: asyncio.Task | None) -> None:
+    def _score(self, identify: asyncio.Task | None, turn: PendingTurn | None = None) -> None:
         """File a turn's voice score on the archive thread, after the writes
         already queued (so the turn's conversation exists). A voice id still
         running files it when it finishes."""
@@ -574,7 +661,7 @@ class _Session:
             try:
                 recorder._submit(
                     "Failed to record the voice score",
-                    lambda: voiceid.record(match, recorder.conversation_id),
+                    lambda: self._score_and_track(match, turn),
                 )
             except Exception:
                 logger.exception("Failed to queue the voice score")
@@ -583,6 +670,36 @@ class _Session:
             file(identify)
         else:
             identify.add_done_callback(file)
+
+    def _score_and_track(self, match, turn: PendingTurn | None) -> None:
+        """On the archive thread: file the score, then let an unknown voice's turn
+        count toward a guest. A failure here never breaks anything."""
+        recorder = self._recorder
+        self._voiceid.record(match, recorder.conversation_id)
+        if (
+            turn is None or self._store is None or self._voiceprints is None
+            or turn.identity.tier != UNKNOWN or turn.identity.source != "unknown_voice"
+            or match.embedding is None
+        ):
+            return
+        try:
+            conversation_id = recorder.conversation_id
+            if conversation_id is None:
+                return
+            cluster = self._guests.add(
+                conversation_id, turn.at, match.mic, match.embedding, match.speech_seconds)
+            if cluster is None:
+                return
+            guest_id = self._store.create_guest(conversation_id, [t[0] for t in cluster])
+            self._voiceprints.replace_anchors(
+                guest_id, match.mic, [t[1] for t in cluster], [t[2] for t in cluster],
+                getattr(self._voiceid, "model", None) or "",
+            )
+            self._people.invalidate()
+            self._voice_session.last_guest_id = guest_id
+            logger.info("guest created: person %d from %d turns", guest_id, len(cluster))
+        except Exception:
+            logger.exception("Failed to make a guest from unknown voices")
 
     def _track(self, task: asyncio.Task) -> asyncio.Task:
         self._tasks.add(task)
@@ -731,9 +848,18 @@ class _Session:
         still current when it finishes, it confirms or cancels a draft waiting
         on it, and a quick end may draft from it at once."""
         try:
-            text = await asyncio.to_thread(
-                self._stt.transcribe, pcm16_bytes_to_float32(stream.audio())
-            )
+            if stream.follow_up and not stream.has_enough_speech():
+                # A short follow-up may end quickly on a lone answer word, so its
+                # text must be speech by Whisper's own rating, as a probe's is
+                # (a cough writes "Thank you." and the like).
+                text = await asyncio.to_thread(
+                    self._stt.transcribe, pcm16_bytes_to_float32(stream.audio()),
+                    max_no_speech_prob=PROBE_MAX_NO_SPEECH_PROB,
+                )
+            else:
+                text = await asyncio.to_thread(
+                    self._stt.transcribe, pcm16_bytes_to_float32(stream.audio())
+                )
         except asyncio.CancelledError:
             if self._speculation is asyncio.current_task():
                 if self._speculation_voiced == stream.voiced_seconds:
@@ -837,6 +963,10 @@ class _Session:
         if not current or text is None:
             current, text = self._current_result(self._fast_result, stream)
         finished = current and text is not None and sounds_finished(text)
+        if current and text == "" and stream.follow_up and not stream.has_enough_speech():
+            # The probe-checked text of a short follow-up held no speech: it
+            # will be dropped, so it waits no longer than a finished one.
+            finished = True
         stream.silence_limit = TURN_SILENCE_SECONDS if finished else UNFINISHED_SILENCE_SECONDS
 
     def _current_speculation(self, stream: TurnStream) -> asyncio.Task | None:
@@ -862,17 +992,22 @@ class _Session:
         if stream.silence_seconds < QUICK_SILENCE_SECONDS:
             return
         short = not stream.has_enough_speech()
-        if short and stream.follow_up:
-            return
         accurate_done, accurate = self._current_result(self._accurate_result, stream)
         fast_done, fast = self._current_result(self._fast_result, stream)
+        if short and stream.follow_up:
+            # A short follow-up drafts only on a lone answer word ("Yes.",
+            # "Confirm") in the probe-checked accurate text; anything else
+            # waits for the fallback as before.
+            if not accurate_done or accurate is None or not is_answer(accurate):
+                return
+            fast_done, fast = False, None
         if accurate_done:
             text, source = accurate, "accurate"
         else:
             text, source = (fast if fast_done else None), "fast"
         if text is None or not sounds_finished(text):
             return
-        if short and not _asks_her_something(text):
+        if short and not stream.follow_up and not _asks_her_something(text):
             return
         # Enrolment turns are fixed replies that save voiceprints: never drafted.
         if self._enrolment is not None and any(
@@ -909,7 +1044,7 @@ class _Session:
         cancel = self.start_turn(
             stream.audio(), follow_up=stream.follow_up, transcript=text, on_commit=on_commit,
             confirm=confirm if confirmed is not None else None,
-            turn_id=stream.turn_id, mic=self._mic,
+            turn_id=stream.turn_id, mic=self._mic, speech_ended_at=self._last_voice_at,
         )
         draft = self._draft = _Draft(stream=stream, cancel=cancel, text=text, confirmed=confirmed)
 
@@ -1005,28 +1140,51 @@ class _Session:
         self._close_stream()
         dropped = reason in ("cancel", "replaced") or not stream.has_enough_speech()
         named = None
-        if dropped and reason not in ("cancel", "replaced") and not stream.follow_up:
+        awaiting = awaits_yes(self._voice_session)
+        # In conversation a short "Yes." is real: when nothing awaits a yes,
+        # keep what Whisper rates as speech (the probe's threshold) unless it
+        # is a cough's "Thank you.".
+        check_follow_up = stream.follow_up and not awaiting and stream.voiced_seconds > 0
+        if dropped and reason not in ("cancel", "replaced"):
             # The tray counts a wake-word turn's pre-roll (which holds the wake
             # word) as no speech, so "Friday, are you there?" can fall short.
-            # If it really names her, answer it. A current speculation's text
-            # is used when there is one; otherwise the turn is transcribed.
+            # If it really names her, answer it. While something waits for a
+            # yes, a bare "Confirm." (under 0.5 s of speech) is answered too.
+            # A current speculation's text is used when there is one;
+            # otherwise the turn is transcribed.
             try:
                 if speculation is asyncio.current_task():
                     # This speculation is ending the turn itself: use its text.
                     result = self._accurate_result
                     named = result[2] if result is not None and result[0] is stream else None
-                elif speculation is not None:
+                elif speculation is not None and not check_follow_up:
                     named = await speculation
-                if named is None:
+                if named == "" and stream.follow_up and not check_follow_up:
+                    # A short follow-up's speculation is probe-checked; while a
+                    # yes waits, its words are judged unfiltered as before.
+                    named = None
+                if named is None and check_follow_up:
+                    named = await asyncio.to_thread(
+                        self._stt.transcribe, pcm16_bytes_to_float32(stream.audio()),
+                        max_no_speech_prob=PROBE_MAX_NO_SPEECH_PROB,
+                    )
+                elif named is None:
                     named = await asyncio.to_thread(
                         self._stt.transcribe, pcm16_bytes_to_float32(stream.audio())
                     )
             except Exception:
                 logger.exception("turn %d: transcribing a short turn failed", stream.turn_id)
                 named = None
-            if named is not None and NAME_CALL.search(named):
+            if named is not None and not stream.follow_up and NAME_CALL.search(named):
                 dropped = False
                 logger.info("turn %d kept: short, but it named her (%r)", stream.turn_id, named)
+            elif named is not None and confirms(named, awaiting):
+                dropped = False
+                logger.info("turn %d kept: short, but it confirms (%r)", stream.turn_id, named)
+            elif named is not None and check_follow_up and _has_words(named) \
+                    and _normalised(named) not in COUGH_TEXTS:
+                dropped = False
+                logger.info("turn %d kept: short follow-up (%r)", stream.turn_id, named)
         logger.info(
             "turn %d ended (%s) after %.1f s, %.2f s speech%s", stream.turn_id, reason,
             stream.recorded_seconds, stream.voiced_seconds, ", dropped" if dropped else "",
@@ -1042,7 +1200,7 @@ class _Session:
             last_voice_at = self._last_voice_at
             self.start_turn(stream.audio(), follow_up=stream.follow_up, speculation=speculation,
                             transcript=named, on_first_audio=log_first_audio,
-                            turn_id=stream.turn_id, mic=self._mic)
+                            turn_id=stream.turn_id, mic=self._mic, speech_ended_at=last_voice_at)
 
     def played(self, parsed: dict) -> None:
         sentences, complete = parsed.get("sentences"), parsed.get("complete")
@@ -1071,6 +1229,8 @@ class _Session:
             return
         if sentences is None:
             sentences, complete = len(turn.sentences), not turn.interrupted
+        elif turn.filler_at is not None and sentences > turn.filler_at:
+            sentences -= 1
         if complete:
             # She keeps her own code in the history so she can change it when asked.
             said = turn.written or " ".join(turn.sentences)
@@ -1082,31 +1242,32 @@ class _Session:
         if turn.leave_no_trace:
             # A forget, or a correction that failed, stays out of the history
             # and is only a stub in the archive, however much of it played.
-            if self._recorder is not None and not turn.skip_archive:
-                self._recorder.record(turn.transcript, turn.written, forgotten=True, at=turn.at)
-            self._score(turn.identify)
+            if self._recorder is not None:
+                self._recorder.record(turn.identity, turn.transcript, turn.written,
+                                      forgotten=True, at=turn.at, no_extract=turn.no_extract)
+            self._score(turn.identify, turn)
             return
-        message = _SkippedMessage if turn.skip_archive else dict
-        self._history.append(message({"role": "user", "content": turn.transcript}))
-        self._history.append(message({"role": "assistant", "content": said}))
+        who = {"speaker_id": turn.identity.speaker_id, "private": turn.private,
+               "no_extract": turn.no_extract, "household": turn.household}
+        self._history.append(_Said({"role": "user", "content": turn.transcript}, **who))
+        self._history.append(_Said({"role": "assistant", "content": said}, **who))
         _trim_history(self._history)
-        if turn.skip_archive:
-            logger.info("turn not archived: sounded like person %d", turn.other_person_id)
-        elif self._recorder is not None:
+        if self._recorder is not None:
             # The archive keeps everything she wrote (code included) for a reply
             # heard out, and only the sentences that played for one cut off. The
             # session history matches: the written reply for one heard in full,
             # the heard sentences plus a cut-off mark otherwise.
             self._recorder.record(
-                turn.transcript, archived, interrupted=not complete, at=turn.at
+                turn.identity, turn.transcript, archived, interrupted=not complete, at=turn.at,
+                no_extract=turn.no_extract,
             )
-        self._score(turn.identify)
+        self._score(turn.identify, turn)
 
 
 def create_app(stt, tts, llm, archive: Archive | None = None, recall=None,
                activity: TurnActivity | None = None, corrector=None, partial_stt=None,
                voiceid=None, voiceprints=None, store=None,
-               tools: ToolBox | None = None) -> FastAPI:
+               tools: ToolBox | None = None, people: PeopleCache | None = None) -> FastAPI:
     app = FastAPI()
     llm_lock = asyncio.Lock()
     gate = RecallGate(recall) if recall is not None else None
@@ -1126,7 +1287,7 @@ def create_app(stt, tts, llm, archive: Archive | None = None, recall=None,
             partial_stt=partial_stt, voiceid=voiceid,
             enrolment=Enrolment(voiceprints, store, model=lambda: getattr(voiceid, "model", None) or "")
             if voiceprints is not None and store is not None else None,
-            tools=tools,
+            tools=tools, store=store, voiceprints=voiceprints, people=people,
         )
         try:
             while True:
@@ -1199,37 +1360,62 @@ def create_app(stt, tts, llm, archive: Archive | None = None, recall=None,
     return app
 
 
-class SpeakerCarry:
-    """The last speaker a turn confirmed, kept for a while: a short or unscored
-    turn right after another enrolled person is taken to be that person."""
+class _NoStore:
+    """People lookups for a setup without a database (tests): a scored person
+    counts as family, named by their voice match."""
 
-    def __init__(self, clock: Callable[[], float] = time.monotonic):
-        self._clock = clock
-        self._person_id: int | None = None
-        self._at = 0.0
-
-    def note(self, person_id: int | None) -> None:
-        self._person_id, self._at = person_id, self._clock()
-
-    def other_person(self) -> int | None:
-        if (self._person_id is not None and self._person_id != PRIMARY_PERSON_ID
-                and self._clock() - self._at <= SPEAKER_CARRY_SECONDS):
-            return self._person_id
-        return None
+    def person_info(self, person_id: int) -> PersonInfo:
+        return PersonInfo(person_id, None, "family", True, True)
 
 
-class _SkippedMessage(dict):
-    """A history message from a turn that sounded like another person: sent to
-    the model as usual, but never shown to the corrector."""
+class _Said(dict):
+    """A session history message, marked with the exchange's speaker, whether
+    her reply used private memories, whether the exchange must never be
+    extracted, and whether her reply used household facts."""
+
+    def __init__(self, *args, speaker_id: int | None = None, private: bool = False,
+                 no_extract: bool = False, household: bool = False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.speaker_id = speaker_id
+        self.private = private
+        self.no_extract = no_extract
+        self.household = household
 
 
-def _known_match(identify: asyncio.Task | None) -> VoiceMatch | None:
-    """This turn's finished voice id when it named a known person, else None."""
-    if identify is None or not identify.done() or identify.cancelled() \
-            or identify.exception() is not None:
-        return None
-    match = identify.result()
-    return match if match is not None and match.known else None
+def history_for(history: list, speaker_id: int | None, household: bool = False) -> list[dict]:
+    """What the model sees of the session history this turn: every exchange,
+    except another speaker's whose reply used private memories, or used
+    household facts when this turn may not see them (`household` false).
+    speaker_id None: no exchange counts as this turn's own."""
+    def hidden(m) -> bool:
+        if speaker_id is not None and getattr(m, "speaker_id", None) == speaker_id:
+            return False
+        return getattr(m, "private", False) or (getattr(m, "household", False) and not household)
+
+    return [m for m in history if not hidden(m)]
+
+
+# In-between turns whose speaker was carried over from an earlier turn of the
+# session (not scored by their own voice): a short follow-up keeps the
+# conversation, so it sees the carried speaker's own exchanges.
+CARRIED_SOURCES = frozenset({"short", "unfinished", "unavailable"})
+
+
+def history_speaker(identity: TurnIdentity) -> int | None:
+    """Whose own exchanges (private ones included) this turn sees: the speaker
+    at a sure tier or carried in-between; nobody's for a scored or typed
+    in-between turn or an unknown one."""
+    if identity.tier in (STRONG, GUEST) or (
+            identity.tier == BETWEEN and identity.source in CARRIED_SOURCES
+            and identity.sure_carry):
+        return identity.speaker_id
+    return None
+
+
+def _admin_identity(people: PeopleCache | None) -> TurnIdentity:
+    """No voice ID on this session: every turn is the admin's at strong, as before it."""
+    info = people.get(PRIMARY_PERSON_ID) if people is not None else None
+    return TurnIdentity(PRIMARY_PERSON_ID, STRONG, info.name if info else None, True, "no_prints")
 
 
 def _finished_match(identify: asyncio.Task | None) -> tuple[bool, VoiceMatch | None]:
@@ -1289,6 +1475,49 @@ _LEVEL_WORDS = re.compile(r"\b(?:strong|in-between|between|match)\b[\w\s-]{0,12}
                           r"\bmatch (?:level|percentage)\b", re.IGNORECASE)
 
 
+_HEDGE = re.compile(r"\b(?:but|wait|what|why|how|who|which)\b|\?", re.IGNORECASE)
+
+
+def _plain_yes(text: str) -> bool:
+    """A short yes with no question or hedge in it: safe to force an irreversible step."""
+    return bool(_AFFIRM.search(text)) and not _HEDGE.search(text) and len(text.split()) <= 6
+
+
+def awaits_yes(session, clock: Callable[[], float] = time.monotonic) -> str | None:
+    """What the session waits for: "yes" while a level proposal or a removal
+    waits, "undo" while only a level change is still undoable, else None."""
+    if session is None:
+        return None
+    if pending_line(getattr(session, "pending", None), clock):
+        return "yes"
+    removal = getattr(session, "pending_removal", None)
+    if removal is not None and clock() - removal[2] <= EXPIRES_SECONDS:
+        return "yes"
+    changed = getattr(session, "level_changed_at", None)
+    if changed is not None and clock() - changed <= LEVEL_UNDO_WINDOW_SECONDS:
+        return "undo"
+    return None
+
+
+def level_state(session, clock: Callable[[], float] = time.monotonic) -> tuple[bool, bool]:
+    """(a level proposal waits for a yes, a level change can still be undone)."""
+    if session is None:
+        return False, False
+    waits = bool(pending_line(getattr(session, "pending", None), clock))
+    changed = getattr(session, "level_changed_at", None)
+    return waits, changed is not None and clock() - changed <= LEVEL_UNDO_WINDOW_SECONDS
+
+
+def confirms(text: str, awaiting: str | None = "yes") -> bool:
+    """The words answer what waits: a yes or an undo while a yes waits, only
+    an undo while only an undo is possible; never a refusal."""
+    if awaiting is None or _NEGATE.search(text):
+        return False
+    if awaiting == "undo":
+        return bool(_UNDO.search(text))
+    return bool(_AFFIRM.search(text) or _UNDO.search(text))
+
+
 def level_intent(transcript: str, session, clock: Callable[[], float] = time.monotonic,
                  last_reply: str = "") -> str | None:
     """The voice level tool the user's words plainly ask for: propose_match_level
@@ -1303,6 +1532,10 @@ def level_intent(transcript: str, session, clock: Callable[[], float] = time.mon
         return "propose_match_level"
     if pending_line(getattr(session, "pending", None), clock) and _AFFIRM.search(transcript):
         return "confirm_match_level"
+    removal = getattr(session, "pending_removal", None)
+    if removal is not None and clock() - removal[2] <= EXPIRES_SECONDS \
+            and _plain_yes(transcript):
+        return "confirm_remove_person"
     # "Confirm" right after she talked about a level change, with nothing
     # waiting: the confirm tool says so honestly instead of her inventing why.
     if _CONFIRM_WORD.search(transcript) and _LEVEL_WORDS.search(last_reply):
@@ -1314,19 +1547,69 @@ def level_intent(transcript: str, session, clock: Callable[[], float] = time.mon
     return None
 
 
+# "Call me Rick", "my name is Rick", "set my name to Rick": the name must look
+# like one (Whisper capitalises names), so "call me back" or "call me when..."
+# never force a change.
+_NAME_ASK = re.compile(
+    r"\b(?i:call\s+me|my\s+name\s+is|my\s+name's|(?:set|change|update)\s+my\s+name\s+to)"
+    r"\s+([A-Z][\w'-]*)")
+_NOT_NAMES = {"Monday", "Tuesday", "Wednesday", "Thursday", "Saturday", "Sunday",
+              "January", "February", "March", "April", "May", "June", "July", "August",
+              "September", "October", "November", "December",
+              "I", "Back", "Later", "When", "If", "Tomorrow", "Tonight", "Today", "Now", "Soon",
+              "Again", "Up", "Out", "At", "On", "In", "After", "Before", "Please", "Friday",
+              "Not", "Never", "Anytime", "Whenever", "Sometime"}
+
+
+_REPORTED = re.compile(
+    r"\b(?:said|says|told\s+(?:me|him|her|them|us)|asked|wrote|texted|goes)\s*[,:]?\s*[\"']?\s*$",
+    re.IGNORECASE)
+
+
+def name_intent(transcript: str) -> str | None:
+    """set_my_name when the user's words plainly name themselves, else None.
+    A check or question about the name ("verify my name is Rick") writes
+    nothing: the identity skill answers it with who_is_talking."""
+    if _NEGATE.search(transcript) or is_check(transcript):
+        return None
+    for m in _NAME_ASK.finditer(transcript):
+        name = m.group(1)
+        if name in _NOT_NAMES or (len(name) > 1 and name.isupper()):
+            continue  # a day, a month, or an abbreviation like ASAP
+        if _REPORTED.search(transcript[:m.start()]):
+            continue  # "he said call me Rick" is someone else's words
+        return "set_my_name"
+    return None
+
+
+def forced_tool(transcript: str, session, last_reply: str = "",
+                clock: Callable[[], float] = time.monotonic) -> str | None:
+    """The tool the user's words plainly ask for (a level step or their name)."""
+    level = level_intent(transcript, session, clock, last_reply=last_reply)
+    if level is not None:
+        return level
+    return name_intent(transcript)
+
+
 VOICE_DETAILS_SECONDS = 0.3
 
 
-async def _voice_details(tools: ToolBox | None, match: VoiceMatch | None) -> str | None:
+async def _voice_details(tools: ToolBox | None, match: VoiceMatch | None,
+                         session=None) -> str | None:
     """The voice status tool's text for a known speaker, for her instructions,
     so voice ID questions need no lookup and no guess. None if it can't be had
     within VOICE_DETAILS_SECONDS."""
     tool = tools.get("voice_id_status") if tools is not None else None
-    if tool is None or match is None or not match.known:
+    known = match is not None and match.known
+    if match is not None and match.reason == "too_short" and session is not None:
+        # The status tool reads the session's previous voice for a too-short turn.
+        before = session.previous_voice(120)
+        known = before is not None and before.known
+    if tool is None or match is None or not known:
         return None
     try:
         return await asyncio.wait_for(
-            asyncio.to_thread(tool.handler, {}, ToolContext(speaker=lambda: match)),
+            asyncio.to_thread(tool.handler, {}, ToolContext(speaker=lambda: match, session=session)),
             VOICE_DETAILS_SECONDS)
     except Exception:
         logger.warning("voice details for her instructions unavailable", exc_info=True)
@@ -1351,35 +1634,17 @@ def _finished_voice(task: asyncio.Task) -> VoiceMatch | None:
     return result if isinstance(result, VoiceMatch) else None
 
 
-def _note_when_known(identify: asyncio.Task, carry: SpeakerCarry) -> None:
-    """Move the carry to this turn's speaker if its voice id names one, however
-    late it finishes. Never raises."""
-
-    def note(task: asyncio.Task) -> None:
-        try:
-            match = _known_match(task)
-            if match is not None:
-                carry.note(match.best_person_id)
-        except Exception:
-            logger.exception("Failed to update the speaker carry")
-
-    identify.add_done_callback(note)
-
-
-def _other_person(identify: asyncio.Task | None, carry: SpeakerCarry) -> int | None:
-    """The enrolled person other than the user this turn sounded like, if any:
-    a finished voice id that is known says so (and updates the carry); any turn
-    not known (too short, unavailable, unfinished) takes the carried speaker."""
-    match = _known_match(identify)
-    if match is not None:
-        carry.note(match.best_person_id)
-        return match.best_person_id if match.best_person_id != PRIMARY_PERSON_ID else None
-    return carry.other_person()
-
-
-def _recent_for_corrector(history: list) -> list:
-    own = [m for m in history if not isinstance(m, _SkippedMessage)]
+def _recent_for_corrector(history: list, speaker_id: int | None) -> list:
+    """The speaker's own recent exchanges: another person's are never shown to
+    the corrector."""
+    own = [m for m in history if _said_by(m, speaker_id)]
     return own[-2 * RECENT_EXCHANGES:]
+
+
+def _said_by(message: dict, speaker_id: int | None) -> bool:
+    """True for a history message of this speaker's exchange (an unmarked one,
+    which only a test builds, counts as theirs)."""
+    return getattr(message, "speaker_id", speaker_id) == speaker_id
 
 
 def _voice_id_message(match: VoiceMatch, turn_id: int | None) -> VoiceIdMessage:
@@ -1402,6 +1667,11 @@ def _error_text(exc: Exception) -> str:
     return str(exc) or repr(exc)
 
 
+UNCONFIRMED_CORRECTION_NOTE = (
+    "Memory change: none. The speaker's voice wasn't confirmed this turn, so memories "
+    "can't be changed. Tell them: \"I'm not sure it's you, so I can't change memories "
+    "right now.\""
+)
 NO_TOOLS_NOTE = (
     "You have no tools: never write a tool call such as <tool_call>. What you "
     "remember is already in these notes. Answer the user directly from it, and "
@@ -1417,6 +1687,22 @@ class _CommitGate:
     def __init__(self):
         self.event = threading.Event()
         self.approved = False
+        # Set once the turn's transcript went out (at once for a turn that is
+        # no draft): only then may a filler be spoken.
+        self.committed = threading.Event()
+
+
+_filler_lock = threading.Lock()
+_filler_next = 0
+
+
+def next_filler() -> int:
+    """The index of the next filler, rotating across turns."""
+    global _filler_next
+    with _filler_lock:
+        index = _filler_next % len(FILLERS)
+        _filler_next += 1
+        return index
 
 
 def _join_rounds(texts: list[str]) -> str:
@@ -1433,7 +1719,8 @@ def _generate_and_synthesize(
     llm, tts, history, result_queue: queue.Queue, cancel: threading.Event | None = None,
     tools: ToolBox | None = None, ctx: ToolContext | None = None,
     gate: _CommitGate | None = None, truth: TruthCheck | None = None,
-    first_tool: str | None = None,
+    first_tool: str | None = None, think: bool = False,
+    speech_ended_at: float | None = None,
 ) -> None:
     """Stream the model's reply and voice it sentence by sentence onto
     result_queue. Once cancel is set it stops between deltas (and between
@@ -1449,7 +1736,16 @@ def _generate_and_synthesize(
 
     With truth, a sentence holding a live figure (weather, voice match) that no
     source backs is never spoken: the round stops, she is told to look it up
-    and goes on; caught in a round without tools, she says UNCHECKED_TEXT."""
+    and goes on; caught in a round without tools, she says UNCHECKED_TEXT.
+
+    With think (a skill was loaded) every request that isn't forced to a named
+    tool reasons first, until the forced tool (first_tool) returns ok: the
+    action is done and she only words it; after a truth-check catch the rest
+    of the turn thinks.
+    With speech_ended_at (time.monotonic() when the user stopped talking), no
+    sentence of hers by FILLER_AFTER_SPEECH_SECONDS after it puts one
+    ("filler", text, rate) and its ("filler_audio") once per turn, only once the
+    turn has committed (gate.committed) and never after a cancel."""
     cancel = cancel if cancel is not None else threading.Event()
     ctx = ctx if ctx is not None else ToolContext()
     schemas = (tools.schemas(ctx.typed) or None) if tools is not None else None
@@ -1463,6 +1759,9 @@ def _generate_and_synthesize(
     first_audio_logged = False
 
     caught = False
+    # One sentence's voice at a time: a filler and the first real sentence
+    # never interleave on result_queue.
+    voice_lock = threading.Lock()
     # System notes for the rounds after a catch, sent ahead of everything else
     # (the model's template takes system entries only at the front).
     lead: list[dict] = []
@@ -1475,7 +1774,7 @@ def _generate_and_synthesize(
             kind = truth.check(raw) if truth is not None and check else None
             if kind is not None:
                 if kind == "claim":
-                    logger.info("truth check caught a voice-change claim no tool made")
+                    logger.info("truth check caught a change claim no tool made")
                 else:
                     logger.info("truth check caught a %s figure with no source", kind)
                 caught = kind
@@ -1483,22 +1782,61 @@ def _generate_and_synthesize(
             sentence = to_speech(raw)
             if not sentence:
                 continue
-            # Announce the sentence with its first piece's sample rate, then
-            # pass each piece on as soon as the voice makes it.
-            announced = False
-            for rate, pcm in tts.speak(sentence):
-                if not announced:
-                    result_queue.put(("sentence", sentence, rate))
-                    announced = True
-                result_queue.put(("audio", pcm, None))
-                if not first_audio_logged:
-                    first_audio_logged = True
-                    logger.info("first audio after %d ms", (time.monotonic() - started) * 1000)
-                if cancel.is_set():
-                    break
+            with voice_lock:
+                voice(sentence, "sentence", "audio")
+                spoken.append(sentence)
+
+    def voice(sentence: str, kind: str, audio_kind: str) -> None:
+        """Announce the sentence with its first piece's sample rate, then pass
+        each piece on as soon as the voice makes it."""
+        nonlocal first_audio_logged
+        announced = False
+        for rate, pcm in tts.speak(sentence):
             if not announced:
-                result_queue.put(("sentence", sentence, SAMPLE_RATE))
-            spoken.append(sentence)
+                result_queue.put((kind, sentence, rate))
+                announced = True
+            result_queue.put((audio_kind, pcm, None))
+            if not first_audio_logged:
+                first_audio_logged = True
+                logger.info("first audio after %d ms", (time.monotonic() - started) * 1000)
+            if cancel.is_set():
+                break
+        if not announced:
+            result_queue.put((kind, sentence, SAMPLE_RATE))
+
+    def committed() -> bool:
+        if not ctx.draft:
+            return True
+        return gate is not None and gate.committed.is_set()
+
+    filler_stop = threading.Event()
+    filler_thread: threading.Thread | None = None
+
+    def fire_filler() -> None:
+        """Wait out the deadline, then (once the turn has committed) say the
+        filler unless a sentence is already out."""
+        deadline = speech_ended_at + FILLER_AFTER_SPEECH_SECONDS
+        if filler_stop.wait(max(0.0, deadline - time.monotonic())):
+            return
+        while not committed():
+            if filler_stop.wait(0.02) or cancel.is_set():
+                return
+        with voice_lock:
+            if filler_stop.is_set() or cancel.is_set() or spoken:
+                return
+            text = FILLERS[next_filler()]
+            logger.info("no sentence %.1f s after speech ended; saying %r",
+                        time.monotonic() - speech_ended_at, text)
+            voice(text, "filler", "filler_audio")
+
+    def stop_filler() -> None:
+        filler_stop.set()
+        if filler_thread is not None and filler_thread is not threading.current_thread():
+            filler_thread.join()  # a filler already under way finishes first
+
+    if speech_ended_at:
+        filler_thread = threading.Thread(target=fire_filler, daemon=True)
+        filler_thread.start()
 
     stream = None
 
@@ -1509,10 +1847,14 @@ def _generate_and_synthesize(
             with contextlib.suppress(Exception):
                 close()
 
-    def run(messages, offer, tool_choice: str | None = None) -> tuple[bool, list[ToolCall]]:
+    def run(messages, offer, tool_choice: str | None = None,
+            thinking: bool = False) -> tuple[bool, list[ToolCall]]:
         """One model reply, spoken as it streams. Returns whether it was
         nothing but raw tool-call text (so nothing to say), and the tool calls
         it ended with."""
+        return run_request(messages, offer, tool_choice, thinking)
+
+    def run_request(messages, offer, tool_choice, thinking) -> tuple[bool, list[ToolCall]]:
         nonlocal stream, chunker, fences
         close_stream()
         tool_calls = ToolCallFilter()
@@ -1520,10 +1862,12 @@ def _generate_and_synthesize(
         text: list[str] = []
         rounds.append(text)
         calls: list[ToolCall] = []
-        stream = (
-            llm.generate([*lead, *messages], should_stop=cancel.is_set, tools=offer, tool_choice=tool_choice)
-            if tool_choice else
-            llm.generate([*lead, *messages], should_stop=cancel.is_set, tools=offer))
+        extra = {}
+        if tool_choice:
+            extra["tool_choice"] = tool_choice
+        if thinking:
+            extra["think"] = True
+        stream = llm.generate([*lead, *messages], should_stop=cancel.is_set, tools=offer, **extra)
         for delta in stream:
             if cancel.is_set():
                 return False, []
@@ -1558,9 +1902,14 @@ def _generate_and_synthesize(
             gate.event.wait()
         return gate.approved and not cancel.is_set()
 
-    def run_tools(round_no: int, calls: list[ToolCall], messages: list) -> bool:
+    forced_done = False  # this turn's forced tool ran ok
+
+    def run_tools(round_no: int, calls: list[ToolCall], messages: list,
+                  forced: str | None = None) -> bool:
         """Run one round's calls, adding the assistant message and the results
-        to messages. False when the reply must stop."""
+        to messages. False when the reply must stop. The forced tool (named by
+        forced) returning ok sets forced_done."""
+        nonlocal forced_done
         ids = [call.id or f"call_{round_no}_{n}" for n, call in enumerate(calls)]
         messages.append({
             "role": "assistant", "content": "".join(rounds[-1]),
@@ -1587,6 +1936,8 @@ def _generate_and_synthesize(
                 return False
             if truth is not None:
                 truth.tried(call.name)
+            if status == "ok" and forced is not None and call.name == forced:
+                forced_done = True
             if status == "ok" and ctx.session is not None:
                 ctx.session.add_result(result)
             if status == "ok" and truth is not None:
@@ -1621,6 +1972,7 @@ def _generate_and_synthesize(
         rounds.append([text])
 
     def done() -> None:
+        stop_filler()
         written = _join_rounds([strip_tool_calls("".join(text)) for text in rounds])
         result_queue.put(("done", (list(spoken), written), None))
 
@@ -1645,11 +1997,16 @@ def _generate_and_synthesize(
             force_tool = False
             spoken_before = len(spoken)
             spoken_before_round = spoken_before
-            only_tool_call, calls = run(messages, offer, choice)
+            # A request forced to a named tool needs no reasoning (seen live:
+            # ~250 reasoning tokens, a few seconds, for the same call).
+            thinking = think and not isinstance(choice, dict)
+            only_tool_call, calls = run(messages, offer, choice, thinking)
             if cancel.is_set():
                 break
             if caught:
                 kind = caught
+                # The retry thinks: it must look it up or own up, not guess again.
+                think = True
                 force_tool = kind != "claim"
                 stop_caught_round(messages)
                 if offer is None:
@@ -1658,8 +2015,13 @@ def _generate_and_synthesize(
                 round_no += 1
                 continue
             if calls and offer is not None:
-                if not run_tools(round_no, calls, messages):
+                forced = choice["function"]["name"] if isinstance(choice, dict) else None
+                if not run_tools(round_no, calls, messages, forced):
                     break
+                if forced is not None and forced_done:
+                    # The forced action is done: she only words the result, so
+                    # no thinking (a later truth-check catch turns it back on).
+                    think = False
                 round_no += 1
                 continue
             if only_tool_call or (calls and len(spoken) == spoken_before):
@@ -1683,6 +2045,7 @@ def _generate_and_synthesize(
         logger.exception("LLM generation / synthesis failed")
         result_queue.put(("error", _error_text(exc), None))
     finally:
+        stop_filler()
         close_stream()
 
 
@@ -1723,14 +2086,17 @@ async def _enrol_reply(enrolment: Enrolment, transcript: str,
     return reply or None
 
 
-async def _run_correction(corrector, recorder, transcript: str, recent: list) -> CorrectionOutcome:
+async def _run_correction(corrector, recorder, identity: TurnIdentity, transcript: str,
+                          recent: list) -> CorrectionOutcome:
     stop = threading.Event()
 
     def job() -> CorrectionOutcome:
         # Read the conversation id here, on the archive thread, after every
         # earlier write has set it.
         return corrector.correct(
-            PRIMARY_PERSON_ID, recorder.conversation_id, transcript, recent, stop.is_set
+            identity.speaker_id, recorder.conversation_id, transcript, recent,
+            vis=visible_layers(identity.speaker_id, identity.tier, identity.family),
+            writable=writable_layers(identity), should_stop=stop.is_set,
         )
 
     try:
@@ -1739,6 +2105,28 @@ async def _run_correction(corrector, recorder, transcript: str, recent: list) ->
         stop.set()  # a timed-out request is abandoned, not left to finish
         logger.warning("correction did not finish (%s)", type(exc).__name__)
         return CorrectionOutcome(attempted=True, failed=True)
+
+
+async def _turn_identity(identify: asyncio.Task | None, *, typed: bool,
+                         carry: IdentityCarry | None,
+                         people: PeopleCache | None) -> TurnIdentity:
+    """Who spoke this turn: waits up to VOICE_ID_WAIT_SECONDS for its voice id,
+    decides, and notes it in the carry. With neither a carry nor a voice id
+    (no voice ID on this session) every turn is the admin's."""
+    people = people if people is not None else PeopleCache(_NoStore())
+    if carry is None and identify is None:
+        return await asyncio.to_thread(_admin_identity, people)
+    if identify is not None:
+        await asyncio.wait({identify}, timeout=VOICE_ID_WAIT_SECONDS)
+    finished, match = _finished_match(identify)
+    carry = carry if carry is not None else IdentityCarry()
+    identity = await asyncio.to_thread(
+        decide_identity, match, typed=typed, finished=finished or identify is None,
+        carry=carry, people=people)
+    carry.note(identity)
+    logger.info("turn identity: %s, person %s (%s)", identity.tier, identity.speaker_id,
+                identity.source)
+    return identity
 
 
 async def _handle_utterance(
@@ -1751,9 +2139,11 @@ async def _handle_utterance(
     confirm: Callable[[], Awaitable[str | None]] | None = None,
     identify: asyncio.Task | None = None,
     enrolment: Enrolment | None = None,
-    carry: SpeakerCarry | None = None,
     tools: ToolBox | None = None,
     voice_session: VoiceSession | None = None,
+    identity_carry: IdentityCarry | None = None,
+    people: PeopleCache | None = None,
+    speech_ended_at: float | None = None,
 ) -> PendingTurn | None:
     """Answer one utterance. Returns the finished reply as a PendingTurn for the
     session to finalize once it knows how much played, or None when there is
@@ -1769,12 +2159,18 @@ async def _handle_utterance(
     its text replaces the transcript (history, archive, transcript message);
     None means the draft is cancelled and sends nothing.
     `tools` are offered to the model (only read-only ones on a typed turn,
-    which comes with no audio)."""
+    which comes with no audio).
+    Every turn, a draft too, waits up to VOICE_ID_WAIT_SECONDS for its voice
+    id, then its identity (decided with `identity_carry`; with neither that
+    nor a voice id the turn is the admin's) sets what it may recall and
+    correct, which history it sees and how it is filed."""
     if not isinstance(websocket, _LockedSocket):
         websocket = _LockedSocket(websocket)
     cancel = cancel if cancel is not None else threading.Event()
-    carry = carry if carry is not None else SpeakerCarry()
     committed = on_commit is None
+    commit_gate = _CommitGate()
+    if committed:
+        commit_gate.committed.set()
 
     async def commit() -> bool:
         """True once the transcript has gone out; False for a draft cancelled
@@ -1792,6 +2188,7 @@ async def _handle_utterance(
         if cancel.is_set():
             return False
         committed = True
+        commit_gate.committed.set()
         if voice_session is not None:
             voice_session.turn_no += 1
             voice_session.committed_this_turn = True
@@ -1804,6 +2201,8 @@ async def _handle_utterance(
         voice_session.committed_this_turn = True
     elif voice_session is not None:
         voice_session.committed_this_turn = False
+    if voice_session is not None:
+        voice_session.private_used = voice_session.no_extract = False
 
     try:
         if transcript is None:
@@ -1836,35 +2235,38 @@ async def _handle_utterance(
             if not await commit():
                 return None
             reply = await _enrol_reply(enrolment, transcript, identify)
+            if people is not None:
+                people.invalidate()  # the enrolment may have just saved someone
             if reply is not None:
                 await _speak_fixed(websocket, tts, reply)
                 return None
             # The enrolment lapsed while waiting and this is no command: ordinary turn.
 
+        identity = await _turn_identity(identify, typed=not raw_audio, carry=identity_carry,
+                                        people=people)
+
         outcome = None
         # A draft never corrects: a correction writes memory, which a cancelled
         # draft could not undo (the session never drafts one; this is a backstop).
-        other_person_id = None
         correcting = corrector is not None and recorder is not None and on_commit is None \
             and wants_correction(transcript)
-        if correcting and identify is not None:
-            # Another enrolled person's words never change the user's memory.
-            await asyncio.wait({identify}, timeout=VOICE_ID_WAIT_SECONDS)
-            other_person_id = _other_person(identify, carry)
-            if other_person_id is not None:
-                logger.info("correction skipped: sounded like person %d", other_person_id)
-                correcting = False
+        refused_note = None
+        if correcting and identity.tier not in (STRONG, GUEST):
+            # Only a sure voice (or a guest, for their own memories) changes memory.
+            logger.info("correction skipped: %s speaker", identity.tier)
+            correcting = False
+            refused_note = UNCONFIRMED_CORRECTION_NOTE
         if correcting:
             outcome = await _run_correction(
-                corrector, recorder, transcript, _recent_for_corrector(history)
+                corrector, recorder, identity, transcript,
+                _recent_for_corrector(history, identity.speaker_id),
             )
             if (outcome.changed or outcome.failed) and gate is not None:
-                gate.forget_cached(PRIMARY_PERSON_ID)
+                gate.forget_cached()
             if outcome.forgot:
                 if outcome.forgot_last_exchange:
-                    # The user's own last exchange, not another person's.
-                    own = [i for i, m in enumerate(history)
-                           if not isinstance(m, _SkippedMessage)]
+                    # The speaker's own last exchange, not another person's.
+                    own = [i for i, m in enumerate(history) if _said_by(m, identity.speaker_id)]
                     if len(own) >= 2 and own[-1] == own[-2] + 1 \
                             and history[own[-1]].get("role") == "assistant" \
                             and history[own[-2]].get("role") == "user":
@@ -1875,47 +2277,65 @@ async def _handle_utterance(
         # not in the history and only a stub in the archive.
         leave_no_trace = outcome is not None and (outcome.forgot or outcome.failed)
 
-        block = None
-        if identify is not None and (other_person_id is None or _known_match(identify) is None):
-            # No new wait: only a voice id that has already finished (or the
-            # carried speaker) can keep the user's memories out of this reply.
-            other_person_id = _other_person(identify, carry)
-        if gate is not None and other_person_id is None:
+        block = MemoryBlock(None, False)
+        if gate is not None:
             block = await gate.memory_block(
-                PRIMARY_PERSON_ID, transcript,
+                visible_layers(identity.speaker_id, identity.tier, identity.family), transcript,
                 recorder.conversation_id if recorder is not None else None,
             )
 
-        messages = [*history, {"role": "user", "content": transcript}]
+        # Exchanges that used private memories reach only the same speaker at a
+        # sure tier or carried in-between (a short follow-up); a scored or typed
+        # in-between turn or an unknown one sees none of them. Household facts
+        # reach family at a strong match (and the speaker's own carried turns).
+        seen = history_for(history, history_speaker(identity),
+                           household=identity.tier == STRONG and identity.family)
+        # A reply may repeat private or household things the model saw, or
+        # person memories that must never be extracted: the turn carries the marks.
+        seen_private = any(getattr(m, "private", False) for m in seen)
+        seen_no_extract = any(getattr(m, "no_extract", False) for m in seen)
+        seen_household = any(getattr(m, "household", False) for m in seen)
+        messages = [*seen, {"role": "user", "content": transcript}]
         # The model sees the date and voice ID line, the memories and the
         # correction note for this turn only; history never keeps them.
-        note = describe(outcome) if outcome is not None else None
+        note = describe(outcome) if outcome is not None else refused_note
         typed = not raw_audio
         checked, match = _finished_match(identify)
         now = f"{now_line(datetime.now().astimezone())}\n" \
-            f"{voice_line(match, typed=typed, done=checked)}"
+            f"{voice_line(match, typed=typed, done=checked)}\n{identity_line(identity)}"
         waiting = pending_line(getattr(voice_session, "pending", None)) \
             if voice_session is not None else None
         if waiting:
             now += "\n" + waiting
-        details = await _voice_details(tools, match) if not typed else None
+        details = await _voice_details(tools, match, voice_session) if not typed else None
         if details:
             now += "\nYour voice ID details (current; answer from these): " + details
+        last_reply = next((m["content"] for m in reversed(history)
+                           if m.get("role") == "assistant"), "")
+        # A multi-step tool task gets its how-to, and the turn thinks first.
+        proposal_waits, undoable = level_state(voice_session)
+        skills = skills_for(transcript, last_reply, proposal_waits=proposal_waits,
+                            undoable=undoable)
+        if skills:
+            now += "\n" + skill_lines(skills)
+            logger.info("skills loaded: %s", ", ".join(sk.name for sk in skills))
         leading = [
             {"role": "system", "content": text}
-            for text in (now, block, note) if text is not None
+            for text in (now, block.text, note) if text is not None
         ]
         messages = [*leading, *messages]
+        if voice_session is not None and identity.tier == GUEST and identity.speaker_id is not None:
+            voice_session.last_guest_id = identity.speaker_id
         ctx = ToolContext(
             typed=typed, draft=on_commit is not None,
-            speaker=_speaker_waiter(identify), session=voice_session)
+            speaker=_speaker_waiter(identify), session=voice_session,
+            identity=lambda: identity)
         # Only the user's words, the date and voice line, and recent tool
         # results back a figure; never the memory block or the correction note.
         truth = TruthCheck(
             [transcript, *(voice_session.recent_texts() if voice_session is not None else [])],
             [now],
         )
-        commit_gate = _CommitGate()
         tool_notes: list[str] = []
 
         async with llm_lock:
@@ -1923,15 +2343,16 @@ async def _handle_utterance(
             worker = threading.Thread(
                 target=_generate_and_synthesize,
                 args=(llm, tts, messages, result_queue, cancel, tools, ctx, commit_gate, truth,
-                      level_intent(transcript, voice_session,
-                                   last_reply=next((m["content"] for m in reversed(history)
-                                                    if m.get("role") == "assistant"), ""))),
+                      forced_tool(transcript, voice_session, last_reply=last_reply), bool(skills),
+                      None if is_closing(transcript) else speech_ended_at),
                 daemon=True,
             )
             worker.start()
 
             sentences: list[str] = []
             sent = 0  # response_text messages that went out
+            filler_sent = False
+            filler_at: int | None = None
             written_response = ""
             try:
                 while True:
@@ -1949,6 +2370,17 @@ async def _handle_utterance(
                             sent += 1
                     elif kind == "audio":
                         if committed:
+                            await websocket.send_bytes(payload, unless=cancel)
+                    elif kind == "filler":
+                        # Never commits a draft, never part of her answer.
+                        if committed and not filler_sent and await websocket.send_text(
+                            encode(ResponseTextMessage(text=payload, sample_rate=rate)),
+                            unless=cancel,
+                        ):
+                            filler_sent = True
+                            filler_at = sent
+                    elif kind == "filler_audio":
+                        if filler_sent:
                             await websocket.send_bytes(payload, unless=cancel)
                     elif kind == "tool":
                         if payload not in tool_notes:
@@ -1984,15 +2416,15 @@ async def _handle_utterance(
         await websocket.send_text(
             encode(ResponseCompleteMessage(written=written_response, tools=tool_notes))
         )
-        if identify is not None and _known_match(identify) is None:
-            # Bounded: a slow voice id never holds up the next turn for long.
-            await asyncio.wait({identify}, timeout=VOICE_ID_WAIT_SECONDS)
-            other_person_id = _other_person(identify, carry)
         return PendingTurn(
             transcript=transcript, sentences=sentences, written=written_response,
             leave_no_trace=leave_no_trace, interrupted=cancel.is_set(),
-            at=datetime.now(timezone.utc), skip_archive=other_person_id is not None,
-            other_person_id=other_person_id, identify=identify,
+            at=datetime.now(timezone.utc), identity=identity,
+            private=block.private or seen_private
+            or bool(voice_session and voice_session.private_used),
+            household=block.household or seen_household,
+            no_extract=seen_no_extract or bool(voice_session and voice_session.no_extract),
+            identify=identify, filler_at=filler_at,
         )
     except Exception as exc:
         logger.exception("Failed to handle utterance")

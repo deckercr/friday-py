@@ -10,9 +10,11 @@ class Visibility:
     friday: bool
 
 
-def visible_layers(speaker_id: int | None) -> Visibility:
-    """An identified speaker sees their own, the household's and Friday's facts;
-    an unknown speaker sees only Friday's."""
-    if speaker_id is None:
+def visible_layers(speaker_id: int | None, tier: str = "strong", family: bool = True) -> Visibility:
+    """Strong: own private facts, plus the household's for family. Guest: own only.
+    In-between, unknown or no speaker: only Friday's facts."""
+    if speaker_id is None or tier not in ("strong", "guest"):
         return Visibility(person_ids=(), household=False, friday=True)
-    return Visibility(person_ids=(speaker_id,), household=True, friday=True)
+    if tier == "guest":
+        return Visibility(person_ids=(speaker_id,), household=False, friday=True)
+    return Visibility(person_ids=(speaker_id,), household=family, friday=True)
