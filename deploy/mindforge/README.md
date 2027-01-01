@@ -79,6 +79,14 @@ Python packages herself, but system packages go in the `Containerfile`. Over 50 
 less than 50 GB left on the disk, the gate stops the box; `status` and `reset` work then too.
 `journalctl --user -u friday-gate` lists the sites it visited and what was refused.
 
+### Friday's pull requests
+
+`workshop token` asks for the token of Friday's own GitHub account, checks it and saves it in `~/.config/friday/github/`
+(never in the box). It must be a classic token with only `public_repo` ticked, from an account that can't write to this
+repository. She then offers the work in her box as a pull request, and opens it from her fork after a yes. The gate checks
+the change first (`workshop/gate/pulls.py`): no secrets, nothing under `.github/` or `docs/`, text files only.
+Merging stays with you. `FRIDAY_PR_BASE` in `friday-gate.service` names the branch they go to.
+
 ## Everyday commands
 
 ```bash

@@ -7,9 +7,10 @@ import pytest
 from app.identity import BETWEEN, STRONG, TurnIdentity
 from app.llm import ToolCall
 from app.skills import QWEN, skills_for
+from app.server import VoiceSession, awaits_yes, forced_tool
 from app.stt import hear_names
 from app.tools import ToolBox, ToolContext
-from app.tools.qwen import NOT_ALLOWED, QwenWork, describe, facts, qwen_tools
+from app.tools.qwen import NOT_ALLOWED, QwenWork, agrees_to_pull, describe, describe_offer, facts, qwen_tools
 from app.truth import TruthCheck
 
 WORKING = {"ok": True, "session": True, "state": "working", "asked": "Fix the clock", "said": "", "tests": None, "steps": [], "count": 0, "now": None}
@@ -132,6 +133,133 @@ def test_a_report_from_the_session_before_is_not_kept():
     assert work.latest() is None
 
 
+SEEN = {"ok": True, "offer": "abc", "title": "Say it once", "branch": "friday/x", "fits": True, "walls": [], "account": True,
+        "files": [{"path": "clock.py", "what": "changed", "added": 2, "removed": 1}]}
+OPENED = {"ok": True, "number": 40, "url": "https://github.test/40", "updated": False}
+
+
+class PullGate(Gate):
+    def __init__(self, seen=SEEN, report=DONE):
+        super().__init__(report)
+        self.told = {"/pull/look": seen, "/pull/open": OPENED}
+
+    def __call__(self, method, path, words=""):
+        self.answer = self.told.get(path)
+        return super().__call__(method, path, words)
+
+
+def offer(gate, now=lambda: 0.0, **about):
+    """The tools, and a way to call them on a given turn."""
+    work = QwenWork(request=gate)
+    work.follow = lambda: None
+    tools, session, truth = ToolBox(qwen_tools(work, clock=now), work=work), VoiceSession(), pane()
+
+    def call(name, said="Yes.", turn=1, typed=True, **args):
+        session.turn_no = turn
+        return run(tools, name, ToolContext(typed=typed, session=session, said=said, back=truth.back, **about), **args)
+    return call, session, truth
+
+
+def test_a_pull_request_is_opened_only_after_a_yes_on_a_later_turn():
+    gate = PullGate()
+    call, session, truth = offer(gate)
+    assert call("open_pull_request")[1] == "error" and gate.seen == []
+    text, status = call("propose_changes", said="Yes, open a pull request.", title="Say it once", summary="It said it twice.")
+    assert status == "ok" and "Nothing is sent yet" in text and "clock.py (changed, 2 lines added, 1 removed)" in text and "should I open" in text
+    assert call("open_pull_request")[1] == "error"  # the same turn
+    for words in ("No.", "What does it change?", "Don't open it", "", "Okay, cancel it.", "Yes, but wait.", "Yes, if the tests pass.", "Okay, later.",
+                  "Yes, open Qwen Code.", "Open a new Qwen Code session.", "Send my mom a note.", "Okay, take out notes.txt.", "Sure, open it when it's done."):
+        assert call("open_pull_request", said=words, turn=2)[1] == "error"
+    assert [path for path, _ in gate.seen] == ["/pull/look"] and truth.check("I've opened the pull request.") == "work"
+    text, status = call("open_pull_request", turn=3)
+    assert status == "ok" and "Pull request 40 is open" in text and json.loads(gate.seen[-1][1]) == {"offer": "abc"}
+    assert truth.check("I've opened the pull request.") is None and truth.check("It has been merged.") == "work"
+    assert call("open_pull_request", turn=4)[1] == "error"  # once
+
+
+def test_a_yes_to_something_else_opens_nothing():
+    gate = PullGate()
+    call = offer(gate, hers="It may rain. Should I set a reminder?")[0]
+    call("propose_changes", title="t", summary="s")
+    assert call("open_pull_request", turn=2)[1] == "error"
+    assert call("open_pull_request", said="Open the pull request.", turn=3)[1] == "ok"
+
+
+@pytest.mark.parametrize("words", ["Yes.", "Yeah, go ahead.", "Okay, open it please.", "Sure, that sounds good.", "Yes, Friday, do it.", "Looks good, send it.",
+                                   "Can you open the pull request?", "Yes, submit the PR and tell me the number."])
+def test_ways_to_agree(words):
+    assert agrees_to_pull(words, "Should I open the pull request?")
+
+
+@pytest.mark.parametrize("hers", [
+    "Want me to open the pull request, and should I leave notes.txt out of it?", "Should I open the pull request or keep it for now?",
+    "Should I take the notes out before I open the pull request?"])
+def test_a_yes_to_two_things_is_not_clear(hers):
+    assert not agrees_to_pull("Yes.", hers) and agrees_to_pull("Open the pull request.", hers)
+
+
+def test_a_file_named_beforehand_leaves_the_yes_clear():
+    assert agrees_to_pull("Yes.", "It also changes notes.txt, which Qwen Code can take out first. Should I open the pull request?")
+
+
+def test_an_old_offer_and_unfinished_work_open_nothing():
+    now = [0.0]
+    gate = PullGate()
+    call, session, _ = offer(gate, now=lambda: now[0])
+    call("propose_changes", title="t", summary="s")
+    now[0] = 601
+    assert "too long ago" in call("open_pull_request", turn=2)[0] and session.pending_pull is None
+    gate = PullGate(report=WORKING)
+    assert "still working" in offer(gate)[0]("propose_changes", title="t", summary="s")[0] and gate.seen == []
+
+
+def test_a_draft_cannot_agree_to_its_own_offer():
+    call, session, _ = offer(PullGate(), draft=True)
+    session.committed_this_turn = False
+    call("propose_changes", title="t", summary="s", turn=1)
+    assert call("open_pull_request", turn=2)[1] == "error" and call("open_pull_request", turn=3)[1] == "ok"
+
+
+def test_only_the_admin_may_offer_or_open():
+    gate = PullGate()
+    call = offer(gate, identity=lambda: TurnIdentity(4, STRONG, "x", True, "scored"))[0]
+    assert call("propose_changes", typed=False, title="t", summary="s") == (NOT_ALLOWED, "error")
+    assert call("open_pull_request", typed=False) == (NOT_ALLOWED, "error") and gate.seen == []
+
+
+def test_what_the_user_must_know_before_agreeing():
+    text = describe_offer({**SEEN, "walls": ["deploy/x"], "fits": False})
+    assert "Warn the user" in text and "deploy/x" in text and "conflicts" in text
+    text = describe_offer({**SEEN, "account": False})
+    assert "no GitHub account" in text and "should I open" not in text
+
+
+@pytest.mark.parametrize("said,last,forced", [
+    ("Yes.", "It changes one file. Should I open the pull request?", True), ("Go ahead.", "Should I open the pull request?", True),
+    ("Open the pull request.", "It's sunny.", True), ("Yes, open it.", "Should I open the pull request?", True),
+    ("Yes.", "Is it warm there?", False), ("No, don't open it.", "Should I open the pull request?", False),
+    ("Open a new Qwen Code session.", "Should I open the pull request?", False), ("Open Qwen Code.", "Should I open the pull request?", False),
+    ("Send my mom a note.", "Should I open the pull request?", False), ("What's in the pull request?", "Should I open the pull request?", False), ("Why open a pull request?", "", False),
+])
+def test_a_plain_yes_opens_it_and_nothing_else_does(said, last, forced):
+    session = VoiceSession()
+    assert forced_tool(said, session, last, work=True) != "open_pull_request"  # nothing waits
+    session.pending_pull = ("abc", 1, time.monotonic())
+    assert (forced_tool(said, session, last, work=True) == "open_pull_request") is forced
+    assert awaits_yes(session) == "yes" and forced_tool(said, session, last, work=False) != "open_pull_request"
+
+
+def test_opening_one_is_said_only_when_it_happens():
+    truth = pane(about=False)
+    assert truth.check("I'm opening the pull request now.") is None  # it may be about to
+    assert pane().check("Opened the pull request.") == "work"
+    done = pane()
+    done.back("qwen:pr")
+    assert done.check("Opened the pull request.") is None and done.check("Done. Opened.") == "work"
+    truth.tried("open_pull_request")
+    assert truth.check("Should I open the pull request?") is None
+
+
 def test_an_old_session_is_not_called_new():
     backed = []
     ctx = ToolContext(typed=True, back=backed.append)
@@ -225,7 +353,7 @@ def test_following_ends_with_the_work(monkeypatch):
 
 def test_only_lookups_can_be_forced():
     tools = box(Gate())
-    assert tools.lookups() == [] and len(tools.schemas(typed=True)) == 6
+    assert tools.lookups() == [] and len(tools.schemas(typed=True)) == 8
 
 
 @pytest.mark.parametrize("text", [
