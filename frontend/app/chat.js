@@ -167,7 +167,7 @@ function startChat({ chat, input, send, light, speaker, codeTab }, { port }) {
   }
 
   function onMessage(ev) {
-    if (["mic", "audio", "mic_status", "mic_level"].includes(ev.type)) return emit(ev.type, ev); // not chat: no bubbles, no scrolling
+    if (["mic", "audio", "mic_status", "mic_level", "server", "server_saved", "server_found"].includes(ev.type)) return emit(ev.type, ev); // not chat: no bubbles, no scrolling
     if (ev.type === "level") return apply(ev);  // no layout reads or scrolling
     const atBottom = chat.scrollHeight - chat.scrollTop - chat.clientHeight < 40;
     if (ev.type === "history") {

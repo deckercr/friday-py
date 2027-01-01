@@ -5,6 +5,7 @@ touches the tray or the microphone.
 """
 import json
 import os
+import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -21,6 +22,11 @@ def window_url(server_url: str, feed_port: str | None = None) -> str:
     scheme = "https" if parts.scheme == "wss" else "http"
     url = f"{scheme}://{parts.netloc}/app/"
     return f"{url}?feed={feed_port}" if feed_port else url
+
+
+def backend_url(argv: list[str], environ) -> str:
+    """The backend's address: the one the tray passes, for it knows which is in use."""
+    return argv[1] if len(argv) > 1 else environ.get("FRIDAY_SERVER_URL", SERVER_URL)
 
 
 def load_size(path: Path) -> tuple[int, int]:
@@ -71,7 +77,7 @@ def start_options(storage_path: Path) -> dict:
 def main() -> None:
     import webview  # imported here so tests need no display
 
-    url = window_url(os.environ.get("FRIDAY_SERVER_URL", SERVER_URL), os.environ.get("FRIDAY_FEED_PORT"))
+    url = window_url(backend_url(sys.argv, os.environ), os.environ.get("FRIDAY_FEED_PORT"))
     width, height = load_size(SIZE_PATH)
     window = webview.create_window("Friday", url, width=width, height=height, min_size=MIN_SIZE)
     tracker = SizeTracker(SIZE_PATH, (width, height))

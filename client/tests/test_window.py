@@ -1,9 +1,10 @@
 import json
+import subprocess
 
 import pytest
 
 from app import WindowLauncher
-from window import SizeTracker, load_size, save_size, window_url
+from window import SizeTracker, backend_url, load_size, save_size, window_url
 
 
 @pytest.mark.parametrize(
@@ -150,3 +151,50 @@ def test_start_options_keep_the_webview_cache(tmp_path):
         "private_mode": False,
         "storage_path": str(tmp_path / "webview"),
     }
+
+
+def test_reopen_moves_an_open_window_to_the_new_address():
+    launcher, started = _launcher(FakeProcess(None), FakeProcess(None))
+    launcher.url = "ws://old:8000/ws/session"
+    launcher.open()
+    launcher.reopen("ws://new:8000/ws/session")
+    assert started == [["python", "window.py", "ws://old:8000/ws/session"], ["python", "window.py", "ws://new:8000/ws/session"]]
+
+
+def test_reopen_leaves_a_closed_window_closed():
+    launcher, started = _launcher(FakeProcess(None))
+    launcher.reopen("ws://new:8000/ws/session")
+    assert started == []
+    launcher.open()
+    assert started == [["python", "window.py", "ws://new:8000/ws/session"]]
+
+
+def test_the_window_uses_the_address_the_tray_passes():
+    env = {"FRIDAY_SERVER_URL": "ws://env:8000/ws/session"}
+    assert backend_url(["window.py", "ws://tray:8000/ws/session"], env) == "ws://tray:8000/ws/session"
+    assert backend_url(["window.py"], env) == "ws://env:8000/ws/session"
+    assert backend_url(["window.py"], {}) == "ws://mindForge.local:8000/ws/session"
+
+
+def test_reopen_replaces_a_window_that_ignores_being_asked_to_close():
+    class Stubborn:
+        killed = gone = False
+
+        def poll(self):
+            return 0 if self.gone else None
+
+        def terminate(self):
+            pass
+
+        def kill(self):
+            self.killed = True
+
+        def wait(self, timeout=None):
+            if not self.killed:
+                raise subprocess.TimeoutExpired("window", timeout)
+            self.gone = True
+
+    launcher, started = _launcher(Stubborn(), FakeProcess(None))
+    launcher.open()
+    launcher.reopen("ws://new:8000/ws/session")
+    assert len(started) == 2

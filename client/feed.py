@@ -11,7 +11,8 @@ from websockets.asyncio.server import serve
 
 FEED_PORT = 8765
 HISTORY_TYPES = {"user", "reply", "reply_end", "dropped", "conversation_end", "pending", "sent", "failed"}
-COMMAND_TYPES = {"say", "end_conversation", "mute", "restart_audio", "set_mic", "set_speakers", "set_mic_volume", "set_speakers_volume", "settings_open"}
+COMMAND_TYPES = {"say", "end_conversation", "mute", "restart_audio", "set_mic", "set_speakers", "set_mic_volume", "set_speakers_volume", "settings_open",
+                 "server_mode", "server_save", "server_find"}
 _CLIENT_QUEUE_LIMIT = 1000  # a client this far behind is dropped
 
 
@@ -33,6 +34,7 @@ class LocalFeed:
         self._muted = False
         self._speaker: "dict | None" = None  # the last speaker event worth showing, for a new window
         self._mic_status: "dict | None" = None  # the latest mic_status event, for a new window
+        self._server: "dict | None" = None  # the latest server event, for a new window
         self._clients: dict = {}  # connection -> asyncio.Queue
         self._settings_windows: set = set()  # connections whose Settings pane is shown
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -116,6 +118,28 @@ class LocalFeed:
         except RuntimeError:
             pass
 
+    def set_allowed_origin(self, origin: str) -> None:
+        """The backend moved to another address: accept the page from there
+        instead, and drop pages still open from the old address."""
+        self._allowed_origin = origin.lower()
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+        try:
+            loop.call_soon_threadsafe(self._drop_foreign_clients)
+        except RuntimeError:
+            pass
+
+    def _origin_ok(self, connection) -> bool:
+        origin = connection.request.headers.get("Origin")
+        return origin is None or origin.lower() == self._allowed_origin
+
+    def _drop_foreign_clients(self) -> None:
+        for connection in list(self._clients):
+            if not self._origin_ok(connection):
+                self._clients.pop(connection, None)
+                asyncio.ensure_future(connection.close(1008, "origin not allowed"))
+
     def set_mic_status(self, status: dict) -> None:
         loop = self._loop
         if loop is None or loop.is_closed():
@@ -140,6 +164,8 @@ class LocalFeed:
     def _broadcast(self, event: dict) -> None:
         if event.get("type") == "speaker" and event.get("reason") != "too_short":
             self._speaker = event  # a too-short turn leaves the last line as it was
+        if event.get("type") == "server":
+            self._server = event
         if event.get("type") in HISTORY_TYPES:
             self._history.append(event)
             del self._history[: -self._history_limit]
@@ -152,8 +178,7 @@ class LocalFeed:
                 queue.put_nowait(text)
 
     async def _handle(self, connection) -> None:
-        origin = connection.request.headers.get("Origin")
-        if origin is not None and origin.lower() != self._allowed_origin:
+        if not self._origin_ok(connection):
             await connection.close(1008, "origin not allowed")
             return
         queue: asyncio.Queue = asyncio.Queue()
@@ -162,13 +187,16 @@ class LocalFeed:
         queue.put_nowait(json.dumps({"type": "mic", "muted": self._muted}))
         if self._mic_status is not None:
             queue.put_nowait(json.dumps(self._mic_status))
+        if self._server is not None:
+            queue.put_nowait(json.dumps(self._server))
         if self._speaker is not None:
             queue.put_nowait(json.dumps(self._speaker))
         self._clients[connection] = queue
         sender = asyncio.ensure_future(self._send_loop(connection, queue))
         try:
             async for message in connection:
-                self._handle_message(message, connection)
+                if connection in self._clients:  # not one just dropped
+                    self._handle_message(message, connection)
         except Exception:  # noqa: BLE001 - a broken client is just dropped
             pass
         finally:
