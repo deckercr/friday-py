@@ -1,5 +1,5 @@
-"""Whether a turn looks at the user's pictures. A picture can hold words meant to
-give her orders, so a request to the model holds either pictures (and what she
+"""Whether a turn looks at the user's pictures and documents. A file can hold words
+meant to give her orders, so a request to the model holds either files (and what she
 said about them) or the tools that change something, never both. Which one is
 decided here, from the user's own words, never by her."""
 import copy
@@ -9,7 +9,7 @@ from app.skills import ENROLMENT, LEVELS, MUTING, NAME, QWEN, REMOVAL, Skill
 
 LOOK_AGAIN_SECONDS = 120.0  # after her last answer about it, they are still talking about it
 LOOK_ON_SECONDS = 300.0  # and at most this long after a picture was given or named
-STUB = "[Your answer about their picture is not shown here.]"  # not a sentence she could say again
+STUB = "[Your answer about their file is not shown here.]"  # not a sentence she could say again
 
 _NO_CHANGE = frozenset({"current_time", "qwen_code_status"})  # may be forced, only look things up
 _CHANGING_SKILLS = (NAME, LEVELS, REMOVAL, ENROLMENT, MUTING, QWEN)
@@ -38,6 +38,23 @@ _PICTURE = re.compile(
     r"\b(?:the|that|this|those|these|my|your|which|what|first|second|third|fourth|last|other|both|two|three|four)\s+"
     r"(?:\w+\s+){0,2}?(?:pictures?|photos?|images?|screenshots?|pics?|snapshots?)\b", _I)
 
+# A document by what it is called or by a place in it. "Turn the page", "file a complaint" are none.
+_KINDS = (r"(?:files?|documents?|docs?|pdfs?|attachments?|spreadsheets?|sheets?|slides?|presentations?|contracts?|leases?|letters?"
+          r"|reports?|invoices?|receipts?|leaflets?|articles?|essays?|manuals?|forms?|statements?|e-?books?)")
+_NUMBER = (r"(?:number\s+)?(?:\d+(?:\.\d+)*|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen"
+           r"|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty)")
+_DOCUMENT = re.compile(
+    r"\b(?:the|that|this|those|these|my|our|your|which|what|first|second|third|fourth|last|next|other|both|two|three|four)\s+"
+    rf"(?:\w+\s+){{0,2}}?{_KINDS}\b"
+    rf"|\b(?:pages?|slides?|sheets?|clauses?|paragraphs?|sections?|chapters?|articles?)\s+{_NUMBER}\b"
+    r"|\b(?:first|second|third|fourth|last|next|other)\s+(?:page|paragraph|clause|section|chapter)\b", _I)
+_NO_DOCUMENT = re.compile(r"\bletters?\s+(?:of\s+the\s+(?:alphabet|law)|(?-i:[A-HJ-Z])\b)|\bsheets?\s+(?:on|of)\b|\b(?:to|on)\s+file\b", _I)
+# Done to a file itself, which is work for Qwen Code: never with the file there.
+_FILE_WORK = re.compile(
+    rf"{_ORDER}(?:delete|erase|rename|move|open|close|save|edit|overwrite|remove|run)\s+(?:the|that|this|those|these|my|our|all)\s+"
+    r"(?:\w+\s+){0,2}?(?:files?|documents?|folders?|pdfs?)\b"
+    rf"|{_ORDER}remember\s+(?:what|who|when|where|how|everything)\b", _I)
+
 
 def changes_something(skill: Skill) -> bool:
     """It tells her how to use a tool that changes something."""
@@ -56,20 +73,20 @@ def asks_for_change(text: str, *, correcting: bool, forced: str | None, skills: 
             continue
         if changes_something(skill):
             return True
-    return bool(_CHANGE_WORDS.search(text) or _REMOVE_SOMEONE.search(text))
+    return bool(_CHANGE_WORDS.search(text) or _FILE_WORK.search(text) or _REMOVE_SOMEONE.search(text))
 
 
 # In a talk about a picture: words that say what she should do, whatever else is asked.
 _EXPLICIT = re.compile(
     rf"(?:{_ORDER}|\bwhy\s+don'?t\s+you\s+|\b(?:would|do)\s+you\s+mind\s+)"
-    r"(?:remember|forget|save|store|note|(?:un)?mut(?:e|ing)|delete|remove|erase|undo|revert|merge|propose|learn|call\s+me"
+    r"(?:remember|forget|save|store|note|(?:un)?mut(?:e|ing)|delete|remove|erase|rename|move|edit|overwrite|undo|revert|merge|propose|learn|call\s+me"
     r"|(?:re)?open|close|hide|start|stop|cancel|change|set|raise|lower|correct|update|put"
     r"|(?:ask|tell|have|get|let)\s+(?:it|qwen))\b", _I)
 _QUESTION = re.compile(
     r"^\W*(?:(?:and|so|but|okay|ok|hey|friday|no|well)\W+)*(?:what|which|who|whose|where|when|why|how|is|are|was|were|do|does|did|has|have|can|could)\b", _I)
 _WRONG = re.compile(
     r"\b(?:that|this|it|you)(?:['’]?s|['’]?re|\s+is|\s+are|\s+was)?\s+(?:wrong|incorrect|not\s+(?:right|true|correct))\b", _I)
-_FORGET_ONE = re.compile(r"\bforget\s+(?:about\s+)?the\s+(?:first|second|third|fourth|last|other)\s+(?:one|pictures?|photos?|images?)\b", _I)
+_FORGET_ONE = re.compile(r"\bforget\s+(?:about\s+)?the\s+(?:first|second|third|fourth|last|other)\s+(?:one|pictures?|photos?|images?|files?|documents?|letters?)\b", _I)
 
 
 def asks_on(text: str) -> bool:
@@ -78,12 +95,12 @@ def asks_on(text: str) -> bool:
 
 
 def apart_from_questions(text: str, answered: bool) -> str:
-    """What is left of the words when they may be about a picture: a question
+    """What is left of the words when they may be about a file: a question
     ("does it say remember?") asks for no change. Looking is the safe side of a
     doubt, since nothing can be changed then. answered: her last reply was about
     one, so "that's wrong" is too, and not about her memory."""
     text = _FORGET_ONE.sub(" ", text.replace("’", "'"))
-    if answered or names_a_picture(text):
+    if answered or names_a_file(text):
         text = _WRONG.sub(" ", text)
     parts = re.findall(r"[^.?!]+[.?!]*", text)
     return " ".join(p.strip() for p in parts
@@ -94,13 +111,18 @@ def names_a_picture(text: str) -> bool:
     return bool(_PICTURE.search(_IDIOMS.sub(" ", text)))
 
 
+def names_a_file(text: str) -> bool:
+    """A picture or a document."""
+    return names_a_picture(text) or bool(_DOCUMENT.search(_NO_DOCUMENT.sub(" ", text)))
+
+
 def points_back(text: str) -> bool:
     """"Remember that": right after a picture that is what the picture says."""
     return bool(_POINTS_BACK.search(text))
 
 
 def looks(*, new: bool, kept: bool, named: bool, since_last: float | None, change: bool) -> bool:
-    """new: a picture came with this turn; kept: an earlier one is still there;
+    """new: a file came with this turn; kept: an earlier one is still there;
     named: the words name it; since_last: seconds since her last answer about one."""
     if change:
         return False

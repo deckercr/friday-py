@@ -2,7 +2,7 @@ import copy
 
 import pytest
 
-from app.looking import LOOK_AGAIN_SECONDS, STUB, apart_from_questions, asks_for_change, looks, names_a_picture, without_pictures
+from app.looking import LOOK_AGAIN_SECONDS, STUB, apart_from_questions, asks_for_change, looks, names_a_file, names_a_picture, without_pictures
 from app.memory.corrections import wants_correction
 from app.server import _Said, forced_tool
 from app.skills import QWEN, skills_for
@@ -185,3 +185,49 @@ def test_an_order_beside_a_question_still_counts(text):
 
 def test_that_is_wrong_is_about_her_memory_when_she_told_of_no_picture():
     assert change(apart_from_questions("That's wrong.", answered=False))
+
+
+# Documents
+
+@pytest.mark.parametrize("text", [
+    "What does the contract say about notice?", "Summarise this document.", "What is on page 12?", "Read me page twelve.",
+    "Add up the second sheet.", "Who made that PDF?", "Look at the letter I gave you.", "What does clause 4.2 mean?",
+    "Is there anything on the last page?", "What's on slide 3?", "Compare these two files.", "What's in the picture?",
+    "What does my lease say about pets?", "Go through the spreadsheet.",
+])
+def test_words_that_name_a_file(text):
+    assert names_a_file(text)
+
+
+@pytest.mark.parametrize("text", [
+    "Turn the page on that idea.", "Is B a letter of the alphabet?", "Does it start with the letter B?", "I want to file a complaint.",
+    "What's the weather?", "Keep that on file.", "I get the picture.", "He follows the letter of the law.", "Change the sheets on the bed.",
+])
+def test_words_that_name_no_file(text):
+    assert not names_a_file(text)
+
+
+@pytest.mark.parametrize("text", [
+    "Delete the file.", "Please delete this document.", "Open the file in Qwen Code.", "Can you open that file?", "Remember what the contract says.",
+    "Ask Qwen Code to fix this file.", "Save this file to my project.", "Could you rename the file?", "Summarise it, then delete the file.",
+])
+def test_an_order_about_a_file_is_a_change(text):
+    assert change(apart_from_questions(text, answered=True)) and change(apart_from_questions(text, answered=False))
+
+
+@pytest.mark.parametrize("text", [
+    "Does the letter ask me to cancel anything?", "What does this file say?", "Summarise this document.", "Translate the letter into Spanish.",
+    "Write a reply to this letter.", "Read me page 12.", "What does the contract say about deleting files?", "Compare these two contracts.",
+    "Is there a deadline in the project plan?", "Explain the code in this file.", "That's wrong, look at page 3 again.",
+    "Make this letter shorter.", "Remove the last paragraph of the letter and read it to me.", "Forget the first file, what's in the second one?",
+    "List the names in the spreadsheet.", "What should I change in this contract?",
+])
+def test_talk_about_a_document_is_no_change(text):
+    left = apart_from_questions(text, answered=True)
+    assert not change(left), left
+
+
+@pytest.mark.parametrize("name", EXAMPLES)
+def test_orders_still_count_beside_a_document(name):
+    for text in (f"{EXAMPLES[name]} It's in the document.", f"I read the contract. {EXAMPLES[name]}"):
+        assert change(apart_from_questions(text, answered=False), waiting=name.startswith("confirm")), text
