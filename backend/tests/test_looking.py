@@ -260,6 +260,9 @@ def test_orders_still_count_beside_a_document(name):
      "If you don't know, taht if fine. Just describe it the best you can.", True),
     ("The image in on the left side of my screen is in the browser. The character is a specific color that would not be a normal color for "
      "someone's skin. The thing he is holding is the same color as the color of his skin. Can you try again?", True),
+    ("Okay Friday everything is fine. Can you try again and look at the left side of my screen? It is an image of someone. Can you tell me who it is? "
+     "If you don't know, that is fine. Just describe it the best way you can. He also has something in his hand. Do you know what it is. "
+     "If not, what color is it?", True),
     ("What's in the top right corner of my screen?", True), ("Read the bottom half of the screen.", True), ("Who is that on the right of my screen?", True),
     ("Look in the middle of my screen.", True), ("There's a picture on my screen. Who is he?", True), ("What is the image on my screen?", True),
     ("Look to the left side of the screen.", True), ("Is the picture at the top of my screen a dog?", True),
@@ -284,6 +287,8 @@ def test_what_asks_for_a_look_at_the_screen(words, asked):
     ("Could you check once more?", True), ("Please read that again.", True), ("And now?", True), ("What about now?", True),
     ("Don't try again.", False), ("I'll try again tomorrow.", False), ("Say that again.", False), ("Never again.", False),
     ("What does the second line say?", False), ("Ask me again later.", False), ("Why did it fail again?", False), ("Try again later.", False),
+    ("Try again. Never mind.", False), ("Can you take another look tomorrow?", False), ("Look again when I say so.", False),
+    ("Try again, but not now.", False), ("That was for tomorrow. Try again.", True),
 ])
 def test_what_asks_for_another_look(words, again):
     assert tries_again(words) is again

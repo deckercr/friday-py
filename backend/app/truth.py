@@ -384,7 +384,7 @@ class TruthCheck:
 
     def claims_look(self, text: str) -> bool:
         """She says she looked at a screen or a file, and there was none to see."""
-        if self.reads_picture or self.about_work or self._tried:
+        if self.reads_picture or self.about_work or self.used_work():
             return False
         return any(not _NOT_CLAIMED.search(text[:m.start()]) and not _EARLIER.search(text) and not re.search(r"\bwhen\b", text[m.end():])
                    for m in _LOOK_CLAIM.finditer(text))

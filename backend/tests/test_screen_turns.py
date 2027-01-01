@@ -437,3 +437,30 @@ def test_a_note_never_reaches_the_chat_when_she_did_look(shelf):
     with laptop.client.websocket_connect(TRAY) as ws:
         told = laptop.typed(ws, LOOK)
     assert said(told) == [SCREEN_FILLER, "It is a browser."] and told[-1][1]["written"].strip() == "It is a browser."
+
+
+def test_try_again_after_another_topic_is_not_about_the_screen(shelf):
+    llm = ScriptedToolLlm([SAID], ["I can't tell."])
+    laptop = Laptop(llm, shelf)
+    with laptop.client.websocket_connect(TRAY) as ws:
+        laptop.typed(ws, LOOK)
+        laptop.typed(ws, "What's the weather tomorrow?")
+        laptop.typed(ws, "Try again.")
+    assert len(laptop.tickets) == 1
+
+
+def test_thanks_in_between_keeps_the_talk_about_the_screen(shelf):
+    laptop = Laptop(ScriptedToolLlm([SAID], ["You're welcome."], [SAID]), shelf)
+    with laptop.client.websocket_connect(TRAY) as ws:
+        laptop.typed(ws, LOOK)
+        laptop.typed(ws, "Thanks.")
+        laptop.typed(ws, "Can you look again?")
+    assert len(laptop.tickets) == 2
+
+
+def test_code_after_a_note_is_kept(shelf):
+    llm = ScriptedToolLlm(["[After looking at their screen]\n```python\nprint(42)\n```\n"], ["Something else."])
+    laptop = Laptop(llm, shelf)
+    with laptop.client.websocket_connect(TRAY) as ws:
+        told = laptop.typed(ws, LOOK)
+    assert len(llm.calls) == 1 and "print(42)" in told[-1][1]["written"]

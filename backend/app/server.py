@@ -534,6 +534,10 @@ class VoiceSession:
         if how:
             self._looked_at = self._clock()
 
+    def left_screen(self) -> None:
+        """They talk of something else now: "try again" is about that."""
+        self._of_screen = False
+
     def wants_new_screen(self, text: str) -> bool:
         """"Try again" in a talk about the screen: as it is now, not as it was."""
         return self._of_screen and self.since_look() is not None and tries_again(text)
@@ -2719,7 +2723,8 @@ def _generate_and_synthesize(
             speak([remainder] if remainder else [])
         if caught:
             return False, []
-        return (tool_calls.dropped or bool(notes.found)) and len(spoken) == spoken_before, calls
+        only_note = bool(notes.found) and not strip_notes("".join(text)).strip()  # code counts as an answer
+        return (tool_calls.dropped or only_note) and len(spoken) == spoken_before, calls
 
     def may_run(tool) -> bool:
         """A draft runs a state-changing tool only once the turn commits."""
@@ -3203,7 +3208,7 @@ async def _handle_utterance(
         for name in not_named if tools is not None else ():
             tools = tools.without(name)
         given: list = []  # the files that came with this turn
-        lost = others = change = named = False
+        lost = others = change = named = other_topic = False
         looked_at: list = []
         look = ""  # see VoiceSession.looked
         screen = names_the_screen(transcript)
@@ -3220,7 +3225,8 @@ async def _handle_utterance(
             kept = [p for p in kept if p not in old_shots]  # an older screen would only confuse her
             named = names_a_picture(transcript) or any(isinstance(f, Document) for f in given + kept) and names_a_file(transcript)
             # They have moved on: that needs no look, and no wait for one.
-            moved_on = not named and (is_closing(transcript) or bool(WEATHER.search(transcript) or _TIME_NOW.search(transcript)))
+            other_topic = not named and not screen and bool(WEATHER.search(transcript) or _TIME_NOW.search(transcript))
+            moved_on = not named and is_closing(transcript) or other_topic
             since = voice_session.since_look() if voice_session is not None and not moved_on else None
             about_it = screen or looks(new=bool(given), kept=bool(kept), named=named, since_last=since, change=False)
             words = apart_from_questions(transcript, answered=after_picture) if about_it else transcript
@@ -3433,6 +3439,8 @@ async def _handle_utterance(
             nonlocal given, looked_at
             using = [p.id for p in (looked_at or given)]
             new = [p.id for p in given]
+            if other_topic and not using and voice_session is not None:
+                voice_session.left_screen()
             if not using or change and not typed:
                 return
             if look:  # talk that only came along doesn't keep it

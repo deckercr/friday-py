@@ -177,7 +177,9 @@ def names_the_screen(text: str) -> bool:
 def tries_again(text: str) -> bool:
     """"Can you try again?", "and now?": while they talk of the screen that
     means the screen as it is now."""
-    return bool(_AGAIN.search(text.replace("’", "'")))
+    parts = re.findall(r"[^.?!]+[.?!]*", text.replace("’", "'"))
+    return any((found := _AGAIN.search(part)) is not None and not _LATER.search(part)
+               and not _TAKEN_BACK.search(" ".join([part[found.start():], *parts[at + 1:]])) for at, part in enumerate(parts))
 
 
 def points_back(text: str) -> bool:

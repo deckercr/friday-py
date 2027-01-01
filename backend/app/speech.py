@@ -64,18 +64,24 @@ def strip_tool_calls(text: str) -> str:
 
 
 # A note to herself, like those in her history: "[After looking at their file]".
-_NOTE = re.compile(r"(?=.*\b(?:files?|documents?|pictures?|photos?|images?|screens?|screenshots?)\b)"
-                   r"(?=.*\b(?:look(?:ed|ing)?|shown|see(?:ing|n)?|read(?:ing)?|view(?:ed|ing)?|check(?:ed|ing)?|examin\w+)\b)", re.IGNORECASE)
+# A field to fill in, "[name of the file you read]", is none.
+_NOTE = re.compile(r"\s*(?:your\s+answer\s+about\b.*\bnot\s+shown\b"
+                   r"|(?:(?:after|while|now|still|just|again|I['’]m|I\s+am)\s+)*(?:looking|checking|reading|viewing|examining|seeing)\b"
+                   r".*\b(?:files?|documents?|pictures?|photos?|images?|screens?|screenshots?)\b"
+                   r"|I(?:['’]ve|\s+have)?\s+(?:(?:just|now|already)\s+)*(?:looked|checked|read|viewed|examined|saw|seen)\b"
+                   r".*\b(?:files?|documents?|pictures?|photos?|images?|screens?|screenshots?)\b)", re.IGNORECASE)
 _LONGEST_NOTE = 200
 
 
 class NoteFilter:
     """Drops notes in brackets about looking at a file from the stream; other
-    brackets and links stay. `found` keeps what was dropped."""
+    brackets, links and `code` stay. `found` keeps what was dropped."""
 
     def __init__(self):
         self._pending = ""  # from a "[" on, until it is clear what it is
         self.found: list[str] = []
+        self._code = False  # between backticks, on one line
+        self._last = ""
 
     def feed(self, delta: str) -> str:
         text, self._pending = self._pending + delta, ""
@@ -88,7 +94,11 @@ class NoteFilter:
     def _scan(self, text: str, final: bool) -> str:
         out, at = [], 0
         while (start := text.find("[", at)) != -1:
-            out.append(text[at:start])
+            out.append(self._pass(text[at:start]))
+            if self._code:
+                out.append(self._pass("["))
+                at = start + 1
+                continue
             inside = re.compile(r"[^\[\]\n]*").match(text, start + 1)
             end, at = inside.end(), start
             if end == len(text) and not final and end - start <= _LONGEST_NOTE:
@@ -100,12 +110,23 @@ class NoteFilter:
                 self.found.append(inside[0])
                 at = end + 1
                 continue
-            out.append("[")
+            out.append(self._pass("["))
             at = start + 1
         else:
-            return "".join([*out, text[at:]])
+            return "".join([*out, self._pass(text[at:])])
         self._pending = text[at:]
         return "".join(out)
+
+
+    def _pass(self, text: str) -> str:
+        """Text that stays, watched for where `code` starts and ends."""
+        for char in text:
+            if char == "\n":
+                self._code = False
+            elif char == "`" and self._last != "`":  # a run of them counts once
+                self._code = not self._code
+            self._last = char
+        return text
 
 
 def strip_notes(text: str) -> str:

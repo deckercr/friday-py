@@ -316,3 +316,12 @@ def test_what_qwen_code_did_with_files_is_no_look_of_hers():
     truth = TruthCheck([])
     truth.about_work = True
     assert truth.check("I read the file it changed.") != "look"
+
+
+def test_another_tool_is_no_look():
+    truth = TruthCheck([])
+    truth.tried("current_time")
+    truth.ran("current_time")
+    assert truth.check("I've looked at your screen, and it is a cat.") == "look"
+    truth.tried("qwen_code_status")
+    assert truth.check("I checked the document it changed.") != "look"
