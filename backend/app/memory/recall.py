@@ -1,4 +1,5 @@
 import logging
+import re
 from dataclasses import dataclass
 
 from app.memory.store import Exchange, Fact, Store
@@ -11,6 +12,10 @@ SNIPPET_LIMIT = 4
 CORE_LIMIT = 20
 FACT_MIN_SIMILARITY = 0.5
 SNIPPET_MIN_SIMILARITY = 0.5
+# 40 words take the embedding server about 0.15 s, 80 the whole 0.25 s it is given (measured 2027-01-01).
+QUERY_WORDS = 40
+QUERY_CHARS = 300
+_ASKS = re.compile(r"\b(?:what|which|who|whose|where|when|why|how|tell\s+me|do\s+you\s+(?:know|remember))\b", re.IGNORECASE)
 
 
 @dataclass
@@ -18,6 +23,26 @@ class RecallResult:
     core: list[Fact]
     facts: list[Fact]
     snippets: list[Exchange]
+
+
+def search_text(utterance: str) -> str:
+    """What to search the memories for. Of a long utterance only the sentences
+    that ask, and of the others what still fits: the whole of it takes too long
+    to embed, and finds less."""
+    if len(utterance.split()) <= QUERY_WORDS and len(utterance) <= QUERY_CHARS:
+        return utterance
+    sentences = [" ".join(s.split()) for s in re.findall(r"[^.?!]+[.?!]*", utterance) if s.strip()]
+    asking = [0 if s.endswith("?") else 1 if _ASKS.search(s) else 2 for s in sentences]
+    kept, words, chars = [], 0, 0
+    for at in sorted(range(len(sentences)), key=lambda at: (asking[at], at)):
+        more, longer = len(sentences[at].split()), len(sentences[at]) + 1
+        if words + more <= QUERY_WORDS and chars + longer <= QUERY_CHARS:
+            kept.append(at)
+            words, chars = words + more, chars + longer
+        elif not kept:  # too long by itself: from where it asks
+            found = _ASKS.search(sentences[at])
+            return " ".join(sentences[at][found.start() if found else 0:].split()[:QUERY_WORDS])[:QUERY_CHARS]
+    return " ".join(sentences[at] for at in sorted(kept)) or utterance[:QUERY_CHARS]
 
 
 class Recall:
@@ -33,7 +58,7 @@ class Recall:
     ) -> RecallResult:
         core = self._store.core_facts(vis, CORE_LIMIT)
         try:
-            vector = self._embedder.embed_query(utterance)
+            vector = self._embedder.embed_query(search_text(utterance))
         except Exception as exc:  # EmbeddingUnavailable, or anything unexpected
             log.warning("recall without embeddings, query embedding failed: %s", _describe(exc), exc_info=True)
             return RecallResult(core=core, facts=[], snippets=[])
