@@ -5,11 +5,15 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from app.documents import CleanDocument, NotADocument, Part
 from app.files import KEEP_SECONDS, MAX_FILE_BYTES, MAX_KEPT, Shelf, ShelfFull, files_router
 from app.pairing import Device
 from app.pictures import CleanPicture, NotAPicture
 
-CLEAN = CleanPicture(b"\x89PNG\r\n\x1a\nclean", 64, 32)
+PNG = b"\x89PNG\r\n\x1a\n"  # by this a file is told to be a picture
+CLEAN = CleanPicture(PNG + b"clean", 64, 32)
+LETTER = CleanDocument("pdf", (Part("page 1", "Dear Alex,\n"), Part("page 2", "", PNG + b"drawn"), Part("page 3", "Yours")),
+                       (), False, 0, False)
 
 
 class Clock:
@@ -111,9 +115,9 @@ def test_a_waiting_picture_is_for_who_added_it(shelf):
     assert [p.id for p in shelf.shown_to("laptop", 1)] == [his.id] == [p.id for p in shelf.shown_to("laptop", None)]
 
 
-def client(shelf, clean=lambda data: CLEAN, device=None) -> TestClient:
+def client(shelf, clean=lambda data: CLEAN, device=None, read=lambda data: LETTER) -> TestClient:
     app = FastAPI()
-    app.include_router(files_router(shelf, clean=clean))
+    app.include_router(files_router(shelf, clean=clean, read=read))
 
     async def with_device(scope, receive, send):
         if device is not None:
@@ -131,11 +135,11 @@ def test_a_file_is_cleaned_and_kept(shelf):
         return CLEAN
 
     page = client(shelf, clean)
-    answer = page.post("/api/files", content=b"the file")
+    answer = page.post("/api/files", content=PNG + b"the file")
     assert answer.status_code == 200
     picture_id = answer.json()["id"]
-    assert answer.json() == {"id": picture_id, "width": 64, "height": 32}
-    assert given == [b"the file"]
+    assert answer.json() == {"id": picture_id, "kind": "picture", "name": "", "label": "Picture"}
+    assert given == [PNG + b"the file"]
     picture = page.get(f"/api/files/{picture_id}")
     assert picture.content == CLEAN.png
     assert picture.headers["content-type"] == "image/png"
@@ -182,7 +186,7 @@ def test_what_is_no_picture_says_why(shelf):
     def clean(data):
         raise NotAPicture("I can't open that as a picture.")
 
-    answer = client(shelf, clean).post("/api/files", content=b"%PDF")
+    answer = client(shelf, clean).post("/api/files", content=PNG)
     assert answer.status_code == 415
     assert answer.json() == {"detail": "I can't open that as a picture."}
 
@@ -190,15 +194,15 @@ def test_what_is_no_picture_says_why(shelf):
 def test_the_fifth_is_refused_without_opening_it(shelf):
     opened = []
     page = client(shelf, lambda data: opened.append(data) or CLEAN)
-    assert [page.post("/api/files", content=b"x").status_code for _ in range(5)] == [200] * 4 + [409]
-    assert page.post("/api/files", content=b"x").json() == {"detail": "Four pictures at a time."}
+    assert [page.post("/api/files", content=PNG).status_code for _ in range(5)] == [200] * 4 + [409]
+    assert page.post("/api/files", content=PNG).json() == {"detail": "Four files at a time."}
     assert len(opened) == 4
 
 
 def test_each_paired_device_has_its_own(shelf):
     laptop = client(shelf, device=Device("laptop", "aa"))
     phone = client(shelf, device=Device("phone", "bb"))
-    picture_id = laptop.post("/api/files", content=b"x").json()["id"]
+    picture_id = laptop.post("/api/files", content=PNG).json()["id"]
     assert phone.get(f"/api/files/{picture_id}").status_code == 404
     assert phone.delete(f"/api/files/{picture_id}").status_code == 404
     assert laptop.get(f"/api/files/{picture_id}").status_code == 200
@@ -209,8 +213,8 @@ def test_a_name_is_never_logged(shelf, caplog):
         raise NotAPicture("no")
 
     with caplog.at_level(logging.DEBUG, logger="app"):
-        client(shelf).post("/api/files?name=secret.png", content=b"x")
-        client(shelf, clean).post("/api/files?name=secret.png", content=b"x")
+        client(shelf).post("/api/files?name=secret.png", content=PNG)
+        client(shelf, clean).post("/api/files?name=secret.png", content=PNG)
     assert not [r for r in caplog.records if r.name.startswith("app") and "secret" in r.getMessage()]
 
 
@@ -228,7 +232,7 @@ def test_at_most_two_are_opened_at_once(shelf):
         return CLEAN
 
     with client(shelf, clean) as page:
-        senders = [threading.Thread(target=page.post, args=("/api/files",), kwargs={"content": b"x"}) for _ in range(4)]
+        senders = [threading.Thread(target=page.post, args=("/api/files",), kwargs={"content": PNG}) for _ in range(4)]
         for sender in senders:
             sender.start()
         for sender in senders:
@@ -239,9 +243,9 @@ def test_at_most_two_are_opened_at_once(shelf):
 
 def test_a_window_opened_again_finds_what_still_waits(shelf):
     laptop = client(shelf, device=Device("laptop", "aa"))
-    ids = [laptop.post("/api/files", content=b"x").json()["id"] for _ in range(3)]
+    ids = [laptop.post("/api/files", content=PNG).json()["id"] for _ in range(3)]
     shelf.show("aa", ids[:1], 1)
-    assert laptop.get("/api/files").json() == {"waiting": ids[1:]}
+    assert laptop.get("/api/files").json() == {"waiting": [{"id": i, "kind": "picture", "name": "", "label": "Picture"} for i in ids[1:]]}
     assert client(shelf, device=Device("phone", "bb")).get("/api/files").json() == {"waiting": []}
 
 
@@ -256,7 +260,7 @@ def test_uploads_on_their_way_count_and_belong_to_who_began_them(shelf):
 
     async def body():
         begun.append(1)
-        yield b"x"
+        yield PNG
         await let_go.wait()
 
     async def go():
@@ -267,7 +271,7 @@ def test_uploads_on_their_way_count_and_belong_to_who_began_them(shelf):
             while len(begun) < 4:
                 await asyncio.sleep(0.01)
             await asyncio.sleep(0.05)
-            fifth = await asyncio.wait_for(web.post("/api/files", content=b"x"), 2)
+            fifth = await asyncio.wait_for(web.post("/api/files", content=PNG), 2)
             typing[0] = 2
             let_go.set()
             return fifth.status_code, [r.status_code for r in await asyncio.gather(*first)]
@@ -276,4 +280,93 @@ def test_uploads_on_their_way_count_and_belong_to_who_began_them(shelf):
     assert {p.owner for p in shelf.waiting("local")} == {1}
     for picture in shelf.waiting("local"):
         shelf.remove("local", picture.id)
-    assert client(shelf).post("/api/files", content=b"x").status_code == 200  # the places are free again
+    assert client(shelf).post("/api/files", content=PNG).status_code == 200  # the places are free again
+
+
+def test_a_document_is_read_and_kept(shelf):
+    given = []
+    page = client(shelf, read=lambda data: given.append(data) or LETTER)
+    answer = page.post("/api/files", content=b"%PDF-1.7 a letter", headers={"X-File-Name": "My%20letter%20%C3%A9.pdf"})
+    assert answer.status_code == 200 and given == [b"%PDF-1.7 a letter"]
+    told = answer.json()
+    assert told == {"id": told["id"], "kind": "document", "name": "My letter \u00e9.pdf", "label": "PDF, 3 pages"}
+    assert page.get("/api/files").json() == {"waiting": [told]}
+    assert page.get(f"/api/files/{told['id']}/about").json() == told
+    text = page.get(f"/api/files/{told['id']}")
+    assert text.text == "[page 1]\nDear Alex,\n[page 2]\n[This page is a picture.]\n[page 3]\nYours\n"
+    assert text.headers["content-type"] == "text/plain; charset=utf-8"
+    assert text.headers["x-content-type-options"] == "nosniff"
+    assert page.delete(f"/api/files/{told['id']}").status_code == 204
+    assert page.get(f"/api/files/{told['id']}/about").status_code == 404
+
+
+def test_a_web_page_comes_back_as_plain_text(shelf):
+    page = client(shelf, read=lambda data: CleanDocument("html", (Part("part 1", "<script>alert(1)</script>"),), (), False, 0, False))
+    told = page.post("/api/files", content=b"<html>x").json()
+    assert page.get(f"/api/files/{told['id']}").headers["content-type"] == "text/plain; charset=utf-8"
+
+
+def test_each_kind_of_file_says_its_own_why(shelf):
+    def no_picture(data):
+        raise NotAPicture("That picture is too big for me to open.")
+
+    def no_document(data):
+        raise NotADocument("That file is locked with a password.")
+
+    page = client(shelf, no_picture, read=no_document)
+    assert page.post("/api/files", content=PNG).json() == {"detail": "That picture is too big for me to open."}
+    refused = page.post("/api/files", content=b"%PDF-1.7")
+    assert (refused.status_code, refused.json()) == (415, {"detail": "That file is locked with a password."})
+
+
+def test_an_unknown_kind_is_tried_as_a_picture_first(shelf):
+    strange = b"\0\1\2 strange"
+    assert client(shelf).post("/api/files", content=strange).json()["kind"] == "picture"
+
+    def no_picture(data):
+        raise NotAPicture("no picture")
+
+    def no_document(data):
+        raise NotADocument("I can't read that kind of file.")
+
+    answer = client(shelf, no_picture, read=no_document).post("/api/files", content=strange)
+    assert answer.json() == {"detail": "I can't read that kind of file."}
+
+
+def test_pictures_and_documents_share_the_four_places(shelf):
+    page = client(shelf)
+    sent = [page.post("/api/files", content=c).status_code for c in (PNG, b"%PDF-1", PNG, b"words", b"words")]
+    assert sent == [200] * 4 + [409]
+
+
+@pytest.mark.parametrize("sent, kept", [
+    ("a" * 300, "a" * 120), ("evil%0Aname%00.txt", "evilname.txt"), ("gnp%E2%80%AEfdp.exe", "gnpfdp.exe"), ("", ""), ("%ff", "\ufffd")])
+def test_a_name_is_cut_and_cleaned(shelf, sent, kept):
+    assert client(shelf).post("/api/files", content=b"words", headers={"X-File-Name": sent}).json()["name"] == kept
+
+
+def test_the_name_of_a_document_is_never_logged(shelf, caplog):
+    def no_document(data):
+        raise NotADocument("no")
+
+    with caplog.at_level(logging.DEBUG, logger="app"):
+        client(shelf).post("/api/files", content=b"words", headers={"X-File-Name": "secret.txt"})
+        client(shelf, read=no_document).post("/api/files", content=b"words", headers={"X-File-Name": "secret.txt"})
+    assert not [r for r in caplog.records if r.name.startswith("app") and "secret" in r.getMessage()]
+
+
+def test_a_document_keeps_one_mark_and_is_shown_like_a_picture(shelf):
+    letter = shelf.add("laptop", LETTER, owner=1, name="letter.pdf")
+    other = shelf.add("laptop", LETTER, owner=1)
+    assert len(letter.mark) == 16 and letter.mark != other.mark
+    shelf.show("laptop", [letter.id], 1)
+    assert shelf.shown_to("laptop", 1)[0].mark == letter.mark
+    assert [d.id for d in shelf.waiting_for("laptop", 1)] == [other.id] and shelf.waiting_for("laptop", 2) == []
+
+
+@pytest.mark.parametrize("kind, headings, label", [
+    ("docx", 0, "Word"), ("xlsx", 2, "Excel, 2 sheets"), ("ods", 1, "Spreadsheet, 1 sheet"), ("text", 0, "Text"), ("html", 3, "Web page"),
+    ("epub", 3, "Book"), ("rtf", 0, "RTF"), ("odt", 0, "OpenDocument"), ("pptx", 0, "PowerPoint, 1 slide"), ("odp", 0, "Presentation, 1 slide")])
+def test_what_a_document_is_called(kind, headings, label):
+    titles = tuple(("x", "y") for _ in range(headings))
+    assert CleanDocument(kind, (Part("part 1", "x"),), titles, False, 0, False).label == label

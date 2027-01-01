@@ -608,7 +608,7 @@ def test_a_picture_belongs_to_who_was_there_when_it_was_added(shelf):
     client.app.include_router(files_router(shelf, clean=lambda data: CleanPicture(PNG, 64, 32)))
     with client.websocket_connect(TRAY) as ws:
         spoken(ws)
-        assert client.post("/api/files", content=b"x").status_code == 200
+        assert client.post("/api/files", content=PNG).status_code == 200
         assert "files" not in kinds(spoken(ws))  # Carrie's turn: it stays above the field
         spoken(ws)
     assert [pictures_in(call) for call in llm.calls] == [[], [], [PNG]]

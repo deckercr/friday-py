@@ -5,7 +5,6 @@ import codecs
 import re
 
 PDF, ZIP, RTF, OLD, HTML, TEXT, UNKNOWN = "pdf", "zip", "rtf", "old", "html", "text", ""
-PICTURE = "picture"
 
 _OLD_OFFICE = bytes.fromhex("D0CF11E0A1B11AE1")  # doc, xls, ppt; a newer one with a password is in here too
 _BEFORE_HTML = r"(?:\s|<\?xml[^>]{0,200}\?>|<!--.{0,2000}?-->)*"

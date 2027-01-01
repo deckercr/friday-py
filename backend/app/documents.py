@@ -20,7 +20,10 @@ MAX_CHARACTERS = 2_000_000  # of one document; the worker stops there too
 MAX_PARTS = 1000
 MAX_HEADINGS = 1000
 MAX_DRAWN = 40
-KINDS = ("pdf", "docx", "odt", "rtf", "text", "xlsx", "ods", "pptx", "odp", "epub", "html")
+_LABELS = {"pdf": ("PDF", "page"), "docx": ("Word", ""), "odt": ("OpenDocument", ""), "rtf": ("RTF", ""), "text": ("Text", ""),
+           "xlsx": ("Excel", "sheet"), "ods": ("Spreadsheet", "sheet"), "pptx": ("PowerPoint", "slide"),
+           "odp": ("Presentation", "slide"), "epub": ("Book", ""), "html": ("Web page", "")}
+KINDS = tuple(_LABELS)
 
 NO_DOCUMENT_TEXT = "I can't read that kind of file."
 BROKEN_TEXT = "I can't read that file, it seems to be damaged."
@@ -56,6 +59,13 @@ class CleanDocument:
     hidden: bool  # it held text a reader doesn't see; that is left out
     pictures: int  # left out too
     cut: bool  # there was more than is kept
+
+    @property
+    def label(self) -> str:
+        """What it is, for the user: "PDF, 12 pages"."""
+        name, piece = _LABELS[self.kind]
+        count = len(self.headings) if piece == "sheet" else len(self.parts)
+        return f"{name}, {count} {piece}{'' if count == 1 else 's'}" if piece else name
 
 
 def _parsed(answer: bytes) -> CleanDocument:
