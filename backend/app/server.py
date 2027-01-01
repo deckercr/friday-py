@@ -29,6 +29,7 @@ from app.protocol import (
     ResponseCompleteMessage,
     ResumeMessage,
     MindMessage,
+    ReadingMessage,
     MuteMessage,
     WindowMessage,
     SAMPLE_RATE,
@@ -68,7 +69,7 @@ from app.sentence_chunker import SentenceChunker
 from app.shortvoice import ShortVoices
 from app.skills import MUTE_ANSWER, MUTE_BARE, MUTE_ORDER, MUTING, QWEN, WAYS_OF_TALKING, is_check, skill_lines, skills_for, talk_skills
 from app.speech import FenceFilter, ToolCallFilter, strip_tool_calls, to_speech
-from app.enrolment import STOPPED_TEXT, Enrolment, parse_command
+from app.enrolment import SENTENCES, STOPPED_TEXT, Enrolment, on_screen, parse_command, split_to_read
 from app.tools import ToolBox, ToolContext
 from app.truth import (
     CLAIM_NOTE, NOT_DONE_TEXT, NOT_MADE_TEXT, PROMISE_NOTE, TRUTH_NOTE, UNCHECKED_TEXT, WORK_NOTE, WORK_TEXT, TruthCheck,
@@ -586,12 +587,13 @@ class _Session:
                  activity, reports_played: bool = False, partial_stt=None, voiceid=None,
                  enrolment: Enrolment | None = None, tools: ToolBox | None = None,
                  store=None, voiceprints=None, people: PeopleCache | None = None,
-                 conscience: Conscience | None = None, lights: bool = True, laptop: bool = False,
+                 conscience: Conscience | None = None, lights: bool = True, readings: bool = False, laptop: bool = False,
                  shelf: Shelf | None = None, device: str = "local"):
         self._shelf, self._device = shelf, device  # the pictures given to her; None: this client has none
         self._conscience = conscience
         self._laptop = laptop  # the tray's session, on the user's own paired laptop
         self._lights = lights
+        self._readings = readings  # the window shows the sentences to read
         self.socket = _LockedSocket(websocket)
         self._tools = tools
         self._reports_played = reports_played
@@ -712,7 +714,7 @@ class _Session:
                         # Without voice ID every turn is the admin's, as before it.
                         identity_carry=self._identity_carry if self._voiceid is not None else None,
                         people=self._people, speech_ended_at=speech_ended_at,
-                        conscience=self._conscience, lights=self._lights, laptop=self._laptop,
+                        conscience=self._conscience, lights=self._lights, readings=self._readings, laptop=self._laptop,
                         shelf=self._shelf, device=self._device, files=files,
                     )
                 late = self._late_short.pop(identify, None)
@@ -1748,7 +1750,7 @@ def create_app(stt, tts, llm, archive: Archive | None = None, recall=None,
             tools=tools if tools is None or websocket.query_params.get("mutes") == "1" else tools.without("set_mute"),
             store=store, voiceprints=voiceprints, people=people,
             # Every client's turn ends the judging of the last answer; only some show the lights.
-            conscience=conscience, lights=websocket.query_params.get("mind") == "1",
+            conscience=conscience, lights=websocket.query_params.get("mind") == "1", readings=websocket.query_params.get("readings") == "1",
             laptop=tray,
             shelf=pictures, device=device_of(websocket.scope) if pictures is not None else "local",
         )
@@ -2825,10 +2827,15 @@ async def _speak_fixed(websocket: WebSocket, tts, text: str) -> None:
     # Fixed replies are one short sentence: collect it whole, then send.
     pieces = await asyncio.to_thread(lambda: list(tts.speak(text)))
     rate = pieces[0][0] if pieces else SAMPLE_RATE
-    await websocket.send_text(encode(ResponseTextMessage(text=text, sample_rate=rate)))
+    await websocket.send_text(encode(ResponseTextMessage(text=on_screen(text), sample_rate=rate)))
     for _, pcm in pieces:
         await websocket.send_bytes(pcm)
     await websocket.send_text(encode(ResponseCompleteMessage()))
+
+
+def _reading(enrolment: Enrolment, text: str) -> ReadingMessage:
+    """For the window: what she says now, and the sentence to read after it."""
+    return ReadingMessage(note=split_to_read(text)[0], sentence=enrolment.sentence, done=enrolment.done, of=len(SENTENCES))
 
 
 async def _enrol_reply(enrolment: Enrolment, transcript: str,
@@ -2920,7 +2927,7 @@ async def _handle_utterance(
     identity_carry: IdentityCarry | None = None,
     people: PeopleCache | None = None,
     speech_ended_at: float | None = None,
-    conscience: Conscience | None = None, lights: bool = True, laptop: bool = False,
+    conscience: Conscience | None = None, lights: bool = True, readings: bool = False, laptop: bool = False,
     shelf: Shelf | None = None, device: str = "local", files: tuple[str, ...] = (),
 ) -> PendingTurn | None:
     """Answer one utterance. Returns the finished reply as a PendingTurn for the
@@ -3024,6 +3031,8 @@ async def _handle_utterance(
             if people is not None:
                 people.invalidate()  # the enrolment may have just saved someone
             if reply is not None:
+                if readings:
+                    await websocket.send_text(encode(_reading(enrolment, reply)))
                 await _speak_fixed(websocket, tts, reply)
                 return None
             # The enrolment lapsed while waiting and this is no command: ordinary turn.
@@ -3294,8 +3303,10 @@ async def _handle_utterance(
                             on_first_audio = None
                         if not sent and not cancel.is_set():
                             await show_pictures()
+                        if readings and enrolment is not None and split_to_read(payload)[1] and not cancel.is_set():
+                            await websocket.send_text(encode(_reading(enrolment, payload)))  # her tool started it
                         if await websocket.send_text(
-                            encode(ResponseTextMessage(text=payload, sample_rate=rate)),
+                            encode(ResponseTextMessage(text=on_screen(payload), sample_rate=rate)),
                             unless=cancel,
                         ):
                             sent += 1

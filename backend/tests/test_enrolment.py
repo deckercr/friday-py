@@ -470,3 +470,38 @@ def test_readings_by_two_voices_start_over(words):
     for _ in range(3):
         e.take("x", reading(embedding=SOMEONE_ELSE, person=None, score=None))
     assert prints.saved[0][2] == [list(SOMEONE_ELSE)] * 3
+
+
+def test_every_sentence_to_read_is_marked_on_screen():
+    from app.enrolment import CHECK_SENTENCE, on_screen
+
+    for sentence in (*SENTENCES, CHECK_SENTENCE):
+        assert on_screen(f"Thanks. Next: {sentence}") == f"Thanks. Next: **({sentence})**"
+    assert on_screen("Hi there. (Really.)") == "Hi there. (Really.)"
+
+
+def test_she_speaks_the_plain_sentence():
+    import asyncio
+    import json
+
+    from app.server import _speak_fixed
+
+    class Socket:
+        sent = []
+
+        async def send_text(self, text):
+            self.sent.append(json.loads(text))
+
+        async def send_bytes(self, data):
+            pass
+
+    class Tts:
+        said = []
+
+        def speak(self, text):
+            self.said.append(text)
+            yield 16000, b"\0\0"
+
+    asyncio.run(_speak_fixed(Socket(), Tts(), f"Thanks. Next: {SENTENCES[1]}"))
+    assert Tts.said == [f"Thanks. Next: {SENTENCES[1]}"]
+    assert Socket.sent[0]["text"] == f"Thanks. Next: **({SENTENCES[1]})**"

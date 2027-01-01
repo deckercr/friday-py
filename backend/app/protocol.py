@@ -72,6 +72,17 @@ class MindMessage:
 
 
 @dataclass
+class ReadingMessage:
+    """Server -> client: a sentence to read out so she learns a voice, or with
+    no sentence that the reading is over. Only for a client that said `readings=1`."""
+    note: str  # what she says before it
+    sentence: str
+    done: int  # of them read already
+    of: int
+    type: str = "reading"
+
+
+@dataclass
 class WindowMessage:
     """Server -> client: open, close or refresh the Qwen Code pane."""
     qwen: str

@@ -91,6 +91,7 @@ function startChat({ chat, input, send, light, speaker, codeTab, mind = null, fi
       light.querySelector(".word").textContent = LIGHT_TEXT[state] || state;
       if (mind) mind.state(state);
       window.fridayAvatar && window.fridayAvatar.setState(state);
+      emit("state", { state, word: LIGHT_TEXT[state] || state });
     },
     speaker(ev) {
       // Under her light: who she hears. A too-short turn leaves the last line.
@@ -134,8 +135,14 @@ function startChat({ chat, input, send, light, speaker, codeTab, mind = null, fi
     },
     reply(ev) {
       if (!replyBubble) replyBubble = bubble("friday", "");
-      const node = replyBubble.firstChild; // her sentences arrive one at a time, without the space between them
-      node.nodeValue += (node.nodeValue ? " " : "") + ev.text;
+      // Her sentences arrive one at a time, without the space between them. One
+      // to be read out comes as **(...)**.
+      const parts = ((replyBubble.textContent ? " " : "") + ev.text).split(/\*\*(\(.+?\))\*\*/);
+      parts.forEach((part, i) => {
+        const node = document.createElement(i % 2 ? "b" : "span");
+        node.textContent = part;
+        if (part) replyBubble.appendChild(node);
+      });
     },
     mind(ev) {
       if (!mind) return;
@@ -230,7 +237,7 @@ function startChat({ chat, input, send, light, speaker, codeTab, mind = null, fi
 
   function onMessage(ev) {
     if (ev.type === "voice") light.querySelector(".hush").hidden = !ev.muted;
-    if (["voice", "mic", "audio", "mic_status", "mic_level", "server", "server_saved", "server_found", "device_key", "qwen"].includes(ev.type)) return emit(ev.type, ev); // not chat: no bubbles, no scrolling
+    if (["voice", "mic", "audio", "mic_status", "mic_level", "server", "server_saved", "server_found", "device_key", "qwen", "reading"].includes(ev.type)) return emit(ev.type, ev); // not chat: no bubbles, no scrolling
     if (ev.type === "level" || ev.type === "mind") return apply(ev);  // no layout reads or scrolling
     const atBottom = chat.scrollHeight - chat.scrollTop - chat.clientHeight < 40;
     if (ev.type === "history") {

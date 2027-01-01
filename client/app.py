@@ -848,7 +848,7 @@ class FridayApp:
                 if kind == "tools":
                     tools = list(payload)
                     continue
-                if kind == "mind":
+                if kind in ("mind", "reading"):
                     self._publish(payload)
                     continue
                 if kind == "files":

@@ -3917,9 +3917,58 @@ def test_command_transcript_is_never_drafted(caplog):
             texts = _spoken_texts(ws)
     finally:
         llm.release.set()
-    assert texts[0].startswith("Okay. Please repeat three sentences after me. First:")
+    assert texts[0] == f"Okay. Please repeat three sentences after me. First: **({ENROL_SENTENCES[0]})**"  # on screen
     assert llm.calls == []
     assert not any("drafted" in r.getMessage() for r in caplog.records)
+
+
+def _readings(ws):
+    got = []
+    while True:
+        message = ws.receive()
+        if message.get("bytes") is not None:
+            continue
+        parsed = json.loads(message["text"])
+        if parsed["type"] == "reading":
+            got.append((parsed["note"], parsed["sentence"], parsed["done"], parsed["of"]))
+        if parsed["type"] == "response_complete":
+            return got
+
+
+def _say(ws, kind="end_utterance"):
+    ws.send_bytes(_pcm(1000, 1.0))
+    ws.send_text(json.dumps({"type": kind}))
+    return _readings(ws)
+
+
+def test_the_window_is_told_each_sentence_to_read():
+    client = _enrol_app(ScriptedStt("Friday, learn my voice.", *ENROL_SENTENCES), FakeLlm(["Hi."]))
+    with client.websocket_connect("/ws/session?readings=1") as ws:
+        assert _say(ws) == [("Okay. Please repeat three sentences after me. First:", ENROL_SENTENCES[0], 0, 3)]
+        assert _say(ws) == [("Thanks. Next:", ENROL_SENTENCES[1], 1, 3)]
+        assert _say(ws) == [("Thanks. Last one:", ENROL_SENTENCES[2], 2, 3)]
+        assert _say(ws) == [("Thanks. I'll know your voice now.", "", 3, 3)]
+
+
+def test_the_window_is_told_when_the_reading_stops():
+    client = _enrol_app(ScriptedStt("Friday, learn my voice.", "Stop."), FakeLlm(["Hi."]))
+    with client.websocket_connect("/ws/session?readings=1") as ws:
+        _say(ws)
+        assert _say(ws) == [("Okay, I've stopped.", "", 0, 3)]
+
+
+def test_a_client_that_shows_no_readings_is_told_of_none():
+    client = _enrol_app(ScriptedStt("Friday, learn my voice."), FakeLlm(["Hi."]))
+    with client.websocket_connect("/ws/session") as ws:
+        assert _say(ws) == []
+
+
+def test_a_reading_her_tool_starts_is_told_too():
+    llm = ScriptedToolLlm(["Sure.", [ToolCall("c1", "start_voice_enrolment", '{"person": "me"}')]], ["No."])
+    client = TestClient(create_app(
+        FakeStt(), FakeTts(), llm, voiceid=EnrolVoiceId(), voiceprints=EnrolPrints(), store=EnrolStore(), tools=_voice_box()))
+    with client.websocket_connect("/ws/session?client=tray&readings=1") as ws:
+        assert _say(ws) == [("First:", ENROL_SENTENCES[0], 0, 3)]
 
 
 def test_typed_message_ends_an_active_enrolment():
@@ -4758,10 +4807,10 @@ def test_enrolment_tool_hands_over_and_ends_the_reply():
     assert spoken[0] == "Sure."
     # The hand-over text is split into sentences like a normal reply.
     assert spoken[1] == "Okay. Please repeat three sentences after me."
-    assert spoken[2].startswith("First:")
+    assert spoken[2] == f"First: **({ENROL_SENTENCES[0]})**"
     assert len(spoken) == 3
     assert len(llm.calls) == 1
-    assert messages[-1]["written"].startswith("Sure. Okay. Please repeat")
+    assert messages[-1]["written"].startswith("Sure. Okay. Please repeat") and "**" not in messages[-1]["written"]
 
 
 def test_later_turn_enrolment_continues_without_the_model():

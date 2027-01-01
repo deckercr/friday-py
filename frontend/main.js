@@ -57,7 +57,7 @@ function handleServerMessage(message) {
     transcriptEl.textContent = message.text;
     responseEl.textContent = "";
   } else if (message.type === "response_text") {
-    responseEl.textContent += (responseEl.textContent ? " " : "") + message.text;
+    responseEl.textContent += (responseEl.textContent ? " " : "") + message.text.replace(/\*\*(\(.+?\))\*\*/g, "$1");
     playbackSampleRate = message.sample_rate ?? SAMPLE_RATE;
   } else if (message.type === "error") {
     responseEl.textContent = `Error: ${message.message}`;
