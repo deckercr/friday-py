@@ -12,6 +12,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from app.picture_worker import WHERE
+
 logger = logging.getLogger(__name__)
 
 WORKER_FILE = Path(__file__).with_name("picture_worker.py")
@@ -41,6 +43,7 @@ class CleanPicture:
     png: bytes
     width: int
     height: int
+    closer: tuple[tuple[str, bytes], ...] = ()  # of a screen: where each close-up is, and its PNG
 
 
 def run_worker(command: list[str], data: bytes, timeout_s: float, most: int = MAX_ANSWER) -> subprocess.CompletedProcess:
@@ -85,11 +88,10 @@ def run_worker(command: list[str], data: bytes, timeout_s: float, most: int = MA
     return subprocess.CompletedProcess(command, code, bytes(answer), b"")
 
 
-def clean_picture(data: bytes, timeout_s: float = 10.0) -> CleanPicture:
-    """The picture redrawn: upright, on white, small enough to be seen whole,
-    nothing in it but pixels. NotAPicture if it can't be."""
+def _redrawn(command: list[str], data: bytes, timeout_s: float) -> bytes:
+    """The worker's answer. NotAPicture if it has none."""
     try:
-        done = run_worker(WORKER, data, timeout_s)
+        done = run_worker(command, data, timeout_s)
     except subprocess.TimeoutExpired:
         logger.warning("a picture took more than %.1f s to open", timeout_s)
         raise NotAPicture(TOO_SLOW_TEXT) from None
@@ -98,7 +100,39 @@ def clean_picture(data: bytes, timeout_s: float = 10.0) -> CleanPicture:
         raise NotAPicture(NOT_SAFE_TEXT)
     if done.returncode == _TOO_BIG:
         raise NotAPicture(TOO_BIG_TEXT)
-    if done.returncode != 0 or done.stdout[8:16] != _PNG:
+    if done.returncode != 0:
         raise NotAPicture(NO_PICTURE_TEXT)
-    width, height = struct.unpack("<II", done.stdout[:8])
-    return CleanPicture(done.stdout[8:], width, height)
+    return done.stdout
+
+
+def clean_picture(data: bytes, timeout_s: float = 10.0) -> CleanPicture:
+    """The picture redrawn: upright, on white, small enough to be seen whole,
+    nothing in it but pixels. NotAPicture if it can't be."""
+    answer = _redrawn(WORKER, data, timeout_s)
+    if answer[8:16] != _PNG:
+        raise NotAPicture(NO_PICTURE_TEXT)
+    width, height = struct.unpack("<II", answer[:8])
+    return CleanPicture(answer[8:], width, height)
+
+
+def clean_screen(data: bytes, timeout_s: float = 10.0) -> CleanPicture:
+    """The same for a screenshot, with close-ups: seen whole, its small print is
+    too small to read, and she makes it up (measured 2027-01-01)."""
+    answer = _redrawn([*WORKER, "screen"], data, timeout_s)
+    found, at = [], 8
+    where = WHERE.get(struct.unpack("<II", answer[:8])) if len(answer) >= 8 else None
+    if where is None:
+        raise NotAPicture(NO_PICTURE_TEXT)
+    for _ in range(1 + len(where)):
+        if len(answer) < at + 12:
+            raise NotAPicture(NO_PICTURE_TEXT)
+        width, height, length = struct.unpack("<III", answer[at:at + 12])
+        png = answer[at + 12:at + 12 + length]
+        if len(png) != length or png[:8] != _PNG:
+            raise NotAPicture(NO_PICTURE_TEXT)
+        found.append((width, height, png))
+        at += 12 + length
+    if at != len(answer):
+        raise NotAPicture(NO_PICTURE_TEXT)
+    (width, height, whole), *closer = found
+    return CleanPicture(whole, width, height, tuple(zip(where, (png for _, _, png in closer))))

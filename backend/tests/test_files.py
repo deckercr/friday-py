@@ -370,3 +370,23 @@ def test_a_document_keeps_one_mark_and_is_shown_like_a_picture(shelf):
 def test_what_a_document_is_called(kind, headings, label):
     titles = tuple(("x", "y") for _ in range(headings))
     assert CleanDocument(kind, (Part("part 1", "x"),), titles, False, 0, False).label == label
+
+
+def test_a_screenshot_takes_no_place_from_the_files_that_wait(shelf):
+    waiting = [shelf.add("laptop", CLEAN) for _ in range(4)]
+    close = CleanPicture(CLEAN.png, 64, 32, (("left half", PNG),))
+    shot = shelf.add_shot("laptop", close, 1)
+    assert shelf.waiting("laptop") == waiting and shot.closer == close.closer
+    assert shelf.get("laptop", shot.id) is shot and shot.owner == 1
+    shelf.show("laptop", [shot.id], 1)
+    assert [p.id for p in shelf.shown_to("laptop", 1)] == [shot.id]
+
+
+def test_many_screenshots_push_out_only_old_ones(shelf, clock):
+    waiting = [shelf.add("laptop", CLEAN) for _ in range(4)]
+    shots = []
+    for _ in range(MAX_KEPT):
+        clock.now += 1
+        shots.append(shelf.add_shot("laptop", CLEAN, 1))
+    assert shelf.waiting("laptop") == waiting
+    assert [shelf.get("laptop", s.id) is not None for s in shots] == [False] * 4 + [True] * 8

@@ -10,8 +10,8 @@ import pillow_heif
 import pytest
 from PIL import Image, ImageDraw, PngImagePlugin
 
-from app import pictures
-from app.pictures import MAX_SIDE, SEEN_PIXELS, NotAPicture, clean_picture
+from app import picture_worker, pictures
+from app.pictures import MAX_SIDE, SEEN_PIXELS, NotAPicture, clean_picture, clean_screen
 
 pillow_heif.register_heif_opener()
 
@@ -232,3 +232,64 @@ sys.exit(names["main"]())
 """
     done = pictures.run_worker([sys.executable, "-I", "-c", stub], saved(Image.new("RGB", (9, 9)), "PNG"), 10.0)
     assert done.returncode == 4 and done.stdout == b""
+
+
+def boxes(width, height):
+    return dict(picture_worker.tiles(width, height))
+
+
+@pytest.mark.parametrize("size, names", [
+    ((1280, 800), []), ((1366, 768), []),
+    ((1920, 1080), ["left half", "right half"]), ((1920, 1200), ["left half", "right half"]),
+    ((1080, 1920), ["top half", "bottom half"]),
+    ((2560, 1600), ["top left", "top right", "bottom left", "bottom right"]),
+    ((3840, 2160), ["top left", "top right", "bottom left", "bottom right"]),
+])
+def test_how_many_close_ups_a_screen_gets(size, names):
+    assert [name for name, _ in picture_worker.tiles(*size)] == names
+
+
+def test_the_close_ups_overlap_and_leave_nothing_out():
+    found = boxes(2560, 1600)
+    assert found["top left"] == (0, 0, 1312, 832) and found["bottom right"] == (1248, 768, 2560, 1600)
+    assert found["top right"] == (1248, 0, 2560, 832) and found["bottom left"] == (0, 768, 1312, 1600)
+
+
+def written_on(size, at) -> Image.Image:
+    screen = Image.new("RGB", size, "white")
+    ImageDraw.Draw(screen).text(at, "KX-4821", fill="black", font_size=12)
+    return screen
+
+
+def test_a_screen_comes_whole_and_in_close_ups():
+    clean = clean_screen(saved(written_on((2560, 1600), (1900, 1200)), "PNG"))
+    assert [where for where, _ in clean.closer] == ["top left", "top right", "bottom left", "bottom right"]
+    for png in (clean.png, *(png for _, png in clean.closer)):
+        width, height = opened(png).size
+        assert width * height <= SEEN_PIXELS and width % 32 == height % 32 == 0
+    assert opened(clean.closer[0][1]).width >= 0.9 * 1312
+
+
+def test_small_print_is_as_sharp_in_its_close_up_as_on_the_screen():
+    screen = written_on((1700, 1000), (1200, 300))
+    clean = clean_screen(saved(screen, "PNG"))
+    left = 1700 // 2 - 32
+    seen = opened(dict(clean.closer)["right half"]).crop((1200 - left, 300, 1280 - left, 320))
+    assert seen.tobytes() == screen.crop((1200, 300, 1280, 320)).tobytes()
+
+
+def test_a_small_screen_and_an_ordinary_picture_have_no_close_ups():
+    assert clean_screen(saved(Image.new("RGB", (800, 600)), "PNG")).closer == ()
+    assert clean_picture(saved(Image.new("RGB", (2560, 1600)), "PNG")).closer == ()
+
+
+@pytest.mark.parametrize("answer", [
+    b"", struct.pack("<II", 2, 1), struct.pack("<II", 3, 2) + b"x" * 50, struct.pack("<II", 0, 0),
+    struct.pack("<II", 1, 1) + struct.pack("<III", 32, 32, 999) + b"\x89PNG\r\n\x1a\n",
+    struct.pack("<II", 1, 1) + struct.pack("<III", 32, 32, 5) + b"hello",
+    struct.pack("<II", 1, 1) + struct.pack("<III", 32, 32, 8) + b"\x89PNG\r\n\x1a\n" + b"more",
+], ids=["empty", "cut off", "too many", "none", "too long", "no png", "left over"])
+def test_a_broken_answer_about_a_screen_is_refused(monkeypatch, answer):
+    monkeypatch.setattr(pictures, "WORKER", [sys.executable, "-c", f"import sys; sys.stdout.buffer.write({answer!r})"])
+    with pytest.raises(NotAPicture):
+        clean_screen(b"anything")

@@ -44,6 +44,8 @@ class Picture:
     shown: bool  # it has been part of a turn
     by_unknown: bool  # of a turn whose voice nobody knew
     used_at: float
+    closer: tuple[tuple[str, bytes], ...] = ()  # as in CleanPicture
+    shot: bool = False  # taken of the screen because of a question, so it waits for none
 
 
 @dataclass(frozen=True)
@@ -61,6 +63,11 @@ class Document:
 
 
 File = Picture | Document
+
+
+def _waits(file: File) -> bool:
+    """It goes with the next question."""
+    return not file.shown and not (isinstance(file, Picture) and file.shot)
 
 
 class Shelf:
@@ -100,11 +107,9 @@ class Shelf:
 
     def add(self, device: str, clean: CleanPicture | CleanDocument, owner: int | None = None, name: str = "") -> File:
         with self._lock:
-            kept = self._of(device)
-            if sum(not p.shown for p in kept.values()) >= MAX_WAITING:
+            if sum(map(_waits, self._of(device).values())) >= MAX_WAITING:
                 raise ShelfFull
-            if len(kept) >= MAX_KEPT:
-                del kept[min((p for p in kept.values() if p.shown), key=lambda p: p.used_at).id]
+            self._make_room(device)
             file_id, now = secrets.token_urlsafe(16), self._clock()
             if isinstance(clean, CleanDocument):
                 file = Document(file_id, name, clean, secrets.token_hex(8), owner, False, False, now)
@@ -112,6 +117,21 @@ class Shelf:
                 file = Picture(file_id, clean.png, clean.width, clean.height, owner, False, False, now)
             self._kept.setdefault(device, {})[file.id] = file
             return file
+
+    def add_shot(self, device: str, clean: CleanPicture, owner: int | None) -> Picture:
+        """A picture of the screen, for the turn that asked for it."""
+        with self._lock:
+            self._make_room(device)
+            shot = Picture(secrets.token_urlsafe(16), clean.png, clean.width, clean.height, owner, False, False,
+                           self._clock(), clean.closer, shot=True)
+            self._kept.setdefault(device, {})[shot.id] = shot
+            return shot
+
+    def _make_room(self, device: str) -> None:
+        """Drops the one used longest ago when it is full. With the lock held."""
+        kept = self._of(device)
+        if len(kept) >= MAX_KEPT:
+            del kept[min((p for p in kept.values() if not _waits(p)), key=lambda p: p.used_at).id]
 
     def get(self, device: str, picture_id: str) -> File | None:
         with self._lock:
@@ -123,7 +143,7 @@ class Shelf:
 
     def waiting(self, device: str) -> list[File]:
         with self._lock:
-            return [p for p in self._of(device).values() if not p.shown]
+            return [p for p in self._of(device).values() if _waits(p)]
 
     def waiting_for(self, device: str, speaker_id: int | None) -> list[File]:
         """Those that go with this speaker's question: not what somebody else
@@ -158,7 +178,7 @@ def device_of(scope: dict) -> str:
     return device.id or device.name if device is not None else "local"
 
 
-async def _body(request: Request) -> bytes:
+async def body_of(request: Request) -> bytes:
     named = request.headers.get("content-length", "")
     if named.isdigit() and int(named) > MAX_FILE_BYTES:
         raise HTTPException(413, TOO_BIG_TEXT)
@@ -212,7 +232,7 @@ def files_router(shelf: Shelf, clean: Callable[[bytes], CleanPicture] = clean_pi
             with shelf.place(device):
                 # Whoever is there now, not whoever speaks while it is on its way.
                 owner = await asyncio.to_thread(shelf.who, device)
-                data = await _body(request)
+                data = await body_of(request)
                 async with opening:
                     file = shelf.add(device, await asyncio.to_thread(opened, data), owner, _name(request))
         except (NotAPicture, NotADocument) as problem:
