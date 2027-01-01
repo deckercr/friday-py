@@ -60,6 +60,19 @@ yes "the test database, with vectors" 'cd $TMPDIR && PGPASSWORD=test /usr/lib/po
 yes "Qwen Code" 'qwen --version'
 yes "her copy of the code" 'git -C ~/friday-py status'
 
+echo "== Qwen Code's screen"
+# On a tmux server of its own: the user may have the real one open.
+own='export FRIDAY_TMUX=friday-check TERM=xterm-256color;'
+see="$own script -qec '/opt/friday/session.sh new' /dev/null"
+end="$own tmux -L friday-check kill-session -t =qwen"
+inside "$end" >/dev/null
+no  "nothing to show before there is a session" "$own /opt/friday/session.sh attach"
+yes "two viewers at once share one session" "for i in 1 2; do (sleep 8; printf '\\033[9999~'; sleep 2) | ($see) >/dev/null & done; sleep 6; $own [ \"\$(tmux -L friday-check list-clients | wc -l)\" = 2 ]; r=\$?; wait; exit \$r"
+yes "it stays when its viewers go" "$own /opt/friday/session.sh there"
+yes "nobody is left watching" '[ -z "$(tmux -L friday-check list-clients)" ]'
+yes "ends when told to" "$end; ! /opt/friday/session.sh there"
+no  "the backend's way to the screen" 'ls /run/gate/screen.sock /run/user/*/friday-screen || find / -xdev -name screen.sock 2>/dev/null | grep .'
+
 echo "== limits"
 no  "more than 8 GB of memory" 'python3 -c "b=bytearray(9*1024**3)"'
 no  "endless processes" 'python3 -c "

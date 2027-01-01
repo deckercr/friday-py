@@ -123,3 +123,27 @@ body { background: #14161c; color: #dfe3ea; font: 13px system-ui, sans-serif; }
 .settings .drow .grow { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .settings .drow .when { color: #9aa3b2; font-size: 11px; }
 .settings .drow button { padding: 2px 10px; font-size: 11px; }
+.tab { position: relative; }
+.tab .busy { display: none; position: absolute; top: 6px; right: 6px; width: 8px; height: 8px; border-radius: 50%; background: #e5c07b; }
+.tab.working .busy { display: block; }
+.side, .tabs { flex: none; }
+.qwen { flex: 0 1 0; min-width: 0; overflow: hidden; background: #12141a; transition: flex-basis .2s ease; }
+.qwen.out { flex-basis: 672px; border-left: 1px solid #262b36; }
+.fw:has(.qwen.out) .main { min-width: 320px; }
+.qwen-in { height: 100%; display: flex; flex-direction: column; min-width: 300px; }
+.qwen-head { display: flex; align-items: center; gap: 10px; padding: 8px 10px 8px 14px; border-bottom: 1px solid #262b36; flex: none; }
+.qwen-head .grow { flex: 1; }
+.qwen-working { display: flex; align-items: center; gap: 6px; color: #9aa3b2; font-size: 12px; }
+.qwen-working[hidden], .qwen-note[hidden], .qwen-cover[hidden], .qwen-choices[hidden] { display: none; }
+.qwen-working .dot { width: 8px; height: 8px; border-radius: 50%; background: #e5c07b; }
+.qwen button { background: #2f4a7a; color: #fff; border: 0; border-radius: 8px; padding: 5px 14px; font: inherit; cursor: pointer; }
+.qwen-head button { background: none; color: #9aa3b2; padding: 2px 8px; }
+.qwen-head button:hover { color: #fff; }
+.qwen button:focus-visible, #qwen-toggle:focus-visible { outline: 2px solid #61afef; outline-offset: 1px; }
+.qwen-note { display: flex; align-items: center; gap: 10px; padding: 8px 14px; background: #2a2618; color: #e5d3a5; font-size: 12px; flex: none; }
+.qwen-body { flex: 1; min-height: 0; position: relative; }
+.qwen-screen { position: absolute; inset: 6px 2px 4px 8px; overflow: hidden; }
+.qwen-cover { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; background: #12141a; color: #9aa3b2; z-index: 10; padding: 20px; text-align: center; }
+.qwen-cover.clear { background: rgba(18, 20, 26, .75); }
+.qwen-choices { display: flex; gap: 10px; flex-wrap: wrap; justify-content: center; }
+@media (prefers-reduced-motion: reduce) { .qwen { transition: none; } }

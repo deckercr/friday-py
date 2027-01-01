@@ -5,6 +5,7 @@ import httpx
 import pytest
 
 from gate import model
+from gate.hold import Hold
 from gate.model import ModelGate
 
 
@@ -175,3 +176,36 @@ def test_only_so_many_wait_with_their_request_in_memory(monkeypatch):
         await late.task
         assert late.status == 200
     run(go)
+
+
+def test_a_held_request_waits_and_then_goes_on():
+    async def go():
+        strata, hold = Strata(), Hold()
+        gate = ModelGate("http://strata", "m", transport=strata, hold=hold)
+        strata.go.set()
+        assert not gate.working()
+        hold.hold()
+        call, listing = Call(gate), Call(gate, "GET", "/v1/models", b"")
+        await listing.task  # asking which model there is never waits
+        await asyncio.sleep(0.05)
+        assert call.status is None and [path for _, path, _ in strata.asked] == ["/v1/models"] and gate.working()
+        hold.release()
+        await asyncio.wait_for(call.task, 2)
+        assert call.status == 200 and not gate.working()
+    asyncio.run(go())
+
+
+def test_leaving_while_held_frees_the_place():
+    async def go():
+        strata, hold = Strata(), Hold()
+        gate = ModelGate("http://strata", "m", transport=strata, hold=hold)
+        strata.go.set()
+        hold.hold()
+        first, second = Call(gate), Call(gate)
+        await asyncio.sleep(0.05)
+        first.leave()
+        await asyncio.wait_for(first.task, 2)
+        hold.release()
+        await asyncio.wait_for(second.task, 2)
+        assert second.status == 200 and len(strata.asked) == 1 and not gate.working()
+    asyncio.run(go())

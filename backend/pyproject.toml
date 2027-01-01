@@ -13,6 +13,7 @@ dependencies = [
     "pgvector>=0.3",
     "nvidia-ml-py>=12",
     "psutil>=5.9",
+    "websockets>=14",
 ]
 
 [dependency-groups]

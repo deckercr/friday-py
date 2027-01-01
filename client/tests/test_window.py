@@ -4,7 +4,7 @@ import subprocess
 import pytest
 
 from app import WindowLauncher
-from window import SizeTracker, backend_url, load_size, save_size, window_url
+from window import PaneRoom, SizeTracker, backend_url, load_size, save_size, window_url
 
 
 @pytest.mark.parametrize(
@@ -166,3 +166,26 @@ def test_the_window_opens_the_page_the_tray_serves():
     launcher.open()
     assert started == [["python", "window.py", "http://127.0.0.1:8766"]]
     assert window_url("http://127.0.0.1:8766", "9000") == "http://127.0.0.1:8766/app/?feed=9000"
+
+
+def test_the_window_makes_room_for_the_pane_and_forgets_it(tmp_path):
+    path, resized = tmp_path / "window.json", []
+    tracker = SizeTracker(path, (1000, 700))
+
+    def resize(width, height):
+        resized.append((width, height))
+        tracker.resized(width, height)
+
+    room = PaneRoom(tracker, resize, lambda: 1920)
+    assert room.pane_open(672) == 672 and room.pane_open(672) == 672
+    tracker.closing()
+    assert load_size(path) == (1000, 700)  # not wider at every start
+    room.pane_close()
+    room.pane_close()
+    assert resized == [(1672, 700), (1000, 700)]
+
+
+@pytest.mark.parametrize("screen, width, extra", [(1280, 672, 280), (1000, 672, 0), (900, 672, 0), (1920, "672", 0), (1920, -5, 0), (1920, 10**9, 0), (1920, True, 0)])
+def test_only_as_wide_as_the_screen(tmp_path, screen, width, extra):
+    room = PaneRoom(SizeTracker(tmp_path / "w", (1000, 700)), lambda w, h: None, lambda: screen)
+    assert room.pane_open(width) == extra

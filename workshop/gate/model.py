@@ -9,6 +9,8 @@ import logging
 
 import httpx
 
+from gate.hold import Hold
+
 MAX_BODY_BYTES = 8 * 1024 * 1024
 MAX_AT_ONCE = 8  # one is answered, the rest wait with their whole request in memory
 log = logging.getLogger("gate")
@@ -23,13 +25,20 @@ def _problem(status: int, text: str) -> tuple[int, bytes]:
 
 
 class ModelGate:
-    def __init__(self, upstream: str, model: str, places: int = 1, transport: httpx.AsyncBaseTransport | None = None):
+    def __init__(self, upstream: str, model: str, places: int = 1, transport: httpx.AsyncBaseTransport | None = None,
+                 hold: Hold | None = None):
+        self._hold = hold or Hold()
+        self._chats = 0
         self._model = model
         self._places = asyncio.Semaphore(places)
         self._inside = 0
         # Reading a very long prompt takes minutes before the first word.
         self._http = httpx.AsyncClient(base_url=upstream, transport=transport, trust_env=False,
                                        timeout=httpx.Timeout(900, connect=10))
+
+    def working(self) -> bool:
+        """Is a chat request of the box waiting or being answered?"""
+        return self._chats > 0
 
     async def __call__(self, scope, receive, send) -> None:
         if scope["type"] == "lifespan":
@@ -112,20 +121,27 @@ class ModelGate:
             place = _NoPlace()
         else:
             place = self._places
+            self._chats += 1
         try:
-            async with place, self._http.stream(method, path, content=body or None,
-                                                headers={"content-type": "application/json"}) as answer:
-                await send({"type": "http.response.start", "status": answer.status_code, "headers": [
-                    (b"content-type", answer.headers.get("content-type", "application/json").encode("latin-1"))]})
-                started = True
-                async for piece in answer.aiter_bytes():
-                    await send({"type": "http.response.body", "body": piece, "more_body": True})
-                await send({"type": "http.response.body", "body": b""})
+            async with place:
+                if method != "GET":
+                    await self._hold.wait()  # while the user talks to Friday
+                async with self._http.stream(method, path, content=body or None,
+                                             headers={"content-type": "application/json"}) as answer:
+                    await send({"type": "http.response.start", "status": answer.status_code, "headers": [
+                        (b"content-type", answer.headers.get("content-type", "application/json").encode("latin-1"))]})
+                    started = True
+                    async for piece in answer.aiter_bytes():
+                        await send({"type": "http.response.body", "body": piece, "more_body": True})
+                    await send({"type": "http.response.body", "body": b""})
         except httpx.HTTPError as exc:
             log.warning("the model didn't answer the box: %r", exc)
             if started:
                 raise  # cut short: the box must not take half an answer for a whole one
             await self._answer(send, *_problem(503, "The model isn't answering"))
+        finally:
+            if method != "GET":
+                self._chats -= 1
 
     @staticmethod
     async def _answer(send, status: int, body: bytes) -> None:
