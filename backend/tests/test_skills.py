@@ -112,13 +112,11 @@ def test_enrolment_requests_load_the_enrolment_skill(words):
 
 
 @pytest.mark.parametrize("words,reply", [
-    ("What's the weather like?", "It's sunny."),
     ("Write me a Python function that adds two numbers.", None),
     ("What time is it?", "It's 11:30."),
     ("Thanks Friday.", "You're welcome, Rick."),
     ("Who is the president of France?", None),
     ("Make sure the lights are off.", None),
-    ("Check the weather for tomorrow.", None),
     ("I'm going to bed.", "Your name is Rick, and you're talking now."),
 ])
 def test_ordinary_chat_loads_no_skill(words, reply):

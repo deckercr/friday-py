@@ -2400,3 +2400,24 @@ def test_the_window_asks_for_a_new_key_and_never_sees_it(tmp_path, monkeypatch, 
     assert hosts == ["10.0.0.4"]
     assert [e["state"] for e in events] == states
     assert events[-1]["detail"] == ("no answer" if problem else "")
+
+
+def test_she_opens_the_window_for_the_pane_but_not_to_close_it(monkeypatch):
+    app, feed = _feed_app(monkeypatch)
+    opened = []
+    app._window = type("W", (), {"open": lambda self: opened.append(1)})()
+    app._client = FakeClient([("transcript", "open it"), ("window", "open"), ("response_text", "Open."),
+                              ("sample_rate", 16000), ("audio", b"\x01")])
+    _send(app)
+    assert opened == [1] and {"type": "qwen", "show": "open"} in feed.events
+    for what in ("close", "refresh", "format-disk", None):
+        app._show_qwen(what)
+    assert opened == [1] and [e["show"] for e in feed.events if e["type"] == "qwen"] == ["open", "close", "refresh"]
+
+
+def test_her_lights_reach_the_window(monkeypatch):
+    app, feed = _feed_app(monkeypatch)
+    told = {"type": "mind", "turn": 1, "mode": "thinking", "facts": 1, "chats": 0, "changed": False, "caught": 0}
+    app._client = FakeClient([("transcript", "hi"), ("mind", told), ("response_text", "One."), ("sample_rate", 16000), ("audio", b"\x01")])
+    _send(app)
+    assert told in feed.events

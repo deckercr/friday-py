@@ -5,10 +5,11 @@ const QWEN_HERE_MS = 20000;  // Mindforge closes a screen nobody seems to be at
 const QWEN_RETRY_MS = [1000, 2000, 5000, 10000];
 const QWEN_STATE_MS = 5000;
 
-function startQwen({ pane, button, backTo, storage = window.localStorage }) {
+function startQwen({ pane, button, backTo, note = () => {}, storage = window.localStorage }) {
   const at = (name) => pane.querySelector(`[data-qwen="${name}"]`);
   const host = at("screen"), cover = at("cover"), text = at("text"), choices = at("choices"), again = at("again");
   let term = null, fit = null, socket = null, open = false, tries = 0, retry = null, here = null, opening = null;
+  let quiet = false; // opened by Friday: whatever the user is typing in keeps the keyboard
 
   const seen = () => { try { return storage.getItem("qwen-note") === "1"; } catch { return false; } };
   at("note").hidden = seen();
@@ -66,7 +67,7 @@ function startQwen({ pane, button, backTo, storage = window.localStorage }) {
     text.textContent = words;
     choices.hidden = what !== "choose";
     again.hidden = what !== "again";
-    if (!open) return;
+    if (!open || quiet) return;
     if (what === "choose") at("new").focus();
     if (what === "again") again.focus();
   }
@@ -94,7 +95,7 @@ function startQwen({ pane, button, backTo, storage = window.localStorage }) {
     mine.onmessage = (event) => {
       if (socket !== mine) return;
       if (typeof event.data !== "string") {
-        if (first) { first = false; tries = 0; term.reset(); show(null); term.focus(); }
+        if (first) { first = false; tries = 0; term.reset(); show(null); if (!quiet) term.focus(); }
         term.write(new Uint8Array(event.data));
         return;
       }
@@ -121,9 +122,10 @@ function startQwen({ pane, button, backTo, storage = window.localStorage }) {
     return api && api[name] ? Promise.resolve(api[name](...args)).catch(() => 0) : Promise.resolve(0);
   };
 
-  function setOpen(wanted) {
+  function setOpen(wanted, quietly = false) {
     if (wanted === open) return;
     open = wanted;
+    quiet = quietly;
     button.classList.toggle("on", open);
     button.setAttribute("aria-expanded", String(open));
     clearTimeout(opening); // closed and opened again at once: only the last one counts
@@ -132,7 +134,7 @@ function startQwen({ pane, button, backTo, storage = window.localStorage }) {
       pane.classList.remove("out");
       pane.inert = true;
       grow("pane_close");
-      backTo.focus();
+      if (!quietly) backTo.focus();
       return;
     }
     pane.inert = false;
@@ -147,17 +149,42 @@ function startQwen({ pane, button, backTo, storage = window.localStorage }) {
     }, 260);
   }
 
+  // What Friday does when she is asked to.
+  function told(what) {
+    if (what === "close") return setOpen(false, true);
+    if (!open) { if (what === "open") setOpen(true, true); return; }
+    if (term && !live()) { tries = 0; quiet = true; connect("attach"); } // it was at "New session": now there is one
+  }
+  pane.addEventListener("pointerdown", () => { quiet = false; }, true);
+
   button.addEventListener("click", () => setOpen(!open));
   at("close").addEventListener("click", () => setOpen(false));
-  at("new").addEventListener("click", () => connect("new"));
-  at("continue").addEventListener("click", () => connect("continue"));
-  again.addEventListener("click", () => connect("attach"));
+  // Pressed by the user, with the mouse or the keyboard: the terminal gets the keyboard.
+  const press = (start) => () => { quiet = false; connect(start); };
+  at("new").addEventListener("click", press("new"));
+  at("continue").addEventListener("click", press("continue"));
+  again.addEventListener("click", press("attach"));
+
+  let noted = null; // the number of the last ended job this page knows of
+  function tellEnded(jobs) {
+    const last = jobs.length ? jobs[jobs.length - 1].n : 0;
+    for (const ended of noted === null ? [] : jobs.filter((job) => job.n > noted)) {
+      const tests = { passed: " Its tests passed.", failed: " Its tests failed.", "changed since": " Its code changed after the last test run." }[ended.tests] || "";
+      const said = String(ended.said || "").trim();
+      note((ended.state === "done" ? "Qwen Code finished." : "Qwen Code stopped before it finished.") + tests + (said ? "\n" + said : ""));
+    }
+    noted = Math.max(noted || 0, last);
+  }
 
   async function state() {
     let working = false;
     try {
       const answer = await fetch("/api/qwen/state");
-      working = answer.ok && (await answer.json()).working === true;
+      if (answer.ok) {
+        const told = await answer.json();
+        working = told.working === true;
+        tellEnded(told.ended || []);
+      }
     } catch { /* Mindforge is away: nothing is known to be working */ }
     button.classList.toggle("working", working);
     at("working").hidden = !working;
@@ -165,6 +192,6 @@ function startQwen({ pane, button, backTo, storage = window.localStorage }) {
   }
   state();
 
-  return { setOpen, isOpen: () => open, terminal: () => term, connected: live };
+  return { setOpen, told, isOpen: () => open, terminal: () => term, connected: live };
 }
 window.startQwen = startQwen;

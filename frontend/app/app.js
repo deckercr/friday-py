@@ -23,6 +23,7 @@ startChat(
     light: document.getElementById("light"),
     speaker: document.getElementById("speaker"),
     codeTab,
+    mind: startMind({ light: document.getElementById("light"), minds: document.getElementById("minds") }),
   },
   { port: new URLSearchParams(location.search).get("feed") || 8765 }
 );
@@ -36,4 +37,6 @@ window.fridayQwen = startQwen({
   pane: document.getElementById("qwen"),
   button: document.getElementById("qwen-toggle"),
   backTo: document.getElementById("chat-input"),
+  note: (text) => window.fridayTray.note(text),
 });
+window.fridayTray.on("qwen", (ev) => window.fridayQwen.told(ev.show));

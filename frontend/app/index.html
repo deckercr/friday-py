@@ -178,6 +178,10 @@
     </div>
     <div class="light" id="light"><span class="dot"></span><span class="word">idle</span></div>
     <div class="speaker" id="speaker"></div>
+    <div class="minds" id="minds" aria-live="off">
+      <div class="mind" data-mind="memory" title="Whether she took anything from her memory for this answer"><span class="dot"></span><b>Memory</b><span class="word">not used</span></div>
+      <div class="mind" data-mind="conscience" title="Her own check of her last answer. It can be wrong too."><span class="dot"></span><b>Conscience</b><span class="word">–</span></div>
+    </div>
   </aside>
   <section class="qwen" id="qwen" aria-label="Qwen Code" inert>
     <div class="qwen-in">
@@ -199,6 +203,7 @@
 <script src="vendor/highlight.min.js"></script>
 <script src="status.js"></script>
 <script src="code.js"></script>
+<script src="mind.js"></script>
 <script src="chat.js"></script>
 <script src="settings.js"></script>
 <script src="vendor/xterm/xterm.js"></script>

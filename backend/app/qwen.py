@@ -95,16 +95,20 @@ class HoldBox:
         self._http.post(f"/{what}").raise_for_status()
 
 
-def qwen_router(socket: Path = SOCKET) -> APIRouter:
+def qwen_router(socket: Path = SOCKET, work=None) -> APIRouter:
     router = APIRouter()
 
     @router.get("/api/qwen/state")
     async def state() -> dict:
+        ended = work.ended() if work is not None else []
+        return {"working": await working(), **({"ended": ended} if ended else {})}
+
+    async def working() -> bool:
         try:
             async with httpx.AsyncClient(transport=httpx.AsyncHTTPTransport(uds=str(socket)), base_url="http://gate", timeout=2) as http:
-                return {"working": (await http.get("/state")).raise_for_status().json()["working"] is True}
+                return (await http.get("/state")).raise_for_status().json()["working"] is True
         except (httpx.HTTPError, OSError, ValueError, KeyError, TypeError):
-            return {"working": False}
+            return False
 
     @router.websocket("/api/qwen/screen")
     async def screen(websocket: WebSocket, start: str = "attach") -> None:

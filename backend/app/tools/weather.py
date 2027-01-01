@@ -78,6 +78,16 @@ class OpenMeteo:
             })
         return found
 
+    def place(self, name: str) -> dict | None:
+        """The place meant by "Ames" or "Ames, Iowa": the service only knows a
+        town's own name, so the rest picks among the towns it finds."""
+        town, *rest = [part.strip() for part in name.split(",") if part.strip()] or [""]
+        found = self.search(town) if town else []
+        for spot in found:
+            if all(part.lower() in spot["name"].lower() for part in rest):
+                return spot
+        return None
+
 
 def _num(value) -> int | None:
     return None if value is None else round(value)
@@ -129,10 +139,15 @@ def weather_tool(settings, client: OpenMeteo) -> Tool:
         when = args.get("when", "now")
         current = settings.get()
         home = current.get("home")
-        if not home:
+        where = (args.get("place") or "").strip()
+        if not home and not where:
             raise ToolFailed(NO_HOME)
         units = current.get("units", "imperial")
         try:
+            if where:
+                home = client.place(where)
+                if home is None:
+                    raise ToolFailed(f"No place called {where[:60]} was found. Ask which town and state or country.")
             data = client.forecast(home["latitude"], home["longitude"], units)
             return _report(data, home["name"], when, units)
         except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError):
@@ -140,11 +155,13 @@ def weather_tool(settings, client: OpenMeteo) -> Tool:
 
     return Tool(
         name="weather",
-        description="Get the weather at the user's home: now, today, tomorrow, or the next 7 days.",
+        description="Get the weather now, today, tomorrow, or for the next 7 days: at the user's home, or at another place if they name one.",
         parameters={
             "type": "object",
-            "properties": {"when": {"type": "string", "enum": ["now", "today", "tomorrow", "week"]}},
+            "properties": {"when": {"type": "string", "enum": ["now", "today", "tomorrow", "week"]},
+                           "place": {"type": "string", "description": "Only for somewhere other than home, as 'Town, State' or 'Town, Country'."}},
         },
         handler=handler,
+        timeout_s=2 * TIMEOUT + 2,  # another place takes two requests
         note="checked the weather",
     )

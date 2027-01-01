@@ -131,6 +131,16 @@ def test_current_time_tool():
     assert tool.parameters["properties"] == {}
 
 
+def test_current_time_tool_reads_the_clock_each_call():
+    moments = [datetime(2026, 12, 22, 10, 41, tzinfo=ZoneInfo("America/Chicago")),
+               datetime(2026, 12, 22, 23, 5, tzinfo=ZoneInfo("America/Chicago"))]
+    box = ToolBox([current_time_tool(lambda: moments.pop(0))])
+    assert box.run(_call("current_time", "{}"), CTX) == (
+        "Now: Tuesday, December 22, 2026, 10:41 AM CST. Time zone: CST.")
+    assert box.run(_call("current_time", "{}"), CTX) == (
+        "Now: Tuesday, December 22, 2026, 11:05 PM CST. Time zone: CST.")
+
+
 def test_run_with_status_reports_how_it_went():
     box = _box()
     assert box.run_with_status(_call("echo", '{"text": "hi"}'), CTX) == ("echo hi", "ok")

@@ -277,3 +277,55 @@ def test_connection_commands_reach_on_command(feed):
             client.send(json.dumps(command))
         assert wait_for(lambda: len(feed.commands) == 3)
     assert feed.commands == commands
+
+
+def _shown(client):
+    """What a window hears of the Qwen Code pane as it connects."""
+    feed_says = []
+    try:
+        while True:
+            feed_says.append(recv_json(client, timeout=0.3))
+    except TimeoutError:
+        return [e["show"] for e in feed_says if e["type"] == "qwen"]
+
+
+def test_a_window_still_starting_hears_that_the_pane_was_asked_for_once(feed):
+    feed.publish({"type": "qwen", "show": "open"})
+    with open_client(feed) as client:
+        assert _shown(client) == ["open"]
+        feed.publish({"type": "qwen", "show": "close"})
+        assert _shown(client) == ["close"]
+    with open_client(feed) as again:
+        assert _shown(again) == []
+
+
+def test_an_old_or_withdrawn_wish_for_the_pane_is_forgotten(feed, monkeypatch):
+    feed.publish({"type": "qwen", "show": "open"})
+    feed.publish({"type": "qwen", "show": "close"})
+    with open_client(feed) as client:
+        assert _shown(client) == []
+    assert wait_for(lambda: not feed.has_clients)
+    feed.publish({"type": "qwen", "show": "open"})
+    feed.publish({"type": "qwen", "show": "refresh"})  # she gave it work meanwhile
+    with open_client(feed) as client:
+        assert _shown(client) == ["open"]
+    assert wait_for(lambda: not feed.has_clients)
+    monkeypatch.setattr("feed._QWEN_OPEN_SECONDS", 0)
+    feed.publish({"type": "qwen", "show": "open"})
+    with open_client(feed) as client:
+        assert _shown(client) == []
+
+
+def test_a_window_opened_after_the_answer_gets_its_lights(feed):
+    feed.publish({"type": "mind", "turn": 3, "mode": "answering", "facts": 2, "chats": 0, "changed": False, "caught": 0})
+    feed.publish({"type": "reply_end", "cut_off": False, "written": "Hi."})
+
+    def lights():
+        client = open_client(feed)
+        try:
+            return next(e for e in (recv_json(client) for _ in range(12)) if e["type"] == "mind")
+        finally:
+            client.close()
+
+    assert wait_for(lambda: feed._mind and feed._mind["over"])
+    assert (lights()["turn"], lights()["facts"], lights()["over"]) == (3, 2, True)

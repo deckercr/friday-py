@@ -4,6 +4,7 @@ page connects to it for live chat events and the recent history."""
 import asyncio
 import json
 import threading
+import time
 from collections.abc import Callable
 from urllib.parse import urlsplit
 
@@ -13,6 +14,7 @@ FEED_PORT = 8765
 HISTORY_TYPES = {"user", "reply", "reply_end", "dropped", "conversation_end", "pending", "sent", "failed"}
 COMMAND_TYPES = {"say", "end_conversation", "mute", "restart_audio", "set_mic", "set_speakers", "set_mic_volume", "set_speakers_volume", "settings_open",
                  "server_mode", "server_save", "server_find", "new_key"}
+_QWEN_OPEN_SECONDS = 60  # a window still starting hears that the pane was asked for
 _CLIENT_QUEUE_LIMIT = 1000  # a client this far behind is dropped
 
 
@@ -30,11 +32,13 @@ class LocalFeed:
         self._on_command = on_command
         self._history_limit = history_limit
         self._history: list[dict] = []
+        self._qwen_asked: float | None = None
         self._state = "idle"
         self._muted = False
         self._speaker: "dict | None" = None  # the last speaker event worth showing, for a new window
         self._mic_status: "dict | None" = None  # the latest mic_status event, for a new window
         self._server: "dict | None" = None  # the latest server event, for a new window
+        self._mind: "dict | None" = None  # the lights of the last answer, for a new window
         self._clients: dict = {}  # connection -> asyncio.Queue
         self._settings_windows: set = set()  # connections whose Settings pane is shown
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -151,6 +155,13 @@ class LocalFeed:
         if event.get("type") in HISTORY_TYPES:
             self._history.append(event)
             del self._history[: -self._history_limit]
+        if event.get("type") == "mind":
+            self._mind = {**event, "over": False}
+        if event.get("type") == "reply_end" and self._mind is not None:
+            self._mind = {**self._mind, "over": True}
+        if event.get("type") == "qwen" and event.get("show") != "refresh":  # that one changes nothing about being asked to open
+            waits = event.get("show") == "open" and not self._clients
+            self._qwen_asked = time.monotonic() if waits else None
         text = json.dumps(event)
         for connection, queue in list(self._clients.items()):
             if queue.qsize() >= _CLIENT_QUEUE_LIMIT:
@@ -173,6 +184,12 @@ class LocalFeed:
             queue.put_nowait(json.dumps(self._server))
         if self._speaker is not None:
             queue.put_nowait(json.dumps(self._speaker))
+        if self._mind is not None:
+            queue.put_nowait(json.dumps(self._mind))
+        if self._qwen_asked is not None:
+            if time.monotonic() - self._qwen_asked < _QWEN_OPEN_SECONDS:
+                queue.put_nowait(json.dumps({"type": "qwen", "show": "open"}))
+            self._qwen_asked = None
         self._clients[connection] = queue
         sender = asyncio.ensure_future(self._send_loop(connection, queue))
         try:

@@ -41,6 +41,7 @@ body { background: #14161c; color: #dfe3ea; font: 13px system-ui, sans-serif; }
 .bubble .muted, .bubble .label { color: #9aa3b2; font-size: 11px; }
 .bubble .label { display: block; font-style: italic; }
 .bubble .label.failed { color: #d9737b; }
+.bubble.notice { align-self: stretch; max-width: none; background: none; border: 1px solid #262b36; color: #a9b1c0; font-size: 12px; white-space: pre-wrap; }
 .divider { border-top: 1px solid #262b36; margin: 4px 0; flex: none; }
 .composer { display: flex; gap: 8px; padding: 10px 14px; border-top: 1px solid #262b36; }
 .composer textarea { flex: 1; resize: none; background: #1e222b; color: #dfe3ea; border: 1px solid #262b36; border-radius: 8px; padding: 7px 10px; font: inherit; }
@@ -51,6 +52,19 @@ body { background: #14161c; color: #dfe3ea; font: 13px system-ui, sans-serif; }
 .light.listening .dot { background: #98c379; }
 .light.thinking .dot { background: #e5c07b; }
 .light.speaking .dot { background: #61afef; }
+.light.tool .dot { background: #d19a66; }
+.light.reasoning .dot { background: #c678dd; }
+.minds { display: flex; flex-direction: column; gap: 4px; align-self: stretch; padding: 8px 12px 0; font-size: 11.5px; color: #9aa3b2; }
+.mind { display: grid; grid-template-columns: 9px auto 1fr; column-gap: 6px; align-items: baseline; }
+.mind b { font-weight: 600; }
+.mind .dot { width: 9px; height: 9px; border-radius: 50%; background: #3a4150; }
+.mind .word { overflow-wrap: anywhere; }
+.mind.used .dot { background: #56b6c2; }
+.mind.clear .dot { background: #98c379; }
+.mind.checking .dot { background: #6f788a; }
+.mind.unsure .dot { background: #e5c07b; }
+.mind.wrong .dot { background: #e06c75; }
+.mind.unsure .word, .mind.wrong .word { color: #dfe3ea; }
 .codelist { flex: 1; min-height: 0; overflow-y: auto; padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; }
 .codelist .empty[hidden] { display: none; }
 .codecard { background: #262b36; border-radius: 8px; overflow: hidden; flex: none; }

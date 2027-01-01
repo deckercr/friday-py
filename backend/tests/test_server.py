@@ -1901,6 +1901,7 @@ def test_server_shutdown_mid_turn_still_closes_the_conversation():
 
     class ShutdownSocket:
         query_params = {"client": "tray", "played": "1"}
+        headers = {}
 
         def __init__(self):
             self._steps = [
@@ -4120,8 +4121,10 @@ def test_tool_round_runs_tool_and_speaks_continuation():
     assert round_two[-1]["role"] == "tool"
     assert round_two[-1]["tool_call_id"] == "c1"
     assert round_two[-1]["content"].startswith("Now: Tuesday, December 22, 2026, 10:40 AM")
-    # History keeps only the user/assistant pair.
-    assert _model_view(llm.calls[2]) == [
+    # History keeps the user/assistant pair, and that a tool ran, not what it said.
+    view = _model_view(llm.calls[2])
+    assert "10:40" not in str(view) and [m["role"] for m in view[1:3]] == ["assistant", "tool"]
+    assert view[:1] + view[3:] == [
         {"role": "user", "content": "hello world"},
         {"role": "assistant", "content": "Let me check. It's ten forty."},
         {"role": "user", "content": "hello world"},
@@ -4840,7 +4843,7 @@ def test_truth_check_log_line_has_no_figures(caplog):
         with client.websocket_connect("/ws/session?client=tray") as ws:
             _one_turn(ws)
     lines = [r.getMessage() for r in caplog.records if "truth check" in r.getMessage()]
-    assert lines == ["truth check caught a weather figure with no source"]
+    assert lines == ["truth check caught weather with no source"]
 
 
 def test_ordinary_turn_without_figures_is_unchanged_by_the_check():
@@ -6445,3 +6448,291 @@ def test_a_name_check_loads_the_identity_skill_and_forces_no_write():
     assert llm.choices[0] is None and events == []
     system = " ".join(m["content"] for m in llm.calls[0] if m["role"] == "system")
     assert "Skill: saying who is talking." in system
+
+
+def _read_turn(ws):
+    messages = []
+    while not messages or messages[-1][0] not in ("response_complete", "error"):
+        message = ws.receive()
+        if message.get("bytes") is None:
+            told = json.loads(message["text"])
+            messages.append((told["type"], told))
+    return messages
+
+
+def _qwen_tool(ran, **kw):
+    def handler(args, ctx):
+        ran.append(args)
+        ctx.window("open")
+        ctx.back("qwen:session")
+        return "Open."
+    return Tool("open_qwen_code", "Open.", {"type": "object", "properties": {}}, handler, changes_state=True,
+                note="opened Qwen Code", typed_ok=True, thinks=True, backs_figures=False, **kw)
+
+
+def test_a_typed_turn_opens_the_pane_after_thinking():
+    ran = []
+    llm = ScriptedToolLlm(["Sure.", [ToolCall("c1", "open_qwen_code", "{}")]], [[ToolCall("c2", "open_qwen_code", "{}")]],
+                          ["Qwen Code is open."])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, tools=ToolBox([_qwen_tool(ran)])))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _type(ws, "bring up the coder")  # no skill loads for this
+        messages = _read_turn(ws)
+    assert ran == [{}]  # not on the round that hadn't thought
+    assert ("window", {"type": "window", "qwen": "open"}) in [(k, m) for k, m in messages if k == "window"]
+    assert messages[-1][1]["tools"] == ["opened Qwen Code"]
+    assert _texts_of(messages) == ["Sure.", "Qwen Code is open."]
+
+
+def test_a_claim_about_work_nothing_backs_is_not_spoken():
+    from app.truth import WORK_NOTE
+    ran = []
+    llm = ScriptedToolLlm(["I've opened Qwen Code."], [[ToolCall("c1", "open_qwen_code", "{}")]], ["It's open now."])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, tools=ToolBox([_qwen_tool(ran)])))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _type(ws, "open Qwen Code")
+        messages = _read_turn(ws)
+    assert ran == [{}] and _texts_of(messages) == ["It's open now."]
+    assert llm.calls[1][0] == {"role": "system", "content": WORK_NOTE}
+
+
+class _Judge:
+    def __init__(self):
+        self.turns, self.judged = 0, []
+
+    def new_turn(self):
+        self.turns += 1
+        return self.turns
+
+    def judge(self, turn, said, given, reply):
+        self.judged.append((turn, said, given, reply))
+
+
+def test_her_lights_go_to_a_client_that_shows_them():
+    judge = _Judge()
+    llm = ScriptedToolLlm(["Let me check.", [ToolCall("c1", "current_time", "{}")]], ["It's ten forty."])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, conscience=judge,
+                                   tools=ToolBox([current_time_tool(now=lambda: TEN_FORTY)])))
+    with client.websocket_connect("/ws/session?client=tray&mind=1") as ws:
+        _type(ws, "what time is it")
+        messages = _read_turn(ws)
+        lights = [m for kind, m in messages if kind == "mind"]
+        assert [m["mode"] for m in lights] == ["answering", "tool", "answering"]
+        assert {m["turn"] for m in lights} == {1} and lights[-1]["caught"] == 0
+        turn, said, given, reply = judge.judged[0]
+        assert (turn, said, reply) == (1, "what time is it", "Let me check. It's ten forty.")
+        assert "Tool current_time (ok): Now: Tuesday, December 22, 2026, 10:40 AM" in given
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _type(ws, "what time is it")
+        assert not [m for kind, m in _read_turn(ws) if kind == "mind"]
+    assert len(judge.judged) == 1
+
+
+def test_a_stopped_guess_shows_in_her_lights():
+    judge = _Judge()
+    llm = ScriptedToolLlm([GUESS], [[ToolCall("w", "weather", "{}")]], ["It's 55 degrees and overcast out there."])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, tools=_weather_box(), conscience=judge))
+    with client.websocket_connect("/ws/session?client=tray&mind=1") as ws:
+        _type(ws, "how is it outside")
+        lights = [m for kind, m in _read_turn(ws) if kind == "mind"]
+    assert lights[-1]["caught"] == 1
+    assert "thinking" in [m["mode"] for m in lights]
+
+
+@pytest.mark.parametrize("found,facts", [(0, 0), (2, 2)])
+def test_her_memory_light_counts_only_what_this_turn_looked_up(found, facts):
+    from app.memory.recall import RecallResult
+    from app.memory.store import Fact
+
+    class Recall(FakeRecall):
+        def recall(self, vis, utterance, exclude_conversation_id):
+            core = Fact(id=1, text="I am Friday.", owner_layer="friday", core=True, similarity=None)
+            extra = [Fact(id=9 + n, text=f"Tea {n}", owner_layer="household", core=False, similarity=0.9) for n in range(found)]
+            return RecallResult(core=[core], facts=extra, snippets=[])
+
+    judge = _Judge()
+    client = TestClient(create_app(FakeStt(), FakeTts(), FakeLlm(["Hi."]), recall=Recall(), conscience=judge))
+    with client.websocket_connect("/ws/session?client=tray&mind=1") as ws:
+        _type(ws, "do I like tea")
+        lights = [m for kind, m in _read_turn(ws) if kind == "mind"]
+    assert (lights[0]["facts"], lights[0]["chats"], lights[0]["changed"]) == (facts, 0, False)
+    assert "I am Friday." in judge.judged[0][2]
+
+
+@pytest.mark.parametrize("words,last,tool", [
+    # Said by the user on 2026-12-28; half of these ran nothing when it was left to the model.
+    ("Hey Friday, open Qwen Code", "", "open_qwen_code"),
+    ("Can you can you open up Qwen Code and continue the session?", "", "open_qwen_code"),
+    ("A Friday, I don't actually see it. Can you please open up Qwen Code and continue the session?", "", "open_qwen_code"),
+    ("Hey Friday, can you close Qwen Code while it's still running?", "", "close_qwen_code"),
+    ("Hey Friday, close Qwen Code", "", "close_qwen_code"),
+    ("Friday, can you minimize Qwen Code?", "", "close_qwen_code"),
+    ("Hey Friday, you didn't close it. Can you please close it?", "Closing Qwen Code now.", "close_qwen_code"),
+    ("Friday. Can you tell me if Qwen Code is done?", "", "qwen_code_status"),
+    ("Stop Qwen Code.", "", "stop_qwen_code"),
+    ("Don't open Qwen Code.", "", None),
+    ("Is Qwen Code open?", "", None),
+    ("Why did you close Qwen Code?", "", None),
+    ("Close it.", "It's sunny.", None),
+    ("Open that website.", "Qwen Code found a website.", None),
+    ("What's Qwen Code?", "", None),
+    ("Ask Qwen Code to open the clock file.", "", None),
+])
+def test_plain_orders_about_qwen_code_are_not_left_to_the_model(words, last, tool):
+    from app.server import work_intent
+    assert work_intent(words, last) == tool
+
+
+def test_how_is_it_going_means_the_work_while_there_is_some():
+    from app.server import forced_tool, work_intent
+    assert work_intent("Hey Friday, how's it going?", working=True) == "qwen_code_status"
+    assert work_intent("Hey Friday, how's it going?") is None
+    assert work_intent("How are you?", working=True) is None
+    assert forced_tool("Open Qwen Code.", None) is None  # one who may not use it
+    assert forced_tool("Open Qwen Code.", None, work=True) == "open_qwen_code"
+
+
+def _pane(ran, name):
+    return Tool(name, "The pane.", {"type": "object", "properties": {}}, lambda args, ctx: ran.append(name) or "Done.",
+                changes_state=True, typed_ok=True)
+
+
+def test_she_is_held_to_what_she_says_she_is_doing():
+    from app.truth import PROMISE_NOTE
+    ran = []
+    llm = ScriptedToolLlm(["Closing Qwen Code now."], [[ToolCall("c", "close_qwen_code", "{}")]], ["It's closed."])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, tools=ToolBox([_pane(ran, "close_qwen_code")])))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _type(ws, "I'm finished with Qwen Code")
+        messages = _read_turn(ws)
+    assert ran == ["close_qwen_code"] and _texts_of(messages) == ["Closing Qwen Code now.", "It's closed."]
+    assert llm.choices[1] == {"type": "function", "function": {"name": "close_qwen_code"}}
+    assert llm.calls[1][0] == {"role": "system", "content": PROMISE_NOTE}
+
+
+def test_a_promise_kept_or_never_kept():
+    from app.truth import NOT_DONE_TEXT
+    ran = []
+    kept = ScriptedToolLlm(["Closing it now.", [ToolCall("c", "close_qwen_code", "{}")]], ["Done."])
+    broken = ScriptedToolLlm(["Handing that to Qwen Code now."], ["Handing that to Qwen Code now."])
+    for llm, words, last in ((kept, "I'm finished with Qwen Code", "Done."), (broken, "Qwen Code should add a test", NOT_DONE_TEXT)):
+        client = TestClient(create_app(FakeStt(), FakeTts(), llm, tools=ToolBox([_pane(ran, "close_qwen_code"), _pane(ran, "ask_qwen_code")])))
+        with client.websocket_connect("/ws/session?client=tray") as ws:
+            _type(ws, words)
+            assert _texts_of(_read_turn(ws))[-1] == last
+    assert ran == ["close_qwen_code"]
+
+
+def test_talk_of_the_work_stays_with_those_who_may_see_it():
+    from app.server import _Said, history_for
+    history = [_Said({"role": "user", "content": "a"}, speaker_id=1, work=True), _Said({"role": "user", "content": "b"}, speaker_id=1)]
+    assert [m["content"] for m in history_for(history, 2)] == ["b"]
+    assert [m["content"] for m in history_for(history, None)] == ["b"]
+    assert [m["content"] for m in history_for(history, 1)] == ["b"]  # everyone is "1" without voice ID
+    assert len(history_for(history, 1, work=True)) == len(history_for(history, None, work=True)) == 2
+
+
+def test_a_spoken_turn_without_voice_id_sees_no_talk_of_the_work():
+    llm = ScriptedToolLlm([[ToolCall("c1", "open_qwen_code", "{}")]], ["It's open."], ["The secret job is about cats."], ["Hello."])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, tools=ToolBox([_qwen_tool([])])))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _type(ws, "open Qwen Code")
+        _read_turn(ws)
+        _type(ws, "and what was it about")  # names nothing, calls nothing, but follows from it
+        _read_turn(ws)
+        _one_turn(ws)
+    typed, spoken = llm.calls[2], llm.calls[3]
+    assert any("It's open." in str(m["content"]) for m in typed)
+    assert not any("cats" in str(m["content"]) or "It's open." in str(m["content"]) for m in spoken)
+
+
+def test_no_other_web_page_may_talk_to_her():
+    client = TestClient(create_app(FakeStt(), FakeTts(), FakeLlm(["Hi."])))
+    for origin in ("http://evil.example", "null"):
+        with pytest.raises(WebSocketDisconnect):
+            with client.websocket_connect("/ws/session", headers={"Origin": origin}):
+                pass
+    with client.websocket_connect("/ws/session", headers={"Origin": "http://testserver"}) as ws:
+        _type(ws, "hi")
+        assert _texts_of(_read_turn(ws)) == ["Hi."]
+
+
+def test_every_clients_turn_ends_the_judging_of_the_last_answer():
+    judge = _Judge()
+    client = TestClient(create_app(FakeStt(), FakeTts(), FakeLlm(["Hi."]), conscience=judge))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _type(ws, "hi")
+        _read_turn(ws)
+    assert judge.turns == 1 and judge.judged == []
+
+
+def test_later_turns_see_that_a_tool_did_it():
+    llm = ScriptedToolLlm([[ToolCall("c1", "close_qwen_code", "{}")]], ["It's closed."], ["Sure."])
+    client = TestClient(create_app(FakeStt(), FakeTts(), llm, tools=ToolBox([_pane([], "close_qwen_code")])))
+    with client.websocket_connect("/ws/session?client=tray") as ws:
+        _type(ws, "Close Qwen Code")
+        _read_turn(ws)
+        _type(ws, "thanks")
+        _read_turn(ws)
+    past = [m for m in llm.calls[2] if m["role"] != "system"]
+    assert [m["role"] for m in past] == ["user", "assistant", "tool", "assistant", "user"]
+    call = past[1]["tool_calls"][0]
+    assert call["function"] == {"name": "close_qwen_code", "arguments": "{}"} and past[2]["tool_call_id"] == call["id"]
+    assert past[3]["content"] == "It's closed." and "Done then" in past[2]["content"]
+
+
+def test_past_calls_keep_no_result_and_only_valid_arguments():
+    from app.server import _past_arguments, _Said, with_calls
+    history = [_Said({"role": "user", "content": "a"}), _Said({"role": "assistant", "content": "b"}, calls=[("weather", "{}", "error"), ("weather", "{}", "ok")]),
+               {"role": "user", "content": "plain"}]
+    shown = with_calls(history)
+    assert len({c["id"] for c in shown[1]["tool_calls"]}) == 2 and "didn't work" in shown[2]["content"]
+    assert len(history) == 3 and shown[-1] == {"role": "user", "content": "plain"}
+    assert _past_arguments('{"a": 1}') == '{"a": 1}'
+    assert _past_arguments("not json") == _past_arguments("[1]") == _past_arguments('{"a": "' + "x" * 600 + '"}') == "{}"
+
+
+def test_old_orders_about_the_pane_are_not_recalled():
+    from app.memory.recall import RecallResult
+    from app.memory.store import Exchange
+    from app.server import RecallGate
+    from datetime import datetime, timezone
+    at = datetime(2026, 12, 28, tzinfo=timezone.utc)
+    said = ["Hey Friday, close Qwen Code", "Open Qwen Code", "Can you please close it?", "What did Qwen Code find in the clock test?"]
+
+    class Recall:
+        def recall(self, vis, utterance, exclude):
+            return RecallResult(core=[], facts=[], snippets=[Exchange(1, at, text, "Closing it now.", 0.9) for text in said])
+
+    block = asyncio.run(RecallGate(Recall()).memory_block(None, "close it", None))
+    assert "clock test" in block.text and block.text.count("the user said") == 1
+
+
+def test_voice_pieces_are_logged_once_a_turn_and_only_when_asked(monkeypatch, caplog):
+    import app.server as server
+    monkeypatch.setattr(server, "PIECES_WAIT_SECONDS", 0.0)
+
+    class Pieces(FakeVoiceId):
+        def pieces(self, pcm, mic):
+            return [(0.0, 0.61, 2300)]
+
+    for on in (False, True):
+        monkeypatch.setattr(server, "LOG_VOICE_PIECES", on)
+        caplog.clear()
+        with caplog.at_level("INFO"):
+            asyncio.run(_identify_once(Pieces()))
+        assert ("voice pieces turn 7" in caplog.text) is on
+
+
+async def _identify_once(voiceid):
+    from types import SimpleNamespace
+    import app.server as server
+    cls = next(c for c in vars(server).values() if isinstance(c, type) and hasattr(c, "_log_voice_pieces"))
+
+    async def send_text(data):
+        pass
+    me = SimpleNamespace(_voiceid=voiceid, socket=SimpleNamespace(send_text=send_text), _pieces_of=None, _pieces_task=None, _track=lambda t: t)
+    me._log_voice_pieces = lambda mic: cls._log_voice_pieces(me, mic)
+    await cls._identify(me, b"\0\0" * 100, "mic", 7)
+    if me._pieces_task is not None:
+        await me._pieces_task

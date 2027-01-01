@@ -2,15 +2,18 @@ import asyncio
 import base64
 import binascii
 import contextlib
+import json
 import logging
+import os
 import queue
 import re
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timezone
+from urllib.parse import urlsplit
 
 import numpy as np
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
@@ -22,6 +25,8 @@ from app.protocol import (
     PartialTranscriptMessage,
     ResponseCompleteMessage,
     ResumeMessage,
+    MindMessage,
+    WindowMessage,
     SAMPLE_RATE,
     ResponseTextMessage,
     TranscriptMessage,
@@ -32,6 +37,8 @@ from app.protocol import (
 )
 from app.guests import GuestTracker
 from app.llm import LlmInterrupted, LlmUnavailable, ToolCall
+from app.conscience import Conscience
+from app.live import CLOCK, WEATHER, without_live
 from app.identity import (
     BETWEEN, GUEST, STRONG, UNKNOWN, IdentityCarry, PeopleCache, TurnIdentity, decide_identity,
     identity_line, writable_layers,
@@ -53,7 +60,9 @@ from app.skills import is_check, skill_lines, skills_for
 from app.speech import FenceFilter, ToolCallFilter, strip_tool_calls, to_speech
 from app.enrolment import STOPPED_TEXT, Enrolment, parse_command
 from app.tools import ToolBox, ToolContext
-from app.truth import CLAIM_NOTE, NOT_MADE_TEXT, TRUTH_NOTE, UNCHECKED_TEXT, TruthCheck
+from app.truth import (
+    CLAIM_NOTE, NOT_DONE_TEXT, NOT_MADE_TEXT, PROMISE_NOTE, TRUTH_NOTE, UNCHECKED_TEXT, WORK_NOTE, WORK_TEXT, TruthCheck,
+)
 from app.tools.clock import now_line
 from app.tools.levels import EXPIRES_SECONDS, Proposal
 from app.memory.voicelevels import DEFAULT_BETWEEN
@@ -126,6 +135,9 @@ class MemoryBlock:
     text: str | None
     private: bool
     household: bool = False
+    # What recall found for this turn, beyond the core facts every turn has.
+    facts: int = 0
+    chats: int = 0
 
 
 def _holds_private(result: RecallResult) -> bool:
@@ -140,7 +152,8 @@ def _holds_household(result: RecallResult) -> bool:
 def _block(result: RecallResult, text: str | None) -> MemoryBlock:
     if text is None:
         return MemoryBlock(None, False)
-    return MemoryBlock(text, _holds_private(result), _holds_household(result))
+    return MemoryBlock(text, _holds_private(result), _holds_household(result),
+                       len(result.facts), len(result.snippets))
 
 
 class RecallGate:
@@ -168,7 +181,10 @@ class RecallGate:
         started = time.monotonic()
 
         def run():
-            result = self._recall.recall(vis, utterance, exclude_conversation_id)
+            result = without_live(self._recall.recall(vis, utterance, exclude_conversation_id))
+            # An old "close Qwen Code" only teaches her to say it's closed.
+            result = replace(result, snippets=[
+                s for s in result.snippets if work_intent(s.user_text, "Qwen Code") not in _PANE_TOOLS])
             return result, format_memory_block(result, date.today())
 
         try:
@@ -309,6 +325,11 @@ class PendingTurn:
     private: bool = False
     # Her reply used household facts: only family at a strong match sees it.
     household: bool = False
+    # It told of the admin's work in Qwen Code: nobody else's turns see it.
+    work: bool = False
+    # The tools this reply used, as (name, arguments, status): later turns see
+    # that an action came from a tool, not from saying so.
+    calls: list[tuple[str, str, str]] = field(default_factory=list)
     # Archived but never extracted (a person-memory tool ran).
     no_extract: bool = False
     # The turn's voice id task, to file its score once the conversation exists.
@@ -384,6 +405,9 @@ def _running(task: asyncio.Task | None) -> bool:
 # What Whisper makes of a cough or a tap.
 COUGH_TEXTS = frozenset({"thank you", "thanks"})
 
+# Scores only, never audio or words; for deciding whose voice a turn follows.
+LOG_VOICE_PIECES = os.environ.get("FRIDAY_LOG_VOICE_PIECES") == "1"
+PIECES_WAIT_SECONDS = 6.0
 NAME_CALL = re.compile(r"\bfriday\b", re.I)
 
 
@@ -485,7 +509,10 @@ class _Session:
     def __init__(self, websocket, stt, tts, llm, llm_lock, history, recorder, gate, corrector,
                  activity, reports_played: bool = False, partial_stt=None, voiceid=None,
                  enrolment: Enrolment | None = None, tools: ToolBox | None = None,
-                 store=None, voiceprints=None, people: PeopleCache | None = None):
+                 store=None, voiceprints=None, people: PeopleCache | None = None,
+                 conscience: Conscience | None = None, lights: bool = True):
+        self._conscience = conscience
+        self._lights = lights
         self.socket = _LockedSocket(websocket)
         self._tools = tools
         self._reports_played = reports_played
@@ -542,6 +569,8 @@ class _Session:
         self._voiceprints = voiceprints
         self._guests = GuestTracker()
         self._identifies: set[asyncio.Task] = set()
+        self._pieces_of: tuple[int, bytes] | None = None  # see LOG_VOICE_PIECES
+        self._pieces_task: asyncio.Task | None = None
 
     def _turn_running(self) -> bool:
         return self._task is not None and not self._task.done()
@@ -587,6 +616,7 @@ class _Session:
                         # Without voice ID every turn is the admin's, as before it.
                         identity_carry=self._identity_carry if self._voiceid is not None else None,
                         people=self._people, speech_ended_at=speech_ended_at,
+                        conscience=self._conscience, lights=self._lights,
                     )
                 if pending is None and identify is not None:
                     identify.cancel()  # a cancelled draft or a dropped turn: no voice id to show
@@ -639,7 +669,23 @@ class _Session:
             await self.socket.send_text(encode(_voice_id_message(match, turn_id)))
         except Exception:
             logger.exception("Failed to send the voice id to the client")
+        if LOG_VOICE_PIECES and turn_id is not None:
+            self._pieces_of = (turn_id, raw_audio)  # a draft's audio is replaced by the whole turn's
+            if self._pieces_task is None or self._pieces_task.done():
+                self._pieces_task = self._track(asyncio.create_task(self._log_voice_pieces(mic)))
         return match
+
+    async def _log_voice_pieces(self, mic: str) -> None:
+        """Measuring only: how well each second of the turn matches, once the reply is out."""
+        await asyncio.sleep(PIECES_WAIT_SECONDS)
+        turn_id, audio = self._pieces_of
+        try:
+            pieces = await asyncio.to_thread(self._voiceid.pieces, audio, mic)
+        except Exception:
+            logger.exception("the turn's voice pieces can't be scored")
+            return
+        logger.info("voice pieces turn %s (second score/loudness): %s", turn_id,
+                    " ".join(f"{at:.1f} {score:.2f}/{rms}" for at, score, rms in pieces))
 
     def close_identifies(self) -> None:
         """The session is closing: stop waiting for any voice id still running."""
@@ -1248,9 +1294,9 @@ class _Session:
             self._score(turn.identify, turn)
             return
         who = {"speaker_id": turn.identity.speaker_id, "private": turn.private,
-               "no_extract": turn.no_extract, "household": turn.household}
+               "no_extract": turn.no_extract, "household": turn.household, "work": turn.work}
         self._history.append(_Said({"role": "user", "content": turn.transcript}, **who))
-        self._history.append(_Said({"role": "assistant", "content": said}, **who))
+        self._history.append(_Said({"role": "assistant", "content": said}, calls=turn.calls, **who))
         _trim_history(self._history)
         if self._recorder is not None:
             # The archive keeps everything she wrote (code included) for a reply
@@ -1267,13 +1313,19 @@ class _Session:
 def create_app(stt, tts, llm, archive: Archive | None = None, recall=None,
                activity: TurnActivity | None = None, corrector=None, partial_stt=None,
                voiceid=None, voiceprints=None, store=None,
-               tools: ToolBox | None = None, people: PeopleCache | None = None) -> FastAPI:
+               tools: ToolBox | None = None, people: PeopleCache | None = None,
+               conscience: Conscience | None = None) -> FastAPI:
     app = FastAPI()
     llm_lock = asyncio.Lock()
     gate = RecallGate(recall) if recall is not None else None
 
     @app.websocket("/ws/session")
     async def session(websocket: WebSocket):
+        # The tray sends no Origin; a web page always does, and only our own may talk to her.
+        origin = websocket.headers.get("origin")
+        if origin is not None and urlsplit(origin).netloc != websocket.headers.get("host"):
+            await websocket.close(1008)
+            return
         await websocket.accept()
         buffer = bytearray()
         recorder = None
@@ -1288,6 +1340,8 @@ def create_app(stt, tts, llm, archive: Archive | None = None, recall=None,
             enrolment=Enrolment(voiceprints, store, model=lambda: getattr(voiceid, "model", None) or "")
             if voiceprints is not None and store is not None else None,
             tools=tools, store=store, voiceprints=voiceprints, people=people,
+            # Every client's turn ends the judging of the last answer; only some show the lights.
+            conscience=conscience, lights=websocket.query_params.get("mind") == "1",
         )
         try:
             while True:
@@ -1374,20 +1428,46 @@ class _Said(dict):
     extracted, and whether her reply used household facts."""
 
     def __init__(self, *args, speaker_id: int | None = None, private: bool = False,
-                 no_extract: bool = False, household: bool = False, **kwargs):
+                 no_extract: bool = False, household: bool = False, work: bool = False,
+                 calls: list | None = None, **kwargs):
         super().__init__(*args, **kwargs)
         self.speaker_id = speaker_id
         self.private = private
         self.no_extract = no_extract
         self.household = household
+        self.work = work  # it told of the admin's work in Qwen Code
+        self.calls = calls or []  # the tools her reply used
 
 
-def history_for(history: list, speaker_id: int | None, household: bool = False) -> list[dict]:
+def with_calls(history: list) -> list[dict]:
+    """The history as the model sees it: each reply after the tool calls it came
+    from. With only her words she learns that "Closing it now" is all it takes,
+    and stops calling the tool (9 of 40 replays of a live talk; none with this).
+    What a tool returned is left out: it is out of date, and her words tell it."""
+    shown: list[dict] = []
+    for i, m in enumerate(history):
+        calls = [(f"past_{i}_{n}", *call) for n, call in enumerate(getattr(m, "calls", ()))]
+        if calls:
+            shown.append({"role": "assistant", "content": "", "tool_calls": [
+                {"id": call_id, "type": "function", "function": {"name": name, "arguments": arguments}}
+                for call_id, name, arguments, _ in calls]})
+            shown += [{"role": "tool", "tool_call_id": call_id,
+                       "content": "Done then. For anything current, call it again." if status == "ok" else f"It didn't work ({status})."}
+                      for call_id, _, _, status in calls]
+        shown.append(m)
+    return shown
+
+
+def history_for(history: list, speaker_id: int | None, household: bool = False, work: bool = False) -> list[dict]:
     """What the model sees of the session history this turn: every exchange,
     except another speaker's whose reply used private memories, or used
-    household facts when this turn may not see them (`household` false).
+    household facts when this turn may not see them (`household` false), or
+    told of the work in Qwen Code (`work` false; hidden from its own speaker
+    too, since without voice ID everyone counts as the admin).
     speaker_id None: no exchange counts as this turn's own."""
     def hidden(m) -> bool:
+        if getattr(m, "work", False) and not work:
+            return True
         if speaker_id is not None and getattr(m, "speaker_id", None) == speaker_id:
             return False
         return getattr(m, "private", False) or (getattr(m, "household", False) and not household)
@@ -1582,13 +1662,51 @@ def name_intent(transcript: str) -> str | None:
     return None
 
 
+_QWEN_NAMED = re.compile(r"\bqwen\b", re.IGNORECASE)
+_PANE = r"(?:the\s+)?(?:qwen(?:\s+code)?(?!['\u2019]s)|pane)\b"
+_IT = r"(?:it|that|this)(?=\W*(?:$|(?:now|please|again|up|back|for\s+me|too|then|friday)\b))"
+# Said of the past, supposed or refused: "why did you close it", "don't open it", "is it open".
+_NOT_AN_ORDER = re.compile(
+    r"\b(?:don'?t|do\s+not|didn'?t|did|never|why|how|if|when|after|before|unless|is|was|are|were|leave|keep|without|instead)\b", re.IGNORECASE)
+_OPEN_IT, _CLOSE_IT = (
+    (re.compile(rf"\b{verb}\s+{_PANE}", re.IGNORECASE), re.compile(rf"\b{verb}\s+{_IT}", re.IGNORECASE))
+    for verb in (r"(?:(?:re)?open(?:\s+up)?|bring\s+up|pull\s+up|launch)", r"(?:close(?:\s+(?:up|out|down))?|hide|minimi[sz]e)"))
+_PANE_TOOLS = frozenset({"open_qwen_code", "close_qwen_code", "stop_qwen_code"})
+_STOP_IT = re.compile(rf"\b(?:stop|cancel|abort)\s+(?:what\s+)?{_PANE}", re.IGNORECASE)
+_HOW_IS_IT = re.compile(
+    r"\bhow(?:'s|\s+is)\s+(?:it|that|things|the\s+(?:job|work|code|coding|tests?))\s+(?:going|coming(?:\s+along)?|doing)\b"
+    r"|\b(?:is|are)\s+(?:it|that|they|the\s+(?:job|work|code|tests?))\s+(?:done|finished|ready|still\s+(?:going|running|working))\b", re.IGNORECASE)
+_HOW_IS_QWEN = re.compile(
+    r"\bhow(?:'s|\s+is|\s+are)\b[^.?!]*\bqwen\b|\bqwen(?:\s+code)?(?:'s|\s+is)?\s+(?:done|finished|ready|doing|still\s+\w+ing)\b", re.IGNORECASE)
+
+
+def work_intent(transcript: str, last_reply: str = "", working: bool = False) -> str | None:
+    """The Qwen Code tool the user's words plainly ask for. Left to herself she
+    often says "Closing it now" and calls nothing (half the times, seen live)."""
+    named = bool(_QWEN_NAMED.search(transcript))
+    # "it" is Qwen Code when she or the user just spoke of it.
+    meant = named or bool(_QWEN_NAMED.search(last_reply))
+    for part in re.split(r"[.?!,;]|\bbut\b|\bwhile\b|\band\b", transcript):
+        if _NOT_AN_ORDER.search(part):
+            continue
+        if _STOP_IT.search(part):
+            return "stop_qwen_code"
+        for tool, (pane, it) in (("close_qwen_code", _CLOSE_IT), ("open_qwen_code", _OPEN_IT)):
+            if pane.search(part) or (meant and it.search(part)):
+                return tool
+    if _HOW_IS_QWEN.search(transcript) or (working and _HOW_IS_IT.search(transcript)):
+        return "qwen_code_status"
+    return None
+
+
 def forced_tool(transcript: str, session, last_reply: str = "",
-                clock: Callable[[], float] = time.monotonic) -> str | None:
-    """The tool the user's words plainly ask for (a level step or their name)."""
+                clock: Callable[[], float] = time.monotonic, work: bool = False, working: bool = False) -> str | None:
+    """The tool the user's words plainly ask for (a level step, their name, or
+    Qwen Code for one who may use it)."""
     level = level_intent(transcript, session, clock, last_reply=last_reply)
     if level is not None:
         return level
-    return name_intent(transcript)
+    return name_intent(transcript) or (work_intent(transcript, last_reply, working) if work else None)
 
 
 VOICE_DETAILS_SECONDS = 0.3
@@ -1653,6 +1771,14 @@ def _voice_id_message(match: VoiceMatch, turn_id: int | None) -> VoiceIdMessage:
         turn_id=turn_id, reason=match.reason, name=name, score=match.best_score,
         second_name=match.second_name, second_score=match.second_score, mic=match.mic,
     )
+
+
+def _past_arguments(arguments: str) -> str:
+    """A call's arguments as kept in the history: valid JSON, and short."""
+    try:
+        return arguments if len(arguments) <= 500 and isinstance(json.loads(arguments), dict) else "{}"
+    except ValueError:
+        return "{}"
 
 
 def _trim_history(history: list) -> None:
@@ -1720,7 +1846,7 @@ def _generate_and_synthesize(
     tools: ToolBox | None = None, ctx: ToolContext | None = None,
     gate: _CommitGate | None = None, truth: TruthCheck | None = None,
     first_tool: str | None = None, think: bool = False,
-    speech_ended_at: float | None = None,
+    speech_ended_at: float | None = None, lights: bool = False,
 ) -> None:
     """Stream the model's reply and voice it sentence by sentence onto
     result_queue. Once cancel is set it stops between deltas (and between
@@ -1748,6 +1874,8 @@ def _generate_and_synthesize(
     turn has committed (gate.committed) and never after a cancel."""
     cancel = cancel if cancel is not None else threading.Event()
     ctx = ctx if ctx is not None else ToolContext()
+    ctx = replace(ctx, window=lambda what: result_queue.put(("window", what, None)),
+                  back=truth.back if truth is not None else ctx.back)
     schemas = (tools.schemas(ctx.typed) or None) if tools is not None else None
     fences = FenceFilter()
     chunker = SentenceChunker(min_words=MIN_SPOKEN_WORDS)
@@ -1757,6 +1885,11 @@ def _generate_and_synthesize(
     rounds: list[list[str]] = []
     started = time.monotonic()
     first_audio_logged = False
+
+    def doing(what: str) -> None:
+        """For the light under her avatar."""
+        if lights:
+            result_queue.put(("mind", what, None))
 
     caught = False
     # One sentence's voice at a time: a filler and the first real sentence
@@ -1775,8 +1908,11 @@ def _generate_and_synthesize(
             if kind is not None:
                 if kind == "claim":
                     logger.info("truth check caught a change claim no tool made")
+                elif kind == "work":
+                    logger.info("truth check caught a claim about Qwen Code nothing backs")
                 else:
-                    logger.info("truth check caught a %s figure with no source", kind)
+                    logger.info("truth check caught %s with no source", kind)
+                truth.caught += 1
                 caught = kind
                 return
             sentence = to_speech(raw)
@@ -1867,6 +2003,7 @@ def _generate_and_synthesize(
             extra["tool_choice"] = tool_choice
         if thinking:
             extra["think"] = True
+        doing("thinking" if thinking else "answering")
         stream = llm.generate([*lead, *messages], should_stop=cancel.is_set, tools=offer, **extra)
         for delta in stream:
             if cancel.is_set():
@@ -1874,6 +2011,8 @@ def _generate_and_synthesize(
             if isinstance(delta, list):
                 calls = delta
                 continue
+            if thinking and not text:
+                doing("answering")
             text.append(delta)
             speak(chunker.feed(fences.feed(tool_calls.feed(delta))))
             if cancel.is_set():
@@ -1903,6 +2042,7 @@ def _generate_and_synthesize(
         return gate.approved and not cancel.is_set()
 
     forced_done = False  # this turn's forced tool ran ok
+    held_to: str | None = None  # the tool she said she was using without calling it
 
     def run_tools(round_no: int, calls: list[ToolCall], messages: list,
                   forced: str | None = None) -> bool:
@@ -1925,6 +2065,7 @@ def _generate_and_synthesize(
             tool = tools.get(call.name)
             if not may_run(tool):
                 return False
+            doing("tool")
             result, status = tools.run_with_status(call, ctx, should_stop=cancel.is_set)
             if status == "handover":
                 # The tool ends her reply: say its text and run no more rounds.
@@ -1934,14 +2075,20 @@ def _generate_and_synthesize(
                 speak([*sentences, *([rest] if rest else [])], check=False)
                 rounds.append([result])
                 return False
+            result_queue.put(("called", (call.name, _past_arguments(call.arguments), status), None))
             if truth is not None:
+                truth.results.append(f"Tool {call.name} ({status}): {result}")
                 truth.tried(call.name)
             if status == "ok" and forced is not None and call.name == forced:
                 forced_done = True
-            if status == "ok" and ctx.session is not None:
+            figures = tool is None or tool.backs_figures
+            if status == "ok" and ctx.session is not None and figures:
                 ctx.session.add_result(result)
             if status == "ok" and truth is not None:
-                truth.add(result)
+                if figures:
+                    truth.add(result)
+                if call.name == "current_time":
+                    truth.add_clock(result)
                 truth.ran(call.name)
             if status == "ok" and tool is not None and tool.note:
                 result_queue.put(("tool", tool.note, None))
@@ -1954,7 +2101,7 @@ def _generate_and_synthesize(
         """A round was stopped by the truth check: what was spoken stays as the
         round's text (code blocks too are dropped), with fresh splitters."""
         nonlocal chunker, fences, caught
-        note = CLAIM_NOTE if caught == "claim" else TRUTH_NOTE
+        note = {"claim": CLAIM_NOTE, "work": WORK_NOTE}.get(caught, TRUTH_NOTE)
         close_stream()
         said = " ".join(spoken[spoken_before_round:])
         rounds[-1] = [said] if said else []
@@ -1967,7 +2114,7 @@ def _generate_and_synthesize(
             lead.append({"role": "system", "content": note})
 
     def say_unchecked(kind) -> None:
-        text = NOT_MADE_TEXT if kind == "claim" else UNCHECKED_TEXT
+        text = {"claim": NOT_MADE_TEXT, "work": WORK_TEXT}.get(kind, UNCHECKED_TEXT)
         speak([text], check=False)
         rounds.append([text])
 
@@ -1980,7 +2127,7 @@ def _generate_and_synthesize(
         messages = list(history)
         round_no = 0
         force_tool = False
-        read_only = (tools.schemas(True) or None) if tools is not None else None
+        read_only = (tools.lookups() or None) if tools is not None else None
         while not cancel.is_set():
             offer = schemas if round_no < MAX_TOOL_ROUNDS else None
             # The round right after a caught figure must look it up, not guess
@@ -1992,6 +2139,8 @@ def _generate_and_synthesize(
                 # The user plainly said yes (or undo) to a voice level change:
                 # make the call, rather than trust her to (she often says "Done").
                 choice = {"type": "function", "function": {"name": first_tool}}
+            if held_to in ("open_qwen_code", "close_qwen_code") and offer is not None and truth.promised(spoken) == held_to:
+                choice = {"type": "function", "function": {"name": held_to}}
             if force_tool and offer is not None and read_only:
                 offer, choice = read_only, "required"
             force_tool = False
@@ -2007,12 +2156,22 @@ def _generate_and_synthesize(
                 kind = caught
                 # The retry thinks: it must look it up or own up, not guess again.
                 think = True
-                force_tool = kind != "claim"
+                force_tool = kind not in ("claim", "work")
                 stop_caught_round(messages)
                 if offer is None:
                     say_unchecked(kind)
                     break
                 round_no += 1
+                continue
+            if calls and offer is not None and not thinking and not isinstance(choice, dict) \
+                    and any(t is not None and t.thinks for t in (tools.get(c.name) for c in calls)):
+                # She reached for it without thinking: the same again, reasoned.
+                logger.info("asking again with thinking before %s", calls[0].name)
+                think = True
+                said = " ".join(spoken[spoken_before:])
+                rounds[-1] = [said] if said else []
+                if said:
+                    messages.append({"role": "assistant", "content": said})
                 continue
             if calls and offer is not None:
                 forced = choice["function"]["name"] if isinstance(choice, dict) else None
@@ -2033,6 +2192,18 @@ def _generate_and_synthesize(
                     kind = caught
                     stop_caught_round(messages)
                     say_unchecked(kind)
+            promised = truth.promised(spoken) if truth is not None and not cancel.is_set() else None
+            if promised is not None and held_to is None and offer is not None \
+                    and any(t["function"]["name"] == promised for t in offer):
+                logger.info("she said she would use %s but didn't; holding her to it", promised)
+                held_to, think = promised, True
+                messages.append({"role": "assistant", "content": "".join(rounds[-1])})
+                lead.append({"role": "system", "content": PROMISE_NOTE})
+                round_no += 1
+                continue
+            if promised is not None:
+                speak([NOT_DONE_TEXT], check=False)
+                rounds.append([NOT_DONE_TEXT])
             break
         if cancel.is_set():
             logger.info("reply stopped by a barge-in after %d sentences", len(spoken))
@@ -2144,6 +2315,7 @@ async def _handle_utterance(
     identity_carry: IdentityCarry | None = None,
     people: PeopleCache | None = None,
     speech_ended_at: float | None = None,
+    conscience: Conscience | None = None, lights: bool = True,
 ) -> PendingTurn | None:
     """Answer one utterance. Returns the finished reply as a PendingTurn for the
     session to finalize once it knows how much played, or None when there is
@@ -2171,6 +2343,9 @@ async def _handle_utterance(
     commit_gate = _CommitGate()
     if committed:
         commit_gate.committed.set()
+
+    # Whatever is being judged gives way to this turn.
+    mind_turn = conscience.new_turn() if conscience is not None else 0
 
     async def commit() -> bool:
         """True once the transcript has gone out; False for a draft cancelled
@@ -2284,22 +2459,27 @@ async def _handle_utterance(
                 recorder.conversation_id if recorder is not None else None,
             )
 
+        typed = not raw_audio
+        # Not the admin a session without voice ID takes everyone for.
+        may_see_work = typed or (identity.tier == STRONG and identity.speaker_id == PRIMARY_PERSON_ID
+                                 and identity.source != "no_prints")
         # Exchanges that used private memories reach only the same speaker at a
         # sure tier or carried in-between (a short follow-up); a scored or typed
         # in-between turn or an unknown one sees none of them. Household facts
         # reach family at a strong match (and the speaker's own carried turns).
-        seen = history_for(history, history_speaker(identity),
-                           household=identity.tier == STRONG and identity.family)
+        own = history_speaker(identity)
+        seen = history_for(history, own, household=identity.tier == STRONG and identity.family,
+                           work=may_see_work or (own == PRIMARY_PERSON_ID and identity.source in CARRIED_SOURCES))
         # A reply may repeat private or household things the model saw, or
         # person memories that must never be extracted: the turn carries the marks.
         seen_private = any(getattr(m, "private", False) for m in seen)
         seen_no_extract = any(getattr(m, "no_extract", False) for m in seen)
         seen_household = any(getattr(m, "household", False) for m in seen)
-        messages = [*seen, {"role": "user", "content": transcript}]
+        seen_work = any(getattr(m, "work", False) for m in seen)
+        messages = [*with_calls(seen), {"role": "user", "content": transcript}]
         # The model sees the date and voice ID line, the memories and the
         # correction note for this turn only; history never keeps them.
         note = describe(outcome) if outcome is not None else refused_note
-        typed = not raw_audio
         checked, match = _finished_match(identify)
         now = f"{now_line(datetime.now().astimezone())}\n" \
             f"{voice_line(match, typed=typed, done=checked)}\n{identity_line(identity)}"
@@ -2310,12 +2490,17 @@ async def _handle_utterance(
         details = await _voice_details(tools, match, voice_session) if not typed else None
         if details:
             now += "\nYour voice ID details (current; answer from these): " + details
+        # The work in her box is the admin's business: others aren't told of it.
+        work = tools.work if tools is not None and may_see_work else None
+        working = work.line() if work is not None else None
+        if working:
+            now += "\n" + working
         last_reply = next((m["content"] for m in reversed(history)
                            if m.get("role") == "assistant"), "")
         # A multi-step tool task gets its how-to, and the turn thinks first.
         proposal_waits, undoable = level_state(voice_session)
         skills = skills_for(transcript, last_reply, proposal_waits=proposal_waits,
-                            undoable=undoable)
+                            undoable=undoable, work=working is not None)
         if skills:
             now += "\n" + skill_lines(skills)
             logger.info("skills loaded: %s", ", ".join(sk.name for sk in skills))
@@ -2329,22 +2514,51 @@ async def _handle_utterance(
         ctx = ToolContext(
             typed=typed, draft=on_commit is not None,
             speaker=_speaker_waiter(identify), session=voice_session,
-            identity=lambda: identity)
+            identity=lambda: identity,
+            # A bare "yes" answers her question, so that counts as what they asked.
+            asked=transcript + (" " + last_reply if last_reply.rstrip().endswith("?") and _plain_yes(transcript) else ""))
         # Only the user's words, the date and voice line, and recent tool
         # results back a figure; never the memory block or the correction note.
         truth = TruthCheck(
             [transcript, *(voice_session.recent_texts() if voice_session is not None else [])],
-            [now],
+            [now.replace(working, "") if working else now],  # a job's own figures back nothing
         )
+        if working:
+            for fact in work.facts():
+                truth.back(fact)
+        truth.heard(transcript)
+        truth.about_weather = bool(WEATHER.search(transcript))
+        truth.about_time = bool(CLOCK.search(transcript))
+        # "Put that window away" right after they spoke of it is about it too.
+        truth.about_pane = any(sk.name == "qwen code" for sk in skills) or (
+            work is not None and bool(_QWEN_NAMED.search(last_reply) or re.search(r"\b(?:window|pane)\b", transcript, re.IGNORECASE)))
+        truth.about_work = working is not None or truth.about_pane
         tool_notes: list[str] = []
+        used: list[tuple[str, str, str]] = []
+        # The lights under her avatar, for a client that shows them.
+        mind = MindMessage(
+            turn=mind_turn, facts=block.facts, chats=block.chats,
+            changed=bool(outcome and (outcome.forgot_facts or outcome.forgot_exchanges or outcome.fixed
+                                      or outcome.moved or outcome.remembered)),
+        ) if conscience is not None and lights else None
+        shown: MindMessage | None = None
+
+        async def show_mind() -> None:
+            nonlocal shown
+            if mind is not None and committed and mind != shown:
+                shown = replace(mind)
+                await websocket.send_text(encode(mind))
+
 
         async with llm_lock:
             result_queue: queue.Queue = queue.Queue()
             worker = threading.Thread(
                 target=_generate_and_synthesize,
                 args=(llm, tts, messages, result_queue, cancel, tools, ctx, commit_gate, truth,
-                      forced_tool(transcript, voice_session, last_reply=last_reply), bool(skills),
-                      None if is_closing(transcript) else speech_ended_at),
+                      forced_tool(transcript, voice_session, last_reply=last_reply, work=work is not None,
+                                  working=(work.latest() or {}).get("state") == "working" if work is not None else False),
+                      bool(skills),
+                      None if is_closing(transcript) else speech_ended_at, mind is not None),
                 daemon=True,
             )
             worker.start()
@@ -2357,6 +2571,11 @@ async def _handle_utterance(
             try:
                 while True:
                     kind, payload, rate = await asyncio.to_thread(result_queue.get)
+                    if mind is not None:
+                        if kind == "mind":
+                            mind.mode = payload
+                        mind.caught = truth.caught
+                        await show_mind()
                     if kind == "sentence":
                         if not await commit():
                             continue
@@ -2385,6 +2604,11 @@ async def _handle_utterance(
                     elif kind == "tool":
                         if payload not in tool_notes:
                             tool_notes.append(payload)
+                    elif kind == "called":
+                        used.append(payload)
+                    elif kind == "window":
+                        if committed:
+                            await websocket.send_text(encode(WindowMessage(qwen=payload)))
                     elif kind == "await_commit":
                         # A draft reached a state-changing tool: it runs only
                         # once the turn is committed.
@@ -2413,6 +2637,13 @@ async def _handle_utterance(
 
         if not await commit():
             return None
+        if mind is not None:
+            mind.caught = truth.caught
+            await show_mind()
+            # What she had to go on, for her conscience; judged once this is out.
+            conscience.judge(mind.turn, transcript, "\n".join([
+                *(f"Earlier, {m['role']}: {m['content'][:400]}" for m in seen[-6:]),
+                *(m["content"] for m in leading), *truth.results]), " ".join(sentences))
         await websocket.send_text(
             encode(ResponseCompleteMessage(written=written_response, tools=tool_notes))
         )
@@ -2423,8 +2654,9 @@ async def _handle_utterance(
             private=block.private or seen_private
             or bool(voice_session and voice_session.private_used),
             household=block.household or seen_household,
+            work=seen_work or working is not None or truth.about_pane or truth.used_work() or bool(_QWEN_NAMED.search(written_response)),
             no_extract=seen_no_extract or bool(voice_session and voice_session.no_extract),
-            identify=identify, filler_at=filler_at,
+            identify=identify, filler_at=filler_at, calls=used,
         )
     except Exception as exc:
         logger.exception("Failed to handle utterance")

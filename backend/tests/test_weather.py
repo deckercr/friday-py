@@ -59,10 +59,8 @@ def _run(settings, client, **args):
 def test_tool_shape():
     tool = weather_tool(FakeSettings(), _client()[0])
     assert tool.name == "weather" and tool.note == "checked the weather"
-    assert tool.parameters == {
-        "type": "object",
-        "properties": {"when": {"type": "string", "enum": ["now", "today", "tomorrow", "week"]}},
-    }
+    assert tool.parameters["properties"]["when"]["enum"] == ["now", "today", "tomorrow", "week"]
+    assert tool.parameters["properties"]["place"]["type"] == "string" and "required" not in tool.parameters
     assert not tool.changes_state
 
 
@@ -223,3 +221,37 @@ def test_null_forecast_values_leave_out_just_that_part():
     assert out == "Chicago, Illinois, United States: partly cloudy, 72°F."
     out = _run(FakeSettings(), serve(_with_nulls(current__temperature_2m=None, current__weather_code=None)))
     assert out == "Chicago, Illinois, United States: unknown conditions, feels like 69°F, wind 8 mph."
+
+
+def _places(request):
+    if "geocoding" in str(request.url):
+        assert request.url.params["name"] == "Ames"
+        return httpx.Response(200, json={"results": [
+            {"name": "Ames", "admin1": "Oklahoma", "country": "United States", "latitude": 36.2, "longitude": -98.2},
+            {"name": "Ames", "admin1": "Iowa", "country": "United States", "latitude": 42.0, "longitude": -93.6}]})
+    asked.append(request.url.params["latitude"])
+    return httpx.Response(200, json=FORECAST)
+
+
+asked: list[str] = []
+
+
+@pytest.mark.parametrize("place,latitude,said", [
+    ("Ames, Iowa", "42.0", "Ames, Iowa, United States: partly cloudy"), ("Ames", "36.2", "Ames, Oklahoma"), (" ", "41.85", "Chicago"),
+])
+def test_another_place(place, latitude, said):
+    asked.clear()
+    tool = weather_tool(FakeSettings(), OpenMeteo(transport=httpx.MockTransport(_places)))
+    assert tool.handler({"place": place}, CTX).startswith(said) and asked == [latitude]
+
+
+def test_another_place_needs_no_home_and_may_not_exist():
+    tool = weather_tool(FakeSettings(home=None), OpenMeteo(transport=httpx.MockTransport(_places)))
+    assert "Iowa" in tool.handler({"place": "Ames, Iowa", "when": "today"}, CTX)
+    with pytest.raises(ToolFailed, match="No place called Ames, France"):
+        tool.handler({"place": "Ames, France"}, CTX)
+
+
+def test_another_place_has_time_for_both_lookups():
+    from app.tools.weather import TIMEOUT
+    assert weather_tool(FakeSettings(), _client()[0]).timeout_s > 2 * TIMEOUT

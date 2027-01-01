@@ -162,3 +162,22 @@ def test_identify_levels_failure_uses_defaults(caplog):
             pcm(2000, 25), "yeti")
     assert (match.strong_level, match.between_level) == (0.50, 0.35)
     assert "match levels" in caplog.text
+
+
+def test_pieces_score_each_second_and_skip_silence():
+    client = FakeClient(unit(1.0))
+    voice = VoiceId(client, FakePrints([print_(1, unit(1.0))]))
+    found = voice.pieces(pcm(1000, 25) + pcm(0, 25), "yeti")
+    assert [round(at, 1) for at, _, _ in found] == [0.0, 0.5, 1.0, 1.5]
+    assert all(score > 0.99 for _, score, _ in found) and found[0][2] == 1000 > found[-1][2]
+    assert VoiceId(client, FakePrints([])).pieces(pcm(1000, 25), "yeti") == []
+
+
+def test_pieces_send_nothing_shorter_than_the_service_takes():
+    sent = []
+    client = FakeClient(unit(1.0))
+    client.embed = lambda audio: sent.append(len(audio)) or unit(1.0)
+    voice = VoiceId(client, FakePrints([print_(1, unit(1.0))]))
+    voice.pieces(pcm(0, 10) + pcm(1000, 4) + pcm(0, 20), "yeti")  # a "yes": 0.32 s in a quiet second
+    voice.pieces(pcm(1000, 5), "yeti")  # 0.4 s in all
+    assert sent and min(sent) >= 16000

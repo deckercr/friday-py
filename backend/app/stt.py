@@ -1,9 +1,17 @@
 import logging
+import re
 
 import numpy as np
 from faster_whisper import WhisperModel
 
 logger = logging.getLogger(__name__)
+# How Whisper writes a name it doesn't know.
+_QWEN_CODE = re.compile(r"\b(?:qu?w?[ei]nn?s?|kw[ei]n|gw[ei]n+|queen|quinn|qu[ao]n)[\s-]?(code|coder)\b", re.IGNORECASE)
+
+
+def hear_names(text: str) -> str:
+    """The names this assistant knows, spelled right."""
+    return _QWEN_CODE.sub("Qwen Code", text)
 
 
 class SpeechToText:
@@ -26,7 +34,10 @@ class SpeechToText:
         # loop failure mode, where it re-uses prior output as context and
         # spirals into repeating itself on longer or noisier clips.
         segments, _ = self._model.transcribe(
-            audio, vad_filter=True, condition_on_previous_text=False
+            audio, vad_filter=True, condition_on_previous_text=False,
+            # A name Whisper doesn't know. Not for a barge-in probe: a hint must
+            # never help a cough become words.
+            hotwords="Qwen Code" if max_no_speech_prob is None else None,
         )
         if max_no_speech_prob is not None:
             # Only barge-in probes pass a limit; log what each one heard so a
@@ -40,4 +51,4 @@ class SpeechToText:
             if not segments:
                 logger.info("probe heard nothing")
             segments = [s for s in segments if s.no_speech_prob < max_no_speech_prob]
-        return " ".join(segment.text.strip() for segment in segments)
+        return hear_names(" ".join(segment.text.strip() for segment in segments))
