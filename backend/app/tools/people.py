@@ -246,10 +246,14 @@ def people_tools(store, people, clock: Callable[[], float] = time.monotonic) -> 
             raise ToolFailed("They didn't say yes to it, so nobody was removed. If they do want it, ask them to say: "
                              f"{removal_yes(target)}")
         name = label(target)
-        # Whole names, the longest first: "Ann Marie" is not Ann.
-        names = sorted((p.name for p in store.list_people() if p.name), key=len, reverse=True)
-        named = re.findall(rf"\b(?:{'|'.join(map(re.escape, names))})\b", ctx.said or "", re.IGNORECASE) if names else []
-        other = next((n for n in named if n.lower() != name.lower()), None)
+        # Whole names: "Ann Marie" is not Ann, and in "Ann Marie Smith" a Marie
+        # Smith may be meant. Only a name inside the waiting person's own is fine.
+        def spans(who: str) -> list[tuple[int, int]]:
+            return [m.span() for m in re.finditer(rf"\b{re.escape(who)}\b", ctx.said or "", re.IGNORECASE)]
+
+        own = spans(name)
+        other = next((p.name for p in store.list_people() if p.name and any(
+            not any(a <= start and end <= b for a, b in own) for start, end in spans(p.name))), None)
         if other is not None:
             raise ToolFailed(f"They named {other}, but it is {name} who waits to be removed. "
                              "Nobody was removed. Ask who they mean.")

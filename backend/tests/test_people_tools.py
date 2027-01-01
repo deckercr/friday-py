@@ -409,10 +409,15 @@ def test_a_short_turn_never_borrows_another_persons_earlier_voice():
     ("Ann Marie", "Yes, remove Ann Marie and all their memories.", True),
     ("Ann", "Yes, remove Ann Marie and all their memories.", False),
     ("Ann Marie", "Yes, remove Ann and all their memories.", False),
-    ("Ann", "Yes, remove Ann and all their memories.", True)])
+    ("Ann", "Yes, remove Ann and all their memories.", True),
+    # Overlaps another person's whole name, so it isn't clear who is meant.
+    ("Ann Marie", "Yes, remove Ann Marie Smith and all their memories.", False),
+    ("\u0130pek", "Yes, remove ipek and all their memories.", True)])
 def test_a_removal_takes_the_whole_name(env, monkeypatch, target, said, removed):
     monkeypatch.setitem(PEOPLE, 21, PersonInfo(21, "Ann", "friend", False, True))
     monkeypatch.setitem(PEOPLE, 22, PersonInfo(22, "Ann Marie", "friend", False, True))
+    monkeypatch.setitem(PEOPLE, 23, PersonInfo(23, "Marie Smith", "friend", False, True))
+    monkeypatch.setitem(PEOPLE, 24, PersonInfo(24, "\u0130pek", "friend", False, True))
     monkeypatch.setattr(env.store, "list_people", lambda: list(PEOPLE.values()))
     env.run("remove_person", {"person": target}, ident(1, STRONG))
     env.session.turn_no = 2
