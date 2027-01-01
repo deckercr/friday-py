@@ -31,6 +31,7 @@ from app.protocol import (
     MindMessage,
     ReadingMessage,
     MuteMessage,
+    ScreenMessage,
     WindowMessage,
     SAMPLE_RATE,
     ResponseTextMessage,
@@ -40,12 +41,14 @@ from app.protocol import (
     decode,
     encode,
 )
-from app.files import MAX_WAITING, Document, Shelf, device_of
+from app.files import MAX_WAITING, Document, Picture, Shelf, device_of
 from app.filetext import file_block, given_whole, looked_up
 from app.guests import GuestTracker
+from app.pictures import CleanPicture
+from app.screen import ScreenAsks
 from app.llm import LlmInterrupted, LlmRefused, LlmUnavailable, ToolCall
 from app.looking import (
-    LOOK_ON_SECONDS, STUB, apart_from_questions, asks_for_change, asks_on, changes_something, looks, names_a_file, names_a_picture, points_back,
+    LOOK_ON_SECONDS, STUB, apart_from_questions, asks_for_change, asks_on, changes_something, looks, names_a_file, names_a_picture, names_the_screen, points_back,
     without_pictures,
 )
 from app.conscience import Conscience
@@ -139,6 +142,11 @@ FILLER_AFTER_SPEECH_SECONDS = 3.5
 # Neutral lines only: "Let me work on that." sounded wrong after a thank-you.
 FILLERS = ("One moment.", "Give me a second.", "Just a second.")
 LOOK_FILLERS = ("Let me look.", "Let me take a look.", "Looking now.")
+SCREEN_FILLERS = ("Still looking.",) * len(FILLERS)  # SCREEN_FILLER was said already
+SCREEN_WAIT_SECONDS = 8.0  # for the laptop's picture; its own tries take at most 5 s and the way
+SCREEN_FILLER = "Let me look at your screen."
+NO_SCREEN_TEXT = "I couldn't get a picture of your screen."
+SCREEN_UNKNOWN_TEXT = "I only look at the screen for a voice I know."
 READ_FILLERS = ("Let me read it.", "Let me have a look.", "Reading it now.")
 # Looking something up in a long document can take ten seconds and more.
 STILL_READING = "Still reading."
@@ -594,7 +602,8 @@ class _Session:
                  enrolment: Enrolment | None = None, tools: ToolBox | None = None,
                  store=None, voiceprints=None, people: PeopleCache | None = None,
                  conscience: Conscience | None = None, lights: bool = True, readings: bool = False, laptop: bool = False,
-                 shelf: Shelf | None = None, device: str = "local"):
+                 shelf: Shelf | None = None, device: str = "local", screen_asks: ScreenAsks | None = None):
+        self._screen_asks = screen_asks  # None: this client takes no pictures of its screen
         self._shelf, self._device = shelf, device  # the pictures given to her; None: this client has none
         self._conscience = conscience
         self._laptop = laptop  # the tray's session, on the user's own paired laptop
@@ -721,7 +730,7 @@ class _Session:
                         identity_carry=self._identity_carry if self._voiceid is not None else None,
                         people=self._people, speech_ended_at=speech_ended_at,
                         conscience=self._conscience, lights=self._lights, readings=self._readings, laptop=self._laptop,
-                        shelf=self._shelf, device=self._device, files=files,
+                        shelf=self._shelf, device=self._device, files=files, screen_asks=self._screen_asks,
                     )
                 late = self._late_short.pop(identify, None)
                 if pending is None and identify is not None:
@@ -1307,6 +1316,8 @@ class _Session:
                 why = "transcript unfinished"
             elif wants_correction(text):
                 why = "transcript is a correction"
+            elif names_the_screen(text):
+                why = "transcript asks for the screen"
             else:
                 draft.confirmed.set_result(text)
                 return
@@ -1376,7 +1387,8 @@ class _Session:
         accurate transcript if it has finished, else from the current fast one,
         to commit once the accurate one confirms it. A failed accurate one
         means no draft. A spoken correction (in either text) never drafts: it
-        writes memory, which a cancelled draft could not undo.
+        writes memory, which a cancelled draft could not undo. Nor does a wish
+        for the screen: that is pictured only once the turn is settled.
         A wake-word turn with too little speech (its pre-roll counts as none)
         still drafts when its text names her and asks something besides; a
         bare name waits for the fallback, since a question often follows."""
@@ -1410,7 +1422,7 @@ class _Session:
                 t is not None and self._enrolment.wants_draft_blocked(t)
                 for t in (accurate, fast)):
             return
-        if any(done and t is not None and wants_correction(t)
+        if any(done and t is not None and (wants_correction(t) or names_the_screen(t))
                for done, t in ((accurate_done, accurate), (fast_done, fast))):
             return
         logger.info("turn %d drafted after %.2f s silence (%s)", stream.turn_id,
@@ -1724,7 +1736,8 @@ def create_app(stt, tts, llm, archive: Archive | None = None, recall=None,
                activity: TurnActivity | None = None, corrector=None, partial_stt=None,
                voiceid=None, voiceprints=None, store=None,
                tools: ToolBox | None = None, people: PeopleCache | None = None,
-               conscience: Conscience | None = None, shelf: Shelf | None = None) -> FastAPI:
+               conscience: Conscience | None = None, shelf: Shelf | None = None,
+               screen_asks: ScreenAsks | None = None) -> FastAPI:
     app = FastAPI()
     llm_lock = asyncio.Lock()
     gate = RecallGate(recall) if recall is not None else None
@@ -1759,6 +1772,7 @@ def create_app(stt, tts, llm, archive: Archive | None = None, recall=None,
             conscience=conscience, lights=websocket.query_params.get("mind") == "1", readings=websocket.query_params.get("readings") == "1",
             laptop=tray,
             shelf=pictures, device=device_of(websocket.scope) if pictures is not None else "local",
+            screen_asks=screen_asks if pictures is not None and websocket.query_params.get("screens") == "1" else None,
         )
         try:
             while True:
@@ -2389,7 +2403,7 @@ READ_NOTE = (
     "Nothing can be changed, started or remembered in this turn, so don't say or offer that you will."
 )
 CANT_LOOK_NOTE = (
-    "You can't see the user's pictures and documents in this turn, because they asked you to change, start or remember something. If that "
+    "You can't see the user's pictures, documents or screen in this turn, because they asked you to change, start or remember something. If that "
     "takes something from a file they gave you, say you can't use the file for it, and ask them to tell you in words what is needed."
 )
 GONE_NOTE = (
@@ -2404,6 +2418,10 @@ OTHERS_NOTE = (
     "A file waits above the message field, but it was added while somebody else was talking, so you don't see it. Only if "
     "this message is about it: say so, and that they can add it again or send it with a typed message."
 )
+SCREEN_NOTE = (
+    "One of them is the user's screen: it comes whole and then, if it is large, in close-ups. Read small text from the close-ups, and say "
+    "so when you can't make it out; never guess it."
+)
 LOOK_FAILED_TEXT = "I can't open that right now."
 NO_TOOLS_NOTE = (
     "You have no tools: never write a tool call such as <tool_call>. What you "
@@ -2416,6 +2434,15 @@ def _picture_parts(png: bytes, label: str | None = None) -> list[dict]:
     """A picture as the model takes it, with what it is before it."""
     shown = {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(png).decode()}}
     return [{"type": "text", "text": label + ":"}, shown] if label else [shown]
+
+
+def _is_shot(file) -> bool:
+    return isinstance(file, Picture) and file.shot
+
+
+def _screen_parts(shot: Picture) -> list[dict]:
+    return [*_picture_parts(shot.png, "The user's screen"),
+            *(part for where, png in shot.closer for part in _picture_parts(png, f"Closer, {where}"))]
 
 
 class _CommitGate:
@@ -2874,13 +2901,35 @@ def _generate_and_synthesize(
 
 
 async def _speak_fixed(websocket: WebSocket, tts, text: str) -> None:
+    await _say_fixed(websocket, tts, text)
+    await websocket.send_text(encode(ResponseCompleteMessage()))
+
+
+async def _say_fixed(websocket: WebSocket, tts, text: str) -> None:
     # Fixed replies are one short sentence: collect it whole, then send.
     pieces = await asyncio.to_thread(lambda: list(tts.speak(text)))
     rate = pieces[0][0] if pieces else SAMPLE_RATE
     await websocket.send_text(encode(ResponseTextMessage(text=on_screen(text), sample_rate=rate)))
     for _, pcm in pieces:
         await websocket.send_bytes(pcm)
-    await websocket.send_text(encode(ResponseCompleteMessage()))
+
+
+async def _picture_of_screen(websocket: WebSocket, tts, asks: ScreenAsks, device: str, cancel: threading.Event) -> CleanPicture | None:
+    """Has the laptop take one, and says so meanwhile. None when none came in
+    time or the user stopped her; then a late one is refused."""
+    started = time.monotonic()
+    ticket, shot = asks.ask(device)
+    try:
+        await websocket.send_text(encode(ScreenMessage(ticket=ticket)))
+        await _say_fixed(websocket, tts, SCREEN_FILLER)
+        while not shot.done() and not cancel.is_set() and time.monotonic() - started < SCREEN_WAIT_SECONDS:
+            await asyncio.wait({shot}, timeout=0.05)
+        found = shot.result() if shot.done() and not cancel.is_set() else None
+    finally:
+        asks.drop(ticket)
+        shot.cancel()
+    logger.info("%s of the screen after %d ms", "a picture" if found else "no picture", _elapsed_ms(started))
+    return found
 
 
 def _reading(enrolment: Enrolment, text: str) -> ReadingMessage:
@@ -2979,6 +3028,7 @@ async def _handle_utterance(
     speech_ended_at: float | None = None,
     conscience: Conscience | None = None, lights: bool = True, readings: bool = False, laptop: bool = False,
     shelf: Shelf | None = None, device: str = "local", files: tuple[str, ...] = (),
+    screen_asks: ScreenAsks | None = None,
 ) -> PendingTurn | None:
     """Answer one utterance. Returns the finished reply as a PendingTurn for the
     session to finalize once it knows how much played, or None when there is
@@ -3001,7 +3051,8 @@ async def _handle_utterance(
     correct, which history it sees and how it is filed.
     With a `shelf` she can look at pictures and read documents: the `files` of a typed message, those
     that wait for a spoken one, or earlier ones they are still talking about
-    (looking.py decides). Then nothing that changes something is offered."""
+    (looking.py decides). Then nothing that changes something is offered.
+    With `screen_asks` the same goes for the laptop's screen, pictured when the words ask for it."""
     if not isinstance(websocket, _LockedSocket):
         websocket = _LockedSocket(websocket)
     cancel = cancel if cancel is not None else threading.Event()
@@ -3119,17 +3170,20 @@ async def _handle_utterance(
         lost = others = change = named = False
         looked_at: list = []
         look = ""  # see VoiceSession.looked
+        screen = names_the_screen(transcript)
         if shelf is not None:
             given = [p for p in map(lambda i: shelf.get(device, i), files) if p is not None] if typed \
                 else shelf.waiting_for(device, identity.speaker_id)
             lost = len(given) < len(files)
             others = not typed and len(shelf.waiting(device)) > len(given)
             kept = shelf.shown_to(device, identity.speaker_id)
+            old_shots = [p for p in kept if _is_shot(p)][:-1]
+            kept = [p for p in kept if p not in old_shots]  # an older screen would only confuse her
             named = names_a_picture(transcript) or any(isinstance(f, Document) for f in given + kept) and names_a_file(transcript)
             # They have moved on: that needs no look, and no wait for one.
             moved_on = not named and (is_closing(transcript) or bool(WEATHER.search(transcript) or _TIME_NOW.search(transcript)))
             since = voice_session.since_look() if voice_session is not None and not moved_on else None
-            about_it = looks(new=bool(given), kept=bool(kept), named=named, since_last=since, change=False)
+            about_it = screen or looks(new=bool(given), kept=bool(kept), named=named, since_last=since, change=False)
             words = apart_from_questions(transcript, answered=after_picture) if about_it else transcript
             agrees = _plain_yes(words)
             reply, plainly = what_is_asked(words)
@@ -3137,6 +3191,24 @@ async def _handle_utterance(
                 words, correcting=wants_correction(words), forced=plainly,
                 skills=skills_for(words, reply if agrees else None),
                 waiting=agrees and len(not_named) < len(_CONFIRMED_BY) and awaits_yes(voice_session) == "yes")
+        if screen and not change:
+            if not await commit():  # a backstop: these words are never drafted
+                return None
+            known = typed or (identity.tier == STRONG and identity.speaker_id is not None and identity.source != "no_prints")
+            if not known or screen_asks is None:
+                await _speak_fixed(websocket, tts, NO_SCREEN_TEXT if known else SCREEN_UNKNOWN_TEXT)
+                return None
+            picture = await _picture_of_screen(websocket, tts, screen_asks, device, cancel)
+            if cancel.is_set():
+                await websocket.send_text(encode(ResponseCompleteMessage()))
+                return None
+            if picture is None:
+                await _speak_fixed(websocket, tts, NO_SCREEN_TEXT)
+                return None
+            # Files that wait above the message field go on waiting for a question of their own.
+            given = [*(given if typed else []), shelf.add_shot(device, picture, identity.speaker_id)]
+            speech_ended_at = time.monotonic()  # she has just said something
+        if shelf is not None:
             if about_it and not change:
                 looked_at = given or kept[-MAX_WAITING:]
             if looked_at or given:
@@ -3211,7 +3283,9 @@ async def _handle_utterance(
         file_text, drawn = file_block(documents) if documents else (None, [])
         if tools is not None and (not documents or given_whole(documents)):
             tools = tools.without("read_pages").without("find_in_file")  # nothing is left to look up
-        shown_pictures = [*(part for f in looked_at if not isinstance(f, Document) for part in _picture_parts(f.png)),
+        shots = [f for f in looked_at if _is_shot(f)]
+        shown_pictures = [*(part for f in looked_at if not isinstance(f, Document) and f not in shots for part in _picture_parts(f.png)),
+                          *(part for f in shots for part in _screen_parts(f)),
                           *(part for label, png in drawn for part in _picture_parts(png, label))]
         messages = [*with_calls(seen), {"role": "user", "content": transcript if not shown_pictures else [
             *shown_pictures, {"type": "text", "text": transcript}]}]
@@ -3256,8 +3330,8 @@ async def _handle_utterance(
             logger.info("skills loaded: %s", ", ".join(sk.name for sk in skills))
         about_pictures = None
         if looking:
-            about_pictures = "\n\n".join([*([LOOK_NOTE] if shown_pictures else []), *([READ_NOTE] if documents else [])])
-        elif change and (given and typed or names_a_picture(transcript) or named or after_picture and points_back(transcript)):
+            about_pictures = "\n\n".join([*([LOOK_NOTE] if shown_pictures else []), *([SCREEN_NOTE] if shots else []), *([READ_NOTE] if documents else [])])
+        elif screen or change and (given and typed or names_a_picture(transcript) or named or after_picture and points_back(transcript)):
             about_pictures = CANT_LOOK_NOTE
         elif any(getattr(m, "pictures", False) for m in seen):
             about_pictures = PICTURE_WORDS_NOTE
@@ -3338,7 +3412,7 @@ async def _handle_utterance(
                       forced, thinks,
                       # A look takes a moment, also for a typed question.
                       speech_ended_at or time.monotonic() if looking else None if is_closing(transcript) else speech_ended_at,
-                      mind is not None, READ_FILLERS if documents else LOOK_FILLERS if looking else FILLERS,
+                      mind is not None, SCREEN_FILLERS if screen and looking else READ_FILLERS if documents else LOOK_FILLERS if looking else FILLERS,
                       STILL_READING if documents else None),
                 daemon=True,
             )

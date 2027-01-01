@@ -148,6 +148,14 @@ class TurnEndMessage:
     type: str = "turn_end"
 
 
+@dataclass
+class ScreenMessage:
+    """Server -> client: the user asked her to look at the screen; the tray
+    sends one picture of it to /api/screen/<ticket>."""
+    ticket: str
+    type: str = "screen"
+
+
 def encode(message) -> str:
     return json.dumps(asdict(message))
 
