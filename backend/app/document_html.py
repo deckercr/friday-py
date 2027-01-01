@@ -7,7 +7,7 @@ from urllib.parse import unquote
 
 from defusedxml.ElementTree import fromstring
 
-from document_common import LOCKED, WHITE, Pack, Refused, as_row, heading, hex_color, in_parts, one_line, seen, unseen_ink, with_headings
+from document_common import LOCKED, SMALLEST_PT, WHITE, Pack, Refused, as_row, heading, hex_color, in_parts, one_line, seen, unseen_ink, with_headings
 
 _VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
 _NO_WORDS = {"script", "style", "template", "noscript", "head", "svg", "math", "iframe", "object", "audio", "video", "canvas"}
@@ -21,6 +21,11 @@ _KEEPS = {"li": {"ul", "ol"}, "dt": {"dl"}, "dd": {"dl"}, "td": {"table"}, "th":
 _NAMED = {"white": WHITE, "snow": (255, 250, 250), "ivory": (255, 255, 240), "black": (0, 0, 0)}
 _RULE = re.compile(r"([^{}]+)\{([^{}]*)\}")
 _SIMPLE = re.compile(r"[\w-]*(?:[.#][\w-]+)*")
+
+
+_BASE_PT = 12.0
+_SIZES = {"px": 0.75, "%": 0.01}
+_SIZE_WORDS = {"xx-small", "x-small", "small", "medium", "large", "x-large", "xx-large", "xxx-large", "initial"}
 
 
 def _color(value: str) -> tuple | None:
@@ -49,11 +54,12 @@ def _says(style: str) -> dict:
     opacity = re.fullmatch(r"(\d+\.?\d*|\.\d+)(%?)", said.get("opacity", ""))
     if opacity:
         looks["faint"] = float(opacity[1]) / (100 if opacity[2] else 1) < 0.12  # as unseen_ink has it
-    size = re.fullmatch(r"([\d.]+)(px|pt|em|rem|%)?", said.get("font-size", ""))
-    if size and float(size[1] or 0) * {"pt": 1, "px": 0.75, "em": 12, "rem": 12, "%": 0.12}.get(size[2], 1) < 3:
-        looks["tiny"] = True
-    elif size:
-        looks["tiny"] = False
+    size = said.get("font-size", "")
+    number = re.fullmatch(r"(\d+\.?\d*|\.\d+)(px|pt|em|rem|%)?", size)
+    if number:
+        looks["size"] = (float(number[1]) * _SIZES.get(number[2], 1), number[2] if number[2] == "rem" else number[2] in ("em", "%"))
+    elif size in _SIZE_WORDS:
+        looks["size"] = (_BASE_PT, False)
     if said.get("position") in ("absolute", "fixed") and any(
             re.match(r"-\d{3,}", said.get(side, "")) for side in ("left", "top", "right")) or re.match(r"-\d{4}", said.get("text-indent", "")):
         looks["away"] = True
@@ -71,6 +77,7 @@ class Page(HTMLParser):
         self.hidden, self.pictures, self.title = False, 0, ""
         self._rules: list[tuple[str, set, dict]] = []
         self._open: list[dict] = []
+        self._root_pt = _BASE_PT
         self._out: list[list[str]] = [[]]  # the page, and in it the cell being read
         self._rows: list[list[str]] = []
         self._far = far_styles  # a style sheet of its own that isn't read
@@ -120,7 +127,13 @@ class Page(HTMLParser):
         looks = {**{"back": WHITE}, **above, **own, "tag": tag}
         # Nothing inside brings these back; the other two hold until something inside says otherwise.
         looks["lost"] = bool(above.get("lost") or own.get("none") or own.get("faint") or own.get("away"))
-        looks["gone"] = looks["lost"] or bool(looks.get("veiled") or looks.get("tiny"))
+        looks["pt"] = above.get("pt", _BASE_PT)
+        if "size" in own:  # a share of the size around it, or of the page's, or a size of its own
+            size, of = own["size"]
+            looks["pt"] = size * (self._root_pt if of == "rem" else looks["pt"] if of else 1)
+        if tag == "html":
+            self._root_pt = looks["pt"]
+        looks["gone"] = looks["lost"] or bool(looks.get("veiled")) or looks["pt"] < SMALLEST_PT
         looks["silent"] = bool(above.get("silent") or tag in _NO_WORDS)
         if tag in ("img", "svg", "canvas", "object") and not looks["gone"] and not above.get("silent"):
             self.pictures += 1

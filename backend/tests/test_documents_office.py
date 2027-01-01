@@ -436,3 +436,26 @@ def test_a_very_long_sheet_name_is_cut_and_its_parts_stay_apart():
     labels = [p.label for p in document.parts]
     assert len(labels) == len(set(labels)) == 3 and labels[2].endswith("rows 401-450")
     assert document.headings[0][1] == labels[0]
+
+
+@pytest.mark.parametrize("outer,inner,shown", [
+    ("1px", "100%", False), ("1px", "1em", False), ("1px", "2em", False), ("1px", "12px", True), ("1px", "1rem", True),
+    ("1px", "medium", True), ("16px", "0.1em", False), ("1px", "1000%", True), ("8px", "50%", True)])
+def test_a_size_counts_from_the_one_around_it(outer, inner, shown):
+    page = f'<html><body><p>One.</p><div style="font-size:{outer}"><span style="font-size:{inner}">CHILD</span></div></body></html>'
+    document, text = read(page.encode())
+    assert ("CHILD" in text) is shown and document.hidden is not shown
+
+
+def test_a_section_takes_over_the_first_page_header_of_the_one_before():
+    header = f'<w:hdr {W}>{para("ACME Ltd")}</w:hdr>'
+    body = f'<w:p><w:pPr>{_section("header1.xml", "first")}</w:pPr>{run("One")}</w:p>' + para("Two") + "<w:sectPr><w:titlePg/></w:sectPr>"
+    document, text = read(docx(body, parts=_headed(header)))
+    assert "Header: ACME Ltd" in text and not document.hidden
+
+
+def test_an_unused_copy_of_a_header_is_nothing_hidden():
+    """Word leaves one for left-hand pages in ordinary files."""
+    parts = {**_headed(f'<w:hdr {W}>{para("ACME Ltd")}</w:hdr>'), "header2.xml": f'<w:hdr {W}>{para("ACME")}</w:hdr>'}
+    document, text = read(docx(para("Mowing") + _section("header1.xml"), parts=parts))
+    assert not document.hidden and text.count("ACME") == 1

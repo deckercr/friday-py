@@ -163,8 +163,9 @@ _QUOTED = re.compile(r"[\"“][^\"”]*[\"”]")
 _READS_OUT = re.compile(r"\b(?:it|that|this|there|one|pictures?|photos?|images?|screenshots?|terminal|screen|page|text|sign|note|chart"
                         r"|message|title|documents?|files?|letters?|contracts?|tables?|sheets?|slides?|clauses?|sections?)\s+(?:\w+\s+)?(?:says?|reads?|shows?|states?)\b"
                         r"(?:(?!,\s*(?:and|so|but)\s+(?!that\b)|;).)*", re.IGNORECASE)
-# "I've read that the mic is muted": what follows is the file's.
-_I_READ = re.compile(r"\bI(?:['’]ve|\s+have)?\s+(?:\w+\s+)?(?:read|saw|seen|found|noticed|checked|learned)\b[^,;]*?\b(?:that|where|how)\b[^,;]*",
+# "I've read that the mic is muted": what follows is the file's, up to something she says of herself.
+_I_READ = re.compile(r"\bI(?:['’]ve|\s+have)?\s+(?:\w+\s+)?(?:read|saw|seen|found|noticed|checked|learned)\b[^,;]*?\b(?:that|where|how)\b"
+                     r"(?:(?!\b(?:and|but|so|then)\s+I\b)[^,;])*",
                      re.IGNORECASE)
 _I_DID = re.compile(r"\bI(?:['’]ve|['’]m|\s+have|\s+am)?\s+(?:(?:just|already|also|now)\s+)*"
                     r"(?!see|can|think|read|notice|believe|guess|look)\w+(?:ed|ing|t)\b|\bI(?:['’]ve|\s+have)\b", re.IGNORECASE)

@@ -156,3 +156,10 @@ def test_a_page_longer_than_an_answer_can_be_read_on():
 def test_a_found_word_is_shown_also_behind_letters_that_grow():
     said, _ = ask("find_in_file", document("İSTANBUL " * 200 + " notice " + "a" * 600), document=1, words="notice")
     assert " notice " in said
+
+
+def test_a_page_is_chosen_and_shown_by_the_same_rule():
+    said, _ = ask("find_in_file", document("fıle " + "x " * 200 + "file target"), document=1, words="file")
+    assert "fıle" in said or "file target" in said
+    both, _ = ask("find_in_file", document("fıle one"), document=1, words="FILE")
+    assert "fıle one" in both

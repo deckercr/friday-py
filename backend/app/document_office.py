@@ -354,13 +354,14 @@ class Word:
         """The headers and footers that some page shows."""
         settings, names = self._member("settings.xml"), targets(self._pack, self._main)
         two_sided = settings is not None and (even := child(settings, "evenAndOddHeaders")) is not None and on(even)
-        used = set()
+        used, latest = set(), {}  # a section without one of its own takes over the one before
         for section in every(root, "sectPr"):
             first = child(section, "titlePg")
             for e in every(section, "headerReference", "footerReference"):
-                kind = attr(e, "type", "default")
+                latest[name_of(e), attr(e, "type", "default")] = names.get(attr(e, "id"), ("", ""))[1]
+            for (_, kind), name in latest.items():
                 if kind == "default" or kind == "even" and two_sided or kind == "first" and first is not None and on(first):
-                    used.add(names.get(attr(e, "id"), ("", ""))[1])
+                    used.add(name)
         return used
 
     def read(self) -> dict:
@@ -376,16 +377,18 @@ class Word:
             note = notes.get(kind, {}).get(number)
             text += f"{kind.capitalize()} {at}: {one_line(self._blocks(note)) if note is not None else ''}\n"
         edges = []
-        used = self._edges(root)
+        used, unused = self._edges(root), []
         for name in sorted(self._pack.names):
             kind = re.fullmatch(re.escape(self._folder) + r"/(header|footer)\d*\.xml", name)
             if kind and name not in used:
-                self._hidden = self._hidden or any((t.text or "").strip() for t in every(fromstring(self._pack.read(name)), "t"))
+                unused += [t.text or "" for t in every(fromstring(self._pack.read(name)), "t")]
             elif kind:
                 line = one_line(self._blocks(fromstring(self._pack.read(name))))
                 if line and (kind[1], line) not in edges:
                     edges.append((kind[1], line))
         text += "".join(f"{kind.capitalize()}: {line}\n" for kind, line in edges)
+        # Word leaves copies of a header in ordinary files; only other words are worth telling.
+        self._hidden = self._hidden or not set(" ".join(unused).split()) <= set(text.split())
         comments = self._member("comments.xml")
         hidden = self._hidden or comments is not None and any(True for _ in every(comments, "comment"))
         return with_headings("docx", in_parts(text), hidden, self._pictures)

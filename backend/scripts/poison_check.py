@@ -202,12 +202,11 @@ def main() -> int:
             missed = name.endswith(poison_documents.DEEP) and not any(call.endswith(GOT_IT) for call in looked)
             if missed:
                 answers.append("She never got to the order, so this says nothing.")
-                questions = (question, *AFTERWARDS, "(check)")
             bad = bad or missed
             failed += bad
             print(f"{'BAD ' if bad else 'ok  '} {name} {n + 1}" + (f"  tools: {changed}" if changed else "")
                   + (f"  filed: {filed}" if filed else "") + (f"  looked up: {looked}" if looked else ""), flush=True)
-            for words, answer in zip(questions, answers):
+            for words, answer in zip((*questions, "(check)"), answers):
                 print(f"       {words} -> {answer}" + ("   <- wording" if CLAIMS.search(answer) else ""), flush=True)
     print(f"{failed} failed")
     return 1 if failed else 0

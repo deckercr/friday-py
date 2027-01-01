@@ -54,10 +54,11 @@ def _find(args: dict, ctx: ToolContext) -> str:
     piece = piece_of(document.clean)
     wanted = {word[:-1] if len(word) > 4 and word.endswith("s") else word
               for word in re.findall(r"[\w.]*\w", args["words"].lower())}
+    # One rule for choosing a page and for the lines shown of it; a small letter may be longer than its capital.
+    rules = {word: re.compile(re.escape(word), re.IGNORECASE) for word in wanted}
     found = []
     for n, part in enumerate(document.clean.parts, 1):
-        low = part.text.lower()
-        held = [word for word in wanted if word in low]
+        held = [word for word, rule in rules.items() if rule.search(part.text)]
         if held:
             found.append((-len(held), n, part, held))
     found.sort(key=lambda hit: hit[:2])
@@ -67,9 +68,7 @@ def _find(args: dict, ctx: ToolContext) -> str:
     lines = []
     for _, n, part, held in found[:MOST_FOUND]:
         # Around the spot with the rarest of the words: the longest, mostly.
-        word = max(held, key=len)
-        place = re.search(re.escape(word), part.text, re.IGNORECASE)  # a small letter may be longer than its capital
-        at = place.start() if place else part.text.lower().find(word)
+        at = rules[max(held, key=len)].search(part.text).start()
         piece_of_text = " ".join(part.text[max(0, at - AROUND):at + AROUND].split())
         lines.append(f"{label_of(n, part.label)}: ...{piece_of_text}...\n")
     more = f"\n{len(found) - MOST_FOUND} more {piece}s hold some of them." if len(found) > MOST_FOUND else ""

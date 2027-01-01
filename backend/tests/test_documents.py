@@ -253,3 +253,18 @@ def test_a_reader_that_hangs_is_stopped(monkeypatch):
     _worker(monkeypatch, "import time\nsys.stdout.close()\ntime.sleep(30)")
     with pytest.raises(NotADocument, match="too long"):
         clean_document(b"words" * 100_000, timeout_s=0.5)
+
+
+@pytest.mark.parametrize("held", ["0", "1"])
+def test_what_a_reader_leaves_behind_holds_nobody_up(held):
+    """A process it started may keep its input or output open, also in a group of its own."""
+    import sys
+    import time
+    from app.pictures import run_worker
+    code = (f"import os,time\nif os.fork()==0:\n  os.setsid(); os.close({1 - int(held)}); time.sleep(4); os._exit(0)\n")
+    started = time.monotonic()
+    try:
+        run_worker([sys.executable, "-c", code], b"x" * 1_000_000, 0.5)
+    except subprocess.TimeoutExpired:
+        pass
+    assert time.monotonic() - started < 2

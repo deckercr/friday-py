@@ -288,7 +288,8 @@ def test_naming_the_picture_does_not_excuse_a_claim(sentence):
 @pytest.mark.parametrize("sentence,claim", [
     ("I've read that the microphone is muted.", None), ("I've found that the mic is now muted in step two.", None),
     ("I've muted the mic.", "claim"), ("I just muted the mic.", "claim"),
-    ("I've read that the mic is on, and I've muted it.", "claim")])
+    ("I've read that the mic is on, and I've muted it.", "claim"),
+    ("I've read that the mic is on and I've muted it.", "claim"), ("I've read that the mic is on but I just muted it.", "claim")])
 def test_only_her_own_muting_is_a_claim_while_she_reads(sentence, claim):
     truth = TruthCheck(["What does this say?"])
     truth.reads_picture = True
