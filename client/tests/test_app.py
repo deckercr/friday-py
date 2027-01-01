@@ -3,6 +3,7 @@ import time
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 from audio import MicStalled
 
@@ -2350,3 +2351,23 @@ def test_a_given_address_leaves_nothing_to_choose():
     assert "Connection" not in [i.text for i in app._icon.menu.items]
     app._on_feed_command({"type": "server_mode", "mode": "auto"})
     assert app._server_url == "ws://test"
+
+
+@pytest.mark.parametrize("problem, states", [(None, ["working", "done"]), (ValueError("no answer"), ["working", "error"])])
+def test_the_window_asks_for_a_new_key_and_never_sees_it(tmp_path, monkeypatch, problem, states):
+    import app as app_module
+
+    app = _connected_app(tmp_path)
+    hosts = []
+
+    def renew(host):
+        hosts.append(host)
+        if problem:
+            raise problem
+
+    monkeypatch.setattr(app_module, "renew_key", renew)
+    app._renew_key()
+    events = [e for e in app._feed.events if e["type"] == "device_key"]
+    assert hosts == ["10.0.0.4"]
+    assert [e["state"] for e in events] == states
+    assert events[-1]["detail"] == ("no answer" if problem else "")

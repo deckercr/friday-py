@@ -108,6 +108,15 @@
         <div class="hint">Automatic uses Local when it answers, otherwise Remote. A switch starts a new conversation.</div>
         <div class="err" id="server-error" hidden></div>
       </div>
+      <div class="group" id="devices">
+        <h3>Devices and keys</h3>
+        <div class="devicelist" id="device-list"></div>
+        <div class="hint" id="device-note" hidden></div>
+        <div class="row"><span class="grow" id="refused-line">—</span>
+          <button type="button" id="refused-more" hidden>Details</button></div>
+        <div class="devicelist" id="refused-list" hidden></div>
+        <div class="err" id="device-error" hidden></div>
+      </div>
       <div class="group">
         <h3>This laptop</h3>
         <div class="row" id="mic-row"><span class="mdot" id="mic-dot"></span>

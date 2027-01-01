@@ -33,7 +33,8 @@ def server_context(folder):
 
 class Backend:
     def __init__(self, folder):
-        self.key, self.asked = KEY, []
+        self.key, self.asked, self.new_key = KEY, [], "new-key"
+        self.pending, self.can_switch = None, True  # like Mindforge: a new key counts from its first use
         self.body = json.dumps({"gpu": None, "ram": {}, "cpu": {}}).encode()
         backend = self
 
@@ -42,11 +43,17 @@ class Backend:
                 size = int(self.headers.get("Content-Length") or 0)
                 backend.asked.append((self.command, self.path, dict(self.headers), self.rfile.read(size)))
                 status = 200
-                if self.headers.get("Authorization") != f"Bearer {backend.key}":
+                sent = self.headers.get("Authorization")
+                if backend.pending and backend.can_switch and sent == f"Bearer {backend.pending}":
+                    backend.key, backend.pending = backend.pending, None
+                if sent != f"Bearer {backend.key}":
                     status = 401
                 elif self.headers.get("If-None-Match") == '"v1"':
                     status = 304
                 body = backend.body if status == 200 else b""
+                if status == 200 and self.path == "/api/devices/new-key":
+                    body = json.dumps({"key": backend.new_key}).encode()
+                    backend.pending = backend.new_key
                 self.send_response(status)
                 self.send_header("ETag", '"v1"')
                 self.send_header("Content-Type", "text/plain")

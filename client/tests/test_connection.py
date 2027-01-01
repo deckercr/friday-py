@@ -6,6 +6,7 @@ import pytest
 
 import connection
 from connection import ConnectionManager, ConnectionSettings, clean_host, load_settings, probe, save_settings, server_url
+from tests.conftest import KEY
 
 
 @pytest.mark.parametrize("text, host", [
@@ -64,6 +65,41 @@ def test_probe_refuses_a_machine_that_is_not_mindforge(mindforge, impostor):
 def test_probe_with_a_key_mindforge_does_not_know(mindforge):
     mindforge.key = "another"
     assert probe("127.0.0.1", timeout=2, port=mindforge.port) is False
+
+
+def test_renewing_the_key(mindforge):
+    connection.renew_key("127.0.0.1", port=mindforge.port)
+    assert connection.pairing.load().key == "new-key"
+    assert mindforge.asked[-1][2]["Authorization"] == "Bearer new-key"  # used at once, which retires the old one
+
+
+@pytest.mark.parametrize("problem", ["no key", "refused", "impostor"])
+def test_a_failed_renewal_keeps_the_key(mindforge, impostor, problem):
+    before, port = connection.pairing.load(), mindforge.port
+    if problem == "no key":
+        mindforge.new_key = None
+    elif problem == "refused":
+        mindforge.key = "another"
+    else:
+        port = impostor.port
+    with pytest.raises((ValueError, OSError)):
+        connection.renew_key("127.0.0.1", port=port)
+    assert connection.pairing.load() == before
+
+
+def test_mindforge_unable_to_switch_leaves_the_old_key_working(mindforge):
+    mindforge.can_switch = False
+    with pytest.raises(ValueError, match="keeps its old one"):
+        connection.renew_key("127.0.0.1", port=mindforge.port)
+    assert connection.pairing.load().key == KEY
+    assert probe("127.0.0.1", timeout=2, port=mindforge.port)
+
+
+def test_no_answer_after_saving_keeps_the_new_key(mindforge, monkeypatch):
+    monkeypatch.setattr(connection, "probe", lambda *a, **kw: False)
+    with pytest.raises(ValueError, match="didn't answer"):
+        connection.renew_key("127.0.0.1", port=mindforge.port)
+    assert connection.pairing.load().key == "new-key"
 
 
 def test_probe_when_not_paired(mindforge, monkeypatch, tmp_path):

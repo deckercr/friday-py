@@ -12,7 +12,7 @@ from websockets.asyncio.server import serve
 FEED_PORT = 8765
 HISTORY_TYPES = {"user", "reply", "reply_end", "dropped", "conversation_end", "pending", "sent", "failed"}
 COMMAND_TYPES = {"say", "end_conversation", "mute", "restart_audio", "set_mic", "set_speakers", "set_mic_volume", "set_speakers_volume", "settings_open",
-                 "server_mode", "server_save", "server_find"}
+                 "server_mode", "server_save", "server_find", "new_key"}
 _CLIENT_QUEUE_LIMIT = 1000  # a client this far behind is dropped
 
 
