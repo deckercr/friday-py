@@ -7278,7 +7278,7 @@ class LateVoiceId(ShortVoiceId):
     def __init__(self, *matches, late, compare=0.0, waits=3, **kw):
         super().__init__(*matches, **kw)
         self.late, self.takes, self.waits, self.turns = late, compare, waits, 0
-        self.let_go, self.over = threading.Event(), threading.Event()
+        self.let_go, self.over, self.told = threading.Event(), threading.Event(), []
 
     def identify(self, pcm, mic):
         self.turns += 1
@@ -7289,10 +7289,13 @@ class LateVoiceId(ShortVoiceId):
             time.sleep(0.1)  # for the session to hear of it
         found = super().identify(pcm, mic)
         if turn == 2:
+            own = self.now
             if self.late is None:
                 assert self.let_go.wait(5)
             else:
                 time.sleep(self.late)
+            self.now = own  # a later turn has put its own there
+            self.told.append(own or found)
             if found.reason != "too_short":
                 self.over.set()
         return found
@@ -7334,15 +7337,15 @@ def test_a_check_that_ends_after_her_reply_still_counts(monkeypatch, second, com
     assert _filed(archive)[2] == third
 
 
-def test_a_late_check_doesnt_end_a_voice_heard_since(monkeypatch):
+@pytest.mark.parametrize("late", [HER_SHORT, CARRIE])
+def test_a_late_check_doesnt_end_a_voice_heard_since(monkeypatch, late):
     import app.server as server
 
     monkeypatch.setattr(server, "VOICE_ID_WAIT_SECONDS", 0.6)
-    archive = FormArchive()
+    archive, voiceid = FormArchive(), LateVoiceId(RICK, late, RICK, SHORT, late=None, waits=4)
     client = TestClient(create_app(ScriptedStt("tell me a story", "tell me more", "and now the end", "yes"), FakeTts(),
-                                   FakeLlm(["Hi there."]), archive,
-                                   voiceid=LateVoiceId(RICK, HER_SHORT, RICK, SHORT, late=None, waits=4)))
+                                   FakeLlm(["Hi there."]), archive, voiceid=voiceid))
     with client.websocket_connect("/ws/session?client=tray") as ws:
         for _ in range(4):
             _turn_and_voice_id(ws, wait_for_voice_id=False)
-    assert _filed(archive)[2:] == [(1, STRONG), (1, BETWEEN)]
+    assert voiceid.told == [late] and _filed(archive)[2:] == [(1, STRONG), (1, BETWEEN)]
