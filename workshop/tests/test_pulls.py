@@ -249,3 +249,9 @@ def test_saving_the_token(world, monkeypatch, capsys):
     monkeypatch.setattr(pulls.getpass, "getpass", lambda _: TOKEN)
     assert main("token", world.places)["ok"] and world.places.token.read_text().strip() == TOKEN
     assert world.places.token.stat().st_mode & 0o777 == 0o600 and TOKEN not in capsys.readouterr().out
+
+
+@pytest.mark.skipif("FRIDAY_PR_BASE" in os.environ, reason="another branch is asked for")
+def test_her_work_starts_from_main_and_goes_there():
+    assert Places().base == "main"
+    assert '--branch "${FRIDAY_BRANCH:-main}"' in (OFFER.parent / "start-inside.sh").read_text()
