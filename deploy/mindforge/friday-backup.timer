@@ -1,0 +1,9 @@
+[Unit]
+Description=Dump Friday's memory database nightly
+
+[Timer]
+OnCalendar=*-*-* 03:30
+Persistent=true
+
+[Install]
+WantedBy=timers.target

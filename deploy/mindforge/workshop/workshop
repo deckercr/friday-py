@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# Friday's box: a machine of her own to code in. It has no network; its only ways out are the gate's two sockets.
+set -euo pipefail
+HERE=$(dirname "$(readlink -f "$0")")
+ENGINE=${WORKSHOP_ENGINE:-podman}
+NAME=${WORKSHOP_NAME:-friday-workshop}
+IMAGE=${WORKSHOP_IMAGE:-localhost/friday-workshop}
+GATE=${FRIDAY_GATE_DIR:-${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/friday-gate}
+CODE=/home/friday/friday-py
+
+running() { [ "$("$ENGINE" inspect -f '{{.State.Running}}' "$NAME" 2>/dev/null)" = true ]; }
+need_running() { running || { echo "Friday's box isn't running. Start it: workshop start" >&2; exit 1; }; }
+own=(--userns nomap)                         # her user is nobody on the host
+[ "$ENGINE" = podman ] || own=()             # docker, for trying it out, doesn't know it
+need_code() { "$ENGINE" exec "$NAME" test -d "$CODE/.git" || { echo "Her copy of the code is still being fetched; try again in a minute." >&2; exit 1; }; }
+look_inside() {  # a separate box that can only read hers, so this works whether hers runs, is paused or is stopped
+  "$ENGINE" run --rm -i "${own[@]}" --network none --cap-drop all --security-opt no-new-privileges --read-only --memory 2g --pids-limit 256 \
+    -v "$NAME:/home/friday:ro" --entrypoint bash "$IMAGE" -s | LC_ALL=C tr -d '\000-\010\013-\037\177'  # no tricks with the terminal
+}
+unsent() { look_inside < "$HERE/unsent.sh"; }
+
+case "${1:-}" in
+  build) "$ENGINE" build -t "$IMAGE" -f "$HERE/Containerfile" "$HERE" ;;
+  run)   # in the foreground; the service uses this
+    options=rw
+    [ "$ENGINE" != podman ] || { own+=(--replace); options=rw,nosuid,nodev; }
+    exec "$ENGINE" run --rm "${own[@]}" --name "$NAME" --init --hostname workshop --network none --cap-drop all --security-opt no-new-privileges --read-only \
+      --memory 8g --memory-swap 8g --cpus 16 --pids-limit 2048 --shm-size 256m \
+      --tmpfs /tmp:rw,nosuid,nodev,size=1g -e TZ="$(timedatectl show -p Timezone --value 2>/dev/null || echo UTC)" \
+      -v "$NAME:/home/friday:$options" -v "$GATE:/run/gate:ro" "$IMAGE" ;;
+  start) systemctl --user start friday-gate friday-workshop ;;
+  stop)  systemctl --user stop friday-workshop ;;
+  shell) need_running; need_code; exec "$ENGINE" exec -it -w "$CODE" "$NAME" bash ;;
+  session)  # the one Qwen Code session, the same as in Friday's window
+    need_running; need_code
+    exec "$ENGINE" exec -it -e TERM="${TERM:-xterm-256color}" -e COLORTERM=truecolor "$NAME" /opt/friday/session.sh "${2:-new}" ;;
+  qwen)  need_running; need_code; shift
+    [ $# -gt 0 ] || exec "$0" session
+    exec "$ENGINE" exec -it -e TERM="${TERM:-xterm-256color}" -e COLORTERM="${COLORTERM:-truecolor}" -w "$CODE" "$NAME" qwen "$@" ;;
+  token) cd "$HERE/../../../workshop" && exec uv run --frozen python -m gate.pulls token ;;  # Friday's GitHub account
+  status)
+    if running; then
+      echo "running"
+      "$ENGINE" stats --no-stream --format 'memory {{.MemUsage}}, processor {{.CPUPerc}}' "$NAME"
+    else echo "stopped"; fi
+    "$ENGINE" volume inspect "$NAME" >/dev/null 2>&1 || { echo "Nothing is kept yet."; exit 0; }
+    look_inside <<< 'du -sh /home/friday 2>/dev/null | sed "s/\t.*/ on disk/"'
+    echo "Work that exists only in the box:"; unsent ;;
+  reset)  # throw the box's contents away and start clean
+    # It is held still from the list to the answer, so nothing can change unseen.
+    if running; then "$ENGINE" pause "$NAME" >/dev/null; trap '"$ENGINE" unpause "$NAME" >/dev/null 2>&1 || true' EXIT; fi
+    echo "This deletes everything in Friday's box. Work that exists only there:"
+    unsent || { echo "Couldn't list it, so nothing was changed." >&2; exit 1; }
+    read -rp "Type reset to go on: " answer || true
+    [ "$answer" = reset ] || { echo "Nothing was changed."; exit 1; }
+    "$ENGINE" rm -f "$NAME" >/dev/null 2>&1 || true  # ended while held still
+    trap - EXIT
+    [ "$ENGINE" != podman ] || systemctl --user stop friday-workshop
+    "$ENGINE" volume rm "$NAME"
+    [ "$ENGINE" != podman ] || systemctl --user start friday-workshop ;;
+  *) echo "usage: workshop build | start | stop | shell | qwen [options] | session [new|continue|attach] | token | status | reset" >&2; exit 2 ;;
+esac

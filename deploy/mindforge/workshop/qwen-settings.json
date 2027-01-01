@@ -1,0 +1,25 @@
+{
+  "general": { "enableAutoUpdate": false },
+  "privacy": { "usageStatisticsEnabled": false },
+  "telemetry": { "enabled": false },
+  "security": { "auth": { "selectedType": "openai" } },
+  "tools": { "approvalMode": "yolo" },
+  "model": {
+    "name": "qwen4-35b-a3b-balanced",
+    "generationConfig": {
+      "contextWindowSize": 262144,
+      "timeout": 900000,
+      "streamIdleTimeoutMs": 900000,
+      "extra_body": { "chat_template_kwargs": { "enable_thinking": true } }
+    }
+  },
+  "ui": {
+    "statusLine": {
+      "type": "command",
+      "command": "/opt/friday/statusline.py",
+      "refreshInterval": 30,
+      "respectUserColors": true,
+      "hideContextIndicator": true
+    }
+  }
+}

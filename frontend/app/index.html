@@ -1,0 +1,325 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Friday</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="vendor/highlight-dark.min.css">
+<link rel="stylesheet" href="vendor/xterm/xterm.css">
+<link rel="stylesheet" href="app.css">
+<script type="importmap">
+{ "imports": {
+  "three": "./vendor/three/build/three.module.js",
+  "three/addons/": "./vendor/three/examples/jsm/",
+  "@pixiv/three-vrm": "./vendor/three-vrm/three-vrm.module.min.js"
+} }
+</script>
+<script src="theme.js"></script>
+</head>
+<body>
+<div class="fw">
+  <nav class="tabs" id="tabs">
+    <button class="tab on" data-tab="chat"><b>💬</b>Chat</button>
+    <button class="tab" data-tab="code"><b>&lt;/&gt;</b>Code</button>
+    <button class="tab" id="qwen-toggle" aria-expanded="false" aria-controls="qwen" title="Qwen Code"><b>&gt;_</b>Qwen<span class="busy"></span></button>
+    <button class="tab" data-tab="settings"><b>⚙</b>Settings</button>
+  </nav>
+  <div class="main">
+    <section class="pane" id="tab-chat">
+      <div class="status" id="status">
+        <div class="tiles">
+          <div class="tile" data-tile="gpu">
+            <div class="t">GPU · VRAM<span class="temp" data-temp title="GPU temperature. The card slows itself down from 83 °C."></span></div>
+            <div class="v" data-v>—</div>
+            <div class="s" data-s>—</div>
+            <canvas></canvas>
+            <div class="lg"><span style="color:#c678dd">━ VRAM used</span> <span style="color:#e5c07b">━ GPU load</span></div>
+            <div class="ax"><span>60 s ago</span><span>now</span></div>
+          </div>
+          <div class="tile" data-tile="ram">
+            <div class="t">SYSTEM RAM</div>
+            <div class="v" data-v>—</div>
+            <div class="s" data-s>—</div>
+            <canvas></canvas>
+            <div class="lg"><span style="color:#61afef">━ RAM used</span></div>
+            <div class="ax"><span>60 s ago</span><span>now</span></div>
+          </div>
+          <div class="tile" data-tile="cpu">
+            <div class="t">CPU</div>
+            <div class="v" data-v>—</div>
+            <div class="s" data-s>—</div>
+            <canvas></canvas>
+            <div class="lg"><span style="color:#98c379">━ CPU load</span></div>
+            <div class="ax"><span>60 s ago</span><span>now</span></div>
+          </div>
+        </div>
+      </div>
+      <div class="chatbox">
+        <div class="chat" id="chat"></div>
+        <div class="chips" id="file-chips" hidden></div>
+        <form class="composer" id="chat-form">
+          <input type="file" id="file-pick" accept="image/*" multiple hidden>
+          <button type="button" class="add" id="file-add" title="Add pictures" aria-label="Add pictures" disabled>+</button>
+          <textarea id="chat-input" rows="2" maxlength="4000" placeholder="Type a message…" disabled></textarea>
+          <button type="submit" id="chat-send" disabled>Send</button>
+        </form>
+      </div>
+    </section>
+    <section class="pane" id="tab-code" hidden><div class="codelist" id="code-list"></div></section>
+    <section class="pane" id="tab-settings" hidden><div class="settings" id="settings">
+      <div class="row cards-top"><span class="grow hint" id="cards-hint" hidden>Drag a card to move it. Half or Full sets its width.</span>
+        <button type="button" class="quiet" id="cards-standard" hidden>Standard layout</button>
+        <button type="button" class="quiet" id="cards-arrange" aria-pressed="false">Arrange</button></div>
+      <div class="cards" id="cards">
+      <section class="card" data-card="sound">
+        <h3><button type="button" class="card-head" aria-expanded="true"><span class="card-name">Sound</span><span class="card-sum"></span><span class="arrow" aria-hidden="true"></span></button></h3>
+        <div class="card-body">
+          <div class="row" id="mic-row"><span class="mdot" id="mic-dot"></span>
+            <span class="grow"><span>Microphone: </span><span id="mic-text">—</span></span>
+            <span class="mlevel"><span class="fill" id="mic-level"></span></span></div>
+          <div class="row"><label class="lab" for="mic-select">Mic</label>
+            <select id="mic-select" class="grow" disabled></select></div>
+          <div class="row"><label class="lab" for="mic-volume">Mic volume</label>
+            <input type="range" id="mic-volume" min="0" max="100" step="1" disabled>
+            <span class="val" id="mic-volume-val">—</span></div>
+          <div class="hint" id="mic-volume-note" hidden></div>
+          <div class="row"><label class="lab" for="speakers-select">Speakers</label>
+            <select id="speakers-select" class="grow" disabled></select></div>
+          <div class="row"><label class="lab" for="speakers-volume">Speaker volume</label>
+            <input type="range" id="speakers-volume" min="0" max="100" step="1" disabled>
+            <span class="val" id="speakers-volume-val">—</span></div>
+          <div class="row wraps"><span class="pair">Mute mic
+            <button type="button" id="mute-switch" class="switch" role="switch" aria-checked="false" aria-label="Mute mic" disabled><span class="knob"></span></button></span>
+            <span class="pair" title="Replies are only written">Mute voice
+            <button type="button" id="voice-switch" class="switch" role="switch" aria-checked="false" aria-label="Mute voice (replies are only written)" disabled><span class="knob"></span></button></span>
+            <span class="grow" id="audio-status"></span>
+            <button type="button" class="quiet" id="restart-audio" disabled>Restart audio</button></div>
+          <div class="hint" id="tray-note" hidden>This needs the tray app.</div>
+        </div>
+      </section>
+      <section class="card" data-card="avatar">
+        <h3><button type="button" class="card-head" aria-expanded="true"><span class="card-name">Avatar</span><span class="card-sum"></span><span class="arrow" aria-hidden="true"></span></button></h3>
+        <div class="card-body">
+          <div class="row wraps"><span class="lab">Avatar file</span><span class="grow line" id="avatar-name"></span>
+            <button type="button" id="avatar-choose">Choose a VRM file…</button><button type="button" class="quiet" id="avatar-saved">Saved avatars…</button>
+            <input type="file" id="avatar-pick" accept=".vrm" hidden></div>
+          <div class="row" id="avatar-sending" hidden><progress class="grow" id="avatar-progress" max="100" value="0" aria-label="Sending the avatar"></progress>
+            <span class="val" id="avatar-percent"></span><button type="button" class="quiet" id="avatar-cancel">Cancel</button></div>
+          <div class="err" id="avatar-error" role="status" hidden></div>
+          <div class="row wraps"><span class="lab">Default view</span><span class="grow hint">Drag her, or scroll on her to zoom, then save.</span>
+            <button type="button" id="view-save" disabled>Save this view</button><button type="button" class="quiet" id="view-reset">Reset</button></div>
+          <div class="row"><label class="lab" for="idle">Idle movement</label><input type="range" id="idle" min="0" max="100" step="1"><span class="val" id="idle-val"></span></div>
+          <div class="row"><label class="lab" for="mouth">Mouth opening</label><input type="range" id="mouth" min="50" max="300" step="10"><span class="val" id="mouth-val"></span></div>
+        </div>
+      </section>
+      <section class="card" data-card="backups">
+        <h3><button type="button" class="card-head" aria-expanded="true"><span class="card-name">Backups</span><span class="card-sum"></span><span class="arrow" aria-hidden="true"></span></button></h3>
+        <div class="card-body">
+          <div class="row"><span class="grow" id="backup-last">—</span>
+            <button type="button" id="backup-now">Back up now</button></div>
+          <div class="hint" id="backup-where"></div>
+          <div class="row"><span class="grow">Automatic backups</span>
+            <button type="button" id="backup-auto" class="switch" role="switch" aria-checked="false" aria-label="Automatic backups"><span class="knob"></span></button></div>
+          <div class="row wraps"><label for="backup-time">Time</label>
+            <input type="time" id="backup-time" value="03:30">
+            <label for="backup-keep">Keep</label>
+            <input type="number" id="backup-keep" min="3" max="60" value="14">
+            <span class="grow"></span>
+            <button type="button" class="quiet" id="backup-restore">Restore…</button></div>
+          <div class="hint" id="backup-next"></div>
+          <div class="err" id="backup-error" hidden></div>
+        </div>
+      </section>
+      <section class="card" data-card="weather">
+        <h3><button type="button" class="card-head" aria-expanded="true"><span class="card-name">Weather</span><span class="card-sum"></span><span class="arrow" aria-hidden="true"></span></button></h3>
+        <div class="card-body">
+          <div class="row"><span class="grow" id="weather-home">Home: not set</span>
+            <button type="button" class="quiet" data-popup="home">Change…</button></div>
+          <div class="row"><span class="lab">Temperature</span><label><input type="radio" name="temperature" value="f"> °F</label>
+            <label><input type="radio" name="temperature" value="c"> °C</label></div>
+          <div class="row"><span class="lab">Wind speed</span><label><input type="radio" name="wind" value="mph"> mph</label>
+            <label><input type="radio" name="wind" value="kmh"> km/h</label></div>
+          <div class="err" id="weather-error" hidden></div>
+        </div>
+      </section>
+      <section class="card" data-card="colors">
+        <h3><button type="button" class="card-head" aria-expanded="true"><span class="card-name">Colors</span><span class="card-sum"></span><span class="arrow" aria-hidden="true"></span></button></h3>
+        <div class="card-body">
+          <div class="row" id="colors-small"><span class="grow">Menu and title bar</span>
+            <span class="swatches"><i data-swatch="menu"></i><i data-swatch="top"></i><i data-swatch="bottom"></i></span>
+            <button type="button" class="quiet" data-popup="colors" aria-label="Change the colors">Change…</button></div>
+          <div id="colors-full" hidden></div>
+        </div>
+      </section>
+      <section class="card" data-card="voice">
+        <h3><button type="button" class="card-head" aria-expanded="true"><span class="card-name">Voice</span><span class="card-sum"></span><span class="arrow" aria-hidden="true"></span></button></h3>
+        <div class="card-body">
+          <div class="row"><label><input type="radio" name="voice" value="sovits"> GPT-SoVITS</label>
+            <label><input type="radio" name="voice" value="piper"> Piper</label></div>
+          <div class="row"><label class="lab" for="voice-speed">Speed</label>
+            <input type="range" id="voice-speed" min="0.7" max="1.3" step="0.05" value="0.9">
+            <span class="val" id="voice-speed-val">0.90</span></div>
+          <div class="err" id="voice-error" hidden></div>
+        </div>
+      </section>
+      <section class="card" data-card="system">
+        <h3><button type="button" class="card-head" aria-expanded="true"><span class="card-name">System</span><span class="card-sum"></span><span class="arrow" aria-hidden="true"></span></button></h3>
+        <div class="card-body">
+          <div class="row"><span class="sdot" id="services-dot"></span><span class="grow line" id="services-line">—</span>
+            <button type="button" class="quiet" data-popup="services" aria-label="Service details">Details…</button></div>
+          <div class="row"><span class="sdot" id="connection-dot"></span><span class="grow line" id="connection-line">—</span>
+            <button type="button" class="quiet" data-popup="connection" aria-label="Change the connection">Change…</button></div>
+          <div class="row"><span class="sdot" id="devices-dot"></span><span class="grow line" id="devices-line">—</span>
+            <button type="button" class="quiet" data-popup="devices" aria-label="Manage devices and keys">Manage…</button></div>
+        </div>
+      </section>
+      </div>
+      <dialog id="popup-restore" class="popup" aria-label="Restore a backup">
+        <h2>Restore a backup</h2>
+        <div class="backuplist" id="backup-list"></div>
+        <div class="restorepanel" id="restore-panel" hidden>
+          <div id="restore-which"></div>
+          <div id="restore-now"></div>
+          <div class="warn" id="restore-lost"></div>
+          <div id="restore-forget" class="hint">Anything you asked her to forget stays forgotten.</div>
+          <div id="restore-safety" class="hint">A backup of her memory as it is now is made first, so you can undo this.</div>
+          <div class="row"><button type="button" id="restore-cancel">Cancel</button>
+            <button type="button" id="restore-confirm" disabled>Replace her memory</button></div>
+        </div>
+        <div class="hint" id="restore-status" hidden></div>
+        <div class="err" id="restore-error" hidden></div>
+        <div class="row"><span class="grow"></span><button type="button" class="quiet" data-close>Close</button></div>
+      </dialog>
+      <dialog id="popup-connection" class="popup" aria-label="Connection">
+        <h2>Connection</h2>
+        <div class="row"><label><input type="radio" name="server-mode" value="auto" disabled> Automatic</label>
+          <label><input type="radio" name="server-mode" value="local" disabled> Local</label>
+          <label><input type="radio" name="server-mode" value="remote" disabled> Remote (Tailscale)</label></div>
+        <div class="row"><label for="server-local" class="addrlabel">Local</label>
+          <input type="text" id="server-local" class="grow" maxlength="253" placeholder="mindForge.local or an IP address" disabled>
+          <button type="button" id="find-local" disabled>Find</button></div>
+        <div class="places" id="found-local"></div>
+        <div class="row"><label for="server-remote" class="addrlabel">Remote</label>
+          <input type="text" id="server-remote" class="grow" maxlength="253" placeholder="Tailscale IP address" disabled>
+          <button type="button" id="find-remote" disabled>Find</button></div>
+        <div class="places" id="found-remote"></div>
+        <div class="row"><span class="grow" id="server-status">—</span>
+          <button type="button" id="server-save" disabled>Save</button></div>
+        <div class="hint">Automatic uses Local when it answers, otherwise Remote. A switch starts a new conversation.</div>
+        <div class="err" id="server-error" hidden></div>
+        <div class="row"><span class="grow"></span><button type="button" class="quiet" data-close>Close</button></div>
+      </dialog>
+      <dialog id="popup-devices" class="popup" aria-label="Devices and keys">
+        <h2>Devices and keys</h2>
+        <div class="devicelist" id="device-list"></div>
+        <div class="hint" id="device-note" hidden></div>
+        <div class="row"><span class="grow" id="refused-line">—</span>
+          <button type="button" id="refused-more" hidden>Details</button></div>
+        <div class="devicelist" id="refused-list" hidden></div>
+        <div class="err" id="device-error" hidden></div>
+        <div class="row"><span class="grow"></span><button type="button" class="quiet" data-close>Close</button></div>
+      </dialog>
+      <dialog id="popup-services" class="popup" aria-label="Services">
+        <h2>Services</h2>
+        <div class="row svc" data-svc="model"><span class="sdot"></span><span class="grow">Model</span><span class="detail" data-detail="model">—</span></div>
+        <div class="row svc" data-svc="voice"><span class="sdot"></span><span class="grow">Voice server</span>
+          <button type="button" id="restart-voice">Restart</button></div>
+        <div class="row svc" data-svc="embed"><span class="sdot"></span><span class="grow">Embedding</span><span class="detail" data-detail="embed">—</span></div>
+        <div class="row svc" data-svc="database"><span class="sdot"></span><span class="grow">Database</span><span class="detail" data-detail="database">—</span></div>
+        <div class="row svc" data-svc="voiceid"><span class="sdot"></span><span class="grow">Voice ID</span><span class="detail" data-detail="voiceid">—</span></div>
+        <div class="err" id="svc-error" hidden></div>
+        <div class="row"><span class="grow"></span><button type="button" class="quiet" data-close>Close</button></div>
+      </dialog>
+      <dialog id="popup-avatars" class="popup" aria-label="Saved avatars">
+        <h2>Saved avatars</h2>
+        <div id="avatar-list"></div>
+        <div class="err" id="avatars-error" role="status" hidden></div>
+        <div class="row"><span class="grow"></span><button type="button" class="quiet" data-close>Close</button></div>
+      </dialog>
+      <dialog id="popup-colors" class="popup" aria-label="Colors">
+        <h2>Colors</h2>
+        <div id="colors-popup"><div class="color-tools" id="color-tools">
+          <canvas id="color-wheel" width="280" height="280" tabindex="0" role="slider" aria-label="Color wheel: left and right for the color, up and down for its strength" aria-valuemin="0" aria-valuemax="360" aria-valuenow="0"></canvas>
+          <div class="col">
+            <div class="row wraps"><span>Title bar</span><span class="seg"><button type="button" data-bar="gradient">Gradient</button><button type="button" data-bar="solid">Solid</button></span>
+              <span class="grow"></span><button type="button" class="quiet" id="colors-reset">Reset</button></div>
+            <div class="picks"><button type="button" data-color="menu"><i></i><span>Menu</span></button><button type="button" data-color="top"><i></i><span>Bar, top</span></button><button type="button" data-color="bottom"><i></i><span>Bar, bottom</span></button></div>
+            <div class="row"><label for="color-light">Brightness</label><input type="range" id="color-light" min="0" max="100" step="1"></div>
+            <div class="picks" id="color-sets"></div>
+            <div class="err" id="colors-error" hidden></div>
+          </div></div></div>
+        <div class="row"><span class="grow"></span><button type="button" class="quiet" data-close>Close</button></div>
+      </dialog>
+      <dialog id="popup-home" class="popup" aria-label="Home town">
+        <h2>Home town</h2>
+        <div class="row"><input type="text" id="place-q" maxlength="100" placeholder="Search for a town" aria-label="Town">
+          <button type="button" id="place-search">Search</button></div>
+        <div class="places" id="place-results"></div>
+        <div class="err" id="place-error" hidden></div>
+        <div class="row"><span class="grow"></span><button type="button" class="quiet" data-close>Close</button></div>
+      </dialog>
+    </div></section>
+  </div>
+  <aside class="side" id="side">
+    <div class="edge" id="side-edge" role="separator" aria-orientation="vertical" aria-label="Width of Friday's panel" tabindex="0" title="Drag to resize. Double-click for the standard size."></div>
+    <div class="name">FRIDAY</div>
+    <div class="avatar-box" id="avatar-box">
+      <canvas id="avatar"></canvas>
+      <div class="avatar-loading" id="avatar-loading"><div class="label">Loading Friday…</div><div class="bar"><div class="fill" id="avatar-fill"></div></div><div class="pct" id="avatar-pct"></div></div>
+    </div>
+    <div class="light" id="light"><span class="dot"></span><span class="word">idle</span><span class="hush" hidden>voice muted</span></div>
+    <div class="speaker" id="speaker"></div>
+    <div class="minds" id="minds" aria-live="off">
+      <div class="mind" data-mind="memory" title="Whether she took anything from her memory for this answer"><span class="dot"></span><b>Memory</b><span class="word">not used</span></div>
+      <div class="mind" data-mind="conscience" title="Her own check of her last answer. It can be wrong too."><span class="dot"></span><b>Conscience</b><span class="word">–</span></div>
+    </div>
+  </aside>
+  <section class="qwen" id="qwen" aria-label="Qwen Code" inert>
+    <div class="qwen-in">
+      <div class="qwen-head"><b>Qwen Code</b><span class="grow"></span>
+        <span class="qwen-working" data-qwen="working" hidden><span class="dot"></span>working</span>
+        <button type="button" data-qwen="close" aria-label="Close Qwen Code. Its work carries on." title="Close. Its work carries on.">✕</button></div>
+      <div class="qwen-note" data-qwen="note"><span>What you type here can end up on public websites or in your public repository, so leave out passwords.</span>
+        <button type="button" data-qwen="note-ok">OK</button></div>
+      <div class="qwen-body">
+        <div class="qwen-screen" data-qwen="screen"></div>
+        <div class="qwen-cover" data-qwen="cover"><div data-qwen="text" role="status"></div>
+          <div class="qwen-choices" data-qwen="choices" hidden><button type="button" data-qwen="new">New session</button>
+            <button type="button" data-qwen="continue">Continue the last one</button></div>
+          <button type="button" data-qwen="again" hidden>Try again</button></div>
+      </div>
+    </div>
+  </section>
+</div>
+<script src="vendor/highlight.min.js"></script>
+<script src="store.js"></script>
+<script src="status.js"></script>
+<script src="code.js"></script>
+<script src="mind.js"></script>
+<script src="files.js"></script>
+<script src="chat.js"></script>
+<script src="panel.js"></script>
+<script src="settings/cards.js"></script>
+<script src="settings/popup.js"></script>
+<script src="settings/sound.js"></script>
+<script src="settings/weather.js"></script>
+<script src="settings/colors.js"></script>
+<script src="settings/avatar-card.js"></script>
+<script src="settings/voice.js"></script>
+<script src="settings/system.js"></script>
+<script src="settings/connection.js"></script>
+<script src="settings/devices.js"></script>
+<script src="settings/backups.js"></script>
+<script src="settings.js"></script>
+<script src="vendor/xterm/xterm.js"></script>
+<script src="vendor/xterm/addon-fit.js"></script>
+<script src="qwen.js"></script>
+<script src="app.js"></script>
+<script type="module" src="avatar.js" onerror="document.getElementById('avatar-box').hidden=true"></script>
+<script>
+setTimeout(function () {
+  if (!window.fridayAvatar) { var b = document.getElementById("avatar-box"); if (b) b.hidden = true; }
+}, 30000);
+</script>
+</body>
+</html>

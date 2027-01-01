@@ -1,4 +1,8 @@
-const SERVER_URL = "ws://localhost:8000/ws/session";
+// Derived from the page's own origin rather than hardcoded, since this page
+// is served directly by the backend it talks to — whatever host/protocol
+// loaded the page is the right one to connect the WebSocket to.
+const WS_PROTOCOL = window.location.protocol === "https:" ? "wss:" : "ws:";
+const SERVER_URL = `${WS_PROTOCOL}//${window.location.host}/ws/session?client=browser`;
 const SAMPLE_RATE = 16000;
 
 const statusEl = document.getElementById("status");
@@ -12,6 +16,8 @@ let scriptNode = null;
 let micStream = null;
 let recordedSamples = [];
 let playbackContext = null;
+// Rate of the audio that follows the latest response_text (32kHz voice server, 16kHz Piper).
+let playbackSampleRate = SAMPLE_RATE;
 let nextPlaybackTime = 0;
 let recordingToken = 0;
 
@@ -49,8 +55,10 @@ function connect() {
 function handleServerMessage(message) {
   if (message.type === "transcript") {
     transcriptEl.textContent = message.text;
+    responseEl.textContent = "";
   } else if (message.type === "response_text") {
-    responseEl.textContent = message.text;
+    responseEl.textContent += (responseEl.textContent ? " " : "") + message.text;
+    playbackSampleRate = message.sample_rate ?? SAMPLE_RATE;
   } else if (message.type === "error") {
     responseEl.textContent = `Error: ${message.message}`;
   }
@@ -58,7 +66,8 @@ function handleServerMessage(message) {
 
 function playAudioChunk(arrayBuffer) {
   if (playbackContext === null) {
-    playbackContext = new AudioContext({ sampleRate: SAMPLE_RATE });
+    // The device's own rate: Web Audio resamples each buffer from its sentence's rate.
+    playbackContext = new AudioContext();
     nextPlaybackTime = playbackContext.currentTime;
   }
   const int16 = new Int16Array(arrayBuffer);
@@ -66,7 +75,7 @@ function playAudioChunk(arrayBuffer) {
   for (let i = 0; i < int16.length; i++) {
     float32[i] = int16[i] / 0x8000;
   }
-  const buffer = playbackContext.createBuffer(1, float32.length, SAMPLE_RATE);
+  const buffer = playbackContext.createBuffer(1, float32.length, playbackSampleRate);
   buffer.copyToChannel(float32, 0);
   const source = playbackContext.createBufferSource();
   source.buffer = buffer;
