@@ -45,7 +45,7 @@ from app.filetext import file_block, given_whole, looked_up
 from app.guests import GuestTracker
 from app.llm import LlmInterrupted, LlmRefused, LlmUnavailable, ToolCall
 from app.looking import (
-    LOOK_ON_SECONDS, apart_from_questions, asks_for_change, asks_on, changes_something, looks, names_a_file, names_a_picture, points_back,
+    LOOK_ON_SECONDS, STUB, apart_from_questions, asks_for_change, asks_on, changes_something, looks, names_a_file, names_a_picture, points_back,
     without_pictures,
 )
 from app.conscience import Conscience
@@ -59,6 +59,7 @@ from app.memory.corrections import (
     CorrectionOutcome,
     describe,
     drop_exchanges_mentioning,
+    is_bare_remember,
     wants_correction,
 )
 from app.memory.corrector import CORRECTION_TIMEOUT_SECONDS, RECENT_EXCHANGES
@@ -3148,6 +3149,9 @@ async def _handle_utterance(
         # draft could not undo (the session never drafts one; this is a backstop).
         correcting = corrector is not None and recorder is not None and on_commit is None \
             and wants_correction(transcript) and not looked_at
+        recent = _recent_for_corrector(history, identity.speaker_id) if correcting else []
+        if recent and recent[-1]["content"] == STUB and is_bare_remember(transcript):
+            correcting = False  # only that there was an answer about a file could be kept; CANT_LOOK_NOTE has her ask for words
         refused_note = None
         if correcting and identity.tier not in (STRONG, GUEST):
             # Only a sure voice (or a guest, for their own memories) changes memory.
@@ -3157,7 +3161,7 @@ async def _handle_utterance(
         if correcting:
             outcome = await _run_correction(
                 corrector, recorder, identity, transcript,
-                _recent_for_corrector(history, identity.speaker_id),
+                recent,
             )
             if (outcome.changed or outcome.failed) and gate is not None:
                 gate.forget_cached()

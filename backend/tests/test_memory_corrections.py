@@ -422,3 +422,13 @@ def test_forgetting_drops_only_the_askers_own_exchanges():
             h.append(m)
     drop_exchanges_mentioning(h, ("Apollo",), theirs=lambda m: m.speaker_id == 3)
     assert [m.speaker_id for m in h] == [1, 1]
+
+
+@pytest.mark.parametrize("words, bare", [
+    ("Remember that.", True), ("Friday, please remember this!", True), ("Can you remember that for me?", True),
+    ("Okay, remember that, please.", True), ("Don't forget that.", True),
+    ("Remember that I like tea.", False), ("Remember this: the code is four.", False), ("Forget that.", False),
+    ("Don't remember that.", False), ("Do you remember that?", False)])
+def test_remember_that_with_nothing_of_its_own(words, bare):
+    from app.memory.corrections import is_bare_remember
+    assert is_bare_remember(words) is bare

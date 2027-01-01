@@ -315,7 +315,7 @@ def test_the_same_question_without_a_picture_still_works(shelf):
 def test_remember_that_after_a_picture_gives_the_corrector_no_picture_words(shelf):
     corrector = FakeCorrector(_outcome(remembered=("The warranty ends in May.",)))
     llm = ScriptedToolLlm([SAID_OF_IT], ["Okay."])
-    stt = ScriptedStt("What does it say?", "Remember that.")
+    stt = ScriptedStt("What does it say?", "Remember that my warranty ends in May.")
     with app(llm, shelf, stt=stt, corrector=corrector, archive=PictureArchive()).websocket_connect(TRAY) as ws:
         give(shelf)
         spoken(ws)
@@ -323,6 +323,18 @@ def test_remember_that_after_a_picture_gives_the_corrector_no_picture_words(shel
     recent = corrector.calls[0][3]
     assert [m["content"] for m in recent] == ["What does it say?", STUB]
     assert SAID_OF_IT not in str(llm.calls[1])
+
+
+def test_a_bare_remember_that_after_a_picture_files_nothing(shelf):
+    """The corrector would see only that there was an answer, and file a note about that."""
+    corrector = FakeCorrector(_outcome(remembered=("The user confirmed a summary.",)))
+    llm = ScriptedToolLlm([SAID_OF_IT], ["Yes to what?"], ["Tell me in words."])
+    stt = ScriptedStt("What does it say?", "Yes.", "Okay Friday, please remember that.")
+    with app(llm, shelf, stt=stt, corrector=corrector, archive=PictureArchive()).websocket_connect(TRAY) as ws:
+        give(shelf)
+        for _ in range(3):
+            spoken(ws)
+        assert corrector.calls == [] and CANT_LOOK_NOTE in system_of(llm.calls[2])
 
 
 def test_the_archive_is_told_which_turns_were_about_a_picture(shelf, clock):
