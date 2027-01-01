@@ -8,7 +8,7 @@ from urllib.parse import parse_qs, urlsplit
 from websockets.sync.client import connect
 
 import pairing
-from turn_outbox import CANCEL, END, TurnOutbox
+from turn_outbox import CALLED, CANCEL, END, TurnOutbox
 
 # The backend runs on Mindforge (the GPU host). FRIDAY_SERVER_URL overrides
 # this, e.g. ws://localhost:8000/ws/session for local development.
@@ -67,6 +67,8 @@ class FridayClient:
                 "pre_roll_bytes": outbox.pre_roll_bytes,
                 "pre_roll_voiced_seconds": outbox.pre_roll_voiced_seconds,
                 "mic": mic or "unknown",
+                "limit": round(outbox.limit),
+                **({"level": round(outbox.level)} if outbox.level else {}),
             }
         )
         threading.Thread(target=self._send_turn_audio, args=(outbox,), daemon=True).start()
@@ -146,6 +148,8 @@ class FridayClient:
                 frame = json.dumps({"type": "end_utterance", "turn_id": outbox.turn_id})
             elif item is CANCEL:
                 frame = json.dumps({"type": "turn_cancel", "turn_id": outbox.turn_id})
+            elif item is CALLED:
+                frame = json.dumps({"type": "called", "turn_id": outbox.turn_id})
             else:
                 frame = item
             try:

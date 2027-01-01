@@ -188,6 +188,7 @@ class FridayApp:
             on_event=lambda message: print(f"[{time.strftime('%H:%M:%S')}] {message}"),
             on_barge_in=self._on_barge_in,
             on_probe_ready=self._on_probe_ready,
+            on_called=self._on_called,
         )
 
     # -- where the backend is
@@ -592,7 +593,8 @@ class FridayApp:
     # holding its lock, so they never block: queue puts and a thread start.
 
     def _on_turn_start(self, turn_id: int, follow_up: bool, pre_roll: bytes, pre_roll_voiced_seconds: float) -> None:
-        outbox = TurnOutbox(turn_id, follow_up, len(pre_roll), pre_roll_voiced_seconds)
+        outbox = TurnOutbox(turn_id, follow_up, len(pre_roll), pre_roll_voiced_seconds,
+                            self._listener.turn_limit, self._listener.room.level)
         if pre_roll:
             outbox.put_audio(pre_roll)  # the first pre_roll_bytes of the stream
         with self._outboxes_lock:
@@ -605,6 +607,12 @@ class FridayApp:
         outbox = self._outbox(turn_id)
         if outbox is not None:
             outbox.put_audio(chunk)
+
+    def _on_called(self, turn_id: int) -> None:
+        """Her name was said during a follow-up: maybe by somebody new."""
+        outbox = self._outbox(turn_id)
+        if outbox is not None:
+            outbox.put_called()  # in its place among the audio: a barge-in's turn goes out later
 
     def _on_turn_end_local(self, turn_id: int, send: bool) -> None:
         outbox = self._outbox(turn_id)
@@ -810,6 +818,7 @@ class FridayApp:
             # A probe still waiting can't be answered now: carry on as if
             # it had no words, so the leftover audio isn't stuck paused.
             self._settle_barge_in("resume", from_backend=False)
+            self._listener.set_draining(True)
             self._set_playing(False)
             with self._barge_lock:
                 stopped = self._barge == "confirmed"
@@ -834,6 +843,7 @@ class FridayApp:
             except Exception as exc:  # noqa: BLE001 - a broken device mustn't block listening
                 print(f"Speaker error ({exc})")
                 speaker_failed = True
+            self._listener.set_draining(False)
         if answered or written:
             self._publish({"type": "reply_end", "cut_off": stopped, "written": written, "tools": tools})
         if self._client is client:
@@ -889,13 +899,15 @@ class FridayApp:
 
     def _on_barge_in(self) -> None:
         """The user started talking over her: pause until the backend says
-        whether it was words."""
+        whether it was words. With a TV on it is mostly the TV, so then she
+        talks on until the backend knows the voice."""
         with self._barge_lock:
             self._barge_seq += 1  # counts every call, to stay in step with the listener
             if self._player is None or self._barge == "confirmed":
                 return
             self._barge = "pending"
-            self._player.pause()
+            if not self._listener.barge_in_waits:
+                self._player.pause()
 
     def _on_probe_ready(self, audio_bytes: bytes) -> None:
         with self._barge_lock:
@@ -905,7 +917,9 @@ class FridayApp:
             client = self._client
         try:
             client.send_message(
-                {"type": "maybe_interrupt", "audio": base64.b64encode(audio_bytes).decode("ascii")}
+                {"type": "maybe_interrupt", "audio": base64.b64encode(audio_bytes).decode("ascii"),
+                 "limit": round(self._listener.turn_limit), "called": self._listener.barge_in_called,
+                 **({"level": round(self._listener.room.level)} if self._listener.room.level else {})}
             )
         except Exception as exc:  # noqa: BLE001 - no answer will come; carry on talking
             print(f"Could not send barge-in probe ({exc}); carrying on")

@@ -32,3 +32,31 @@ def test_score_delegates_to_openwakeword_prediction(mock_model_cls):
     called_samples = mock_model.predict.call_args[0][0]
     assert isinstance(called_samples, np.ndarray)
     assert called_samples.dtype == np.int16
+
+
+def test_the_name_that_started_a_turn_does_not_stop_her_reply():
+    """With the real model, which goes on hearing a name for a moment after it."""
+    import wave
+
+    from wake_listener import WakeWordListener
+
+    with wave.open(os.path.join(os.path.dirname(__file__), "data", "hey_friday.wav")) as clip:  # synthesized
+        name = np.frombuffer(clip.readframes(clip.getnframes()), dtype=np.int16)
+    model = OpenWakeWordModel(os.path.join("models", "hey_friday.onnx"), "hey_friday")
+    barged = []
+    listener = WakeWordListener(wake_models=[model], on_turn_start=lambda *a: None, on_turn_audio=lambda *a: None,
+                                on_turn_end_local=lambda *a: None, on_barge_in=lambda: barged.append(1))
+    chunks = [name[i:i + 1280].tobytes() for i in range(0, len(name) - 1280, 1280)]
+    rng = np.random.default_rng(1)
+    quiet = [rng.normal(0, 50, 1280).astype(np.int16).tobytes() for _ in range(25)]
+    for chunk in [*quiet, *chunks, *quiet[:3]]:
+        listener.process_chunk(chunk)
+    assert listener.state == "recording"
+    listener.turn_ended(1, dropped=False)
+    listener.set_playing(True)
+    for chunk in quiet:
+        listener.process_chunk(chunk)
+    assert not barged
+    for chunk in [*chunks, *quiet[:3]]:  # said again over the reply, it does
+        listener.process_chunk(chunk)
+    assert barged

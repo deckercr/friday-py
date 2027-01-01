@@ -6122,6 +6122,10 @@ def test_forced_tool_prefers_a_level_step_then_a_name():
     from app.server import forced_tool
     idle = SimpleNamespace(pending=None, pending_removal=None, level_changed_at=None)
     assert forced_tool("Call me Rick.", idle) == "set_my_name"
+    for words in ("What time is it?", "Hey Friday, what time is it?", "What's the time?", "Tell me the time.", "Friday, what time is it right now?"):
+        assert forced_tool(words, idle) == "current_time", words
+    for words in ("What time is it in Tokyo?", "What time is the game?", "What time does it open?", "It's time to go."):
+        assert forced_tool(words, idle) is None, words
     assert forced_tool("Raise my strong level to 52%.", idle) == "propose_match_level"
     assert forced_tool("What's the weather?", idle) is None
 
@@ -6562,6 +6566,29 @@ def test_her_memory_light_counts_only_what_this_turn_looked_up(found, facts):
 @pytest.mark.parametrize("words,last,tool", [
     # Said by the user on 2026-12-28; half of these ran nothing when it was left to the model.
     ("Hey Friday, open Qwen Code", "", "open_qwen_code"),
+    ("Can you start a new session in Qwen Code?", "", "new_qwen_session"),
+    ("Should I start a new session in Qwen Code?", "", None), ("Do I need to start a new session in Qwen Code?", "", None),
+    ("Do you think I need a new Qwen Code session?", "", None), ("Would it help to open a fresh session?", "Qwen Code is open.", None),
+    ("Should we open Qwen Code?", "", None), ("Would you start a new session in Qwen Code?", "", "new_qwen_session"),
+    ("Never mind that job. Start a new Qwen Code session.", "", "new_qwen_session"),
+    ("Yes, start a new one.", "It's done. Keep the session going unless you want a clean slate.", "new_qwen_session"),
+    ("Yes.", "It's finished, so starting a new session keeps things tidy. Want me to start one?", "new_qwen_session"), ("No.", "It's finished, so starting a new session keeps things tidy. Want me to start one?", None), ("No, don't start a new one.", "It's finished, so starting a new session keeps things tidy. Want me to start one?", None),
+    ("Yes.", "You could start a new session. Want me to open it?", None), ("Yes.", "Should I start a new session or keep this one?", None),
+    ("Start a new one.", "Your list is finished.", None), ("Yes.", "Want me to start one?", None),
+    ("Open a fresh Qwen Code session.", "", "new_qwen_session"),
+    ("Give me a clean new session in Qwen Code.", "", "new_qwen_session"),
+    ("Start another one.", "Qwen Code is open.", "new_qwen_session"),
+    ("Open a new file in Qwen Code.", "", None),
+    ("Create a new folder in Qwen Code.", "", None),
+    ("Make a new test for the session.", "Qwen Code is open.", None),
+    ("Create a new Qwen Code file.", "", None),
+    ("Start a new session.", "Qwen Code is open.", "new_qwen_session"),
+    ("Stop it and start a new Qwen Code session.", "", "new_qwen_session"),
+    ("Yes.", "Qwen Code is still working. Should I stop it and start a new session?", "new_qwen_session"),
+    ("No.", "Qwen Code is still working. Should I stop it and start a new session?", None),
+    ("Did you start a new session in Qwen Code?", "", None),
+    ("Don't start a new Qwen Code session.", "", None),
+    ("Start a new timer.", "", None),
     ("Can you can you open up Qwen Code and continue the session?", "", "open_qwen_code"),
     ("A Friday, I don't actually see it. Can you please open up Qwen Code and continue the session?", "", "open_qwen_code"),
     ("Hey Friday, can you close Qwen Code while it's still running?", "", "close_qwen_code"),
@@ -6731,7 +6758,7 @@ async def _identify_once(voiceid):
 
     async def send_text(data):
         pass
-    me = SimpleNamespace(_voiceid=voiceid, socket=SimpleNamespace(send_text=send_text), _pieces_of=None, _pieces_task=None, _track=lambda t: t)
+    me = SimpleNamespace(_voiceid=voiceid, socket=SimpleNamespace(send_text=send_text), _pieces_of=None, _pieces_task=None, _track=lambda t: t, _limit=300.0)
     me._log_voice_pieces = lambda mic: cls._log_voice_pieces(me, mic)
     await cls._identify(me, b"\0\0" * 100, "mic", 7)
     if me._pieces_task is not None:

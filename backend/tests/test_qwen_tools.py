@@ -51,7 +51,7 @@ def test_a_typed_message_and_the_admins_voice_may_use_it():
 
 
 @pytest.mark.parametrize("ctx", [voice(2), voice(1, BETWEEN), ToolContext()])
-@pytest.mark.parametrize("name,args", [("ask_qwen_code", {"request": "x"}), ("open_qwen_code", {}), ("close_qwen_code", {}),
+@pytest.mark.parametrize("name,args", [("ask_qwen_code", {"request": "x"}), ("open_qwen_code", {}), ("close_qwen_code", {}), ("new_qwen_session", {}),
                                        ("stop_qwen_code", {}), ("qwen_code_status", {})])
 def test_nobody_else_may(ctx, name, args):
     gate, shown = Gate(DONE), []
@@ -68,6 +68,107 @@ def test_opening_and_closing():
     assert run(box(gate), "open_qwen_code", ctx, continue_last=True)[1] == "ok"
     assert run(box(gate), "close_qwen_code", ctx)[1] == "ok"
     assert gate.seen == [("/begin/new", ""), ("/begin/continue", "")] and shown == ["open", "open", "close"]
+
+
+def test_a_new_session_closes_the_old_one():
+    gate, shown, backed = Gate(DONE, {"ok": True, "started": True}), [], []
+    ctx = ToolContext(typed=True, window=shown.append, back=backed.append, asked="Start a new session")
+    text, status = run(box(gate), "new_qwen_session", ctx)
+    assert status == "ok" and gate.seen == [("/begin/fresh", "")] and shown == ["open"] and "qwen:new" in backed
+
+
+@pytest.mark.parametrize("asked,ended", [
+    ("Start a new session", False), ("No, don't stop it", False), (None, False),
+    ("Has it stopped? Start a new session.", False), ("Did you stop it? Start a new one.", False),
+    ("Stop it and start a new one", True), ("Should I stop it? Start a new session.", False),
+])
+def test_a_new_session_never_ends_work_unasked(asked, ended):
+    gate, truth = Gate(WORKING), pane()
+    text, status = run(box(gate), "new_qwen_session", ToolContext(typed=True, asked=asked, back=truth.back))
+    if ended:
+        assert status == "ok" and gate.seen == [("/stop", ""), ("/begin/fresh", "")]
+    else:
+        assert status == "error" and gate.seen == [] and "should I stop it" in text
+        assert truth.check("Qwen Code is still working on the clock.") is None
+        assert truth.check("I've started a new session.") == "work"
+
+
+def test_a_session_that_came_back_meanwhile_is_not_called_new():
+    for started in (False, True):
+        truth, tools = pane("new_qwen_session"), box(Gate(DONE, {"ok": True, "started": started}))
+        text, status = run(tools, "new_qwen_session", ToolContext(typed=True, back=truth.back, asked="Start a new session"))
+        assert status == "ok" and ("not a new one" in text) is not started
+        assert truth.check("I've started a new session.") == (None if started else "work")
+        assert "started" not in tools.get("new_qwen_session").note  # shown either way
+
+
+def test_never_mind_lets_the_job_go_only_before_an_order():
+    hers = "It's still working. Should I stop it and start a new session?"
+    for said, ended in (("Never mind that job. Start a new Qwen Code session.", True), ("Never mind that, start over with a new one", True),
+                        ("Never mind.", False), ("Start a new session. Never mind.", False), ("Never mind, don't start a new one.", False),
+                        ("Never stop it. Start a new session.", False)):
+        gate = Gate(WORKING, {"ok": True, "started": True})
+        status = run(box(gate), "new_qwen_session", ToolContext(typed=True, said=said, asked=f"{said} {hers}"))[1]
+        assert (status, bool(gate.seen)) == (("ok", True) if ended else ("error", False)), said
+
+
+def test_her_own_not_refuses_nothing():
+    gate = Gate(WORKING, {"ok": True, "started": True})
+    hers = "Qwen Code has not finished. Should I stop it and start a new session?"
+    assert run(box(gate), "new_qwen_session", ToolContext(typed=True, said="Yes.", asked="Yes. " + hers))[1] == "ok"
+    assert run(box(gate), "new_qwen_session", ToolContext(typed=True, said="No.", asked="No. " + hers))[1] == "error"
+
+
+def test_a_yes_to_her_question_stops_it():
+    gate = Gate()
+    hers = "Should I stop it?"
+    assert run(box(gate), "stop_qwen_code", ToolContext(typed=True, said="Yes.", asked="Yes. " + hers))[1] == "ok"
+    assert run(box(gate), "stop_qwen_code", ToolContext(typed=True, said=hers, asked=hers))[1] == "error"
+
+
+def test_a_report_from_the_session_before_is_not_kept():
+    work = QwenWork(request=lambda method, path, words="": (work.fresh(), DONE)[1])
+    work.report()
+    assert work.latest() is None
+
+
+def test_an_old_session_is_not_called_new():
+    backed = []
+    ctx = ToolContext(typed=True, back=backed.append)
+    assert "not a new one" in run(box(Gate()), "open_qwen_code", ctx)[0] and "qwen:new" not in backed
+    run(box(Gate(answer={"ok": True, "started": True})), "open_qwen_code", ctx)
+    assert "qwen:new" in backed
+
+
+def began():
+    truth = pane("new_qwen_session")
+    truth.back("qwen:new")
+    return truth
+
+
+@pytest.mark.parametrize("text", [
+    "I've started a new session.", "I've opened a fresh Qwen Code session.", "It's a clean slate.", "The new session is ready.", "You're starting fresh.",
+    "New session, clean slate.", "Done — fresh session.", "Clean slate.", "Okay, new Qwen Code session's open."])
+def test_a_new_session_is_claimed_only_when_there_is_one(text):
+    assert pane("open_qwen_code").check(text) == "work"
+    assert began().check(text) is None and pane("new_qwen_session").check(text) == "work"
+    assert pane("open_qwen_code").check("It's the same session, not a new one.") is None
+    assert pane("new_qwen_session").check("Qwen Code is open.") is None
+
+
+@pytest.mark.parametrize("text", [
+    "A new session is a good idea.", "Want me to start a fresh one?", "New sessions start empty.", "A clean slate would help.",
+    "New session, or keep this one?", "If you want a clean slate, say so."])
+def test_speaking_of_a_new_session_claims_none(text):
+    assert pane("qwen_code_status").check(text) is None
+
+
+def test_a_new_file_in_the_session_is_not_a_new_session():
+    truth = pane()
+    truth.back("qwen:worked")
+    assert truth.check("Qwen Code created a new file in the session.") is None
+    assert began().check("I've started a new Qwen Code session.") is None
+    assert pane("new_qwen_session").check("I've started a new job in Qwen Code.") == "work"
 
 
 def test_a_stopped_turn_passes_nothing_on():
@@ -124,7 +225,7 @@ def test_following_ends_with_the_work(monkeypatch):
 
 def test_only_lookups_can_be_forced():
     tools = box(Gate())
-    assert tools.lookups() == [] and len(tools.schemas(typed=True)) == 5
+    assert tools.lookups() == [] and len(tools.schemas(typed=True)) == 6
 
 
 @pytest.mark.parametrize("text", [
@@ -270,6 +371,7 @@ def test_everyone_counting_as_the_admin_is_not_enough():
 
 
 @pytest.mark.parametrize("asked,stops", [
+    ("Has it stopped?", False), ("Why did it stop?", False), ("Is it done? If not, stop it.", True), ("Is it done? Stop it.", True), ("Can you stop it?", True),
     ("Can you close Qwen Code while it's still running?", False), ("The endpoint is broken", False),
     ("Stop it.", True), ("Cancel that job", True), ("Never mind", True), ("end it", True), (None, True),
 ])
@@ -338,7 +440,7 @@ def test_a_word_elsewhere_excuses_no_claim(text):
 @pytest.mark.parametrize("text,tool", [
     ("Closing it now.", "close_qwen_code"), ("Opening Qwen Code now.", "open_qwen_code"), ("Opening it and picking up where it left off.", "open_qwen_code"),
     ("Let me close it.", "close_qwen_code"), ("I'll hand that to Qwen Code.", "ask_qwen_code"), ("Stopping it first, then closing the pane.", "close_qwen_code"),
-    ("Want me to close it?", None), ("If you like, I'll open it.", None), ("Open it with the Qwen button.", None),
+    ("Starting a new session now.", "new_qwen_session"), ("Want me to start a new session?", None), ("Want me to close it?", None), ("If you like, I'll open it.", None), ("Open it with the Qwen button.", None),
     ("I'll tell you when Qwen Code is done.", None), ("What should it work on?", None),
 ])
 def test_what_she_says_she_is_doing(text, tool):

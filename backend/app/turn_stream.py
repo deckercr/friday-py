@@ -79,7 +79,27 @@ class TurnStream:
         follow_up: bool,
         pre_roll_bytes: int = 0,
         pre_roll_voiced_seconds: float = 0.0,
+        limit: float = TURN_SILENCE_RMS,
+        level: float | None = None,
     ) -> None:
+        # What counts as speech, and how loud the person usually is: the client
+        # knows the room.
+        self.limit = limit
+        self.level = level
+        self.keep = None  # (audio) -> the parts that are for her
+        self.others = None  # (audio) -> which chunks those leave out as someone else's
+        # Whose voice it is (see voices.py): the pieces judged so far, whether
+        # she was called by name, and where the followed voice was last heard.
+        self.pieces: list = []
+        self.next_piece = 0
+        self.called = not follow_up
+        self.called_at = 0  # the chunk where she was called
+        self.joined = False
+        self._words = (None, None)
+        self.cut: int | None = None
+        # It began over her reply, and whether all it said so far was "stop".
+        self.interrupting = False
+        self.stop_said = False
         self.turn_id = turn_id
         self.follow_up = follow_up
         self.recorded_seconds = 0.0
@@ -130,7 +150,7 @@ class TurnStream:
         self.recorded_seconds += CHUNK_SECONDS
         self._chunks_since_partial += 1
         if not in_pre_roll:
-            if _rms(chunk) < TURN_SILENCE_RMS:
+            if _rms(chunk) < self.limit:
                 self._silence_seconds += CHUNK_SECONDS
                 self._voiced_run = 0
                 self._silent_run += 1
@@ -156,7 +176,25 @@ class TurnStream:
         return events
 
     def audio(self) -> bytes:
-        return bytes(self._received)
+        """What was said to her: all of it, unless others were heard too."""
+        return bytes(self._received) if self.keep is None else self.keep(bytes(self._received))
+
+    @property
+    def words(self) -> tuple:
+        """What a transcript must match to still be current: how much was said,
+        and which of it is for her (a piece judged since can take some away)."""
+        seen = (self.voiced_seconds, len(self.pieces), self.cut)
+        if self._words[0] != seen:
+            left_out = None if self.others is None else self.others(bytes(self._received))
+            self._words = (seen, (self.voiced_seconds, self.cut, left_out))
+        return self._words[1]
+
+    @property
+    def chunks(self) -> int:
+        return self._consumed // CHUNK_BYTES
+
+    def piece(self, start: int, count: int) -> bytes:
+        return bytes(self._received[start * CHUNK_BYTES:(start + count) * CHUNK_BYTES])
 
     def has_enough_speech(self) -> bool:
         return self.voiced_seconds >= TURN_MIN_VOICED_SECONDS - _EPS

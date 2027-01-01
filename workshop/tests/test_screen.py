@@ -207,11 +207,11 @@ def ask_gate(gate, *requests):
 
 def test_friday_talks_to_the_box():
     gate, said = asking({"ok": True})
-    answers = ask_gate(gate, ("POST", "/begin/new", b""), ("POST", "/begin/continue", b""), ("POST", "/stop", b""),
+    answers = ask_gate(gate, ("POST", "/begin/new", b""), ("POST", "/begin/continue", b""), ("POST", "/stop", b""), ("POST", "/begin/fresh", b""),
                        ("POST", "/ask", "Größe".encode()), ("POST", "/begin/other", b""), ("GET", "/ask", b""),
                        ("POST", "/ask", b"x" * (screen.ASK_BYTES + 1)))
-    assert [a.status_code for a in answers] == [200, 200, 200, 200, 404, 404, 413]
-    assert said == [("begin", "new", b""), ("begin", "continue", b""), ("stop", b""), ("ask", "Größe".encode())]
+    assert [a.status_code for a in answers] == [200, 200, 200, 200, 200, 404, 404, 413]
+    assert said == [("begin", "new", b""), ("begin", "continue", b""), ("stop", b""), ("begin", "fresh", b""), ("ask", "Größe".encode())]
 
 
 @pytest.mark.parametrize("report,busy,state", [

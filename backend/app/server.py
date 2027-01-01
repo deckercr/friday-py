@@ -66,11 +66,17 @@ from app.truth import (
 from app.tools.clock import now_line
 from app.tools.levels import EXPIRES_SECONDS, Proposal
 from app.memory.voicelevels import DEFAULT_BETWEEN
+from app.voices import (
+    HER_NAME_FIRST, LEVEL_SHARE, NOT_THEIRS, PIECE_CHUNKS, STEP_CHUNKS, THEIRS, Piece, Voices, for_her, keep, only_stop,
+    others, over_her, wants_quiet,
+)
 from app.voiceid import PROVISIONAL_MATCH_SCORE, VoiceMatch, spoken_name
 from app.turn_stream import (
+    CHUNK_BYTES,
     CHUNK_SECONDS,
     PAUSE_CHUNKS,
     QUICK_SILENCE_SECONDS,
+    TURN_SILENCE_RMS,
     TURN_SILENCE_SECONDS,
     UNFINISHED_SILENCE_SECONDS,
     TurnStream,
@@ -99,7 +105,13 @@ RECALL_TIMEOUT_SECONDS = 0.3
 MIN_SPOKEN_WORDS = 4
 # A probe counts only text Whisper is sure is speech. Measured on the echo-cancelled
 # Yeti (2026-12-19): words scored 0.00-0.02, coughs and claps 0.27-0.79.
+# A turn that begins this soon after a voice stopped her came with that voice.
+AFTER_STOP_SECONDS = 10.0
+QUIET_AFTER_STOP_SECONDS = 1.0
+UNANSWERED = ("cancel", "replaced", "others", "stopped")
 PROBE_MAX_NO_SPEECH_PROB = 0.15
+# A short answer in a followed voice, maybe over other sound, need not be as clear.
+FOLLOWED_MAX_NO_SPEECH_PROB = 0.5
 # The client sends a 1 s barge-in probe; anything longer than this is refused.
 MAX_PROBE_BYTES = SAMPLE_RATE * 2 * 5
 # Ends a cut-off reply in the session history, so the model knows it wasn't heard out.
@@ -377,7 +389,9 @@ class _Draft:
     cancel: threading.Event
     text: str
     confirmed: asyncio.Future | None = None
+    words: object = None  # what of the stream it answers
     held: bool = False  # the client ended the turn: speech no longer cancels the draft
+    judged: asyncio.Event | None = None  # while the rest of the turn is judged, it may not commit
 
     @property
     def awaiting_confirmation(self) -> bool:
@@ -408,6 +422,8 @@ COUGH_TEXTS = frozenset({"thank you", "thanks"})
 # Scores only, never audio or words; for deciding whose voice a turn follows.
 LOG_VOICE_PIECES = os.environ.get("FRIDAY_LOG_VOICE_PIECES") == "1"
 PIECES_WAIT_SECONDS = 6.0
+# A follow-up with this much speech, none of it a followed voice's, is dropped.
+OTHERS_AFTER_SECONDS = 1.2
 NAME_CALL = re.compile(r"\bfriday\b", re.I)
 
 
@@ -530,14 +546,14 @@ class _Session:
         # no voiced audio has arrived since. Also the reply drafted from it, if
         # any, and when the stream's last voiced audio arrived.
         self._speculation: asyncio.Task | None = None
-        self._speculation_voiced = 0.0
+        self._speculation_words = None
         # The last speculation started, current or not: only one runs at a
         # time, since they share the final STT model with the turns.
         self._speculating: asyncio.Task | None = None
         # The same for the fast speculation (partial model): a draft may start
         # from its text but commits only once the accurate one confirms it.
         self._fast: asyncio.Task | None = None
-        self._fast_voiced = 0.0
+        self._fast_words = None
         self._fast_running: asyncio.Task | None = None
         # Each kind's last finished result while it was current, as
         # (stream, voiced seconds at its start, text or None if it failed).
@@ -569,6 +585,15 @@ class _Session:
         self._voiceprints = voiceprints
         self._guests = GuestTracker()
         self._identifies: set[asyncio.Task] = set()
+        # Whose voices this talk follows; None without a voice ID that can say.
+        self._voices = Voices(voiceid) if hasattr(voiceid, "embed") and hasattr(voiceid, "scores") else None
+        if self._voices is not None and enrolment is not None:
+            enrolment.on_learned = self._voices.follow  # introduced: no need to call her first
+        self._judging: asyncio.Task | None = None
+        # When a voice last stopped her reply, and whether it only said "stop".
+        self._stopped_at: float | None = None
+        self._stop_said = False
+        self._limit: float = TURN_SILENCE_RMS  # the open or last streamed turn's
         self._pieces_of: tuple[int, bytes] | None = None  # see LOG_VOICE_PIECES
         self._pieces_task: asyncio.Task | None = None
 
@@ -597,7 +622,8 @@ class _Session:
             identify = asyncio.create_task(self._identify(raw_audio, mic, turn_id))
             self._identifies.add(identify)
             identify.add_done_callback(self._identifies.discard)
-            identify.add_done_callback(self._note_voice)
+            noisy = self._limit > TURN_SILENCE_RMS  # this turn's room; the task may outlive it
+            identify.add_done_callback(lambda task: self._note_voice(task, noisy))
 
         async def run() -> None:
             try:
@@ -638,18 +664,22 @@ class _Session:
         self._task = self._track(asyncio.create_task(run()))
         return cancel
 
-    def _note_voice(self, task: asyncio.Task) -> None:
+    def _note_voice(self, task: asyncio.Task, noisy: bool = False) -> None:
         """Remember a finished turn's scored voice for a later too-short
         confirmation. Never raises."""
         try:
-            self._voice_session.note_voice(_finished_voice(task))
+            match = _finished_voice(task)
+            self._voice_session.note_voice(match)
+            if self._voices is not None:
+                self._voices.learn(match, noisy)
         except Exception:
             logger.exception("Failed to note the turn's voice")
 
     async def _identify(self, raw_audio: bytes, mic: str, turn_id: int | None) -> VoiceMatch | None:
         """Who the turn sounded like: tell the window and log it. Never raises."""
         try:
-            match = await asyncio.to_thread(self._voiceid.identify, raw_audio, mic)
+            limit = (self._limit,) if turn_id is not None and self._limit > TURN_SILENCE_RMS else ()
+            match = await asyncio.to_thread(self._voiceid.identify, raw_audio, mic, *limit)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -761,20 +791,50 @@ class _Session:
         if self._turn_running() and self._cancel is not None:
             self._cancel.set()
 
-    async def probe(self, audio_b64) -> None:
+    async def _judge_probe(self, raw: bytes, parsed: dict) -> list[Piece] | None:
+        """Whose voice is over her reply; None when nobody in particular is followed."""
+        if self._voices is None or not len(self._voices) or self._enrolling():
+            return None
+        limit, level = _loudness(parsed)
+        pieces: list[Piece] = []
+        for start in range(0, max(len(raw) // CHUNK_BYTES - PIECE_CHUNKS, 0) + 1, STEP_CHUNKS):
+            piece = await asyncio.to_thread(
+                self._voices.judge, raw[start * CHUNK_BYTES:(start + PIECE_CHUNKS) * CHUNK_BYTES], start,
+                limit, level, self._mic)
+            if piece is not None:
+                pieces.append(piece)
+        return pieces
+
+    @staticmethod
+    def _may_interrupt(pieces: list[Piece] | None, text: str, parsed: dict) -> bool:
+        """A followed voice may, and anybody with her name or a loud "stop"."""
+        limit, level = _loudness(parsed)
+        if pieces is None or over_her(pieces, limit) or HER_NAME_FIRST.search(text):
+            return True
+        logger.info("barge-in probe: not a followed voice (best %.2f)", max((p.score for p in pieces), default=0.0))
+        return wants_quiet(text) and any(level is None or p.loud >= LEVEL_SHARE * level for p in pieces)
+
+    async def probe(self, audio_b64, parsed: dict | None = None) -> None:
         """Transcribe a barge-in probe; words confirm it (stopping the reply if it
         is still being made), anything else tells the client to resume."""
+        parsed = parsed or {}
         started = time.monotonic()
         confirmed = False
         try:
             raw = base64.b64decode(audio_b64, validate=True)
             if len(raw) > MAX_PROBE_BYTES:
                 raise ValueError(f"probe of {len(raw)} bytes is too long")
-            text = await asyncio.to_thread(
+            called = parsed.get("called") is True
+            pieces = None if called else await self._judge_probe(raw, parsed)
+            theirs = pieces is not None and over_her(pieces, _loudness(parsed)[0])
+            if pieces is not None:
+                raw = keep(raw, _loudness(parsed)[0], pieces)  # their words, not the TV's
+            text = "" if called else await asyncio.to_thread(
                 self._stt.transcribe, pcm16_bytes_to_float32(raw),
-                max_no_speech_prob=PROBE_MAX_NO_SPEECH_PROB,
+                max_no_speech_prob=FOLLOWED_MAX_NO_SPEECH_PROB if theirs else PROBE_MAX_NO_SPEECH_PROB,
             )
-            confirmed = _has_words(text)
+            confirmed = called or (_has_words(text) and self._may_interrupt(pieces, text, parsed)
+                                   and not (theirs and _normalised(text) in COUGH_TEXTS))
         except (TypeError, ValueError, binascii.Error) as exc:
             logger.warning("barge-in probe unreadable (%s); resuming", exc)
         except Exception:
@@ -786,6 +846,7 @@ class _Session:
                 self._cancel.set()
             if self._pending is not None:
                 self._pending.interrupted = True
+            self._stopped_at, self._stop_said = time.monotonic(), only_stop(text)
         logger.info(
             "barge-in probe %s after %d ms", "confirmed" if confirmed else "resumed",
             _elapsed_ms(started),
@@ -818,10 +879,22 @@ class _Session:
         self._close_stream()
         mic = parsed.get("mic")
         self._mic = mic[:MAX_MIC_CHARS] if isinstance(mic, str) and mic.strip() else "unknown"
-        self._stream = TurnStream(
+        self._limit, level = _loudness(parsed)
+        stream = self._stream = TurnStream(
             turn_id, follow_up=parsed.get("follow_up") is True,
             pre_roll_bytes=pre_roll_bytes, pre_roll_voiced_seconds=float(pre_roll_voiced),
+            limit=self._limit, level=level,
         )
+        if self._stopped_at is not None and stream.follow_up:
+            stream.interrupting = time.monotonic() - self._stopped_at < AFTER_STOP_SECONDS
+            stream.stop_said = stream.interrupting and self._stop_said
+        self._stopped_at, self._stop_said = None, False
+        if self._voices is not None:
+            self._voices.opened()
+        if self._voices is not None or stream.limit > TURN_SILENCE_RMS:
+            stream.keep = lambda pcm: keep(
+                pcm if stream.cut is None else pcm[:stream.cut * CHUNK_BYTES], stream.limit, stream.pieces)
+            stream.others = lambda pcm: others(pcm, stream.limit, stream.pieces)
         self.stream_bytes = 0
         self._last_voice_at = time.monotonic()
         self._opening_voiced = self._stream.voiced_seconds
@@ -846,11 +919,130 @@ class _Session:
         if reason is not None:
             await self._end_stream(reason)
             return
+        self._judge_voice(stream)
+        if await self._ended_with_stop(stream):
+            return
         self._maybe_speculate()
         self._maybe_draft(stream)
         if stream.wants_partial() and not self._partial_running():
             stream.mark_partial()
             self._partial_task = self._track(asyncio.create_task(self._send_partial(stream)))
+
+    # -- whose voice it is
+
+    def _hers_to_answer(self, stream: TurnStream) -> bool:
+        """Whether the turn may be answered: she was called, or it is a voice
+        this talk follows. Without voice ID, or while a new voice is being
+        learned, loudness alone decided."""
+        return stream.called or self._voices is None or not len(self._voices) \
+            or self._enrolling() or for_her(stream.pieces)
+
+    def _enrolling(self) -> bool:
+        return self._enrolment is not None and self._enrolment.active
+
+    def _judge_voice(self, stream: TurnStream) -> None:
+        if self._voices is None or _running(self._judging) \
+                or stream.chunks < stream.next_piece + PIECE_CHUNKS:
+            return
+        self._judging = self._track(asyncio.create_task(self._judge_pieces(stream)))
+
+    async def _judge_pieces(self, stream: TurnStream, act: bool = True) -> None:
+        """Judge the pieces heard so far, a second long, every half second."""
+        try:
+            if stream.called and not stream.joined:
+                # Her name and what follows it: whoever said it is followed.
+                if stream.chunks < stream.called_at + PIECE_CHUNKS + STEP_CHUNKS and act:
+                    return
+                await self._join(stream, PIECE_CHUNKS + STEP_CHUNKS)
+                if not stream.called_at:
+                    stream.next_piece = max(stream.next_piece, STEP_CHUNKS)
+            while stream.chunks >= stream.next_piece + PIECE_CHUNKS:
+                start = stream.next_piece
+                stream.next_piece += STEP_CHUNKS
+                await self._judge_piece(stream, start)
+                if act and self._stream is not stream:
+                    return
+            last = stream.chunks - PIECE_CHUNKS
+            if not act and last > stream.next_piece - STEP_CHUNKS and last >= 0:
+                # A turn cut off mid-word: its end fits no whole step.
+                stream.next_piece = last + STEP_CHUNKS
+                await self._judge_piece(stream, last)
+        except Exception:
+            logger.exception("the turn's voice can't be followed")
+            stream.called = True  # answer it, as without voice ID
+            return
+        if act and self._stream is stream and not stream.ended:
+            await self._on_voice(stream)
+
+    async def _judge_piece(self, stream: TurnStream, start: int) -> None:
+        # Each unanswered question to voice ID can take seconds, so a turn asks
+        # no more after the first: loudness decides the rest of it.
+        ask = not any(p.unsure for p in stream.pieces)
+        piece = await asyncio.to_thread(self._voices.judge, stream.piece(start, PIECE_CHUNKS), start,
+                                        stream.limit, stream.level, self._mic, ask)
+        if piece is not None:
+            stream.pieces.append(piece)
+
+    @staticmethod
+    def _said_more(stream: TurnStream) -> bool:
+        return any(p.theirs and p.score >= THEIRS for p in stream.pieces if p.start >= PIECE_CHUNKS)
+
+    async def _ended_with_stop(self, stream: TurnStream) -> bool:
+        """"Stop" over her reply asks for no answer. The turn is over once they
+        say no more: quiet, or only other voices after it."""
+        if not stream.stop_said or self._stream is not stream or self._enrolling():
+            return False
+        if self._voices is None or not len(self._voices):
+            return False  # nobody can say whose words follow, so the transcript decides
+        after = [p for p in stream.pieces if p.start >= PIECE_CHUNKS]
+        if self._said_more(stream):
+            stream.stop_said = False  # "Stop. What about Sunday?"
+            return False
+        if stream.silence_seconds < QUIET_AFTER_STOP_SECONDS and len(after) < 2:
+            return False
+        await self._end_stream("stopped")
+        return True
+
+    async def _on_voice(self, stream: TurnStream) -> None:
+        if await self._ended_with_stop(stream):
+            return
+        draft = self._draft
+        if draft is not None and draft.stream is stream and not draft.held and draft.words != stream.words:
+            self._cancel_draft("some of it was someone else")
+            self._maybe_speculate()
+        if not self._hers_to_answer(stream):
+            if stream.voiced_seconds >= OTHERS_AFTER_SECONDS \
+                    and len(stream.pieces) >= (4 if any(p.theirs for p in stream.pieces) else 2):
+                await self._end_stream("others")
+            return
+        self._maybe_draft(stream)
+        if self._draft is not None or self._stream is not stream or not len(self._voices) \
+                or self._enrolling():
+            return
+        # The followed voice stopped, but somebody else goes on.
+        last = max((p.start for p in stream.pieces if p.theirs), default=0)
+        after = [p for p in stream.pieces if p.start > last]
+        if len(after) >= 4 and sum(p.score for p in after) / len(after) < NOT_THEIRS \
+                and (after[-1].start - last) * CHUNK_SECONDS >= stream.silence_limit + 0.5:
+            stream.cut = last + PIECE_CHUNKS + STEP_CHUNKS
+            await self._end_stream("others go on")
+
+    async def called(self, turn_id) -> None:
+        """The client heard her name in the open follow-up: somebody new may
+        have said it."""
+        stream = self._stream
+        if stream is None or turn_id != stream.turn_id or stream.called:
+            return
+        stream.called = True
+        stream.called_at = max(0, stream.chunks - PIECE_CHUNKS)
+        if self._voices is not None:
+            await self._join(stream, PIECE_CHUNKS)
+
+    async def _join(self, stream: TurnStream, chunks: int) -> None:
+        """Follow whoever called her. When voice ID can't say, the next look tries again."""
+        stream.joined = True  # meanwhile nobody else needs to try
+        stream.joined = await asyncio.to_thread(
+            self._voices.join, stream.piece(stream.called_at, chunks), self._mic, stream.limit)
 
     def _maybe_speculate(self, _finished: asyncio.Task | None = None) -> None:
         """Start speculative transcripts of the open stream once it has been
@@ -875,16 +1067,16 @@ class _Session:
             return
         if stream.silence_seconds < PAUSE_CHUNKS * CHUNK_SECONDS - 1e-9:
             return
-        voiced = stream.voiced_seconds
+        words = stream.words
         if not _running(self._speculating) \
-                and not (self._speculation is not None and self._speculation_voiced == voiced):
-            self._speculation_voiced = voiced
+                and not (self._speculation is not None and self._speculation_words == words):
+            self._speculation_words = words
             task = self._track(asyncio.create_task(self._speculate(stream)))
             self._speculation = self._speculating = task
             task.add_done_callback(self._maybe_speculate)
         if self._fast_stt is not None and not stream.ended and not _running(self._fast_running) \
-                and not (self._fast is not None and self._fast_voiced == voiced):
-            self._fast_voiced = voiced
+                and not (self._fast is not None and self._fast_words == words):
+            self._fast_words = words
             task = self._track(asyncio.create_task(self._speculate_fast(stream)))
             self._fast = self._fast_running = task
             task.add_done_callback(self._maybe_speculate)
@@ -908,9 +1100,9 @@ class _Session:
                 )
         except asyncio.CancelledError:
             if self._speculation is asyncio.current_task():
-                if self._speculation_voiced == stream.voiced_seconds:
+                if self._speculation_words == stream.words:
                     # Like a failure: no fast draft may start that nothing confirms.
-                    self._accurate_result = (stream, self._speculation_voiced, None)
+                    self._accurate_result = (stream, self._speculation_words, None)
                 end = self._drop_unconfirmed(stream, "accurate transcript cancelled")
                 if end is not None:
                     self._track(asyncio.create_task(self._end_stream_if_open(stream, end)))
@@ -919,8 +1111,8 @@ class _Session:
             logger.exception("speculative transcript failed")
             text = None
         if self._speculation is asyncio.current_task() \
-                and self._speculation_voiced == stream.voiced_seconds:
-            self._accurate_result = (stream, self._speculation_voiced, text)
+                and self._speculation_words == stream.words:
+            self._accurate_result = (stream, self._speculation_words, text)
             self._update_silence_limit(stream)
             if text is None:
                 end = self._drop_unconfirmed(stream, "accurate transcript failed")
@@ -940,8 +1132,8 @@ class _Session:
         except Exception:
             logger.exception("fast speculative transcript failed")
             text = None
-        if self._fast is asyncio.current_task() and self._fast_voiced == stream.voiced_seconds:
-            self._fast_result = (stream, self._fast_voiced, text)
+        if self._fast is asyncio.current_task() and self._fast_words == stream.words:
+            self._fast_result = (stream, self._fast_words, text)
             self._update_silence_limit(stream)
             self._maybe_draft(stream)
         return text
@@ -997,8 +1189,8 @@ class _Session:
         now: no voiced audio has arrived since that speculation started."""
         if result is None:
             return False, None
-        for_stream, voiced, text = result
-        return for_stream is stream and voiced == stream.voiced_seconds, text
+        for_stream, words, text = result
+        return for_stream is stream and words == stream.words, text
 
     def _update_silence_limit(self, stream: TurnStream) -> None:
         """The fallback waits TURN_SILENCE_SECONDS when the newest current
@@ -1019,7 +1211,7 @@ class _Session:
         """The speculation, finished or still running, if no voiced audio has
         arrived since it started."""
         task = self._speculation
-        if task is None or task.cancelled() or self._speculation_voiced != stream.voiced_seconds:
+        if task is None or task.cancelled() or self._speculation_words != stream.words:
             return None
         return task
 
@@ -1035,10 +1227,13 @@ class _Session:
         bare name waits for the fallback, since a question often follows."""
         if self._draft is not None or self._stream is not stream or stream.ended:
             return
-        if stream.silence_seconds < QUICK_SILENCE_SECONDS:
+        if stream.silence_seconds < QUICK_SILENCE_SECONDS or not self._hers_to_answer(stream):
             return
         short = not stream.has_enough_speech()
         accurate_done, accurate = self._current_result(self._accurate_result, stream)
+        if stream.interrupting and accurate_done and accurate and only_stop(accurate):
+            self._track(asyncio.create_task(self._end_stream_if_open(stream, "stopped")))
+            return
         fast_done, fast = self._current_result(self._fast_result, stream)
         if short and stream.follow_up:
             # A short follow-up drafts only on a lone answer word ("Yes.",
@@ -1069,7 +1264,10 @@ class _Session:
 
         async def confirm() -> str | None:
             # The accurate text once it agrees; None once the draft is cancelled.
-            return await confirmed
+            said = text if confirmed is None else await confirmed
+            if draft.judged is not None:
+                await draft.judged.wait()
+            return said
 
         async def on_commit(_transcript: str) -> None:
             # Runs in the same event-loop step as the draft's cancel check, so
@@ -1089,10 +1287,10 @@ class _Session:
 
         cancel = self.start_turn(
             stream.audio(), follow_up=stream.follow_up, transcript=text, on_commit=on_commit,
-            confirm=confirm if confirmed is not None else None,
+            confirm=confirm,
             turn_id=stream.turn_id, mic=self._mic, speech_ended_at=self._last_voice_at,
         )
-        draft = self._draft = _Draft(stream=stream, cancel=cancel, text=text, confirmed=confirmed)
+        draft = self._draft = _Draft(stream=stream, cancel=cancel, text=text, confirmed=confirmed, words=stream.words)
 
         def on_done(_task: asyncio.Task) -> None:
             # Still the draft: it ended neither committed nor cancelled (a bug
@@ -1143,11 +1341,28 @@ class _Session:
         if reason == "client" and self._draft is not None:
             # The client stopped sending: no more speech can cancel the draft,
             # so it is left to commit and end the turn.
-            self._draft.held = True
+            stream, draft = self._stream, self._draft
+            draft.held = True
             logger.info("turn %d ended by the client while drafting; keeping the draft",
                         turn_id)
-            return
+            if self._voices is not None:
+                draft.judged = asyncio.Event()
+                try:
+                    await self._judge_rest(stream)
+                    if self._draft is draft and draft.words != stream.words:
+                        self._cancel_draft("some of it was someone else")
+                finally:
+                    draft.judged.set()
+            if self._draft is not None or self._stream is not stream:
+                return
+            # Some of what it would have answered was someone else's: answer what is left.
         await self._end_stream(reason)
+
+    async def _judge_rest(self, stream: TurnStream) -> None:
+        """Judge all of a turn that gets no more audio, before any of it is used."""
+        if _running(self._judging) and self._judging is not asyncio.current_task():
+            await self._judging
+        await self._judge_pieces(stream, act=False)
 
     def discard_stream(self) -> None:
         """The client has gone: drop the open stream unanswered, with any draft."""
@@ -1164,6 +1379,8 @@ class _Session:
             audio = pcm16_bytes_to_float32(stream.audio())
             text = await asyncio.to_thread(self._partial_stt.transcribe, audio)
             # A turn that ended meanwhile drops its in-progress transcript.
+            if HER_NAME_FIRST.search(text):
+                stream.called = True
             if self._stream is stream and text.strip():
                 await self.socket.send_text(
                     encode(PartialTranscriptMessage(turn_id=stream.turn_id, text=text))
@@ -1182,16 +1399,26 @@ class _Session:
         stream = self._stream
         reuse = reuse_speculation or reason == "silence"
         speculation = self._current_speculation(stream) if reuse else None
+        covered = self._speculation_words
         self._cancel_draft(reason)
         self._close_stream()
-        dropped = reason in ("cancel", "replaced") or not stream.has_enough_speech()
+        if reason not in UNANSWERED and self._voices is not None:
+            await self._judge_rest(stream)
+            if not self._hers_to_answer(stream):
+                reason = "others"
+            elif stream.stop_said and len(self._voices) and not self._enrolling():
+                if not self._said_more(stream):
+                    reason = "stopped"
+            if speculation is not None and covered != stream.words:
+                speculation = None  # it holds words that turned out to be someone else's
+        dropped = reason in UNANSWERED or not stream.has_enough_speech()
         named = None
         awaiting = awaits_yes(self._voice_session)
         # In conversation a short "Yes." is real: when nothing awaits a yes,
         # keep what Whisper rates as speech (the probe's threshold) unless it
         # is a cough's "Thank you.".
         check_follow_up = stream.follow_up and not awaiting and stream.voiced_seconds > 0
-        if dropped and reason not in ("cancel", "replaced"):
+        if dropped and reason not in UNANSWERED:
             # The tray counts a wake-word turn's pre-roll (which holds the wake
             # word) as no speech, so "Friday, are you there?" can fall short.
             # If it really names her, answer it. While something waits for a
@@ -1212,7 +1439,8 @@ class _Session:
                 if named is None and check_follow_up:
                     named = await asyncio.to_thread(
                         self._stt.transcribe, pcm16_bytes_to_float32(stream.audio()),
-                        max_no_speech_prob=PROBE_MAX_NO_SPEECH_PROB,
+                        max_no_speech_prob=FOLLOWED_MAX_NO_SPEECH_PROB if any(p.theirs for p in stream.pieces)
+                        else PROBE_MAX_NO_SPEECH_PROB,
                     )
                 elif named is None:
                     named = await asyncio.to_thread(
@@ -1231,10 +1459,27 @@ class _Session:
                     and _normalised(named) not in COUGH_TEXTS:
                 dropped = False
                 logger.info("turn %d kept: short follow-up (%r)", stream.turn_id, named)
+        if stream.interrupting and not dropped and named is None:
+            # Said over her reply, it may be a long "Friday, stop."
+            try:
+                if speculation is not None and speculation is not asyncio.current_task():
+                    named = await speculation
+                if named is None:
+                    named = await asyncio.to_thread(self._stt.transcribe, pcm16_bytes_to_float32(stream.audio()))
+            except Exception:
+                logger.exception("turn %d: transcribing an interruption failed", stream.turn_id)
+        if named and stream.interrupting and only_stop(named):
+            dropped, reason = True, "stopped"
         logger.info(
             "turn %d ended (%s) after %.1f s, %.2f s speech%s", stream.turn_id, reason,
             stream.recorded_seconds, stream.voiced_seconds, ", dropped" if dropped else "",
         )
+        if stream.pieces:
+            logger.info("turn %d voices: limit %.0f, level %.0f, %d of %d pieces theirs (best %.2f)", stream.turn_id,
+                        stream.limit, stream.level or 0, sum(p.theirs for p in stream.pieces), len(stream.pieces),
+                        max(p.score for p in stream.pieces))
+        if self._voices is not None and not dropped:
+            self._voices.talked()
         await self.socket.send_text(encode(TurnEndMessage(turn_id=stream.turn_id, dropped=dropped)))
         if dropped:
             await self.socket.send_text(encode(ResponseCompleteMessage()))
@@ -1244,8 +1489,8 @@ class _Session:
                             stream.turn_id, _elapsed_ms(last_voice_at))
 
             last_voice_at = self._last_voice_at
-            self.start_turn(stream.audio(), follow_up=stream.follow_up, speculation=speculation,
-                            transcript=named, on_first_audio=log_first_audio,
+            self.start_turn(stream.audio(), follow_up=stream.follow_up,
+                            speculation=speculation if named is None else None, transcript=named, on_first_audio=log_first_audio,
                             turn_id=stream.turn_id, mic=self._mic, speech_ended_at=last_voice_at)
 
     def played(self, parsed: dict) -> None:
@@ -1273,6 +1518,8 @@ class _Session:
         turn, self._pending = self._pending, None
         if turn is None:
             return
+        if self._voices is not None:
+            self._voices.talked()  # a long reply doesn't use up the time to answer it
         if sentences is None:
             sentences, complete = len(turn.sentences), not turn.interrupted
         elif turn.filler_at is not None and sentences > turn.filler_at:
@@ -1390,7 +1637,9 @@ def create_app(stt, tts, llm, archive: Archive | None = None, recall=None,
                         turns.finalize()
                         turns.start_turn(b"", follow_up=True, transcript=text)
                     elif kind == "maybe_interrupt":
-                        await turns.probe(parsed.get("audio"))
+                        await turns.probe(parsed.get("audio"), parsed)
+                    elif kind == "called":
+                        await turns.called(parsed.get("turn_id"))
                     elif kind == "played":
                         turns.played(parsed)
         except WebSocketDisconnect:
@@ -1667,11 +1916,28 @@ _PANE = r"(?:the\s+)?(?:qwen(?:\s+code)?(?!['\u2019]s)|pane)\b"
 _IT = r"(?:it|that|this)(?=\W*(?:$|(?:now|please|again|up|back|for\s+me|too|then|friday)\b))"
 # Said of the past, supposed or refused: "why did you close it", "don't open it", "is it open".
 _NOT_AN_ORDER = re.compile(
-    r"\b(?:don'?t|do\s+not|didn'?t|did|never|why|how|if|when|after|before|unless|is|was|are|were|leave|keep|without|instead)\b", re.IGNORECASE)
+    r"\b(?:don'?t|do\s+not|didn'?t|did|never|why|how|if|when|after|before|unless|is|was|are|were|leave|keep|without|instead)\b"
+    # Asked for advice: "should I start a new one?", "do I need to?", "would it help to?"
+    r"|\b(?:should|shall|must|do|does|would)\s+(?:i|we|it|qwen)\b|\bdo\s+you\s+(?:think|need|want)\b", re.IGNORECASE)
 _OPEN_IT, _CLOSE_IT = (
     (re.compile(rf"\b{verb}\s+{_PANE}", re.IGNORECASE), re.compile(rf"\b{verb}\s+{_IT}", re.IGNORECASE))
     for verb in (r"(?:(?:re)?open(?:\s+up)?|bring\s+up|pull\s+up|launch)", r"(?:close(?:\s+(?:up|out|down))?|hide|minimi[sz]e)"))
-_PANE_TOOLS = frozenset({"open_qwen_code", "close_qwen_code", "stop_qwen_code"})
+_PANE_TOOLS = frozenset({"open_qwen_code", "close_qwen_code", "stop_qwen_code", "new_qwen_session"})
+_NEW_SESSION = re.compile(
+    r"\b(?:start|open|begin|make|create|launch|bring\s+up|give\s+me|(?:i\s+)?(?:want|need)|i'd\s+like)\b[^.?!,;]*\b(?:new|fresh|clean|another)\s+"
+    # The session itself is what's new, not a file or a folder in it.
+    r"(?:(?:new|fresh|clean|empty|blank|coding|and|qwen(?:\s+code)?)\s+)*(?:session|one|qwen(?:\s+code)?)\b"
+    r"(?!\s+(?:code\s+)?(?:file|folder|director|class|function|test|script|module|page|project|branch|id|key|token)\w*)|\bstart\s+(?:qwen(?:\s+code)?\s+)?(?:over|fresh)\b", re.IGNORECASE)
+_OFFERED_NEW = re.compile(r"\bstop\b[^?]*\b(?:new|fresh)\b[^?]*\?\W*$", re.IGNORECASE)
+# She just spoke of a new session, so "start a new one" is that, though Qwen Code wasn't named.
+_SPOKE_OF_NEW = re.compile(r"\b(?:new|fresh|clean)\s+(?:qwen(?:\s+code)?\s+)?session\b|\b(?:clean|blank)\s+slate\b|\bstart(?:ing)?\s+(?:over|fresh)\b", re.IGNORECASE)
+_OFFERED_ONE = re.compile(
+    r"\b(?:start|open|begin)\s+(?:(?:one|over|fresh)\b|(?:a|the)\s+(?:new|fresh|clean)\s+(?:qwen(?:\s+code)?\s+)?(?:one|session)\b)"
+    r"(?:(?!\bor\b)[^?.!])*\?\W*$", re.IGNORECASE)
+_TIME_NOW = re.compile(
+    r"\bwhat(?:'s|\s+is)?\s+(?:the\s+)?(?:current\s+|exact\s+)?time(?:\s+is\s+it|\s+it\s+is)?(?:\s+(?:right\s+)?now|\s+please|\s+friday)*\W*$"
+    r"|\b(?:tell|give)\s+me\s+the\s+time(?:\s+(?:right\s+)?now|\s+please)*\W*$|\b(?:do\s+you\s+have|have\s+you\s+got)\s+the\s+time\W*$",
+    re.IGNORECASE)
 _STOP_IT = re.compile(rf"\b(?:stop|cancel|abort)\s+(?:what\s+)?{_PANE}", re.IGNORECASE)
 _HOW_IS_IT = re.compile(
     r"\bhow(?:'s|\s+is)\s+(?:it|that|things|the\s+(?:job|work|code|coding|tests?))\s+(?:going|coming(?:\s+along)?|doing)\b"
@@ -1686,6 +1952,13 @@ def work_intent(transcript: str, last_reply: str = "", working: bool = False) ->
     named = bool(_QWEN_NAMED.search(transcript))
     # "it" is Qwen Code when she or the user just spoke of it.
     meant = named or bool(_QWEN_NAMED.search(last_reply))
+    new = bool(_SPOKE_OF_NEW.search(last_reply))
+    if _plain_yes(transcript) and not _NEGATE.search(transcript) \
+            and (meant and _OFFERED_NEW.search(last_reply) or new and _OFFERED_ONE.search(last_reply)):
+        return "new_qwen_session"
+    for part in re.split(r"[.?!,;]", transcript):
+        if (meant or new or "session" in part.lower()) and _NEW_SESSION.search(part) and not _NOT_AN_ORDER.search(part):
+            return "new_qwen_session"
     for part in re.split(r"[.?!,;]|\bbut\b|\bwhile\b|\band\b", transcript):
         if _NOT_AN_ORDER.search(part):
             continue
@@ -1706,7 +1979,9 @@ def forced_tool(transcript: str, session, last_reply: str = "",
     level = level_intent(transcript, session, clock, last_reply=last_reply)
     if level is not None:
         return level
-    return name_intent(transcript) or (work_intent(transcript, last_reply, working) if work else None)
+    # Asked plainly for the time she would often guess first, and be caught.
+    return name_intent(transcript) or (work_intent(transcript, last_reply, working) if work else None) \
+        or ("current_time" if _TIME_NOW.search(transcript) else None)
 
 
 VOICE_DETAILS_SECONDS = 0.3
@@ -1779,6 +2054,17 @@ def _past_arguments(arguments: str) -> str:
         return arguments if len(arguments) <= 500 and isinstance(json.loads(arguments), dict) else "{}"
     except ValueError:
         return "{}"
+
+
+def _loudness(parsed: dict) -> tuple[float, float | None]:
+    """The client's limit for speech and how loud the person usually is. A
+    client that sends none gets the fixed limit."""
+    def number(key: str, low: float, high: float) -> float | None:
+        value = parsed.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not low <= value <= high:
+            return None
+        return float(value)
+    return number("limit", TURN_SILENCE_RMS, 5000.0) or float(TURN_SILENCE_RMS), number("level", 1.0, 32768.0)
 
 
 def _trim_history(history: list) -> None:
@@ -2139,7 +2425,7 @@ def _generate_and_synthesize(
                 # The user plainly said yes (or undo) to a voice level change:
                 # make the call, rather than trust her to (she often says "Done").
                 choice = {"type": "function", "function": {"name": first_tool}}
-            if held_to in ("open_qwen_code", "close_qwen_code") and offer is not None and truth.promised(spoken) == held_to:
+            if held_to in ("open_qwen_code", "close_qwen_code", "new_qwen_session") and offer is not None and truth.promised(spoken) == held_to:
                 choice = {"type": "function", "function": {"name": held_to}}
             if force_tool and offer is not None and read_only:
                 offer, choice = read_only, "required"
@@ -2516,6 +2802,7 @@ async def _handle_utterance(
             speaker=_speaker_waiter(identify), session=voice_session,
             identity=lambda: identity,
             # A bare "yes" answers her question, so that counts as what they asked.
+            said=transcript,
             asked=transcript + (" " + last_reply if last_reply.rstrip().endswith("?") and _plain_yes(transcript) else ""))
         # Only the user's words, the date and voice line, and recent tool
         # results back a figure; never the memory block or the correction note.

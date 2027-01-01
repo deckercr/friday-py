@@ -90,3 +90,39 @@ def test_plain_transcripts_are_not_logged(mock_whisper_model_cls, caplog):
     with caplog.at_level("INFO", logger="app.stt"):
         SpeechToText().transcribe(np.zeros(16000, np.float32))
     assert "probe heard" not in caplog.text
+
+
+@patch("app.stt.WhisperModel")
+def test_noise_heard_as_the_hinted_name_is_heard_again_without_the_hint(mock_whisper_model_cls):
+    model = mock_whisper_model_cls.return_value = MagicMock()
+    heard = {"Qwen Code": " Qwen Code Qwen Code Code.", None: " Hm."}
+    model.transcribe.side_effect = lambda audio, hotwords, **kw: ([_fake_segment(heard[hotwords])], None)
+    stt, audio = SpeechToText(), np.zeros(16000, dtype=np.float32)
+    assert stt.transcribe(audio) == "Hm."
+    heard["Qwen Code"] = " Open Qwen Code."
+    assert stt.transcribe(audio) == "Open Qwen Code."
+    assert model.transcribe.call_count == 3
+    heard.update({"Qwen Code": " Qwen Code.", None: " Kwen code."})  # really said
+    assert stt.transcribe(audio) == "Qwen Code."
+
+
+@patch("app.stt.WhisperModel")
+def test_a_transcript_can_neither_run_on_nor_retry_for_long(mock_whisper_model_cls):
+    model = mock_whisper_model_cls.return_value = MagicMock()
+    model.transcribe.return_value = ([_fake_segment(" hi")], None)
+    for seconds, most in ((1, 40), (3, 60), (45, 200)):
+        SpeechToText().transcribe(np.zeros(16000 * seconds, dtype=np.float32))
+        kwargs = model.transcribe.call_args.kwargs
+        assert kwargs["max_new_tokens"] == most and len(kwargs["temperature"]) == 2
+
+
+@patch("app.stt.WhisperModel")
+def test_a_slow_transcript_is_logged(mock_whisper_model_cls, caplog, monkeypatch):
+    model = mock_whisper_model_cls.return_value = MagicMock()
+    segment = _fake_segment(" hi")
+    segment.temperature = 0.4
+    model.transcribe.return_value = ([segment], None)
+    ticks = iter([0.0, 9.0])
+    monkeypatch.setattr("app.stt.time.monotonic", lambda: next(ticks))
+    SpeechToText().transcribe(np.zeros(16000, dtype=np.float32))
+    assert "took 9.0 s (temperatures [0.4]" in caplog.text

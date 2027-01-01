@@ -17,10 +17,19 @@ from app.tools import Tool, ToolContext, ToolFailed
 from app.tools.people import strong_speaker
 
 # Closing the pane leaves the work running, so only words like these end it.
-STOP_WORDS = re.compile(r"\b(?:(?:stop|cancel|abort|halt|quit|kill|paus|interrupt|terminat)\w*|end\s+(?:it|that|the)|enough|never\s*mind|shut\s+(?:it\s+)?down)\b",
+_STOP_VERBS = re.compile(r"\b(?:stop|cancel|abort|halt|quit|kill|pause|interrupt|terminate|end\s+(?:it|that|the)|enough|never\s*mind|shut\s+(?:it\s+)?down)\b",
                         re.IGNORECASE)
+# "Has it stopped?" asks, and stops nothing.
+_ABOUT_IT = re.compile(r"^\W*(?:(?:and|so|but|hey|okay|ok|well|friday)\W+)*(?:has|have|had|did|does|is|are|was|were|when|why|what|how|who|should|shall)\b",
+                       re.IGNORECASE)
 NOT_ASKED_TO_STOP = ("The user didn't ask for the work to be stopped, so it carries on. Closing the pane is close_qwen_code; "
                      "if they may want it stopped, ask.")
+STILL_WORKING = ("Qwen Code is still working on {asked}, and a new session would end that. Nothing was changed. Ask the user: "
+                 "should I stop it and start a new session?")
+_REFUSED = re.compile(r"\b(?:no|not|don'?t|never|nope|without)\b", re.IGNORECASE)
+# "Never mind that job. Start a new one." lets the job go; "Never mind." alone, or after the order, takes it back.
+_LET_IT_GO = re.compile(r"\bnever\s*mind\b(?=.*\b(?:start|open|begin|make|create|launch|give\s+me|want|need|like)\b.*\b(?:new|fresh|clean|another|over)\b)",
+                        re.IGNORECASE | re.DOTALL)
 NOT_ALLOWED = "Only the admin's own voice, or a typed message, can use Qwen Code."
 FOLLOW_SECONDS = 5.0
 # It can read pages but has no search of its own.
@@ -34,6 +43,20 @@ _NONE = {"type": "object", "properties": {}}
 _STATES = {"working": "still working", "done": "finished", "stopped": "stopped before it finished", "idle": "nothing asked yet"}
 
 
+def asks_to_stop(words: str) -> bool:
+    """Whether they plainly ask for the work to be ended."""
+    return any(_STOP_VERBS.search(part) and not _ABOUT_IT.search(part) for part in re.split(r"[.?!;]", words))
+
+
+def wants_it_stopped(ctx: ToolContext) -> bool:
+    """They ask for it themselves, or say yes to her asking whether to."""
+    asked = ctx.asked or ""
+    if ctx.said is None:
+        return asks_to_stop(asked)
+    hers = asked.removeprefix(ctx.said)
+    return asks_to_stop(ctx.said) or bool(_STOP_VERBS.search(hers))
+
+
 class QwenWork:
     """The way to the session in the box, and the last that was heard of it."""
 
@@ -45,7 +68,7 @@ class QwenWork:
         self._lock = threading.Lock()
         self._latest: tuple[float, dict] | None = None
         self._following = False
-        self._given = 0  # jobs passed on so far
+        self._given = 0  # jobs passed on and sessions started so far
         self._pending: dict[str, str] = {}  # those whose end nobody was told of
         self._ended: deque[dict] = deque(maxlen=20)
         self._number = 0
@@ -131,6 +154,12 @@ class QwenWork:
                 self._pending[job] = words
         self.follow()
 
+    def fresh(self) -> None:
+        """A new session: the last one's work is no longer what "it" means."""
+        with self._lock:
+            self._latest = None
+            self._given += 1  # a report still on its way is of the session before
+
     def facts(self) -> set[str]:
         return facts(self.latest())
 
@@ -203,7 +232,36 @@ def qwen_tools(work: QwenWork, people=None) -> list[Tool]:
         started = work.tell("/begin/continue" if args.get("continue_last") else "/begin/new").get("started")
         ctx.window("open")
         ctx.back("qwen:session")
-        return "Qwen Code is open in the window" + (", with a new start." if started else ", as it was left.")
+        if started and not args.get("continue_last"):
+            ctx.back("qwen:new")
+        return "Qwen Code is open in the window" + (
+            ", as it was left: the same session, not a new one." if not started
+            else ", with the last conversation." if args.get("continue_last") else ", with a new session.")
+
+    def fresh(args: dict, ctx: ToolContext) -> str:
+        allow(ctx)
+        report = work.report()
+        if report.get("state") == "working":
+            asked = ctx.asked or ""
+            # Her own question, which a "yes" answers, may hold a "not" too.
+            if not wants_it_stopped(ctx) or _REFUSED.search(asked if ctx.said is None else _LET_IT_GO.sub("", ctx.said)):
+                for fact in facts(report):  # so she may say what it is doing
+                    ctx.back(fact)
+                raise ToolFailed(STILL_WORKING.format(asked=_quote(report.get("asked"), 100)))
+            go(ctx)
+            try:
+                work.tell("/stop")
+            except ToolFailed as exc:  # it may have just ended; if not, the box refuses the new session
+                logger.info("stopping before a new session: %s", exc)
+        go(ctx)
+        started = work.tell("/begin/fresh").get("started")
+        work.fresh()
+        ctx.window("open")
+        ctx.back("qwen:session")
+        if not started:  # the window brought the last one back meanwhile
+            return "Qwen Code is open in the window with the session it had, not a new one. Ask whether to try again."
+        ctx.back("qwen:new")
+        return "A new Qwen Code session is open in the window. The one before is closed; /resume in the pane brings it back."
 
     def close_it(args: dict, ctx: ToolContext) -> str:
         allow(ctx)
@@ -231,7 +289,7 @@ def qwen_tools(work: QwenWork, people=None) -> list[Tool]:
 
     def stop_it(args: dict, ctx: ToolContext) -> str:
         allow(ctx)
-        if ctx.asked is not None and not STOP_WORDS.search(ctx.asked):
+        if ctx.asked is not None and not wants_it_stopped(ctx):
             raise ToolFailed(NOT_ASKED_TO_STOP)
         go(ctx)
         work.tell("/stop")
@@ -251,9 +309,14 @@ def qwen_tools(work: QwenWork, people=None) -> list[Tool]:
     return [
         Tool("open_qwen_code",
              "Open Qwen Code, the coding program in your own box, in a pane beside this window. "
-             "continue_last picks up the last conversation instead of a new one.",
+             "A session that is already there comes back as it was left; for a new one use new_qwen_session. "
+             "continue_last picks up the last conversation if none is there.",
              {"type": "object", "properties": {"continue_last": {"type": "boolean"}}},
              open_it, timeout_s=30, changes_state=True, note="opened Qwen Code", **shared),
+        Tool("new_qwen_session",
+             "Close the Qwen Code session and start a new, empty one. Only when the user asks for a new or fresh session. "
+             "If it is still working, this says so and changes nothing until the user agrees.", _NONE,
+             fresh, timeout_s=60, changes_state=True, note="asked for a new Qwen Code session", **shared),
         Tool("close_qwen_code", "Close the Qwen Code pane. Its work carries on, so never stop it first.", _NONE,
              close_it, changes_state=True, note="closed Qwen Code", **shared),
         Tool("ask_qwen_code",

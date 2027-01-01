@@ -1,4 +1,5 @@
 import threading
+import types
 import time
 from types import SimpleNamespace
 
@@ -490,12 +491,20 @@ import queue as _queue
 
 
 class FakeListener:
+    turn_limit = 300.0
+    barge_in_called = False
+    barge_in_waits = False
+    room = types.SimpleNamespace(level=None)
+
     def __init__(self, cancel_result=True):
         self.calls = []
         self.cancel_result = cancel_result
 
     def set_playing(self, playing):
         self.calls.append(("set_playing", playing))
+
+    def set_draining(self, draining):
+        self.calls.append(("set_draining", draining))
 
     def cancel_barge_in(self, barge_in_id=None):
         self.calls.append("cancel")
@@ -655,7 +664,8 @@ def test_resume_continues_playback(monkeypatch):
     assert player.writes == [b"\x01", b"\x02"]
     assert "cancel" in listener.calls
     probe = [m for m in client.sent if m["type"] == "maybe_interrupt"]
-    assert probe == [{"type": "maybe_interrupt", "audio": base64.b64encode(b"\x05\x00").decode()}]
+    assert probe == [{"type": "maybe_interrupt", "audio": base64.b64encode(b"\x05\x00").decode(),
+                      "limit": 300, "called": False}]
     assert client.played() == [{"type": "played", "sentences": 1, "complete": True}]
     assert listener.calls[-1] == ("finished", True)
 
@@ -889,6 +899,19 @@ def test_barge_in_end_to_end_with_the_real_listener(monkeypatch):
         listener.process_chunk(quiet)
     assert delivered == [True, True]
     assert listener.state == "sending"
+
+
+def test_with_other_sound_in_the_room_she_talks_on_until_the_voice_is_known(monkeypatch):
+    listener = FakeListener()
+    listener.barge_in_waits = True
+    app, client, player, listener = _idle_app(monkeypatch, listener=listener)
+    app._on_barge_in()
+    app._settle_barge_in("resume")
+    assert "pause" not in player.history and "drop" not in player.history
+    app._on_barge_in()
+    app._settle_barge_in("interrupt_confirmed")
+    assert "pause" not in player.history and "drop" in player.history
+    assert "confirm" in listener.calls
 
 
 # --- fix round 1 ---------------------------------------------------------------

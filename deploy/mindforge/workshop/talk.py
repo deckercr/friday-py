@@ -3,6 +3,7 @@
 and says what it did. Always answers with one line of JSON.
 
   talk.py begin [new|continue]  start the session if there is none
+  talk.py begin fresh           close the session, unless it is working, and start another
   talk.py ask                   the words on stdin, into the session (started if need be)
   talk.py stop                  stop what it is doing; the session stays
   talk.py report                what it was asked last, did, said, and where it stands
@@ -62,6 +63,23 @@ def begin(start: str = "new") -> dict:
             return {"ok": True, "started": True}
         time.sleep(0.2)
     return {"ok": False, "why": "Qwen Code didn't start."}
+
+
+def fresh() -> dict:
+    """A new session in place of the one there is. The old one's conversation is
+    kept by Qwen Code (/resume)."""
+    if there():
+        if busy():
+            return {"ok": False, "why": "Qwen Code is still working, so the session was left as it is."}
+        if any(job["state"] == "waiting" for job in jobs(runs())):
+            return {"ok": False, "why": "Qwen Code was just given something, so the session was left as it is."}
+        tmux("kill-session", "-t", "=qwen")
+        deadline = time.monotonic() + STOP_SECONDS
+        while there():
+            if time.monotonic() > deadline:
+                return {"ok": False, "why": "The old session didn't close."}
+            time.sleep(0.2)
+    return begin()
 
 
 def ask(text: str) -> dict:
@@ -289,6 +307,8 @@ def main(args: list[str]) -> dict:
     with (FOLDER / "lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if what == "begin":
+            if args[1:] == ["fresh"]:
+                return fresh()
             return begin("continue" if args[1:] == ["continue"] else "new")
         if what == "ask":
             return ask(sys.stdin.read())

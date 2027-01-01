@@ -45,6 +45,8 @@ class ToolContext:
     window: Callable[[str], None] = lambda what: None
     # The user's words this turn; None = not known.
     asked: str | None = None
+    # Those words alone, when `asked` also holds her question that a "yes" answers.
+    said: str | None = None
     # A fact this turn may now state (see truth.py).
     back: Callable[[str], None] = lambda fact: None
 

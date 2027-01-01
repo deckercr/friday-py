@@ -23,14 +23,14 @@ SCORE_RETENTION_DAYS = 14
 TOP_PRINTS = 3
 
 
-def voiced_audio(pcm: bytes) -> tuple[bytes, float]:
+def voiced_audio(pcm: bytes, limit: float = TURN_SILENCE_RMS) -> tuple[bytes, float]:
     """The voiced chunks (RMS >= the turn threshold) plus one chunk either side, and the
     seconds of voiced chunks themselves."""
     usable = len(pcm) - len(pcm) % CHUNK_BYTES
     if usable == 0:
         return b"", 0.0
     samples = np.frombuffer(pcm[:usable], dtype="<i2").astype(np.float64).reshape(-1, CHUNK_SAMPLES)
-    voiced = np.sqrt((samples**2).mean(axis=1)) >= TURN_SILENCE_RMS
+    voiced = np.sqrt((samples**2).mean(axis=1)) >= limit
     keep = voiced.copy()
     keep[1:] |= voiced[:-1]
     keep[:-1] |= voiced[1:]
@@ -165,9 +165,15 @@ class VoiceId:
                           int(np.sqrt((samples**2).mean()))))
         return found
 
-    def identify(self, pcm: bytes, mic: str) -> VoiceMatch:
+    def embed(self, pcm: bytes) -> list[float]:
+        return self._client.embed(pcm)
+
+    def scores(self, embedding, mic: str) -> dict[int, float]:
+        return score_people(embedding, self._store.all_prints(), mic)
+
+    def identify(self, pcm: bytes, mic: str, limit: float = TURN_SILENCE_RMS) -> VoiceMatch:
         """Blocking; never raises."""
-        audio, seconds = voiced_audio(pcm)
+        audio, seconds = voiced_audio(pcm, limit)
         if seconds < MIN_SCORE_SPEECH_SECONDS:
             return VoiceMatch("too_short", seconds, mic)
         try:

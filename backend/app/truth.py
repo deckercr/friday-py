@@ -158,9 +158,20 @@ _WORK_CLAIMS = (
     ("ask_qwen_code", re.compile(
         r"\b(?:I'?ve|I\s+have|I\s+just)\s+(?:just\s+|now\s+|already\s+)*(?:asked|told|passed|sent|handed|given|gave)\b", re.IGNORECASE), _QWEN),
     ("qwen:asked", re.compile(
-        r"\b(?:I'?ve|I\s+have|I)\s+(?:just\s+|now\s+|already\s+)*(?:asked|told|passed|sent|handed|given|gave|started|had)\b"
+        r"\b(?:I'?ve|I\s+have|I)\s+(?:just\s+|now\s+|already\s+)*"
+        # Starting a session is not starting a job; that has its own line below.
+        r"(?!\w+\s+(?:(?:a|an|the|you|it|qwen|code)\s+){0,4}(?:(?:new|fresh|clean|blank|empty)\s+(?:qwen\s+(?:code\s+)?)?(?:session|start|slate)|over|fresh)\b)"
+        r"(?:asked|told|passed|sent|handed|given|gave|started|had)\b"
         r"|\bqwen(?:\s+code)?(?:'s|\s+is)\s+(?:now\s+|already\s+|still\s+)*(?:working|on\s+it|running|starting|busy)\b",
         re.IGNORECASE), _QWEN),
+    # Only once one really began: the tool may bring the last one back.
+    ("qwen:new", re.compile(
+        r"\b(?:started|opened|created|began|begun|launched|got|have|is|it's|that's)\s+(?:\w+\s+){0,3}?(?:new|fresh|clean|blank|empty)\s+(?:(?:new|fresh|clean|blank|empty|and|coding|qwen|code)\s+){0,3}?(?:session|start|slate)\b"
+        r"|\b(?:new|fresh|clean)\s+(?:qwen(?:\s+code)?\s+)?session\s+(?:is\s+(?:now\s+|all\s+)*(?:ready|open|up|running|started|here|going|set|live)|(?:has\s+(?:now\s+)?(?:been\s+)?|was\s+)(?:started|opened|created|begun))\b|\bstarted\s+(?:it\s+|qwen(?:\s+code)?\s+)?(?:fresh|over)\b"
+        r"|\bstarting\s+(?:clean|fresh)\b"
+        # "Done. New session, clean slate."
+        r"|^\W*(?:(?:okay|ok|sure|done|alright|yes)\W+)*(?:(?:a|your)\s+)?(?:brand\s+)?(?:(?:new|fresh|clean)\s+(?:qwen\s+(?:code\s+)?)?session|(?:clean|blank|fresh)\s+slate)"
+        r"(?:'s)?\s*(?:$|[.,!;:\u2014\u2013-]|(?:started|opened|open|ready|up|coming|for\s+you|it\s+is)\b)", re.IGNORECASE), _ANY),
     # Each needs its own tool this turn: that a session is there says nothing of the pane.
     ("open_qwen_code", re.compile(
         r"\b(?:I'?ve|I\s+have|I)\s+(?:just\s+|now\s+)*(?:re)?opened\b"
@@ -184,7 +195,7 @@ _NOT_CLAIMED = re.compile(
 _PART = re.compile(r"[,;:\u2014\u2013]|\s-\s|\bbut\b", re.IGNORECASE)
 _BACKED_BY = {"qwen:asked": ("ask_qwen_code",), "ask_qwen_code": ("qwen_code_status",), "stop_qwen_code": ("qwen:stopped",),
               # Told by a look at it this turn, not remembered.
-              "open_qwen_code": ("seen:open",), "close_qwen_code": ("seen:closed",)}
+              "open_qwen_code": ("seen:open", "new_qwen_session"), "close_qwen_code": ("seen:closed",)}
 # What she says she is doing about Qwen Code, and the tool that does it. Fine
 # before the call; with no call by the end of the reply, nothing is happening.
 _ITS = r"(?:it|that|qwen(?:\s+code)?|the\s+(?:pane|window))"
@@ -197,6 +208,7 @@ def _doing(verb: str, ing: str, what: str) -> re.Pattern:
 
 
 _PROMISES = (
+    ("new_qwen_session", _doing("(?:start|open|begin|create)", "(?:starting|opening|beginning|creating)", r"(?:a|the|your)\s+(?:brand\s+)?(?:new|fresh|clean)\s+(?:qwen(?:\s+code)?\s+)?session")),
     ("open_qwen_code", _doing("(?:re)?open(?:\\s+up)?", "(?:re)?opening(?:\\s+up)?", _ITS)),
     ("close_qwen_code", _doing("close", "closing", _ITS)),
     ("stop_qwen_code", _doing("stop", "stopping", _ITS)),
@@ -377,6 +389,8 @@ class TruthCheck:
             if sentence.rstrip().endswith("?") or re.search(r"\b(?:if|when|once|unless|or)\b", sentence, re.IGNORECASE):
                 continue
             for tool, pattern in _PROMISES:
+                if tool == "open_qwen_code" and "new_qwen_session" in self._tried:
+                    continue  # that opened it
                 if tool not in self._tried and pattern.search(sentence) and (self.about_pane or _QWEN.search(sentence)):
                     return tool
         return None
