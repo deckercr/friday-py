@@ -34,6 +34,7 @@ class Exchange:
     user_text: str
     assistant_text: str | None
     similarity: float
+    no_extract: bool = False  # nothing may be learned from it, nor from an answer that uses it
 
 
 @dataclass
@@ -53,6 +54,7 @@ class ArchivedMessage:
     speaker_id: int = 0
     confirmed: bool = True
     no_extract: bool = False
+    tier: str = "strong"  # how sure we were of the speaker then
 
 
 @dataclass
@@ -95,6 +97,9 @@ class NewFact:
 class FactUpdate:
     fact_id: int
     text: str
+    # Who asks (person id, the layers they may write), checked again once the fact
+    # is locked: it may have become somebody else's meanwhile. None: no limit.
+    writer: tuple[int, frozenset[str]] | None = None
 
 
 @dataclass
@@ -131,7 +136,7 @@ def _insert_fact(conn: psycopg.Connection, fact: NewFact, conversation_id: int |
 
 def _replace_fact(conn: psycopg.Connection, update: FactUpdate, conversation_id: int | None) -> bool:
     """Copy the fact with new text and point the old row at the copy. A missing fact,
-    or one already replaced, is left alone (False)."""
+    one already replaced, or one its writer may not change is left alone (False)."""
     old = conn.execute(
         "SELECT owner_layer, owner_person_id, subject_person_id, core, replaced_by "
         "FROM memories WHERE id = %s FOR UPDATE",
@@ -139,6 +144,10 @@ def _replace_fact(conn: psycopg.Connection, update: FactUpdate, conversation_id:
     ).fetchone()
     if old is None or old[4] is not None:
         return False
+    if update.writer is not None:
+        person_id, layers = update.writer
+        if old[0] not in layers or (old[0] == "person" and old[1] != person_id):
+            return False
     new_id = conn.execute(
         _INSERT_FACT, (old[0], old[1], old[2], update.text, old[3], conversation_id)
     ).fetchone()[0]
@@ -484,7 +493,8 @@ class Store:
         approximate scan can return fewer rows than match, and the table is small."""
         with self._recall_connection() as conn:
             rows = conn.execute(
-                "SELECT h.conversation_id, h.created_at, u.content, a.content, h.similarity FROM ("
+                "SELECT h.conversation_id, h.created_at, u.content, a.content, h.similarity, "
+                "       u.no_extract OR COALESCE(a.no_extract, false) FROM ("
                 "  SELECT conversation_id, created_at, "
                 "         1 - (embedding <=> %(vector)s::vector) AS similarity "
                 "  FROM messages "
@@ -518,11 +528,11 @@ class Store:
             ).fetchall()
         exchanges: list[Exchange] = []
         seen: set[tuple[int, datetime]] = set()
-        for conversation_id, at, user_text, assistant_text, similarity in rows:
+        for conversation_id, at, user_text, assistant_text, similarity, no_extract in rows:
             if (conversation_id, at) in seen:
                 continue
             seen.add((conversation_id, at))
-            exchanges.append(Exchange(conversation_id, at, user_text, assistant_text, similarity))
+            exchanges.append(Exchange(conversation_id, at, user_text, assistant_text, similarity, no_extract))
         return exchanges[:limit]
 
     def next_conversation_to_extract(self, now: datetime) -> ExtractionJob | None:
@@ -543,7 +553,7 @@ class Store:
         """Unforgotten messages of a conversation in id order, after `after_id`."""
         with self._pool.connection() as conn:
             rows = conn.execute(
-                "SELECT id, role, COALESCE(content, ''), created_at, speaker_id, confirmed, no_extract "
+                "SELECT id, role, COALESCE(content, ''), created_at, speaker_id, confirmed, no_extract, tier "
                 "FROM messages "
                 "WHERE conversation_id = %s AND forgotten_at IS NULL "
                 "AND (%s::bigint IS NULL OR id > %s::bigint) ORDER BY id LIMIT %s",
@@ -616,17 +626,27 @@ class Store:
 
     def merge_person(self, from_id: int, into_id: int) -> None:
         """Fold one person into another: their messages, facts, prints and scores
-        move over; their levels and row go."""
+        move over; their levels and row go. ValueError if the admin could then see
+        what the first one hid."""
         self._guard_removable(from_id)
         if from_id == into_id:
             raise ValueError("cannot merge a person into themselves")
         with self._pool.connection() as conn, conn.transaction():
+            seen = dict(conn.execute(
+                "SELECT id, admin_can_see FROM people WHERE id = ANY(%s) ORDER BY id FOR UPDATE", ([from_id, into_id],)).fetchall())
+            if seen.get(from_id) is False and seen.get(into_id):
+                raise ValueError("their memories are private")
             conn.execute("UPDATE messages SET speaker_id = %s WHERE speaker_id = %s", (into_id, from_id))
             conn.execute("UPDATE conversations SET speaker_id = %s WHERE speaker_id = %s", (into_id, from_id))
             conn.execute("UPDATE memories SET owner_person_id = %s WHERE owner_person_id = %s", (into_id, from_id))
             conn.execute("UPDATE memories SET subject_person_id = %s WHERE subject_person_id = %s", (into_id, from_id))
             conn.execute("UPDATE voice_prints SET person_id = %s WHERE person_id = %s", (into_id, from_id))
             conn.execute("UPDATE voice_scores SET best_person_id = %s WHERE best_person_id = %s", (into_id, from_id))
+            # Every row's list of scores names both; the higher one counts.
+            conn.execute(
+                "UPDATE voice_scores SET scores = (scores - %(old)s) || jsonb_build_object(%(new)s::text, "
+                "GREATEST((scores ->> %(old)s)::float8, (scores ->> %(new)s)::float8)) WHERE scores ? %(old)s",
+                {"old": str(from_id), "new": str(into_id)})
             conn.execute("DELETE FROM voice_levels WHERE scope_person_id = %s", (from_id,))
             conn.execute("DELETE FROM people WHERE id = %s", (from_id,))
 
@@ -725,6 +745,8 @@ class Store:
     def find_or_create_person(self, name: str, relationship: str) -> int:
         """The person with this name (case-insensitive), created if there is none.
         The unique index on lower(name) settles a race between two creators."""
+        if relationship.strip().lower() == "unknown":
+            relationship = "acquaintance"  # that word marks the one shared unknown person
         with self._pool.connection() as conn, conn.transaction():
             conn.execute(
                 "INSERT INTO people (name, relationship) VALUES (%s, %s) "

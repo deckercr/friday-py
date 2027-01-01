@@ -408,3 +408,17 @@ def test_words_nearly_every_exchange_holds_are_no_terms():
     h = [{"role": "user", "content": "Friday, what's the time"}, {"role": "assistant", "content": "Noon."}]
     drop_exchanges_mentioning(h, ("the", "Friday"))
     assert len(h) == 2
+
+
+def test_forgetting_drops_only_the_askers_own_exchanges():
+    class Said(dict):
+        pass
+
+    h = []
+    for speaker in (1, 3):
+        for role in ("user", "assistant"):
+            m = Said(role=role, content=f"about Apollo, {speaker}")
+            m.speaker_id = speaker
+            h.append(m)
+    drop_exchanges_mentioning(h, ("Apollo",), theirs=lambda m: m.speaker_id == 3)
+    assert [m.speaker_id for m in h] == [1, 1]

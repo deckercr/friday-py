@@ -557,7 +557,7 @@ def test_guest_cannot_update_a_household_fact(pool, store):
     guest = make_person(pool, "Gus", False)
     fid = add_fact(pool, "The household owns a cat named Tom.", layer="household", core=True)
     mixed_conversation(store, [(guest, "the cat is gone", "oh", True, False)])
-    llm = FakeLlm(ops({"op": "update", "fact_id": fid, "text": "The household has no cat."}))
+    llm = FakeLlm(ops({"op": "update", "id": fid, "text": "The household has no cat."}))
     make_worker(store, llm).run_once()
     assert row(pool, "SELECT text FROM memories WHERE id = %s", fid)[0] == "The household owns a cat named Tom."
 
@@ -580,3 +580,31 @@ def test_interrupted_second_speaker_writes_nothing_for_the_window(pool, store):
     assert make_worker(store, llm).run_once() is True
     assert row(pool, "SELECT count(*) FROM memories WHERE text LIKE '%%tea%%'")[0] == 0
     assert row(pool, "SELECT extracted_at FROM conversations WHERE id = %s", cid)[0] is None
+
+
+def test_what_someone_said_as_a_guest_stays_a_guests_after_they_join_the_family(pool, store):
+    ana = make_person(pool, "Ana", False)
+    add_fact(pool, "The alarm code is zebra.", layer="household")
+    cid = store.start_conversation(PRIMARY_PERSON_ID, "tray", NOW)
+    store.add_turn(cid, ana, "i like gusberries", "ok", NOW, tier="guest")
+    store.end_conversation(cid)
+    with pool.connection() as conn:
+        conn.execute("UPDATE people SET family = true WHERE id = %s", (ana,))  # before the worker got to it
+    llm = FakeLlm(ops({"op": "add", "text": "The user likes gusberries.", "subject": {"name": "user"}, "layer": "household"}))
+    make_worker(store, llm).run_once()
+    assert "zebra" not in llm.calls[0][1][0]["content"]
+    assert row(pool, "SELECT owner_layer, owner_person_id FROM memories WHERE text LIKE '%%gusberries%%'") == ("person", ana)
+
+
+@pytest.mark.parametrize("last_to_speak", ["rick", "sam"])
+def test_two_people_changing_one_shared_fact_leave_the_later_word(pool, store, last_to_speak):
+    sam = make_person(pool, "Sam", True)
+    fid = add_fact(pool, "Dinner is at 6.", layer="household", core=True)
+    turns = [(PRIMARY_PERSON_ID, "dinner is at 7 now", "ok", True, False), (sam, "no, dinner is at 8", "ok", True, False)]
+    if last_to_speak == "rick":
+        turns.append((PRIMARY_PERSON_ID, "thanks, and good night", "ok", True, False))  # not about dinner
+    mixed_conversation(store, turns)
+    llm = FakeLlm(ops({"op": "update", "id": fid, "text": "Dinner is at 7."}),
+                  ops({"op": "update", "id": fid, "text": "Dinner is at 8."}))
+    make_worker(store, llm).run_once()
+    assert row(pool, "SELECT n.text FROM memories o JOIN memories n ON n.id = o.replaced_by WHERE o.id = %s", fid)[0] == "Dinner is at 8."

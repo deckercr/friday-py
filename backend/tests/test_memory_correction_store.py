@@ -141,3 +141,15 @@ def test_correction_is_all_or_nothing(store, pool):
     assert count(pool) == before
     assert row(pool, fixed)[0] == "likes tea" and row(pool, fixed)[3] is None
     assert row(pool, moved)[1:3] == ("person", 1)
+
+
+def test_a_fact_that_became_someone_elses_meanwhile_is_not_fixed(store, pool):
+    other = store.find_or_create_person("Jaden", "son")
+    shared, theirs = add_fact(pool, "dinner at 6", layer="household"), add_fact(pool, "likes tea", owner=other)
+    family = (1, frozenset({"person", "household"}))
+    with pool.connection() as conn:  # Jaden made it private between the look and the write
+        conn.execute("UPDATE memories SET owner_layer = 'person', owner_person_id = %s WHERE id = %s", (other, shared))
+    result = store.apply_correction(1, None, [], [FactUpdate(shared, "dinner at 7", family), FactUpdate(theirs, "likes milk", family)], [])
+    assert result.fixed == [] and row(pool, shared)[3] is None and row(pool, theirs)[3] is None
+    mine = add_fact(pool, "likes coffee")
+    assert len(store.apply_correction(1, None, [], [FactUpdate(mine, "likes cocoa", family)], []).fixed) == 1

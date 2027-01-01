@@ -164,6 +164,7 @@ class MemoryBlock:
     # What recall found for this turn, beyond the core facts every turn has.
     facts: int = 0
     chats: int = 0
+    no_extract: bool = False  # it holds an exchange nothing may be learned from
 
 
 def _holds_private(result: RecallResult) -> bool:
@@ -179,7 +180,7 @@ def _block(result: RecallResult, text: str | None) -> MemoryBlock:
     if text is None:
         return MemoryBlock(None, False)
     return MemoryBlock(text, _holds_private(result), _holds_household(result),
-                       len(result.facts), len(result.snippets))
+                       len(result.facts), len(result.snippets), any(s.no_extract for s in result.snippets))
 
 
 class RecallGate:
@@ -2008,6 +2009,12 @@ _REMOVAL_YES = re.compile(
     r"(?:remove|delete)\s+(?:(?:that|the)\s+)?[\w'-]+"
     r"(?:\W+(?:and|with|all|everything|of|the|his|her|hers|their|theirs|messages|memories|please|friday))*\W*$", re.IGNORECASE)
 
+
+def agrees_to_removal(text: str) -> bool:
+    """A yes to a removal, in the user's own words and with nothing else in it."""
+    return "?" not in text and not _NEGATE.search(text) and (_plain_yes(text) or bool(_REMOVAL_YES.search(text)))
+
+
 # What a "yes" can carry out, and the words that name it.
 _CONFIRMED_BY = {"confirm_match_level": _LEVEL_WORDS, "undo_match_level": _LEVEL_WORDS, "confirm_remove_person": _REMOVAL_YES, "open_pull_request": _PULL_NAMED}
 
@@ -2077,7 +2084,7 @@ def level_intent(transcript: str, session, clock: Callable[[], float] = time.mon
         return "confirm_match_level"
     removal = getattr(session, "pending_removal", None)
     if removal is not None and clock() - removal[2] <= EXPIRES_SECONDS \
-            and (_plain_yes(transcript) or (_REMOVAL_YES.search(transcript) and "?" not in transcript)):
+            and agrees_to_removal(transcript):
         return "confirm_remove_person"
     # "Confirm" right after she talked about a level change, with nothing
     # waiting: the confirm tool says so honestly instead of her inventing why.
@@ -3120,7 +3127,8 @@ async def _handle_utterance(
                             and history[own[-1]].get("role") == "assistant" \
                             and history[own[-2]].get("role") == "user":
                         del history[own[-2]:own[-1] + 1]
-                drop_exchanges_mentioning(history, outcome.terms, outcome.blanked_turns)
+                drop_exchanges_mentioning(history, outcome.terms, outcome.blanked_turns,
+                                          theirs=lambda m: _said_by(m, identity.speaker_id))
         # A turn that deleted something, or whose correction failed (it may have
         # been a forget, and a timed-out one may still finish), leaves no trace:
         # not in the history and only a stub in the archive.
@@ -3213,7 +3221,7 @@ async def _handle_utterance(
             speaker=_speaker_waiter(identify), session=voice_session,
             identity=lambda: identity,
             # A bare "yes" answers her question, so that counts as what they asked.
-            said=transcript, hers=last_reply,
+            said=transcript, hers=last_reply, agrees=agrees_to_removal(transcript),
             asked=transcript + (" " + last_reply if last_reply.rstrip().endswith("?") and _plain_yes(transcript) else ""))
         # Only the user's words, the date and voice line, and recent tool
         # results back a figure; never the memory block or the correction note.
@@ -3386,7 +3394,7 @@ async def _handle_utterance(
             work=seen_work or working is not None or truth.about_pane or truth.used_work() or bool(_QWEN_NAMED.search(written_response)),
             # That she can't use a picture for it is nothing to learn.
             unlearned=about_pictures is CANT_LOOK_NOTE,
-            no_extract=seen_no_extract or bool(voice_session and voice_session.no_extract),
+            no_extract=seen_no_extract or block.no_extract or bool(voice_session and voice_session.no_extract),
             identify=identify, filler_at=filler_at, calls=used,
             pictures=[p.id for p in looked_at], look=look,
         )

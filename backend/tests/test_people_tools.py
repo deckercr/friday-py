@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -6,7 +7,7 @@ import pytest
 from app.identity import BETWEEN, GUEST, STRONG, UNKNOWN, TurnIdentity
 from app.llm import ToolCall
 from app.memory.store import PersonInfo
-from app.server import VoiceSession, level_intent
+from app.server import VoiceSession, agrees_to_removal, level_intent
 from app.tools import ToolBox, ToolContext, ToolFailed
 from app.tools.people import look_up_person_tool, people_tools, strong_speaker
 from app.voiceid import VoiceMatch
@@ -77,8 +78,8 @@ def env():
     session = VoiceSession()
     session.turn_no = 1
 
-    def run(name, args, identity, match=None, said=None):
-        ctx = ToolContext(session=session, identity=lambda: identity, speaker=lambda: match, said=said)
+    def run(name, args, identity, match=None, said=None, agrees=True):
+        ctx = ToolContext(session=session, identity=lambda: identity, speaker=lambda: match, said=said, agrees=agrees)
         return box.run_with_status(ToolCall("c", name, json.dumps(args)), ctx)
 
     return SimpleNamespace(store=store, people=people, clock=clock, session=session, run=run)
@@ -181,6 +182,23 @@ def test_a_short_yes_removes_nobody_and_asks_for_the_longer_sentence(env):
     assert status == "ok" and env.store.calls == [("remove", 2)]
 
 
+def test_only_a_yes_in_their_own_words_removes_anybody(env):
+    env.run("remove_person", {"person": "Allie"}, ident(1, STRONG))
+    env.session.turn_no = 2
+    text, status = env.run("confirm_remove_person", {}, ident(1, STRONG), said="What would be deleted?", agrees=False)
+    assert status == "error" and '"Yes, remove Allie and all their memories."' in text
+    assert env.store.calls == [] and env.session.pending_removal is not None
+    assert ToolContext().agrees is False  # nobody said so: no
+
+
+@pytest.mark.parametrize("words,agrees", [
+    ("Yes.", True), ("Yes, do it.", True), ("Yes, remove Allie and all her memories.", True),
+    ("What would be deleted?", False), ("Yes, but what would be deleted?", False), ("No, don't.", False), ("Tell me about Allie.", False),
+    ("Yes, remove Allie and all her memories?", False)])
+def test_what_counts_as_a_yes_to_a_removal(words, agrees):
+    assert agrees_to_removal(words) is agrees
+
+
 def test_a_yes_that_names_someone_else_removes_nobody(env):
     env.run("remove_person", {"person": "Allie"}, ident(1, STRONG))
     env.session.turn_no = 2
@@ -231,7 +249,14 @@ def test_merge_only_folds_guests_and_never_a_private_guest_into_the_admin(env):
     try:
         text, status = env.run("merge_guest", {"guest": "Sam", "into": "Rick"}, ident(1, STRONG))
         assert status == "error" and text == "Their memories are private."
-        _, status = env.run("merge_guest", {"guest": "Sam", "into": "Allie"}, ident(1, STRONG))
+        # Nor into anybody else whose memories the admin can see.
+        text, status = env.run("merge_guest", {"guest": "Sam", "into": "Allie"}, ident(1, STRONG))
+        assert status == "error" and text == "Their memories are private."
+        allie, PEOPLE[2] = PEOPLE[2], replace(PEOPLE[2], admin_can_see=False)
+        try:
+            _, status = env.run("merge_guest", {"guest": "Sam", "into": "Allie"}, ident(1, STRONG))
+        finally:
+            PEOPLE[2] = allie
         assert status == "ok"
     finally:
         PEOPLE[4] = PersonInfo(4, "Sam", "guest", False, True)

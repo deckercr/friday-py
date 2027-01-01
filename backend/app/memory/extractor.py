@@ -2,6 +2,7 @@
 model which facts to remember, checks its answer and stores the result. It runs
 only when no live turn is happening and steps aside the moment one starts."""
 import logging
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -43,6 +44,13 @@ INVALID_RETRY_SECONDS = 300  # times the attempt number
 EXTRACT_EMBED_TIMEOUT_SECONDS = 10.0
 QUERY_MAX_CHARS = 500
 _DONE = object()
+
+
+def _said_at(group: list, old: str, new: str) -> int:
+    """The last message of the group with a word the change brings in, else its last one."""
+    fresh = set(re.findall(r"\w+", new.lower())) - set(re.findall(r"\w+", old.lower()))
+    said = [m.id for m in group if m.role == "user" and fresh & set(re.findall(r"\w+", m.content.lower()))]
+    return said[-1] if said else group[-1].id
 
 
 class ExtractionWorker:
@@ -104,27 +112,30 @@ class ExtractionWorker:
 
         # Only confirmed exchanges, and never ones that used private recall,
         # are read; each speaker's are read alone, with that speaker's view.
-        groups: dict[int, list] = {}
+        # What someone said as a guest stays a guest's, also once they are family.
+        groups: dict[tuple[int, bool], list] = {}
         for m in messages:
             if m.confirmed and not m.no_extract:
-                groups.setdefault(m.speaker_id, []).append(m)
+                groups.setdefault((m.speaker_id, m.tier == GUEST), []).append(m)
         people = self._store.list_people()
-        planned = []  # (identity, vis, offered, ops, known_names)
-        for speaker_id, group in groups.items():
+        planned = []  # ((identity, offered, ops, known_names), group)
+        for (speaker_id, as_guest), group in groups.items():
             info = self._store.person_info(speaker_id)
             if info is None:
                 logger.warning("Skipped extraction of a speaker with no person row (conversation %d)", cid)
                 continue
-            identity = TurnIdentity(speaker_id, STRONG if info.family else GUEST, info.name, info.family, "scored")
+            family = info.family and not as_guest
+            identity = TurnIdentity(speaker_id, STRONG if family else GUEST, info.name, family, "scored")
             vis = visible_layers(speaker_id, identity.tier, identity.family)
             outcome = self._plan_group(job, now, identity, vis, group, people)
             if outcome is _DONE:
                 return True
             if outcome is not None:
-                planned.append(outcome)
+                planned.append((outcome, group))
 
-        adds, updates = [], []
-        for identity, offered, group_ops, known_names in planned:
+        adds = []
+        updates: dict[int, tuple[int, FactUpdate]] = {}  # by fact: when it was said, and the change
+        for (identity, offered, group_ops, known_names), group in planned:
             allowed = writable_layers(identity)
             seen = {normalize(f.text) for f in offered.values()}
             for op in group_ops:
@@ -143,7 +154,10 @@ class ExtractionWorker:
                             "into one of Friday's own facts"
                         )
                         continue
-                    updates.append(FactUpdate(op.fact_id, op.text))
+                    # Two people may change one shared fact: the later word counts.
+                    said = _said_at(group, old.text, op.text)
+                    if op.fact_id not in updates or said >= updates[op.fact_id][0]:
+                        updates[op.fact_id] = (said, FactUpdate(op.fact_id, op.text, (identity.speaker_id, allowed)))
                     continue
                 assert isinstance(op, AddOp)
                 key = normalize(op.text)
@@ -162,7 +176,7 @@ class ExtractionWorker:
                 adds.append(fact)
 
         added, updated = self._store.apply_extraction(
-            cid, messages[-1].id, adds, updates, finished
+            cid, messages[-1].id, adds, [update for _, update in updates.values()], finished
         )
         logger.info(
             "extracted conversation %d (messages %d-%d): %d added, %d updated in %d ms",

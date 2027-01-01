@@ -189,7 +189,8 @@ def people_tools(store, people, clock: Callable[[], float] = time.monotonic) -> 
         source_info = people.get(source)
         if source_info is None or source_info.relationship != "guest":
             raise ToolFailed("Only a guest can be merged into someone.")
-        if target == PRIMARY_PERSON_ID and not source_info.admin_can_see:
+        into = people.get(target)
+        if not source_info.admin_can_see and (into is None or into.admin_can_see):
             raise ToolFailed(PRIVATE_TEXT)
         if not ctx.may_write():
             raise ToolFailed(STOPPED_TEXT)
@@ -241,6 +242,9 @@ def people_tools(store, people, clock: Callable[[], float] = time.monotonic) -> 
                 "That was too short to be sure of your voice, and a removal can't be undone. "
                 f"Please say: {removal_yes(target)}")) != PRIMARY_PERSON_ID:
             raise ToolFailed("Only the admin can confirm that.")
+        if not ctx.agrees:
+            raise ToolFailed("They didn't say yes to it, so nobody was removed. If they do want it, ask them to say: "
+                             f"{removal_yes(target)}")
         name = label(target)
         for other in store.list_people():
             if other.id not in (target, PRIMARY_PERSON_ID) and other.name \
