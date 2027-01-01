@@ -35,10 +35,11 @@ def load_readers() -> None:
     fetches each text encoding from its own file, the first time it is used.
     numpy, which openpyxl would load, starts threads, and a lock holds only the
     threads that come after it: so it is kept out."""
-    global document_html, document_office, document_rtf
+    global document_html, document_office, document_pdf, document_rtf
     sys.modules["numpy"] = None
     import document_html
     import document_office
+    import document_pdf
     import document_rtf
 
     for name in {*encodings.aliases.aliases.values(), "utf_8_sig"}:
@@ -47,6 +48,7 @@ def load_readers() -> None:
         except LookupError:
             pass  # only there on Windows
     document_office.warm_up()
+    document_pdf.warm_up()
 
 
 def read(data: bytes) -> dict:
@@ -57,6 +59,8 @@ def read(data: bytes) -> dict:
         return document_html.read_html(filekinds.decoded(data))
     if kind == filekinds.RTF:
         return document_rtf.read_rtf(data)
+    if kind == filekinds.PDF:
+        return document_pdf.read_pdf(data)
     if kind == filekinds.ZIP:
         return document_office.read_office(data)
     raise Refused(NO_DOCUMENT)
