@@ -2919,15 +2919,19 @@ async def _picture_of_screen(websocket: WebSocket, tts, asks: ScreenAsks, device
     time or the user stopped her; then a late one is refused."""
     started = time.monotonic()
     ticket, shot = asks.ask(device)
+    speaking = None
     try:
-        await websocket.send_text(encode(ScreenMessage(ticket=ticket)))
-        await _say_fixed(websocket, tts, SCREEN_FILLER)
+        if not await websocket.send_text(encode(ScreenMessage(ticket=ticket)), unless=cancel):
+            return None
+        speaking = asyncio.create_task(_say_fixed(websocket, tts, SCREEN_FILLER))  # however long that takes
         while not shot.done() and not cancel.is_set() and time.monotonic() - started < SCREEN_WAIT_SECONDS:
             await asyncio.wait({shot}, timeout=0.05)
         found = shot.result() if shot.done() and not cancel.is_set() else None
     finally:
         asks.drop(ticket)
         shot.cancel()
+        if speaking is not None:
+            await speaking  # nothing else may go out in the middle of it
     logger.info("%s of the screen after %d ms", "a picture" if found else "no picture", _elapsed_ms(started))
     return found
 
@@ -3421,7 +3425,7 @@ async def _handle_utterance(
             sentences: list[str] = []
             sent = 0  # response_text messages that went out
             filler_sent = False
-            fillers_at: list[int] = []
+            fillers_at = [0] if screen and looking else []  # SCREEN_FILLER went out before all of it
             written_response = ""
             try:
                 while True:

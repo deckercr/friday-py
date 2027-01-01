@@ -12,6 +12,7 @@ from PIL import Image
 
 TAKE_SECONDS = 5
 MOST_AS_PNG = 1_000_000  # bytes; the way to Mindforge carries less than that in a second
+MOST_AS_JPEG = 3_000_000  # what the way carries in the time she waits
 _PNG = b"\x89PNG\r\n\x1a\n"
 _IS_LOCKED = ["busctl", "--user", "call", "org.freedesktop.ScreenSaver", "/ScreenSaver", "org.freedesktop.ScreenSaver", "GetActive"]
 
@@ -35,13 +36,19 @@ def _light(png: bytes) -> bytes:
         raise NoScreenshot("what Spectacle left is no picture")
     if len(png) <= MOST_AS_PNG:
         return png
-    out = io.BytesIO()
     try:
-        with Image.open(io.BytesIO(png), formats=["PNG"]) as picture:
-            picture.convert("RGB").save(out, "JPEG", quality=90, subsampling=0)
+        with Image.open(io.BytesIO(png), formats=["PNG"]) as opened:
+            picture = opened.convert("RGB")
+        for quality in (90, 75, 60, 60, 60, 60):
+            out = io.BytesIO()
+            picture.save(out, "JPEG", quality=quality, subsampling=0)
+            if out.tell() <= MOST_AS_JPEG:
+                return out.getvalue()
+            if quality == 60:
+                picture = picture.resize((picture.width // 2, picture.height // 2))
     except Exception as exc:  # noqa: BLE001 - Pillow has many ways to say it
         raise NoScreenshot(f"the picture is broken ({exc})") from None
-    return out.getvalue()
+    raise NoScreenshot("the picture is too big to send")
 
 
 def take(run: Callable = subprocess.run, folder: Path | None = None) -> bytes:
@@ -54,8 +61,9 @@ def take(run: Callable = subprocess.run, folder: Path | None = None) -> bytes:
     try:
         with tempfile.TemporaryDirectory(prefix="friday-screen-", dir=memory) as own:
             shot = Path(own) / "screen.png"
-            run(["spectacle", "-b", "-n", "-m", "-o", str(shot)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                timeout=TAKE_SECONDS)
+            # -i: an open Spectacle window would take it over, and save it only after this has returned.
+            run(["spectacle", "-b", "-n", "-m", "-i", "-o", str(shot)], stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, timeout=TAKE_SECONDS)
             png = shot.read_bytes()
     except (OSError, subprocess.SubprocessError) as exc:
         raise NoScreenshot(f"Spectacle took none ({exc})") from None

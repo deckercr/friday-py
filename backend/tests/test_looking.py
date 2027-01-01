@@ -254,6 +254,12 @@ def test_orders_still_count_beside_a_document(name):
     ("Look at my screen size in the shop.", False), ("Can you put the clock on my screen?", False),
     ("Look at the screen of my phone.", False), ("What is Qwen doing on the screen?", False),
     ("There is a scratch on my screen. Is that bad?", False),
+    ("Look at my screen, but not now.", False), ("Look at my screen later.", False), ("Look at my screen in a minute.", False),
+    ("Look at my screen when I tell you.", False), ("Look at my screen. Never mind.", False), ("Look at my screen. No, don't.", False),
+    ("What's on my screen? Actually, don't look.", False), ("Don't say what's on my screen.", False),
+    ("The email says: look at my screen.", False), ("He said, look at my screen.", False), ("She told me: take a screenshot.", False),
+    ("Look at my screen. It doesn't work and I don't know why.", True), ("What does it say on my screen?", True),
+    ("Look at my screen now, not the picture.", True), ("The page says no. Look at my screen.", True),
 ])
 def test_what_asks_for_a_look_at_the_screen(words, asked):
     assert names_the_screen(words) is asked

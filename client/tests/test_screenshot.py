@@ -44,7 +44,7 @@ def test_it_is_taken_into_a_folder_of_its_own_and_deleted(tmp_path):
     laptop = Laptop(png((640, 400)))
     assert take(run=laptop, folder=tmp_path) == laptop.picture
     (command,) = laptop.shots
-    assert command[:-1] == ["spectacle", "-b", "-n", "-m", "-o"]
+    assert command[:-1] == ["spectacle", "-b", "-n", "-m", "-i", "-o"]
     assert Path(command[-1]).parent.parent == tmp_path
     assert laptop.modes == [0o700] and laptop.timeouts == [5]
     assert list(tmp_path.iterdir()) == []
@@ -91,3 +91,9 @@ def test_a_big_one_goes_as_a_jpeg(tmp_path):
     picture = Image.open(io.BytesIO(sent))
     assert (picture.format, picture.size) == ("JPEG", (1200, 900)) and len(sent) < len(big)
     assert picture.layer[1][1:3] == (1, 1)  # its colours are as sharp as its light
+
+
+def test_a_huge_one_is_made_to_fit_the_way(tmp_path, monkeypatch):
+    monkeypatch.setattr(screenshot, "MOST_AS_JPEG", 200_000)
+    sent = take(run=Laptop(png((1600, 1200), noisy=True)), folder=tmp_path)
+    assert len(sent) <= 200_000 and Image.open(io.BytesIO(sent)).format == "JPEG"

@@ -2,6 +2,7 @@
 taken, and what she gets of it."""
 import base64
 import json
+import threading
 import time
 
 import pytest
@@ -17,7 +18,7 @@ from tests.test_picture_turns import (  # noqa: F401 - fixtures among them
     CARRIE, CHANGING, PNG, RICK, STRANGER, Family, PictureArchive, app, box, clock, give, kinds, pictures_in, ran, shelf, system_of,
 )
 from tests.test_server import (
-    VOICED, FakeCorrector, FakeLlm, FixedPartialStt, ScriptedStt, ScriptedToolLlm, SequenceVoiceId, TextStt, _match, _next_message, _pcm,
+    VOICED, FakeCorrector, FakeLlm, FakeTts, FixedPartialStt, RecordingWebSocket, ScriptedStt, ScriptedToolLlm, SequenceVoiceId, TextStt, _match, _next_message, _pcm,
     _read_turn, _send_chunks, _silence_until, _stream_start, _tool_names, _wait_until,
 )
 
@@ -242,7 +243,7 @@ def test_stopped_while_it_is_taken(shelf):
         assert time.monotonic() - began < 3
         assert ("response_complete" in kinds(told)) and NO_SCREEN_TEXT not in said(told)
         assert laptop.post(message["ticket"]) == 404
-        ws.send_text(json.dumps({"type": "played", "sentences": 0, "interrupted": True}))
+        ws.send_text(json.dumps({"type": "played", "sentences": 0, "complete": False}))
         laptop.typed(ws, "Hello.")
         assert pictures_in(llm.calls[0]) == []
     assert shelf.waiting("local") == [] and shelf.shown_to("local", 1) == []
@@ -290,3 +291,46 @@ def test_exact_words_that_ask_for_it_end_a_draft(shelf):
         _send_chunks(ws, 0, 20, gap=0.03)
         told = laptop.read(ws)
     assert len(laptop.tickets) == 1 and said(told) == [SCREEN_FILLER, SAID]
+
+
+def test_stopped_before_it_is_asked_for_none_is_taken(shelf):
+    """The user said stop while she was still working out whose voice it was."""
+    import asyncio
+
+    ws, asks, cancel = server._LockedSocket(RecordingWebSocket()), ScreenAsks(), threading.Event()
+    cancel.set()
+    assert asyncio.run(server._picture_of_screen(ws, FakeTts(), asks, "local", cancel)) is None
+    assert "screen" not in ws._ws.events and asks._open == {}
+
+
+def test_a_slow_voice_holds_no_ticket_open(shelf, monkeypatch):
+    import asyncio
+
+    monkeypatch.setattr(server, "SCREEN_WAIT_SECONDS", 0.05)
+
+    class Slow(FakeTts):
+        def speak(self, text):
+            time.sleep(0.3)
+            yield from super().speak(text)
+
+    async def story():
+        ws, asks = server._LockedSocket(RecordingWebSocket()), ScreenAsks()
+        looking = asyncio.create_task(server._picture_of_screen(ws, Slow(), asks, "local", threading.Event()))
+        await asyncio.sleep(0.03)
+        (ticket,) = asks._open
+        await asyncio.sleep(0.12)
+        assert asks.take(ticket, "local") is None  # too late, though she is still speaking
+        assert await looking is None
+    asyncio.run(story())
+
+
+def test_what_she_says_first_is_no_sentence_of_her_answer(shelf):
+    """Stopped after the first sentence, only that one is kept as heard."""
+    llm = ScriptedToolLlm(["One of the keys is missing from the table. Two of the other lines look perfectly fine to me. That is all."], ["Hello."])
+    laptop = Laptop(llm, shelf)
+    with laptop.client.websocket_connect(TRAY + "&played=1") as ws:
+        laptop.typed(ws, LOOK)
+        ws.send_text(json.dumps({"type": "played", "sentences": 2, "complete": False}))  # the filler and the first
+        laptop.typed(ws, "What does that say?")
+    heard = [m["content"] for m in llm.calls[1] if m["role"] == "assistant"]
+    assert len(heard) == 1 and "One of the keys" in heard[0] and "Two" not in heard[0]

@@ -610,7 +610,7 @@ class FridayApp:
         if getattr(self._client, "closed", False):
             self._discard_client(recheck=False)
         if self._client is None:
-            self._client = connect_to_server(self._server_url)
+            self._client = connect_to_server(self._server_url, screens=self._page is not None)
             with self._barge_lock:
                 self._late_answers = 0
         return self._client

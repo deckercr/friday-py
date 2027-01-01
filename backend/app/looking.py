@@ -132,15 +132,25 @@ _NO_LOOK = re.compile(
     r"|\bqwen\b[^,;]*$"
     r"|\b(?:put|show|display|open|move|turn|keep|make)\b[^,;]*$", _I)
 
+# Somebody else's words: "the email says: look at my screen".
+_REPORTED = re.compile(r"\b(?:says?|said|saying|reads|wrote|writes|told\s+\w+|asked\s+\w+)(?:\s+that)?\W*$", _I)
+# Taken back, or not for now: anywhere after it, or in the same sentence.
+_TAKEN_BACK = re.compile(r"\bnot\s+(?:now|yet|right\s+now)\b|\bnever\s*mind\b|\b(?:no|actually|wait)\W+(?:don't|do\s+not|stop)\b", _I)
+_LATER = re.compile(
+    r"\b(?:later|tomorrow|tonight)\b|\bin\s+(?:a|an|one|two|five|ten|\d+)\s+(?:few\s+)?(?:seconds?|moments?|minutes?|hours?|while|bit)\b"
+    r"|\b(?:when|once|after|until|as\s+soon\s+as)\s+i\b", _I)
+
 
 def names_the_screen(text: str) -> bool:
     """The user's own words ask for a look at the laptop's screen, now."""
     parts = re.findall(r"[^.?!]+[.?!]*", re.sub(r"\bwhy\s+don't\s+you\b", "please", text.replace("’", "'"), flags=_I))
     for at, part in enumerate(parts):
-        found = _LOOK_AT_SCREEN.search(part)
-        if found is not None and not _NO_LOOK.search(part[:found.start()] + " "):
+        found, there = _LOOK_AT_SCREEN.search(part), _ON_SCREEN.search(part)
+        asked = found or there
+        if asked is None or _LATER.search(part[asked.end():]) or _TAKEN_BACK.search(" ".join([part[asked.start():], *parts[at + 1:]])):
+            continue
+        if found is not None and not _NO_LOOK.search(part[:found.start()] + " ") and not _REPORTED.search(part[:found.start()]):
             return True
-        there = _ON_SCREEN.search(part)
         if there is None or _NO_LOOK.search(part[:there.start()]):
             continue
         # "There's an error on my screen. What does it mean?"

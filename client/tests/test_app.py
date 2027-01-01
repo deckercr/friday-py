@@ -1668,7 +1668,7 @@ class _BrokenTextClient(TextClient):
 
 def test_failed_typed_turn_is_marked_failed_and_the_next_still_goes(monkeypatch):
     client = _BrokenTextClient(_ANSWER)
-    monkeypatch.setattr("app.connect_to_server", lambda url: client)  # the reconnect
+    monkeypatch.setattr("app.connect_to_server", lambda url, **how: client)  # the reconnect
     app, feed = _typed_app(monkeypatch, client)
     app._on_feed_command({"type": "say", "text": "one"})
     app._on_feed_command({"type": "say", "text": "two"})
@@ -2461,7 +2461,7 @@ def test_a_connection_that_closed_meanwhile_is_replaced_before_the_turn(monkeypa
     old, new = FakeClient([]), FakeClient([])
     old.closed, old.close, new.closed = True, lambda: None, False
     app._client = old
-    monkeypatch.setattr("app.connect_to_server", lambda url: new)
+    monkeypatch.setattr("app.connect_to_server", lambda url, **how: new)
     assert app._connected_client() is new and app._client is new
     assert app._connected_client() is new
 

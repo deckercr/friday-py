@@ -213,7 +213,9 @@ def _paired_connection(url: str, sock, parts, port: int, connector):
                      close_timeout=CLOSE_TIMEOUT_SECONDS, additional_headers=paired.headers)
 
 
-def connect_to_server(url: str = SERVER_URL, open_ipv4=_ipv4_socket, connector=connect) -> FridayClient:
+def connect_to_server(url: str = SERVER_URL, open_ipv4=_ipv4_socket, connector=connect,
+                      screens: bool = True) -> FridayClient:
+    """screens: this tray has a way to send a picture of the screen."""
     parts = urlsplit(url)
     query = parse_qs(parts.query)
     extra = []
@@ -232,7 +234,7 @@ def connect_to_server(url: str = SERVER_URL, open_ipv4=_ipv4_socket, connector=c
         extra.append("files=1")  # and shows the pictures given to her
     if "readings" not in query:
         extra.append("readings=1")  # and shows the sentences to read when she learns a voice
-    if "screens" not in query:
+    if screens and "screens" not in query:
         extra.append("screens=1")  # and can take a picture of the screen
     if extra:
         url = parts._replace(query="&".join(filter(None, [parts.query, *extra]))).geturl()

@@ -6,7 +6,7 @@ import time
 import pytest
 
 from turn_outbox import TurnOutbox
-from ws_client import FridayClient
+from ws_client import FridayClient, connect_to_server
 
 
 class FakeConnection:
@@ -571,3 +571,10 @@ def test_read_reply_passes_on_a_wish_for_the_screen():
                                  json.dumps({"type": "screen"}),
                                  json.dumps({"type": "response_complete"})])
     assert list(FridayClient(connection)._read_reply()) == [("screen", "abcdefghijklmnop_-1234"), ("screen", None)]
+
+
+@pytest.mark.parametrize("screens, said", [(True, "&screens=1"), (False, "")])
+def test_only_a_tray_with_a_way_to_send_it_offers_the_screen(screens, said):
+    seen = []
+    connect_to_server("ws://h:8000/ws/session", open_ipv4=lambda *a: None, connector=lambda url, **kw: seen.append(url), screens=screens)
+    assert seen[0].endswith("readings=1" + said)
