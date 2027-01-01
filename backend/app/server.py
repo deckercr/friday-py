@@ -9,6 +9,7 @@ import queue
 import re
 import threading
 import time
+import weakref
 from concurrent.futures import Future, ThreadPoolExecutor
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
@@ -48,7 +49,7 @@ from app.looking import (
 from app.conscience import Conscience
 from app.live import CLOCK, GENERAL_HEAT, WEATHER, without_live
 from app.identity import (
-    BETWEEN, GUEST, SHORT_CARRY_SECONDS, STRONG, UNKNOWN, IdentityCarry, PeopleCache, TurnIdentity, decide_identity, sees_household,
+    BETWEEN, DEFAULT_BETWEEN_LEVEL, GUEST, SHORT_CARRY_SECONDS, STRONG, UNKNOWN, IdentityCarry, PeopleCache, TurnIdentity, decide_identity, sees_household,
     identity_line, writable_layers,
 )
 from app.memory.archive import PRIMARY_PERSON_ID, Archive, SessionInfo, client_type
@@ -723,6 +724,8 @@ class _Session:
                         self._voice_session.forget_voice()
                     if late is not None:
                         self._heed_late(late)
+                    elif identify is not None and not identify.done():
+                        self._heed_late_check(identify)
                     self._pending = pending
                     if not self._reports_played:
                         self.finalize()
@@ -765,6 +768,7 @@ class _Session:
             return None
         if self._short_voices is not None:
             if match.reason == "too_short":
+                _found_short[asyncio.current_task()] = match
                 match = await self._short_voice(match, raw_audio, mic, turn_id, *limit)
             elif match.reason == "scored":
                 self._short_voices.clear()
@@ -810,10 +814,27 @@ class _Session:
                     " added up" if short.added_up else "", _elapsed_ms(began))
         return replace(match, short=short)
 
-    def _heed_late(self, check: asyncio.Task) -> None:
-        """An answered turn's comparison came late: someone else's voice still ends
-        the earlier speaker's, unless a newer voice has been heard meanwhile."""
+    def _heed_late_check(self, identify: asyncio.Task) -> None:
+        """The same for a whole voice check that ends after the reply."""
         voice, carried = self._voice_session.last_scored, self._identity_carry.latest
+
+        def heed(task: asyncio.Task) -> None:
+            late, match = self._late_short.pop(task, None), _finished_voice(task)
+            if late is not None:
+                self._heed_late(late, (voice, carried))
+            elif match is not None and carried is not None and self._identity_carry.latest is carried and (
+                    match.someone_elses or match.reason == "scored" and not _is_speaker(match, carried[0])):
+                self._identity_carry.end()
+            if match is not None and match.someone_elses and self._voice_session.last_scored is voice:
+                self._voice_session.forget_voice()
+
+        identify.add_done_callback(heed)
+
+    def _heed_late(self, check: asyncio.Task, known: tuple | None = None) -> None:
+        """An answered turn's comparison came late: someone else's voice still ends
+        the earlier speaker's, unless a newer voice has been heard meanwhile.
+        known: the voices as the turn ended, if that is a while ago."""
+        voice, carried = known or (self._voice_session.last_scored, self._identity_carry.latest)
 
         def heed(task: asyncio.Task) -> None:
             if task.cancelled() or task.exception() is not None or task.result() is None or task.result().verdict != "other":
@@ -1900,6 +1921,11 @@ def _admin_identity(people: PeopleCache | None) -> TurnIdentity:
     return TurnIdentity(PRIMARY_PERSON_ID, STRONG, info.name if info else None, True, "no_prints")
 
 
+# Turns whose voice check has found the phrase too short to score, and goes on
+# comparing it: that much is known before the check is done.
+_found_short: weakref.WeakKeyDictionary[asyncio.Task, VoiceMatch] = weakref.WeakKeyDictionary()
+
+
 def _finished_match(identify: asyncio.Task | None) -> tuple[bool, VoiceMatch | None]:
     """Whether this turn's voice id has finished, and its match (None when it
     failed, was cancelled or found nothing)."""
@@ -2259,6 +2285,11 @@ def pending_line(proposal, clock: Callable[[], float] = time.monotonic) -> str |
     level = "strong" if proposal.level == "strong" else "in-between"
     return (f"Waiting for confirmation: {whose} {level} level from {proposal.old:.2f} to "
             f"{proposal.value:.2f}. If the speaker agrees now, call confirm_match_level.")
+
+
+def _is_speaker(match: VoiceMatch, speaker: TurnIdentity) -> bool:
+    between = match.between_level if match.between_level is not None else DEFAULT_BETWEEN_LEVEL
+    return match.best_person_id == speaker.speaker_id and match.best_score is not None and match.best_score >= between
 
 
 def _finished_voice(task: asyncio.Task) -> VoiceMatch | None:
@@ -2860,6 +2891,10 @@ async def _turn_identity(identify: asyncio.Task | None, *, typed: bool,
     if identify is not None:
         await asyncio.wait({identify}, timeout=VOICE_ID_WAIT_SECONDS)
     finished, match = _finished_match(identify)
+    if not finished and identify in _found_short:
+        # Only the comparison is late: a short phrase like any other, which carries
+        # the last speaker on for less time than a voice still being scored.
+        finished, match = True, _found_short[identify]
     carry = carry if carry is not None else IdentityCarry()
     identity = await asyncio.to_thread(
         decide_identity, match, typed=typed, finished=finished or identify is None,
