@@ -143,8 +143,8 @@ class Corrector:
         outcome = CorrectionOutcome(attempted=True)
         if should_stop():
             raise LlmInterrupted("stopped before the correction was applied")
-        if plan.forget is not None:
-            last = conversation_id if is_deictic_forget(request) else None
+        last = conversation_id if is_deictic_forget(request) else None
+        if plan.forget is not None and (plan.forget.fact_ids or plan.forget.terms or last is not None):
             result = self._store.forget(
                 speaker_id, vis, list(plan.forget.fact_ids), list(plan.forget.terms),
                 self._clock(), FORGET_MESSAGE_MIN_SIMILARITY, last_exchange_of=last,

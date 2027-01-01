@@ -82,6 +82,8 @@ def test_times_are_written_out(written, said):
 @pytest.mark.parametrize("written, said", [
     ("You can bring it back with /resume if you need to.", "You can bring it back with rezoom if you need to."),
     ("Type `/Resume` there.", "Type `rezoom` there."),
+    ("Type /resume.", "Type rezoom."),
+    ("It's in /resume.pdf and /resume-old.pdf.", "It's in /resume.pdf and /resume-old.pdf."),
     # The voice tells these two apart by itself.
     ("Want to resume it? Your resume looks good.", "Want to resume it? Your resume looks good."),
     ("It's in documents/resume, not /resumes.", "It's in documents/resume, not /resumes."),

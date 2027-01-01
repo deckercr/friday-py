@@ -109,13 +109,15 @@ def test_only_the_now_line_tells_the_time():
 
 @pytest.mark.parametrize("asked", [
     "What temperature do I bake bread at?", "What's a normal body temperature?", "At what temperature is it a fever?",
-    "What internal temperature should chicken be?", "What temperature does butter melt at?", "Set the oven temperature for pizza"])
+    "What internal temperature should chicken be?", "What temperature does butter melt at?", "Set the oven temperature for pizza",
+    "What's the oven temperature in Celsius?", "What temperature in Fahrenheit do I bake bread at?"])
 def test_the_temperature_of_an_oven_or_a_body_is_not_the_weather(asked):
     assert not WEATHER.search(asked) and GENERAL_HEAT.search(asked)
 
 
 @pytest.mark.parametrize("asked", [
     "What's the temperature?", "What's the temperature outside?", "Temperatures this weekend?", "How hot is it going to get, and the temperature tonight?",
-    "Is the temperature outside okay for grilling?", "What will the temperature be tomorrow? I want to bake.", "Will it rain while I grill?"])
+    "Is the temperature outside okay for grilling?", "What will the temperature be tomorrow? I want to bake.", "Will it rain while I grill?",
+    "For grilling, what's tomorrow's temperature?", "What's the temperature in Turkey?", "I'm grilling, what's the outside temperature?"])
 def test_the_temperature_out_there_is(asked):
     assert WEATHER.search(asked)

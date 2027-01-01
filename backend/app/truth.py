@@ -50,12 +50,13 @@ _ANGLE_RE = re.compile(
 _IT_READS = re.compile(
     r"\b(?:it|that)(?:['\u2019]s|['\u2019]ll\s+be|\s+(?:is|was|will\s+be|feels))\s+"
     r"(?:(?:about|around|only|just|nearly|almost|roughly|over|under|currently|now|still|like|a|hot|warm|cold|cool|chilly|mild|freezing)\b[\s,]*){0,3}\d"
+    r"|\bexpect\s+(?:(?:about|around|only|nearly|almost|roughly|over|under)\s+)?\d"
     r"|(?<!body )(?<!oven )\btemperatures?\s+(?:is|are|was|were|will|near|around|about|in\s+the)\b",
     re.IGNORECASE)
 _OUT_THERE = re.compile(
     r"\b(?:high|low)s?\s+(?:of|around|near|is|are|will\s+be|\d)"
     r"|\b(?:weather|forecast|humidity|humid|winds?|windy|gusts?|breezy?|outside|outdoors|out\s+there|in\s+here|"
-    r"sunny|sunshine|cloudy|clouds|overcast|rain(?:y|ing)?|showers|drizzl\w+|snow(?:y|ing)?|sleet|storm(?:y|s|ing)?|thunderstorms?|foggy|muggy|"
+    r"sunny|sunshine|cloudy|clouds|overcast|rain(?:y|ing)?|showers|drizzl\w+|precipitation|snow(?:y|ing)?|sleet|storm(?:y|s|ing)?|thunderstorms?|foggy|muggy|"
     r"today|tonight|tomorrow|right\s+now|currently|this\s+(?:morning|afternoon|evening|week|weekend)|"
     r"(?:mon|tues|wednes|thurs|fri|satur|sun)days?)\b",
     re.IGNORECASE)

@@ -18,7 +18,7 @@ _LETTERS_THEN_DIGIT = re.compile(r"(?<=[A-Za-z])(?=\d)")
 _NAME_ALLY = re.compile(r"\bAlly\b")
 # The voice tells "resume it" from "your resume" by grammar, but after "with" the
 # command "/resume" looks like the job paper. pronunciations.txt has this spelling.
-_RESUME_COMMAND = re.compile(r"(?<![\w/.~-])/resume\b(?!/)", re.IGNORECASE)
+_RESUME_COMMAND = re.compile(r"(?<![\w/.~-])/resume\b(?!/|[.-]\w)", re.IGNORECASE)
 
 
 # Her model's name blurs into "quenfer" without a break, and its size

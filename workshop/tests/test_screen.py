@@ -316,3 +316,10 @@ def test_the_gate_tells_of_the_reviews():
         return {"ok": True, "sections": 10, "first": {}, "checked": {}}
     answers = ask_gate(ScreenGate(Hold(), ask=None, reviews=reviews), ("GET", "/reviews", b""), ("POST", "/reviews", b""))
     assert [a.status_code for a in answers] == [200, 404] and answers[0].json()["sections"] == 10
+
+
+def test_a_list_of_reviews_too_long_to_read_whole_is_not_used(tmp_path, monkeypatch):
+    done = "Status: finished\n"
+    long = {f"reviews/section-1-{n:03}-{'x' * 180}.md": done for n in range(400)}
+    _a_box_with(tmp_path, monkeypatch, {"specs/review-plan.md": PLAN, "reviews/section-1.md": done, "reviews/section-1-checked.md": done, **long})
+    assert asyncio.run(screen.reviews())["ok"] is False

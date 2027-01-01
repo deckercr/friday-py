@@ -46,6 +46,11 @@ _REFUSED = re.compile(r"\b(?:no|not|don'?t|never|nope|without)\b", re.IGNORECASE
 # "Never mind that job. Start a new one." lets the job go; "Never mind." alone, or after the order, takes it back.
 _LET_IT_GO = re.compile(r"\bnever\s*mind\b(?=.*\b(?:start|open|begin|make|create|launch|give\s+me|want|need|like)\b.*\b(?:new|fresh|clean|another|over)\b)",
                         re.IGNORECASE | re.DOTALL)
+# A "no" that isn't about the stopping: "No, stop it", "Stop it, it's not working".
+_NO_BESIDE = re.compile(r"^\W*(?:no|nope)\W+(?=(?:(?:friday|please|just)\W+)*(?:stop|end|kill|quit|abort|halt|terminate)\s+(?:it|that|this|the)\b)"
+                        r"|\b(?:it|that|this)(?:'s|\s+is)\s+not\s+(?:working|right|good|helping|useful)\b", re.IGNORECASE)
+JUST_GIVEN = ("Nothing was passed on: a review pass needs a new session, and Qwen Code was just given {asked}. Tell the user to ask for the "
+              "review again once that is done.")
 PASS_WAITS = ("Nothing was passed on: a review pass needs a new session, and Qwen Code is still working on {asked}. Ask the user: "
               "should I stop that and start the review, or wait until it's done?")
 # A pass of the review plan (specs/review-plan.md in the box) is judged with fresh eyes.
@@ -54,7 +59,12 @@ _PASS = r"(?:(?:code\s+)?review|pass)\b"
 _REVIEW = re.compile(
     rf"\b(?:review|dis(?:prove|approve)s?)\b[^.?!]*{_SECTION}"
     rf"|\b(?:start|do|run|begin|follow|perform|carry\s+out|launch)\b[^.?!]*(?:{_PASS}[^.?!]*{_SECTION}|{_SECTION}[^.?!]*\b{_PASS})"
-    r"|\bfollow\b[^.?!]*\breview\s+plan\b", re.IGNORECASE)
+    r"|\bfollow\b[^.?!]*\breview\s+plan\b"
+    # "Start another pass": the section is added (with_section). "...on the README" is another job.
+    r"|\b(?:start|do|run|begin|launch)\s+(?:(?:the|a|another)\s+)?(?:(?:first|initial|second|next|new|other)\s+)?(?:review\s+)?pass\b"
+    r"(?=\W*(?:(?:now|please|friday)\W*)*(?:$|[.?!]))", re.IGNORECASE)
+# "Tell Qwen Code to review section five" is the order itself.
+_TELL_IT_TO = re.compile(r"\b(?:tell|ask|get|have)\s+(?:qwen(?:\s*code)?|it|him|her|them)\s+to\b", re.IGNORECASE)
 # About a pass that was, or going on with one: that belongs where it was done.
 _NOT_A_PASS = re.compile(
     r"^\W*(?:(?:please|friday|now|then|and|can\s+you|could\s+you)\W+)*(?:fix|correct|apply|repair|tell|summari[sz]e|explain|read|show|what|how|did|has|is|"
@@ -106,7 +116,7 @@ def agrees_to_pull(words: str, hers: str | None) -> bool:
 def is_review_pass(request: str, said: str | None) -> bool:
     """The job is a first or second pass of the review plan, by her words for it or
     the user's own."""
-    both = [w.replace("\u2019", "'") for w in (request, said or "")]
+    both = [_TELL_IT_TO.sub(" ", w.replace("\u2019", "'")) for w in (request, said or "")]
     return any(_REVIEW.search(w) for w in both) and not any(_NOT_A_PASS.search(w) for w in both)
 
 
@@ -380,7 +390,8 @@ def qwen_tools(work: QwenWork, people=None, clock=time.monotonic) -> list[Tool]:
         if report.get("state") == "working":
             asked = ctx.asked or ""
             # Her own question, which a "yes" answers, may hold a "not" too.
-            if not wants_it_stopped(ctx) or _REFUSED.search(asked if ctx.said is None else _LET_IT_GO.sub("", ctx.said)):
+            if not wants_it_stopped(ctx) or _REFUSED.search(
+                    asked if ctx.said is None else _NO_BESIDE.sub("", _LET_IT_GO.sub("", ctx.said.replace("\u2019", "'")))):
                 for fact in facts(report):  # so she may say what it is doing
                     ctx.back(fact)
                 raise ToolFailed(still.format(asked=_quote(report.get("asked"), 100)))
@@ -421,6 +432,9 @@ def qwen_tools(work: QwenWork, people=None, clock=time.monotonic) -> list[Tool]:
             words += SEARCH_HINT
         report = work.report()
         review, new = is_review_pass(words, ctx.said), False
+        given = next((job for job in report.get("jobs") or [] if job.get("state") == "waiting"), None)
+        if review and given is not None and report.get("state") != "working":
+            raise ToolFailed(JUST_GIVEN.format(asked=_quote(given.get("asked"), 100)))
         if review and report.get("session") and report.get("state") != "idle":  # idle: nothing was asked in it yet
             new = start_over(ctx, report, PASS_WAITS)
             if not new:

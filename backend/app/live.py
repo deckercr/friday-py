@@ -13,6 +13,8 @@ _HEAT_OF = (r"\b(?:oven|preheat|bak(?:e|es|ing)|cook(?:s|ed|ing)?|roast(?:s|ed|i
 GENERAL_HEAT = re.compile(_HEAT_OF, _I)
 WEATHER = re.compile(
     rf"\A(?![\s\S]*{_HEAT_OF})[\s\S]*?\btemperatures?\b"
+    r"|\b(?:outside|outdoor|(?:today|tonight|tomorrow|weekend|\w+day)(?:['\u2019]s)?)\s+(?:(?:high|low|air|average)\s+)?temperatures?\b"
+    r"|\btemperatures?\s+(?:like\s+)?in\s+(?!celsius|fahrenheit|kelvin|[cf]\b)(?-i:[A-Z])"  # a place: "in Turkey"
     r"|\btemperatures?\b[^.?!]{0,30}\b(?:outside|outdoors|today|tonight|tomorrow|right\s+now|this\s+week(?:end)?|\w+days?)\b"
     r"|\b(?:weather|forecast|humidity|wind\s?chill|heat\s+index|uv\s+index)\b"
     r"|\b(?:is|will|gonna|going\s+to|does|did)\b[^.?!]{0,30}\b(?:rain|snow|storm|hail|drizzle|sunny|cloudy|windy|foggy|humid|freeze|freezing)(?:ing|y)?\b"
