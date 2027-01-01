@@ -9,7 +9,7 @@ import time
 import unicodedata
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from urllib.parse import unquote
 
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -56,6 +56,8 @@ class Document:
     shown: bool
     by_unknown: bool
     used_at: float
+    # The numbers of the parts she looked up, the newest last; every copy of this shares it.
+    looked_up: list[int] = field(default_factory=list, compare=False)
 
 
 File = Picture | Document

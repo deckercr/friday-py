@@ -201,3 +201,40 @@ def test_the_tool_box_refuses_a_change_beside_a_file(box, ran):  # noqa: F811
     assert status == "refused" and "file" in said and ran == []
 
 
+
+
+class Waiting(ScriptedToolLlm):
+    """Each round takes its time."""
+
+    def generate(self, history, **how):
+        time.sleep(0.5)
+        yield from super().generate(history, **how)
+
+
+def test_a_long_read_is_told_once_more_and_is_no_part_of_the_answer(shelf, monkeypatch):  # noqa: F811
+    from app.llm import ToolCall
+    from app.server import STILL_READING
+    from app.tools import ToolBox
+    from app.tools.reading import reading_tools
+    monkeypatch.setattr(server, "FILLER_AFTER_SPEECH_SECONDS", 0.05)
+    monkeypatch.setattr(server, "STILL_READING_SECONDS", 0.7)
+    find = [ToolCall("c", "find_in_file", json.dumps({"document": 1, "words": "fee"}))]
+    llm = Waiting(["Let me search it.", find], [find], [ANSWER, " It is due in May."], ["Fine."])
+    long = [f"Page {n} " + "word " * 1000 + ("The fee is here." if n == 12 else "") for n in range(40)]
+    with app(llm, shelf, tools=ToolBox(reading_tools())).websocket_connect(TRAY + "&played=1") as ws:
+        said = [m["text"] for kind, m in typed(ws, "What is the fee?", lay(shelf, *long)) if kind == "response_text"]
+        assert said[0] in READ_FILLERS and said[1:] == ["Let me search it.", STILL_READING, ANSWER, "It is due in May."]
+        # Cut off after the answer: both fillers were heard, neither counts as hers.
+        ws.send_text(json.dumps({"type": "played", "sentences": 4, "complete": False}))
+        typed(ws, "And what else does the document say?")
+    assert "Page 12 word" in llm.calls[-1][1]["content"] and "Page 12 word" not in llm.calls[-1][0]["content"]
+    hers = [m["content"] for m in llm.calls[-1] if m["role"] == "assistant" and m["content"]]
+    assert hers == [f"Let me search it. {ANSWER} (cut off)"]
+
+
+def test_no_still_reading_in_an_ordinary_turn(shelf, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(server, "FILLER_AFTER_SPEECH_SECONDS", 0.05)
+    monkeypatch.setattr(server, "STILL_READING_SECONDS", 0.1)
+    with app(Waiting(["Hello there."]), shelf).websocket_connect(TRAY) as ws:
+        told = spoken(ws)
+    assert server.STILL_READING not in [m["text"] for kind, m in told if kind == "response_text"]

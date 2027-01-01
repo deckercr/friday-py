@@ -41,7 +41,7 @@ from app.protocol import (
     encode,
 )
 from app.files import MAX_WAITING, Document, Shelf, device_of
-from app.filetext import file_block, given_whole
+from app.filetext import file_block, given_whole, looked_up
 from app.guests import GuestTracker
 from app.llm import LlmInterrupted, LlmRefused, LlmUnavailable, ToolCall
 from app.looking import (
@@ -139,6 +139,9 @@ FILLER_AFTER_SPEECH_SECONDS = 3.5
 FILLERS = ("One moment.", "Give me a second.", "Just a second.")
 LOOK_FILLERS = ("Let me look.", "Let me take a look.", "Looking now.")
 READ_FILLERS = ("Let me read it.", "Let me have a look.", "Reading it now.")
+# Looking something up in a long document can take ten seconds and more.
+STILL_READING = "Still reading."
+STILL_READING_SECONDS = 5.0  # after the last thing she said
 # A turn made only of thanks or closing words ("Okay, thank you.") gets no
 # filler: there is nothing to work on.
 _CLOSING_PHRASE = (r"(?:(?:ok(?:ay)?|alright|all right|great|perfect|cool)\s+)?"
@@ -365,10 +368,9 @@ class PendingTurn:
     no_extract: bool = False
     # The turn's voice id task, to file its score once the conversation exists.
     identify: asyncio.Task | None = None
-    # How many real sentences went out before a filler (None: no filler). The
-    # client counts the filler as a played sentence, but it is not part of her
-    # answer.
-    filler_at: int | None = None
+    # For each filler, how many real sentences went out before it. The client
+    # counts a filler as a played sentence, but it is not part of her answer.
+    fillers_at: tuple[int, ...] = ()
     # The pictures she looked at for it, by id: what she said of them stays out
     # of every request that could change something, and is never learned from.
     pictures: list[str] = field(default_factory=list)
@@ -1680,8 +1682,8 @@ class _Session:
             self._voice_session.looked(turn.look)  # asking on counts from when the answer was heard
         if sentences is None:
             sentences, complete = len(turn.sentences), not turn.interrupted
-        elif turn.filler_at is not None and sentences > turn.filler_at:
-            sentences -= 1
+        else:
+            sentences -= sum(sentences > at + before for before, at in enumerate(turn.fillers_at))
         if complete:
             # She keeps her own code in the history so she can change it when asked.
             said = turn.written or " ".join(turn.sentences)
@@ -2457,7 +2459,7 @@ def _generate_and_synthesize(
     gate: _CommitGate | None = None, truth: TruthCheck | None = None,
     first_tool: str | None = None, think: bool = False,
     speech_ended_at: float | None = None, lights: bool = False,
-    fillers: tuple[str, ...] = FILLERS,
+    fillers: tuple[str, ...] = FILLERS, still: str | None = None,
 ) -> None:
     """Stream the model's reply and voice it sentence by sentence onto
     result_queue. Once cancel is set it stops between deltas (and between
@@ -2481,7 +2483,8 @@ def _generate_and_synthesize(
     of the turn thinks.
     With speech_ended_at (time.monotonic() when the user stopped talking), no
     sentence of hers by FILLER_AFTER_SPEECH_SECONDS after it puts one
-    ("filler", text, rate) and its ("filler_audio") once per turn, only once the
+    ("filler", text, rate) and its ("filler_audio") once per turn (and `still`
+    once more, when she has been silent for long after it), only once the
     turn has committed (gate.committed) and never after a cancel."""
     cancel = cancel if cancel is not None else threading.Event()
     ctx = ctx if ctx is not None else ToolContext()
@@ -2538,7 +2541,8 @@ def _generate_and_synthesize(
     def voice(sentence: str, kind: str, audio_kind: str) -> None:
         """Announce the sentence with its first piece's sample rate, then pass
         each piece on as soon as the voice makes it."""
-        nonlocal first_audio_logged
+        nonlocal first_audio_logged, last_said
+        last_said = time.monotonic()
         announced = False
         for rate, pcm in tts.speak(sentence):
             if not announced:
@@ -2560,6 +2564,20 @@ def _generate_and_synthesize(
 
     filler_stop = threading.Event()
     filler_thread: threading.Thread | None = None
+    last_said = 0.0
+
+    def fire_fillers() -> None:
+        fire_filler()
+        while still is not None and not filler_stop.is_set() and not cancel.is_set():
+            # Nothing said yet: then the first one is what was held up.
+            if filler_stop.wait(max(0.02, last_said + STILL_READING_SECONDS - time.monotonic())):
+                return
+            with voice_lock:
+                if filler_stop.is_set() or cancel.is_set():
+                    return
+                if last_said and time.monotonic() - last_said >= STILL_READING_SECONDS:
+                    voice(still, "filler", "filler_audio")
+                    return  # once is enough
 
     def fire_filler() -> None:
         """Wait out the deadline, then (once the turn has committed) say the
@@ -2584,7 +2602,7 @@ def _generate_and_synthesize(
             filler_thread.join()  # a filler already under way finishes first
 
     if speech_ended_at:
-        filler_thread = threading.Thread(target=fire_filler, daemon=True)
+        filler_thread = threading.Thread(target=fire_fillers, daemon=True)
         filler_thread.start()
 
     stream = None
@@ -3241,7 +3259,7 @@ async def _handle_utterance(
             about_pictures = PICTURE_WORDS_NOTE
         leading = [
             {"role": "system", "content": text}
-            for text in (file_text, now, block.text, note, about_pictures, GONE_NOTE if lost else None,
+            for text in (file_text, looked_up(documents), now, block.text, note, about_pictures, GONE_NOTE if lost else None,
                          OTHERS_NOTE if others and not looking else None) if text is not None
         ]
         messages = [*leading, *messages]
@@ -3316,7 +3334,8 @@ async def _handle_utterance(
                       forced, thinks,
                       # A look takes a moment, also for a typed question.
                       speech_ended_at or time.monotonic() if looking else None if is_closing(transcript) else speech_ended_at,
-                      mind is not None, READ_FILLERS if documents else LOOK_FILLERS if looking else FILLERS),
+                      mind is not None, READ_FILLERS if documents else LOOK_FILLERS if looking else FILLERS,
+                      STILL_READING if documents else None),
                 daemon=True,
             )
             worker.start()
@@ -3324,7 +3343,7 @@ async def _handle_utterance(
             sentences: list[str] = []
             sent = 0  # response_text messages that went out
             filler_sent = False
-            filler_at: int | None = None
+            fillers_at: list[int] = []
             written_response = ""
             try:
                 while True:
@@ -3354,12 +3373,12 @@ async def _handle_utterance(
                             await websocket.send_bytes(payload, unless=cancel)
                     elif kind == "filler":
                         # Never commits a draft, never part of her answer.
-                        if committed and not filler_sent and await websocket.send_text(
+                        filler_sent = committed and await websocket.send_text(
                             encode(ResponseTextMessage(text=payload, sample_rate=rate)),
                             unless=cancel,
-                        ):
-                            filler_sent = True
-                            filler_at = sent
+                        )
+                        if filler_sent:
+                            fillers_at.append(sent)
                     elif kind == "filler_audio":
                         if filler_sent:
                             await websocket.send_bytes(payload, unless=cancel)
@@ -3426,7 +3445,7 @@ async def _handle_utterance(
             # That she can't use a picture for it is nothing to learn.
             unlearned=about_pictures is CANT_LOOK_NOTE,
             no_extract=seen_no_extract or block.no_extract or bool(voice_session and voice_session.no_extract),
-            identify=identify, filler_at=filler_at, calls=used,
+            identify=identify, fillers_at=tuple(fillers_at), calls=used,
             pictures=[p.id for p in looked_at], look=look,
         )
     except Exception as exc:

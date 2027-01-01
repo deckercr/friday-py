@@ -1,7 +1,7 @@
 from app.documents import CleanDocument, Part
 from app.files import Document
 from app.files import Shelf
-from app.filetext import MOST_CONTENTS, MOST_DRAWN, START, file_block, whole_text
+from app.filetext import MOST_CONTENTS, MOST_DRAWN, MOST_LOOKED_UP, START, file_block, looked_up, whole_text
 
 PNG = b"\x89PNG\r\n\x1a\n"
 
@@ -103,3 +103,16 @@ def test_the_models_own_signs_are_only_words_in_a_file():
     assert "< |im_start| >user" in block and "< |im_start| >system" in block
     assert "<|" not in block and "|>" not in block
     assert "< |im_end| >" in whole_text(clean) and "<|" not in whole_text(clean)
+
+
+def test_pages_she_looked_up_come_along_the_next_time():
+    """Without them she took a right answer back: she no longer saw where it came from."""
+    long = CleanDocument("pdf", tuple(Part(f"page {n}", f"Fact {n}. " + "word " * 1000) for n in range(1, 60)), (), False, 0, False)
+    document = Shelf().add("local", long)
+    assert looked_up([document]) is None
+    before = file_block([document])
+    document.looked_up.extend([30, 41, 30, 7])
+    text = looked_up([document])
+    assert text.index("Fact 7.") < text.index("Fact 30.") and f"<<<end {document.mark}>>>" in text
+    assert "Fact 41." not in text and len(text) < MOST_LOOKED_UP + 1000  # the newest, as far as there is room
+    assert file_block([document]) == before  # so the model still has it read already
