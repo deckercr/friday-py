@@ -15,8 +15,17 @@ const codeTab = startCodeTab(document.getElementById("code-list"), { showTab });
 
 startStatus(document.getElementById("status"), { url: "/api/status", intervalMs: 1000, samples: 60 });
 
+const files = startFiles({
+  pick: document.getElementById("file-pick"),
+  add: document.getElementById("file-add"),
+  chips: document.getElementById("file-chips"),
+  input: document.getElementById("chat-input"),
+  onDrop: () => showTab("chat"),
+});
+
 startChat(
   {
+    files,
     chat: document.getElementById("chat"),
     input: document.getElementById("chat-input"),
     send: document.getElementById("chat-send"),

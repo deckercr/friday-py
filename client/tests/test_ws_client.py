@@ -59,7 +59,7 @@ def test_connect_uses_an_ipv4_socket_when_the_name_has_one():
     ws_client.connect_to_server("ws://mindForge.local:8000/ws/session", open_ipv4=open_ipv4, connector=connector)
 
     assert seen["target"] == ("mindforge.local", 8000)  # host names are case-insensitive
-    assert seen["url"] == "ws://mindForge.local:8000/ws/session?client=tray&played=1&mind=1&mutes=1"
+    assert seen["url"] == "ws://mindForge.local:8000/ws/session?client=tray&played=1&mind=1&mutes=1&files=1"
     assert seen["kwargs"] == {"sock": sentinel, "max_queue": None, "close_timeout": 2.0}
 
 
@@ -157,7 +157,7 @@ def test_connect_adds_client_tray():
 
     ws_client.connect_to_server("ws://h:8000/ws/session", open_ipv4=lambda h, p, t: None, connector=connector)
 
-    assert seen["url"] == "ws://h:8000/ws/session?client=tray&played=1&mind=1&mutes=1"
+    assert seen["url"] == "ws://h:8000/ws/session?client=tray&played=1&mind=1&mutes=1&files=1"
 
 
 def test_connect_keeps_existing_client_param():
@@ -173,7 +173,7 @@ def test_connect_keeps_existing_client_param():
         "ws://h:8000/ws/session?client=x", open_ipv4=lambda h, p, t: None, connector=connector
     )
 
-    assert seen["url"] == "ws://h:8000/ws/session?client=x&played=1&mind=1&mutes=1"
+    assert seen["url"] == "ws://h:8000/ws/session?client=x&played=1&mind=1&mutes=1&files=1"
 
 
 def test_keepalive_still_answered_while_a_long_reply_waits_unread():
@@ -240,7 +240,7 @@ def test_connect_adds_played_opt_in_to_an_existing_query():
         "ws://h:8000/ws/session?client=x&played=1", open_ipv4=lambda h, p, t: None, connector=connector
     )
 
-    assert seen["url"] == "ws://h:8000/ws/session?client=x&played=1&mind=1&mutes=1"
+    assert seen["url"] == "ws://h:8000/ws/session?client=x&played=1&mind=1&mutes=1&files=1"
 
 
 # --- streaming a turn ---------------------------------------------------------
@@ -544,3 +544,13 @@ def test_a_client_knows_its_connection_was_closed_by_the_backend():
             time.sleep(0.02)
         assert client.closed
         server.shutdown()
+
+
+def test_a_typed_turn_names_its_pictures():
+    connection = FakeConnection([json.dumps({"type": "transcript", "text": "hello"}),
+                                 json.dumps({"type": "files", "ids": ["a", "b", 3]}),
+                                 json.dumps({"type": "files", "ids": "x"}),
+                                 json.dumps({"type": "response_complete"})])
+    events = list(FridayClient(connection).text_turn("hello", ["a", "b"]))
+    assert json.loads(connection.sent[0]) == {"type": "text_turn", "text": "hello", "files": ["a", "b"]}
+    assert events == [("transcript", "hello"), ("files", ["a", "b"])]

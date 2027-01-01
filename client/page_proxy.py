@@ -21,8 +21,10 @@ PAGE_PORT = 8766
 CONNECT_TIMEOUT_SECONDS = 5.0
 ANSWER_TIMEOUT_SECONDS = 300.0  # a backup or restore check takes a while
 MAX_BODY_BYTES = 1024 * 1024
+UPLOAD_PATH = "/api/files"  # a picture for her; the only thing that may be big
+MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 _REQUEST_HEADERS = ("Accept", "Content-Type", "If-None-Match", "If-Modified-Since")
-_ANSWER_HEADERS = ("Content-Type", "Content-Length", "ETag", "Last-Modified", "Cache-Control", "Allow")
+_ANSWER_HEADERS = ("Content-Type", "Content-Length", "ETag", "Last-Modified", "Cache-Control", "Allow", "X-Content-Type-Options")
 SCREEN_PATH = "/api/qwen/screen"  # Qwen Code's screen, the one WebSocket the page may open here
 SCREEN_STARTS = ("attach", "new", "continue")
 SCREEN_QUIET_SECONDS = 90.0  # the page and Mindforge both say they are there every 20 s
@@ -112,7 +114,7 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         self._forward(changes=True)
 
-    do_PUT = do_POST
+    do_PUT = do_DELETE = do_POST
 
     def _forward(self, changes: bool = False) -> None:
         own = self.owner.origin
@@ -139,8 +141,11 @@ class _Handler(BaseHTTPRequestHandler):
                 size = int(self.headers.get("Content-Length") or 0)
             except ValueError:
                 size = -1
-            if not 0 <= size <= MAX_BODY_BYTES:
-                self._answer(413, "application/json", b'{"detail":"Too much"}')
+            upload = self.command == "POST" and self.path == UPLOAD_PATH
+            if not 0 <= size <= (MAX_UPLOAD_BYTES if upload else MAX_BODY_BYTES):
+                self.close_connection = True  # what it still sends is not another request
+                self._answer(413, "application/json", b'{"detail":"That file is too big, 25 MB is the most."}' if upload
+                             else b'{"detail":"Too much"}')
                 return
             body = self.rfile.read(size)
         headers = {name: self.headers[name] for name in _REQUEST_HEADERS if self.headers.get(name)}

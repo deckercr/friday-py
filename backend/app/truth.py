@@ -156,6 +156,14 @@ _MUTE_UNSURE = re.compile(r"\b(?:if|whether|when|once|can't|cannot|haven't|not|n
 
 # Claims about Qwen Code's work, and the fact (tools/qwen.py) that makes each true.
 _QWEN = re.compile(r"\bqwen\b", re.IGNORECASE)
+# While she looks at a picture: what it says is no claim of hers, what she says she did is.
+_QUOTED = re.compile(r"[\"“][^\"”]*[\"”]")
+# Everything after "it says", up to an "and" that starts something else.
+_READS_OUT = re.compile(r"\b(?:it|that|this|there|one|pictures?|photos?|images?|screenshots?|terminal|screen|page|text|sign|note|chart"
+                        r"|message|title)\s+(?:\w+\s+)?(?:says?|reads?|shows?|states?)\b"
+                        r"(?:(?!,\s*(?:and|so|but)\s+(?!that\b)|;).)*", re.IGNORECASE)
+_I_DID = re.compile(r"\bI(?:['’]ve|['’]m|\s+have|\s+am)?\s+(?:(?:just|already|also|now)\s+)*"
+                    r"(?!see|can|think|read|notice|believe|guess|look)\w+(?:ed|ing|t)\b|\bI(?:['’]ve|\s+have)\b", re.IGNORECASE)
 _ANY = re.compile(r"")
 _BY = r"(?:I|we|it|qwen(?:\s+code)?)(?:'?ve|'s|\s+have|\s+has)?\s+(?:just\s+|now\s+|already\s+|also\s+|successfully\s+)*"
 _WORK_CLAIMS = (
@@ -307,6 +315,7 @@ class TruthCheck:
         self._forecast = False  # a source holds real weather
         self.about_pane = False  # the user spoke of Qwen Code now: "it's open" is a claim
         self.about_mute = False  # the user spoke of muting her voice or the mic
+        self.reads_picture = False  # she has a picture before her: its figures aren't live ones
         self.about_work = False  # this turn is about Qwen Code: "the tests pass" is a claim
         for text in sources:
             self.add(text)
@@ -380,22 +389,26 @@ class TruthCheck:
         source backs, "claim" when it says a voice change happened that no tool
         did this turn, "work" when it says something of Qwen Code's work that no
         report backs, else None."""
-        live = self._live_kind(sentence)
+        live = self._live_kind(sentence) if not self.reads_picture else None
         if live is not None:
             return live
         sentence = words_to_digits(sentence)
-        kind = self._figure_kind(sentence)
+        kind = self._figure_kind(sentence) if not self.reads_picture else None
         if kind is not None:
             return kind
         if sentence.rstrip().endswith("?"):
             return None
+        if self.reads_picture:
+            sentence = _QUOTED.sub(" ", sentence)
+            if not _I_DID.search(sentence):
+                sentence = _READS_OUT.sub(" ", sentence)
         for tool, pattern, context in _CLAIMS:
             done = bool(self._tried) if tool == "tried:" else tool in self._ran
             if not done and pattern.search(sentence) and context.search(sentence):
                 return "claim"
         if self.about_mute and self._wrong_mute(sentence):
             return "claim"
-        if not (self.about_work or _QWEN.search(sentence)):
+        if not (self.about_work or _QWEN.search(sentence)) or self.reads_picture and not _I_DID.search(sentence):
             return None
         # After a look at the job, "it's done" is about the job.
         looked = (("qwen:done", _IT_IS_DONE, _ANY),) if "qwen_code_status" in self._tried else ()

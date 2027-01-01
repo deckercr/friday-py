@@ -348,3 +348,10 @@ def test_new_window_hears_that_her_voice_is_muted(feed):
         assert recv_json(client) == {"type": "voice", "muted": True}
         client.send(json.dumps({"type": "mute_voice", "on": False}))
         assert wait_for(lambda: feed.commands == [{"type": "mute_voice", "on": False}])
+
+
+def test_a_window_opened_later_still_gets_the_pictures(feed):
+    feed.publish({"type": "files", "ids": ["a"]})
+    time.sleep(0.2)
+    with open_client(feed) as client:
+        assert recv_json(client) == {"type": "history", "events": [{"type": "files", "ids": ["a"]}]}

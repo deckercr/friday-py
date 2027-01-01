@@ -43,11 +43,12 @@ class Archive:
     def record_turn(
         self, session: SessionInfo, identity: "TurnIdentity", user_text: str, assistant_text: str,
         forgotten: bool = False, interrupted: bool = False, at: datetime | None = None,
-        no_extract: bool = False,
+        no_extract: bool = False, from_picture: bool = False,
     ) -> None:
         """Record one turn under its speaker (the shared unknown person when
         there is none). at is when the turn ended (default: now); a turn
         recorded late still lands at its own time, in its own conversation.
+        from_picture: her reply was about a picture, so it is never learned from.
         Only strong and guest turns are confirmed; a strong or guest turn also
         confirms the speaker's earlier scored in-between turns of the conversation."""
         now = at if at is not None else self._clock()
@@ -73,6 +74,7 @@ class Archive:
             session.conversation_id, speaker, user_text, assistant_text, now,
             forgotten=forgotten, interrupted=interrupted, tier=identity.tier,
             confirmed=identity.tier in (STRONG, GUEST), no_extract=no_extract or carried,
+            from_picture=from_picture,
         )
         if identity.tier in (STRONG, GUEST):
             self._store.confirm_turns(session.conversation_id, speaker)

@@ -93,10 +93,10 @@ class FridayClient:
             # However the reply ends (or fails, or is abandoned), the sender stops.
             outbox.close()
 
-    def text_turn(self, text: str) -> Iterator[tuple[str, str | bytes | bool | int | None]]:
-        """Send a typed turn and yield the reply (transcript, response_text,
+    def text_turn(self, text: str, files: "list[str] | tuple" = ()) -> Iterator[tuple[str, str | bytes | bool | int | None]]:
+        """Send a typed turn, with the ids of its pictures, and yield the reply (transcript, response_text,
         sample_rate, audio, probe answers, error), ending at response_complete."""
-        self.send_message({"type": "text_turn", "text": text})
+        self.send_message({"type": "text_turn", "text": text, **({"files": list(files)} if files else {})})
         yield from self._read_reply()
 
     def _read_reply(self, turn_events=None) -> Iterator[tuple[str, str | bytes | bool | int | None]]:
@@ -124,6 +124,9 @@ class FridayClient:
                 yield ("sample_rate", int(parsed.get("sample_rate", 16000)))
             elif kind == "mind":
                 yield ("mind", parsed)
+            elif kind == "files":
+                if isinstance(parsed.get("ids"), list):
+                    yield ("files", [i for i in parsed["ids"] if isinstance(i, str)])
             elif kind == "window":
                 yield ("window", parsed.get("qwen"))
             elif kind == "mute":
@@ -221,6 +224,8 @@ def connect_to_server(url: str = SERVER_URL, open_ipv4=_ipv4_socket, connector=c
         extra.append("mind=1")  # this client shows the lights under her avatar
     if "mutes" not in query:
         extra.append("mutes=1")  # and has switches for her voice and the mic
+    if "files" not in query:
+        extra.append("files=1")  # and shows the pictures given to her
     if extra:
         url = parts._replace(query="&".join(filter(None, [parts.query, *extra]))).geturl()
     port = parts.port or (443 if parts.scheme == "wss" else 80)

@@ -80,6 +80,11 @@ class LlmUnavailable(Exception):
     """The model server could not be reached, failed, or returned no text."""
 
 
+class LlmRefused(LlmUnavailable):
+    """The model server is there but won't take this request (HTTP 4xx), such
+    as one with a picture while its picture reader is off."""
+
+
 class LlmInterrupted(Exception):
     """A background call was abandoned because should_stop() turned true."""
 
@@ -164,7 +169,8 @@ class StrataChat:
             with httpx.Client(timeout=self._timeout_s, transport=self._transport) as client:
                 with client.stream("POST", f"{self._base_url}/v1/chat/completions", json=body) as response:
                     if response.status_code >= 400:
-                        raise LlmUnavailable(f"model server returned HTTP {response.status_code}")
+                        problem = LlmRefused if response.status_code < 500 else LlmUnavailable
+                        raise problem(f"model server returned HTTP {response.status_code}")
                     for line in response.iter_lines():
                         if should_stop():
                             raise LlmInterrupted("stopped while the model was answering")

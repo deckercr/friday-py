@@ -3,6 +3,7 @@ import json
 from app.protocol import (
     EndUtteranceMessage,
     ErrorMessage,
+    FilesMessage,
     ResponseCompleteMessage,
     ResponseTextMessage,
     TextTurnMessage,
@@ -57,7 +58,11 @@ def test_decode_round_trip():
 
 def test_text_turn_message_round_trip():
     raw = encode(TextTurnMessage(text="What day is Christmas?"))
-    assert decode(raw) == {"type": "text_turn", "text": "What day is Christmas?"}
+    assert decode(raw) == {"type": "text_turn", "text": "What day is Christmas?", "files": []}
+
+
+def test_files_message_round_trip():
+    assert decode(encode(FilesMessage(ids=["a", "b"]))) == {"type": "files", "ids": ["a", "b"]}
 
 
 def test_encode_voice_id_message():

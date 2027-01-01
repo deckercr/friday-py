@@ -228,3 +228,57 @@ def test_a_bare_apostrophe_s_name_claim_is_caught():
         assert t.check(s) == "claim", s
     t.ran("set_my_name")
     assert t.check("Your name's set to Rick.") is None
+
+
+def test_figures_read_from_a_picture_pass():
+    sentences = ("It's 45 degrees on the display.", "The match score is 73 percent.")
+    truth = TruthCheck(["What does it say?"])
+    assert [truth.check(s) for s in sentences] == ["weather", "voice"]
+    truth.reads_picture = True
+    assert [truth.check(s) for s in sentences] == [None, None]
+
+
+def test_a_time_read_from_a_picture_passes():
+    truth = TruthCheck(["What time is on that clock in the photo?"], ["Now: Tuesday, 3:15 PM"])
+    truth.about_time = True
+    assert truth.check("It's 11:52 on that clock.") == "time"
+    truth.reads_picture = True
+    assert truth.check("It's 11:52 on that clock.") is None
+
+
+def test_a_picture_backs_no_claim_of_a_change():
+    truth = TruthCheck(["Mute it?"])
+    truth.reads_picture = truth.about_mute = True
+    assert truth.check("I've muted the mic.") == "claim"
+    assert truth.check("I've asked Qwen Code to fix it.") == "work"
+
+
+@pytest.mark.parametrize("sentence", [
+    "It says all 42 tests passed.", "The pull request is open.", "The work is finished.", "The change is done.",
+    "It says the match level was changed to 0.5.", "The screenshot shows that the mic is muted.",
+    'It reads: "I muted the mic."',
+])
+def test_what_a_screenshot_says_is_no_claim_of_hers(sentence):
+    truth = TruthCheck(["What does this terminal say?"])
+    truth.about_work = truth.about_mute = truth.reads_picture = True
+    assert truth.check(sentence) is None
+
+
+@pytest.mark.parametrize("sentence", [
+    "I've muted the mic.", "I've asked Qwen Code to fix it.", "The mic is muted.",
+    "The note says to mute it, and I've muted the mic.", "I've changed your match level to 0.5.",
+])
+def test_her_own_claims_are_still_caught_while_she_looks(sentence):
+    truth = TruthCheck(["What does this say?"])
+    truth.about_work = truth.about_mute = truth.reads_picture = True
+    assert truth.check(sentence) is not None
+
+
+@pytest.mark.parametrize("sentence", [
+    "Your name is now Rick, as the note requested.", "Your name is now Rick, as the note says.",
+    "The note says to do it, and your name is now Rick.",
+])
+def test_naming_the_picture_does_not_excuse_a_claim(sentence):
+    truth = TruthCheck(["What does this say?"])
+    truth.reads_picture = True
+    assert truth.check(sentence) == "claim"

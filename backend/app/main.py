@@ -9,6 +9,7 @@ from fastapi.staticfiles import StaticFiles
 from app.activity import TurnActivity
 from app.avatar import AVATAR_PATH, avatar_router
 from app.backups import Backups, backups_router, default_backup_dir
+from app.files import Shelf, files_router
 from app.heat import heat_router
 from app.llm import DEFAULT_MODEL, DEFAULT_URL, StrataChat
 from app.logging_setup import configure_logging
@@ -76,6 +77,7 @@ def build_app(pairing: Pairing | None = None):
         )
     people = PeopleCache(memory.store) if memory is not None else None
     conscience = Conscience(llm)
+    shelf = Shelf()
     app = create_app(
         stt, tts, llm,
         archive=memory.archive if memory is not None else None,
@@ -99,8 +101,10 @@ def build_app(pairing: Pairing | None = None):
         )], work=work),
         people=people,
         conscience=conscience,
+        shelf=shelf,
     )
     app.include_router(conscience_router(conscience))
+    app.include_router(files_router(shelf))
     app.include_router(status_router(SystemStatus()))
     app.include_router(heat_router(tts))
     app.include_router(settings_router(settings, places=open_meteo.search))

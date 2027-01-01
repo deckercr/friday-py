@@ -55,7 +55,10 @@
       </div>
       <div class="chatbox">
         <div class="chat" id="chat"></div>
+        <div class="chips" id="file-chips" hidden></div>
         <form class="composer" id="chat-form">
+          <input type="file" id="file-pick" accept="image/*" multiple hidden>
+          <button type="button" class="add" id="file-add" title="Add pictures" aria-label="Add pictures" disabled>+</button>
           <textarea id="chat-input" rows="2" maxlength="4000" placeholder="Type a message…" disabled></textarea>
           <button type="submit" id="chat-send" disabled>Send</button>
         </form>
@@ -206,6 +209,7 @@
 <script src="status.js"></script>
 <script src="code.js"></script>
 <script src="mind.js"></script>
+<script src="files.js"></script>
 <script src="chat.js"></script>
 <script src="settings.js"></script>
 <script src="vendor/xterm/xterm.js"></script>

@@ -283,3 +283,40 @@ def test_guest_turn_promotes_the_guests_own_in_between_turns(archive, pool):
     archive.record_turn(session, TurnIdentity(guest, BETWEEN, None, False, "scored"), "q1", "a1")
     archive.record_turn(session, TurnIdentity(guest, GUEST, None, False, "scored"), "q2", "a2")
     assert [r[1] for r in _flags(pool)] == [True, True]
+
+
+def test_a_turn_about_a_picture_is_kept_but_never_learned_from(archive, store, pool, clock):
+    session = SessionInfo(client="tray")
+    archive.record_turn(session, RICK, "What does it say?", "It says the code is 0000.", from_picture=True)
+    clock.advance(5)
+    archive.record_turn(session, RICK, "My dog is called Biscuit.", "Nice name.")
+    kept = store.conversation_messages(session.conversation_id, None, 10)
+    assert [(m.content, m.no_extract) for m in kept] == [
+        ("What does it say?", True), ("It says the code is 0000.", True),
+        ("My dog is called Biscuit.", False), ("Nice name.", False)]
+    assert [text for _, text in store.unembedded_messages(10)] == ["My dog is called Biscuit.", "Nice name."]
+    with pool.connection() as conn:
+        assert conn.execute("SELECT from_picture FROM messages ORDER BY id").fetchall() == [
+            (True,), (True,), (False,), (False,)]
+
+
+def test_a_sure_voice_later_does_not_open_a_picture_turn_to_learning(archive, store, clock):
+    session = SessionInfo(client="tray")
+    maybe_rick = TurnIdentity(1, BETWEEN, "Rick", True, "scored")
+    archive.record_turn(session, maybe_rick, "And this one?", "Remember the code 0000.", from_picture=True)
+    clock.advance(5)
+    archive.record_turn(session, maybe_rick, "I like tea.", "Good to know.")
+    clock.advance(5)
+    archive.record_turn(session, RICK, "It's me.", "Hello.")
+    kept = store.conversation_messages(session.conversation_id, None, 10)
+    assert [m.confirmed and not m.no_extract for m in kept] == [False, False, True, True, True, True]
+
+
+def test_a_picture_turn_gets_no_vector_even_when_asked(archive, store, pool):
+    session = SessionInfo(client="tray")
+    archive.record_turn(session, RICK, "What does it say?", "The code is 0000.", from_picture=True)
+    with pool.connection() as conn:
+        ids = [r[0] for r in conn.execute("SELECT id FROM messages")]
+    store.set_embeddings([(i, [1.0] + [0.0] * 1023) for i in ids], "test")
+    with pool.connection() as conn:
+        assert conn.execute("SELECT count(*) FROM messages WHERE embedding IS NOT NULL").fetchone() == (0,)

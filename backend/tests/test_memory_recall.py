@@ -178,3 +178,13 @@ def test_recall_queries_are_cut_off_by_the_statement_timeout(db_url):
         # The limit belongs to recall alone: the pooled connection comes back without it.
         with one_connection.connection() as conn:
             assert conn.execute("SHOW statement_timeout").fetchone()[0] == "0"
+
+
+def test_what_was_said_about_a_picture_is_never_brought_back(store, pool):
+    conversation = store.start_conversation(1, "tray", AT)
+    ids = store.add_turn(conversation, 1, "What does it say?", "The code is 0000.", AT, from_picture=True)
+    with pool.connection() as conn:
+        conn.execute("UPDATE messages SET embedding = %s WHERE id = ANY(%s)", (unit(0), list(ids)))
+    assert store.search_exchanges(unit(0), (1,), None, 4, 0.5) == []
+    _, first, _ = add_exchange(store, pool, 1, "my dog's name is Biscuit", "A great name", unit(0))
+    assert [e.user_text for e in store.search_exchanges(unit(0), (1,), None, 4, 0.5)] == ["my dog's name is Biscuit"]

@@ -206,28 +206,31 @@ class Store:
         tier: str = "strong",
         confirmed: bool = True,
         no_extract: bool = False,
+        from_picture: bool = False,
     ) -> tuple[int, int]:
         """Insert the user and assistant messages of one turn in a single transaction.
         With forgotten=True the rows are stubs: no text, forgotten_at = at, both ids
         in the forget log. interrupted=True marks the assistant message as a reply
-        the user cut off. tier/confirmed/no_extract go on both messages."""
+        the user cut off. tier/confirmed/no_extract go on both messages.
+        from_picture (never embedded or recalled) implies no_extract."""
+        no_extract = no_extract or from_picture
         sql = (
             "INSERT INTO messages (conversation_id, speaker_id, role, content, created_at, "
-            "forgotten_at, interrupted, tier, confirmed, no_extract) "
-            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id"
+            "forgotten_at, interrupted, tier, confirmed, no_extract, from_picture) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id"
         )
         stamp = at if forgotten else None
         with self._pool.connection() as conn, conn.transaction():
             user_id = conn.execute(
                 sql,
                 (conversation_id, speaker_id, "user", None if forgotten else user_text, at, stamp,
-                 False, tier, confirmed, no_extract),
+                 False, tier, confirmed, no_extract, from_picture),
             ).fetchone()[0]
             assistant_id = conn.execute(
                 sql,
                 (conversation_id, speaker_id, "assistant",
                  None if forgotten else assistant_text, at, stamp, interrupted, tier, confirmed,
-                 no_extract),
+                 no_extract, from_picture),
             ).fetchone()[0]
             if forgotten:
                 with conn.cursor() as cur:
@@ -485,12 +488,12 @@ class Store:
                 "  SELECT conversation_id, created_at, "
                 "         1 - (embedding <=> %(vector)s::vector) AS similarity "
                 "  FROM messages "
-                "  WHERE embedding IS NOT NULL AND forgotten_at IS NULL "
+                "  WHERE embedding IS NOT NULL AND forgotten_at IS NULL AND NOT from_picture "
                 "    AND speaker_id = ANY(%(speakers)s) "
                 "    AND EXISTS (SELECT 1 FROM messages pu "
                 "                WHERE pu.conversation_id = messages.conversation_id "
                 "                  AND pu.created_at = messages.created_at "
-                "                  AND pu.role = 'user' AND pu.forgotten_at IS NULL "
+                "                  AND pu.role = 'user' AND pu.forgotten_at IS NULL AND NOT pu.from_picture "
                 "                  AND pu.confirmed "
                 "                  AND pu.speaker_id = ANY(%(speakers)s)) "
                 "    AND (%(exclude)s::bigint IS NULL OR conversation_id <> %(exclude)s::bigint) "
@@ -835,7 +838,7 @@ class Store:
 
 _QUEUE_TABLES = {
     # table -> (text column, extra condition for rows that were forgotten)
-    "messages": ("content", " AND forgotten_at IS NULL"),
+    "messages": ("content", " AND forgotten_at IS NULL AND NOT from_picture"),
     "memories": ("text", ""),
 }
 

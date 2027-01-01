@@ -1409,11 +1409,13 @@ class TextClient:
     def __init__(self, *scripts):
         self._scripts = list(scripts)
         self.texts = []
+        self.files = []
         self.sent = []
         self.release = {}  # text -> Event the reply waits on
 
-    def text_turn(self, text):
+    def text_turn(self, text, files=()):
         self.texts.append(text)
+        self.files.append(list(files))
         script = self._scripts.pop(0)
         gate = self.release.get(text)
 
@@ -1646,7 +1648,7 @@ def test_typed_send_is_not_started_inside_the_listeners_callback(monkeypatch):
 
     listener.begin_typed_turn = begin
     with app._typed_lock:
-        app._typed_queue.append((1, "hello there"))
+        app._typed_queue.append((1, "hello there", []))
 
     listener.process_chunk(b"\x00\x00" * 1280)  # the timeout sets LISTENING
 
@@ -1656,7 +1658,7 @@ def test_typed_send_is_not_started_inside_the_listeners_callback(monkeypatch):
 
 
 class _BrokenTextClient(TextClient):
-    def text_turn(self, text):
+    def text_turn(self, text, files=()):
         self.texts.append(text)
         if len(self.texts) == 1:
             raise OSError("connection refused")
@@ -1706,7 +1708,7 @@ def test_kept_turn_whose_stream_ends_before_turn_end_publishes_dropped(monkeypat
 def test_typed_queue_emptied_after_begin_releases_the_listener(monkeypatch):
     client = TextClient()
     app, feed = _typed_app(monkeypatch, client, state="listening")
-    app._typed_queue.append((1, "hi"))
+    app._typed_queue.append((1, "hi", []))
     real_begin = app._listener.begin_typed_turn
 
     def begin():
@@ -2492,3 +2494,43 @@ def test_a_typed_message_is_answered_with_her_voice_muted(monkeypatch):
     app._on_feed_command({"type": "say", "text": "hello there"})
     _wait_for(lambda: feed.types()[-1:] == ["reply_end"])
     assert "reply" in feed.types()
+
+
+ID_A, ID_B = "a" * 22, "B-_9" + "b" * 18
+
+
+def test_pictures_go_with_their_own_message(monkeypatch):
+    client = TextClient(_ANSWER, _ANSWER, _ANSWER)
+    app, feed = _typed_app(monkeypatch, client)
+    app._on_feed_command({"type": "say", "text": "one", "files": [ID_A]})
+    app._on_feed_command({"type": "say", "text": "two"})
+    app._on_feed_command({"type": "say", "text": "three", "files": [ID_B, ID_A]})
+    assert feed.events == [{"type": "pending", "id": 1, "text": "one", "files": [ID_A]},
+                           {"type": "pending", "id": 2, "text": "two"},
+                           {"type": "pending", "id": 3, "text": "three", "files": [ID_B, ID_A]}]
+    app._listener._set_state("listening")
+    _wait_for(lambda: feed.types().count("reply_end") == 3)
+    assert client.texts == ["one", "two", "three"] and client.files == [[ID_A], [], [ID_B, ID_A]]
+
+
+@pytest.mark.parametrize("files, kept", [
+    ([ID_A, "../settings", "a" * 21, "a" * 23, "ü" * 22, ID_A + "\n", 7, None, [ID_B], ID_B], [ID_A, ID_B]),
+    (["%022d" % n for n in range(6)], ["%022d" % n for n in range(4)]),
+    ([ID_A, ID_A], [ID_A]),
+    (ID_A, []), ({"a": 1}, []), (None, []),
+])
+def test_only_real_picture_ids_are_passed_on(monkeypatch, files, kept):
+    client = TextClient(_ANSWER)
+    app, feed = _typed_app(monkeypatch, client, state="listening")
+    app._on_feed_command({"type": "say", "text": "look", "files": files})
+    _wait_for(lambda: feed.types()[-1:] == ["reply_end"])
+    assert client.files == [kept]
+
+
+def test_the_pictures_of_a_turn_are_shown_in_the_chat(monkeypatch):
+    app, feed = _feed_app(monkeypatch)
+    app._client = FakeClient([("transcript", "what is this"), ("files", [ID_A]), ("response_text", "A cat."),
+                              ("sample_rate", 16000), ("audio", b"\x01")])
+    _send(app)
+    assert feed.events[:3] == [{"type": "user", "text": "what is this", "typed": False},
+                               {"type": "files", "ids": [ID_A]}, {"type": "reply", "text": "A cat."}]

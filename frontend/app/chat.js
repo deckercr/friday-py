@@ -3,7 +3,7 @@ const NO_FEED_NOTE = "Voice, chat and settings need the Friday tray app running 
 const LIGHT_WORDS = ["idle", "listening", "thinking", "speaking", "muted", "nomic"];
 const LIGHT_TEXT = { nomic: "no mic" }; // shown instead of the state word; the CSS class stays the word
 
-function startChat({ chat, input, send, light, speaker, codeTab, mind = null }, { port }) {
+function startChat({ chat, input, send, light, speaker, codeTab, mind = null, files }, { port }) {
   let ws = null, live = true;
   const listeners = new Map(); // type -> [fn]; "connection" gets a bool
   function emit(type, ev) { (listeners.get(type) || []).forEach((fn) => { try { fn(ev); } catch (e) { console.error(e); } }); }
@@ -26,6 +26,25 @@ function startChat({ chat, input, send, light, speaker, codeTab, mind = null }, 
   const pending = new Map(); // id -> typed bubble not yet sent
   const sentById = new Map(); // id -> sent typed bubble, so a late `failed` can find it
   const sentQueue = [];      // sent typed bubbles still waiting for their `user` echo
+  const picturesOf = new Map(); // id -> the pictures of a typed message
+  const looked = new Set();  // pictures that were part of an answer
+  let lastUser = null;       // the bubble of the turn she is answering
+  let sending = false;       // a message waits for its pictures
+
+  // A picture gets its height only once it is there, which would push the
+  // newest message out of sight.
+  let following = true, lastTop = 0, lastHeight = 0;
+  chat.addEventListener("scroll", () => {
+    if (chat.scrollHeight - chat.scrollTop - chat.clientHeight < 40) following = true;
+    // Only the user scrolls up while nothing in it changes its height.
+    else if (chat.scrollTop < lastTop && chat.scrollHeight === lastHeight) following = false;
+    else if (following) follow();
+    lastTop = chat.scrollTop;
+    lastHeight = chat.scrollHeight;
+  });
+  const follow = () => { if (following) chat.scrollTop = chat.scrollHeight; };
+  chat.addEventListener("load", follow, true);
+  new ResizeObserver(follow).observe(chat); // the previews above the field make it shorter
 
   function bubble(kind, text) {
     const el = document.createElement("div");
@@ -43,7 +62,9 @@ function startChat({ chat, input, send, light, speaker, codeTab, mind = null }, 
   }
   function clearChat() {
     chat.textContent = "";
-    replyBubble = partialBubble = null;
+    replyBubble = partialBubble = lastUser = null;
+    picturesOf.clear();
+    looked.clear();
     if (codeTab) codeTab.clear();
     pending.clear();
     sentQueue.length = 0;
@@ -57,8 +78,9 @@ function startChat({ chat, input, send, light, speaker, codeTab, mind = null }, 
     chat.appendChild(el);
   }
   function setEnabled(on) {
-    input.disabled = !on;
-    send.disabled = !on;
+    input.disabled = !on || sending;
+    send.disabled = !on || sending;
+    files.setEnabled(on);
   }
 
   // One handler per event type.
@@ -91,17 +113,23 @@ function startChat({ chat, input, send, light, speaker, codeTab, mind = null }, 
     user(ev) {
       replyBubble = null;
       if (ev.typed && sentQueue.length) { // echo of a typed message already on screen
-        const echoed = sentQueue.shift();
+        const echoed = lastUser = sentQueue.shift();
         for (const [id, el] of sentById) if (el === echoed) sentById.delete(id);
         return;
       }
       if (partialBubble) { // the final words replace the in-progress ones
         partialBubble.className = "bubble user";
         partialBubble.firstChild.nodeValue = ev.text;
+        lastUser = partialBubble;
         partialBubble = null;
         return;
       }
-      bubble("user", ev.text);
+      lastUser = bubble("user", ev.text);
+    },
+    files(ev) { // she looked at these for the turn above
+      ev.ids.forEach((id) => looked.add(id));
+      if (lastUser) addPictures(lastUser, ev.ids);
+      files.taken(ev.ids);
     },
     reply(ev) {
       if (!replyBubble) replyBubble = bubble("friday", "");
@@ -167,6 +195,11 @@ function startChat({ chat, input, send, light, speaker, codeTab, mind = null }, 
       const el = bubble("user", ev.text);
       setLabel(el, "waiting to send…");
       pending.set(ev.id, el);
+      if (ev.files) {
+        addPictures(el, ev.files);
+        picturesOf.set(ev.id, ev.files);
+        files.taken(ev.files);
+      }
     },
     sent(ev) {
       const el = pending.get(ev.id);
@@ -177,6 +210,8 @@ function startChat({ chat, input, send, light, speaker, codeTab, mind = null }, 
       sentQueue.push(el);
     },
     failed(ev) {
+      // Also when its words were echoed already, and its bubble is done with.
+      files.back((picturesOf.get(ev.id) || []).filter((id) => !looked.has(id)), live);
       const el = pending.get(ev.id) || sentById.get(ev.id);
       if (!el) return;
       pending.delete(ev.id);
@@ -202,6 +237,7 @@ function startChat({ chat, input, send, light, speaker, codeTab, mind = null }, 
       live = false; // these answers are old: nothing to check
       ev.events.forEach(apply);
       live = true;
+      files.sync();
     } else {
       apply(ev);
     }
@@ -233,11 +269,31 @@ function startChat({ chat, input, send, light, speaker, codeTab, mind = null }, 
     socket.onerror = () => socket.close();
   }
 
-  function submit() {
-    const text = input.value.trim();
-    if (!text || !ws || ws.readyState !== WebSocket.OPEN) return;
-    ws.send(JSON.stringify({ type: "say", text }));
+  const connected = () => !!ws && ws.readyState === WebSocket.OPEN;
+  async function submit() {
+    if (sending || !connected() || (!input.value.trim() && !files.count())) return;
+    let ids = [];
+    if (files.count()) {
+      if (files.busy()) { // it never goes without its pictures
+        sending = true;
+        setEnabled(true);
+        send.textContent = "Adding…";
+      }
+      ids = await files.ready();
+      if (sending) {
+        sending = false;
+        setEnabled(connected());
+        send.textContent = "Send";
+        input.focus();
+      }
+      if (!ids || !connected()) return; // the words stay in the field
+    }
+    const text = input.value.trim() || (ids.length > 1 ? "What do you see in these pictures?" : ids.length ? "What do you see in this picture?" : "");
+    if (!text) return;
+    ws.send(JSON.stringify({ type: "say", text, ...(ids.length ? { files: ids } : {}) }));
     input.value = "";
+    files.taken(ids);
+    files.clear();
   }
   send.addEventListener("click", (e) => { e.preventDefault(); submit(); });
   input.addEventListener("keydown", (e) => {

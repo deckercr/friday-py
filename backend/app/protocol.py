@@ -32,9 +32,19 @@ class EndUtteranceMessage:
 
 @dataclass
 class TextTurnMessage:
-    """Client -> server: a typed turn, answered like a spoken one."""
+    """Client -> server: a typed turn, answered like a spoken one. files: the
+    ids (POST /api/files) of the pictures that go with it."""
     text: str
     type: str = "text_turn"
+    files: list[str] = field(default_factory=list)
+
+
+@dataclass
+class FilesMessage:
+    """Server -> client: the pictures that were part of this turn, for the chat.
+    Only for a client that said `files=1`."""
+    ids: list[str]
+    type: str = "files"
 
 
 @dataclass

@@ -251,3 +251,39 @@ def test_handover_status():
     box = ToolBox([Tool("h", "", _EMPTY, handler, changes_state=True)])
     assert box.run_with_status(_call("h", "{}"), ToolContext()) == (
         "Okay. Please repeat three sentences after me.", "handover")
+
+
+def _names(schemas):
+    return {s["function"]["name"] for s in schemas}
+
+
+def _picture_box(ran):
+    def tool(name, **how):
+        return Tool(name, name, {"type": "object", "properties": {}}, lambda args, ctx: ran.append(name) or "ok", **how)
+
+    return ToolBox([tool("look"), tool("change", changes_state=True),
+                    tool("change_typed", changes_state=True, typed_ok=True), tool("suggest", proposes=True)])
+
+
+def test_a_looking_turn_is_offered_nothing_that_changes():
+    box = _picture_box([])
+    assert _names(box.schemas(typed=True, looking=True)) == {"look"}
+    assert _names(box.schemas(typed=False, looking=True)) == {"look"}
+    assert _names(box.lookups(looking=True)) == {"look"}
+    assert _names(box.schemas(typed=False)) == {"look", "change", "change_typed", "suggest"}
+
+
+def test_a_looking_turn_cannot_run_what_it_was_not_offered():
+    ran = []
+    box = _picture_box(ran)
+    for name in ("change", "change_typed", "suggest"):
+        for typed in (True, False):
+            _, status = box.run_with_status(_call(name, "{}"), ToolContext(typed=typed, looking=True))
+            assert status == "refused"
+    assert ran == []
+    assert box.run_with_status(_call("look", "{}"), ToolContext(looking=True)) == ("ok", "ok")
+
+
+def test_proposing_a_match_level_counts_as_a_first_step_to_a_change():
+    from app.tools.levels import level_tools
+    assert [t.name for t in level_tools(None) if t.proposes] == ["propose_match_level"]
