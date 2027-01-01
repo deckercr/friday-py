@@ -111,6 +111,7 @@ class FridayApp:
             mic_tuner = MicTuner(self._mic_tap)
         self._mic_tuner = mic_tuner
         self._muted = False
+        self._voice_muted = False
         # An audio job (restart, or switching the canceller's mic or speakers)
         # asked for while she was busy or another job ran; only the latest is kept.
         self._restart_lock = threading.Lock()
@@ -174,6 +175,7 @@ class FridayApp:
             menu=pystray.Menu(
                 pystray.MenuItem("Open Friday", self._open_window, default=True),
                 pystray.MenuItem("Mute mic", self._toggle_mute, checked=lambda item: self._muted),
+                pystray.MenuItem("Mute voice", self._toggle_voice, checked=lambda item: self._voice_muted),
                 pystray.MenuItem("End conversation", self._end_conversation),
                 *self._connection_menu(),
                 pystray.MenuItem("Quit Friday", self._quit),
@@ -316,6 +318,8 @@ class FridayApp:
             self._end_conversation()
         elif kind == "mute":
             self._set_muted(command.get("on") is True)
+        elif kind == "mute_voice":
+            self._set_voice_muted(command.get("on") is True)
         elif kind == "restart_audio":
             self._request_audio_restart()
         elif kind in DEVICE_COMMANDS:
@@ -348,6 +352,23 @@ class FridayApp:
                 self._publish({"type": "failed", "id": message_id})
                 return
             self._send_next_typed()
+
+    def _toggle_voice(self, icon=None, item=None) -> None:
+        self._set_voice_muted(not self._voice_muted)
+
+    def _set_voice_muted(self, muted: bool) -> None:
+        """Her replies are only written, also the one she is in the middle of."""
+        if muted == self._voice_muted:
+            return
+        with self._barge_lock:
+            self._voice_muted = muted
+            if self._player is not None:
+                self._player.silent = muted
+        self._publish({"type": "voice", "muted": muted})
+        try:
+            self._icon.update_menu()
+        except Exception as exc:  # noqa: BLE001 - the menu refreshes on its next open anyway
+            print(f"Tray menu refresh failed ({exc})")
 
     def _toggle_mute(self, icon=None, item=None) -> None:
         self._set_muted(not self._muted)
@@ -514,16 +535,23 @@ class FridayApp:
         self._publish({"type": "sent", "id": message_id})
         threading.Thread(target=self._run_text_turn, args=(message_id, text), daemon=True).start()
 
+    def _connected_client(self):
+        """The open connection, or a new one. One that closed while nobody
+        talked (the backend restarted) would lose the words sent on it."""
+        if getattr(self._client, "closed", False):
+            self._discard_client(recheck=False)
+        if self._client is None:
+            self._client = connect_to_server(self._server_url)
+            with self._barge_lock:
+                self._late_answers = 0
+        return self._client
+
     def _run_text_turn(self, message_id: int, text: str) -> None:
         answered = failed = stopped = False
         with self._reply_lock:
             try:
                 try:
-                    if self._client is None:
-                        self._client = connect_to_server(self._server_url)
-                        with self._barge_lock:
-                            self._late_answers = 0
-                    client = self._client
+                    client = self._connected_client()
                     events = client.text_turn(text)
                 except (OSError, WebSocketException, ValueError, KeyError) as exc:
                     print(f"Disconnected ({exc}); will reconnect on next utterance")
@@ -613,6 +641,9 @@ class FridayApp:
         outbox = self._outbox(turn_id)
         if outbox is not None:
             outbox.put_called()  # in its place among the audio: a barge-in's turn goes out later
+        with self._barge_lock:
+            if self._barge == "pending" and self._player is not None:
+                self._player.pause()  # "Wait, Friday": her name stops her at once
 
     def _on_turn_end_local(self, turn_id: int, send: bool) -> None:
         outbox = self._outbox(turn_id)
@@ -680,11 +711,7 @@ class FridayApp:
         answered = failed = stopped = speaker_failed = dropped = False
         try:
             try:
-                if self._client is None:
-                    self._client = connect_to_server(self._server_url)
-                    with self._barge_lock:
-                        self._late_answers = 0
-                client = self._client
+                client = self._connected_client()
                 events = client.stream_turn(outbox, mic=self._mic_status.current_mic() or "unknown")
                 kept = self._await_turn_end(events, outbox.turn_id)
             except (OSError, WebSocketException, ValueError, KeyError) as exc:
@@ -743,6 +770,7 @@ class FridayApp:
         answered = failed = stopped = speaker_failed = False
         player = Player()
         with self._barge_lock:
+            player.silent = self._voice_muted
             self._player, self._barge, self._played_unsent = player, None, None
             # An answer still owed to the last reply's timed-out probe
             # arrives before anything of this one (the backend reads one
@@ -899,8 +927,8 @@ class FridayApp:
 
     def _on_barge_in(self) -> None:
         """The user started talking over her: pause until the backend says
-        whether it was words. With a TV on it is mostly the TV, so then she
-        talks on until the backend knows the voice."""
+        whether it was words. It is often a TV or her own echo, so unless
+        her name was said she talks on until the backend knows the voice."""
         with self._barge_lock:
             self._barge_seq += 1  # counts every call, to stay in step with the listener
             if self._player is None or self._barge == "confirmed":
@@ -991,6 +1019,9 @@ class FridayApp:
                 self._played_unsent = heard
         self._set_playing(False)
         self._listener.confirm_barge_in()
+        with self._outboxes_lock:
+            for outbox in self._outboxes.values():  # the words over her haven't gone out yet
+                outbox.limit = self._listener.turn_limit  # no echo of her to rise above any more
         print(f"Interrupted after {heard} sentence(s)" + (" (late confirm)" if late_confirm else ""))
         if confirmed_by_backend:
             try:

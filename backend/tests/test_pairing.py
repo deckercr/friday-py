@@ -130,6 +130,22 @@ def test_only_paired_devices_are_answered_on_the_network(pairing, monkeypatch):
     assert options == {"host": "0.0.0.0", "port": 8000, "ssl_certfile": str(pairing.cert), "ssl_keyfile": str(pairing.key)}
 
 
+@pytest.mark.parametrize("damage", [lambda p: p.cert.unlink(), lambda p: p.key.unlink(), lambda p: p.cert.write_text("")])
+def test_a_lost_certificate_keeps_her_closed_and_says_what_to_do(pairing, damage):
+    from app.main import serve
+    pairing.add("laptop")
+    damage(pairing)
+    ran = []
+    with pytest.raises(SystemExit, match="client/pair.py"):
+        serve("app", pairing, lambda app, **options: ran.append(app))
+    assert not ran  # neither open nor without a key
+    for path in (pairing.cert, pairing.key):
+        path.unlink(missing_ok=True)
+    pairing.add("laptop")  # what pair.py does
+    serve("app", pairing, lambda app, **options: ran.append(app))
+    assert isinstance(ran[0], RequireKey)
+
+
 def test_pairing_one_device_never_brings_a_removed_one_back(pairing, monkeypatch):
     lost = pairing.add("lost")["key"]
     reading, go_on = threading.Event(), threading.Event()

@@ -60,7 +60,7 @@ def test_connect_uses_an_ipv4_socket_when_the_name_has_one():
 
     assert seen["target"] == ("mindforge.local", 8000)  # host names are case-insensitive
     assert seen["url"] == "ws://mindForge.local:8000/ws/session?client=tray&played=1&mind=1"
-    assert seen["kwargs"] == {"sock": sentinel, "max_queue": None}
+    assert seen["kwargs"] == {"sock": sentinel, "max_queue": None, "close_timeout": 2.0}
 
 
 def test_connect_falls_back_to_plain_connect_without_ipv4():
@@ -74,7 +74,7 @@ def test_connect_falls_back_to_plain_connect_without_ipv4():
 
     ws_client.connect_to_server("ws://[::1]:8000/ws/session", open_ipv4=lambda h, p, t: None, connector=connector)
 
-    assert seen["kwargs"] == {"max_queue": None}
+    assert seen["kwargs"] == {"max_queue": None, "close_timeout": 2.0}
 
 
 def test_ipv4_socket_is_none_when_the_name_has_no_ipv4_address(monkeypatch):
@@ -521,3 +521,20 @@ def test_read_reply_passes_on_her_lights():
     told = {"type": "mind", "turn": 3, "mode": "thinking", "facts": 2}
     connection = FakeConnection([json.dumps(told), json.dumps({"type": "response_complete"})])
     assert list(FridayClient(connection)._read_reply()) == [("mind", told)]
+
+
+def test_a_client_knows_its_connection_was_closed_by_the_backend():
+    import time
+    from websockets.sync.client import connect
+    from websockets.sync.server import serve
+    with serve(lambda ws: ws.recv(), "127.0.0.1", 0) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        client = FridayClient(connect(f"ws://127.0.0.1:{server.socket.getsockname()[1]}"))
+        assert not client.closed
+        client.send_message({})  # the handler returns, and the server closes
+        for _ in range(100):
+            if client.closed:
+                break
+            time.sleep(0.02)
+        assert client.closed
+        server.shutdown()

@@ -1,4 +1,5 @@
 import os
+import ssl
 from dataclasses import replace
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from app.llm import DEFAULT_MODEL, DEFAULT_URL, StrataChat
 from app.logging_setup import configure_logging
 from app.memory import build_memory
 from app.memory.embedder import DEFAULT_EMBED_URL
+from app.pages import FreshPages
 from app.pairing import Pairing, RequireKey, devices_router
 from app.conscience import Conscience, conscience_router
 from app.qwen import HoldBox, qwen_router
@@ -23,7 +25,7 @@ from app.stt import SpeechToText
 from app.identity import PeopleCache
 from app.tools import ToolBox
 from app.tools.clock import current_time_tool
-from app.tools.people import people_tools
+from app.tools.people import look_up_person_tool, people_tools
 from app.tools.qwen import QwenWork, qwen_tools
 from app.tools.voice import voice_tools
 from app.tools.weather import OpenMeteo, weather_tool
@@ -89,6 +91,7 @@ def build_app(pairing: Pairing | None = None):
             *(voice_tools(memory.voiceprints, memory.voicelevels, memory.voiceprints.person_name)
               if memory is not None and memory.voiceprints is not None
               and memory.voicelevels is not None else []),
+            *([look_up_person_tool(memory.recall)] if memory is not None else []),
             *(people_tools(memory.store, memory.voiceprints, people)
               if memory is not None and people is not None else []),
         )], work=work),
@@ -117,7 +120,7 @@ def build_app(pairing: Pairing | None = None):
     app.include_router(avatar_router(AVATAR_PATH))
     app.include_router(devices_router(pairing or Pairing()))
     app.include_router(qwen_router(work=work))
-    app.mount("/app", StaticFiles(directory=str(BASE_DIR.parent / "frontend" / "app"), html=True), name="app")
+    app.mount("/app", FreshPages(directory=str(BASE_DIR.parent / "frontend" / "app"), html=True), name="app")
     app.mount("/", StaticFiles(directory=str(BASE_DIR.parent / "frontend"), html=True), name="frontend")
     return app
 
@@ -128,6 +131,13 @@ def serve(app, pairing: Pairing | None = None, run=uvicorn.run) -> None:
     machine itself is answered, without a key."""
     pairing = pairing or Pairing()
     if pairing.closed:
+        try:
+            ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(pairing.cert, pairing.key)
+        except OSError as problem:
+            # Still locked: losing a file never opens the door.
+            raise SystemExit(
+                f"Friday stays closed: her certificate can't be used ({problem}). Delete cert.pem and key.pem in "
+                f"{pairing.folder} if they are there, then run client/pair.py on the laptop to make new ones.") from None
         run(RequireKey(app, pairing), host=os.environ.get("FRIDAY_HOST", "127.0.0.1"), port=8000,
             ssl_certfile=str(pairing.cert), ssl_keyfile=str(pairing.key))
         return

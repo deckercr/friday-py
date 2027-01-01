@@ -888,7 +888,7 @@ def test_barge_in_end_to_end_with_the_real_listener(monkeypatch):
     _wait_for(lambda: listener._playing)
     for _ in range(13):                         # talk over her: 4-chunk onset, then 1.0 s for the probe
         listener.process_chunk(loud)
-    assert player.paused and listener.state == "recording"
+    assert not player.paused and listener.state == "recording"  # she talks on until the answer
     assert [m["type"] for m in client.sent] == ["turn_start", "maybe_interrupt"]
     client.control.put("interrupt_confirmed")
     reply.join(2)
@@ -1003,7 +1003,7 @@ def test_exit_while_a_timeout_settle_is_in_progress_does_not_hang(monkeypatch):
 
 def test_settle_and_a_new_onset_cannot_cancel_the_new_barge_in(monkeypatch):
     # Race: the "resume" for barge-in 1 is being applied when the mic thread
-    # starts barge-in 2. Barge-in 2 must survive and keep her paused.
+    # starts barge-in 2. Barge-in 2 must survive.
     from wake_listener import WakeWordListener
 
     loud = np.full(1280, 1000, dtype=np.int16).tobytes()
@@ -1043,7 +1043,6 @@ def test_settle_and_a_new_onset_cannot_cancel_the_new_barge_in(monkeypatch):
 
     assert listener.state == "recording"
     assert app._barge == "pending"
-    assert player.paused
 
 
 def test_normal_end_reports_sentences_that_started_playing(monkeypatch):
@@ -1357,7 +1356,7 @@ def test_tray_menu_has_open_friday_first():
     launcher = _FakeLauncher()
     app = FridayApp(server_url="ws://test", wake_models=[], window_launcher=launcher)
     items = list(app._icon.menu.items)
-    assert [item.text for item in items] == ["Open Friday", "Mute mic", "End conversation", "Quit Friday"]
+    assert [item.text for item in items] == ["Open Friday", "Mute mic", "Mute voice", "End conversation", "Quit Friday"]
     assert items[0].default
     items[0](app._icon)
     assert launcher.events == ["open"]
@@ -2444,3 +2443,52 @@ def test_her_lights_reach_the_window(monkeypatch):
     app._client = FakeClient([("transcript", "hi"), ("mind", told), ("response_text", "One."), ("sample_rate", 16000), ("audio", b"\x01")])
     _send(app)
     assert told in feed.events
+
+
+def test_a_connection_that_closed_meanwhile_is_replaced_before_the_turn(monkeypatch):
+    app, client, player, listener = _idle_app(monkeypatch)
+    old, new = FakeClient([]), FakeClient([])
+    old.closed, old.close, new.closed = True, lambda: None, False
+    app._client = old
+    monkeypatch.setattr("app.connect_to_server", lambda url: new)
+    assert app._connected_client() is new and app._client is new
+    assert app._connected_client() is new
+
+
+def test_her_name_after_other_words_stops_her_at_once(monkeypatch):
+    listener = FakeListener()
+    listener.barge_in_waits = True
+    app, client, player, listener = _idle_app(monkeypatch, listener=listener)
+    app._on_called(1)
+    assert "pause" not in player.history  # nobody is talking over her
+    app._on_barge_in()
+    assert "pause" not in player.history
+    app._on_called(1)
+    assert "pause" in player.history
+
+
+def test_the_words_over_her_go_out_with_the_ordinary_limit_once_she_stopped(monkeypatch):
+    app, client, player, listener = _idle_app(monkeypatch)
+    waiting = app._outboxes[2] = TurnOutbox(2, True, 0, 0.0, limit=1000.0)
+    app._on_barge_in()
+    app._settle_barge_in("interrupt_confirmed")
+    assert waiting.limit == 300.0
+
+
+def test_mute_voice_reaches_the_reply_she_is_in_and_the_next(monkeypatch):
+    app, client, player, listener = _idle_app(monkeypatch)
+    feed = app._feed = FakeFeed()
+    app._on_feed_command({"type": "mute_voice", "on": True})
+    assert player.silent is True and _menu_item(app, "Mute voice").checked is True
+    assert {"type": "voice", "muted": True} in feed.events
+    _menu_item(app, "Mute voice")(app._icon)
+    assert player.silent is False and feed.events[-1] == {"type": "voice", "muted": False}
+
+
+def test_a_typed_message_is_answered_with_her_voice_muted(monkeypatch):
+    client = TextClient(_ANSWER)
+    app, feed = _typed_app(monkeypatch, client, state="listening")
+    app._on_feed_command({"type": "mute_voice", "on": True})
+    app._on_feed_command({"type": "say", "text": "hello there"})
+    _wait_for(lambda: feed.types()[-1:] == ["reply_end"])
+    assert "reply" in feed.types()

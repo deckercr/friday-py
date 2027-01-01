@@ -1,7 +1,7 @@
 """Who is speaking this turn and what they may do with memories, from their voice."""
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from app.memory.archive import PRIMARY_PERSON_ID
 from app.voiceid import PROVISIONAL_MATCH_SCORE, VoiceMatch
@@ -30,6 +30,9 @@ class TurnIdentity:
     # An in-between turn carried from a turn whose own voice was sure (strong
     # or guest); a short turn after a doubtful voice is not.
     sure_carry: bool = False
+    # A short turn soon after a family member's own sure voice, with no strange
+    # voice between: it may use what the household shares, never private facts.
+    household_carry: bool = False
 
 
 _NOBODY = TurnIdentity(None, UNKNOWN, None, False, "unknown_voice")
@@ -42,17 +45,29 @@ class IdentityCarry:
         self._clock = clock
         self._scored: tuple[TurnIdentity, float] | None = None
         self._strong: tuple[TurnIdentity, float] | None = None
+        self.stranger = False  # the last voice heard was nobody known, or never told
 
     def note(self, identity: TurnIdentity) -> None:
         """Only a turn's own voice moves the carry: a scored match, or no_prints
         (nobody enrolled, so everyone is the admin at strong)."""
+        if identity.source in ("unknown_voice", "unfinished", "unavailable"):
+            self.stranger = True
         if identity.source not in ("scored", "no_prints"):
             return
+        self.stranger = False
         now = self._clock()
         if identity.tier in (STRONG, GUEST, BETWEEN):
             self._scored = (identity, now)
         if identity.tier == STRONG:
             self._strong = (identity, now)
+
+    def heard(self, match: VoiceMatch | None) -> None:
+        """A voice check finished, also for a turn that never got as far as
+        `note` (a fixed reply, no words, an error): a stranger still counts."""
+        if match is None or match.reason == "unavailable" or match.reason == "scored" and (
+                match.best_score is None or match.best_score < (match.between_level or DEFAULT_BETWEEN_LEVEL)
+                or self._scored is None or match.best_person_id != self._scored[0].speaker_id):
+            self.stranger = True  # `note` comes after this and knows better, when it comes
 
     def _recent(self, entry, within):
         if entry is None:
@@ -119,7 +134,9 @@ def decide_identity(match: VoiceMatch | None, *, typed: bool, finished: bool,
         name = (info.name if info else None) or match.best_name
         return TurnIdentity(PRIMARY_PERSON_ID, STRONG, name, True, "no_prints")
     if match.reason == "too_short":
-        return _in_between(carry.last_scored(SHORT_CARRY_SECONDS), "short")
+        last = carry.last_scored(SHORT_CARRY_SECONDS)
+        return replace(_in_between(last, "short"), household_carry=(
+            last is not None and last.tier == STRONG and last.family and not carry.stranger))
     # scored
     info = people.get(match.best_person_id) if match.best_person_id is not None else None
     if info is None or info.relationship == "unknown" or match.best_score is None:
@@ -168,3 +185,8 @@ def identity_line(identity: TurnIdentity) -> str:
         return (f"Speaker this turn: probably {name} (not confirmed): no private memories "
                 "this turn, and memories can't be changed.")
     return "Speaker this turn: unknown: no private memories this turn, and memories can't be changed."
+
+
+def sees_household(identity: TurnIdentity) -> bool:
+    """Whether the turn may use what the household shares."""
+    return (identity.tier == STRONG and identity.family) or identity.household_carry

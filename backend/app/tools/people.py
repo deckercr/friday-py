@@ -5,8 +5,9 @@ import time
 from datetime import datetime, timezone
 from typing import Callable
 
-from app.identity import GUEST, STRONG, identity_line
+from app.identity import GUEST, STRONG, identity_line, sees_household
 from app.memory.archive import PRIMARY_PERSON_ID
+from app.memory.visibility import Visibility
 from app.tools import Tool, ToolContext, ToolFailed
 
 EXPIRES_SECONDS = 120
@@ -38,6 +39,25 @@ def strong_speaker(ctx: ToolContext, allow_guest: bool = False, people=None) -> 
     if identity.tier == STRONG or (allow_guest and identity.tier == GUEST):
         return identity.speaker_id
     raise ToolFailed(NOT_CONFIRMED_TEXT)
+
+
+def look_up_person_tool(recall) -> Tool:
+    def look_up(args: dict, ctx: ToolContext) -> str:
+        identity = ctx.identity() if ctx.identity else None
+        if identity is None or not sees_household(identity):
+            return ("Family facts can't be shared this turn: the voice isn't confirmed as family. Say you aren't sure who's "
+                    "asking, and that a longer sentence would tell you. Name nobody.")
+        # Shared facts only: private ones reach her with the turn, which is then marked private.
+        found = recall.recall(Visibility((), True, False), args["who"], None)
+        lines = dict.fromkeys(f.text for f in [*found.core, *found.facts])
+        if not lines:
+            return "No family facts are saved. Say you don't know, and ask."
+        return "Saved family facts:\n" + "\n".join(f"- {t}" for t in lines) + \
+            "\nIf none of these, nor what you remember, answers it, say you don't know. Never guess."
+
+    return Tool("look_up_person", "Look up what is saved about someone in the family or a friend, such as their name.",
+                {"type": "object", "properties": {"who": {"type": "string", "description": "e.g. 'the speaker\'s son'"}},
+                 "required": ["who"]}, look_up, thinks=True)
 
 
 def people_tools(store, prints, people, clock: Callable[[], float] = time.monotonic) -> list[Tool]:

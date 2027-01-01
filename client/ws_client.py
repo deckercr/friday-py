@@ -5,6 +5,7 @@ import threading
 from collections.abc import Iterator
 from urllib.parse import parse_qs, urlsplit
 
+from websockets.protocol import State
 from websockets.sync.client import connect
 
 import pairing
@@ -15,6 +16,7 @@ from turn_outbox import CALLED, CANCEL, END, TurnOutbox
 SERVER_URL = "wss://mindForge.local:8000/ws/session"
 RECV_TIMEOUT_SECONDS = 90  # above the backend's 60 s model timeout, so its answer or error still arrives
 CONNECT_TIMEOUT_SECONDS = 10
+CLOSE_TIMEOUT_SECONDS = 2.0  # a Mindforge that went silent would hold up replies and switching for 10 s
 
 
 _PROBE_ANSWERS = ("interrupt_confirmed", "resume")
@@ -28,6 +30,10 @@ class FridayClient:
         # turn_start and playback reports, and the mic thread sends barge-in
         # probes; one lock keeps each frame whole.
         self._send_lock = threading.Lock()
+
+    @property
+    def closed(self) -> bool:
+        return self._connection.state is not State.OPEN
 
     def close(self) -> None:
         self._connection.close()
@@ -195,7 +201,7 @@ def _paired_connection(url: str, sock, parts, port: int, connector):
     # ws, not wss: the socket is encrypted already, by a class that is safe to
     # read and write from two threads (see tls_socket.py).
     return connector(parts._replace(scheme="ws", query=urlsplit(url).query).geturl(), sock=secured, max_queue=None,
-                     additional_headers=paired.headers)
+                     close_timeout=CLOSE_TIMEOUT_SECONDS, additional_headers=paired.headers)
 
 
 def connect_to_server(url: str = SERVER_URL, open_ipv4=_ipv4_socket, connector=connect) -> FridayClient:
@@ -223,5 +229,5 @@ def connect_to_server(url: str = SERVER_URL, open_ipv4=_ipv4_socket, connector=c
     if parts.scheme == "wss":
         return FridayClient(_paired_connection(url, sock, parts, port, connector))
     if sock is None:
-        return FridayClient(connector(url, max_queue=None))
-    return FridayClient(connector(url, sock=sock, max_queue=None))
+        return FridayClient(connector(url, max_queue=None, close_timeout=CLOSE_TIMEOUT_SECONDS))
+    return FridayClient(connector(url, sock=sock, max_queue=None, close_timeout=CLOSE_TIMEOUT_SECONDS))

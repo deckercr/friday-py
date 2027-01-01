@@ -2,6 +2,10 @@
 
 Strata answers two requests at once. Letting the box have only one of them
 keeps the other free for Friday, so she can always start answering.
+
+Asked to think, the model still decides for itself, and after a few replies
+without a thought it copies those and never thinks again. So a reply that
+starts without one is stopped at its first word and asked for again.
 """
 import asyncio
 import json
@@ -13,7 +17,31 @@ from gate.hold import Hold
 
 MAX_BODY_BYTES = 8 * 1024 * 1024
 MAX_AT_ONCE = 8  # one is answered, the rest wait with their whole request in memory
+THINK_TRIES = 3  # the first, and then with the reminder
+# Only in the request that goes out: the box's own conversation never holds it.
+# A made-up thought in the earlier replies instead is copied word for word.
+REMINDER = {"role": "user", "content": (
+    "[Reminder, not a new request: reason it through before you go on. What have you shown so far, what might prove it "
+    "wrong, and what is the best next step? Then carry on with the job.]")}
 log = logging.getLogger("gate")
+
+
+def _thinks(lines: list[bytes]) -> bool | None:
+    """Do these lines of a streamed reply's start open with a thought? None: too early to tell."""
+    for line in lines:
+        if not line.startswith(b"data:"):
+            continue
+        try:
+            choice = json.loads(line[5:])["choices"][0]
+            delta = choice.get("delta") or {}
+            if (delta.get("reasoning_content") or "").strip():
+                return True
+            if (delta.get("content") or "").strip() or delta.get("tool_calls") or choice.get("finish_reason"):
+                return False
+        except (ValueError, LookupError, TypeError, AttributeError):
+            if line[5:].strip() == b"[DONE]":
+                return False
+    return None
 
 
 class _Gone(Exception):
@@ -111,6 +139,17 @@ class ModelGate:
         return json.dumps(body).encode()
 
     @staticmethod
+    def _tries(body: bytes) -> list[bytes]:
+        """What to send, and what to send instead when the reply skips its thought."""
+        asked = json.loads(body) if body else {}
+        kwargs = asked.get("chat_template_kwargs")
+        if not (asked.get("stream") is True and isinstance(kwargs, dict) and kwargs.get("enable_thinking") is True
+                and isinstance(asked.get("messages"), list)):
+            return [body]
+        again = json.dumps({**asked, "messages": [*asked["messages"], REMINDER]}).encode()
+        return [body] + [again] * (THINK_TRIES - 1)
+
+    @staticmethod
     async def _until_gone(receive) -> None:
         while (await receive())["type"] != "http.disconnect":
             pass
@@ -124,16 +163,35 @@ class ModelGate:
             self._chats += 1
         try:
             async with place:
-                if method != "GET":
-                    await self._hold.wait()  # while the user talks to Friday
-                async with self._http.stream(method, path, content=body or None,
-                                             headers={"content-type": "application/json"}) as answer:
-                    await send({"type": "http.response.start", "status": answer.status_code, "headers": [
-                        (b"content-type", answer.headers.get("content-type", "application/json").encode("latin-1"))]})
-                    started = True
-                    async for piece in answer.aiter_bytes():
-                        await send({"type": "http.response.body", "body": piece, "more_body": True})
-                    await send({"type": "http.response.body", "body": b""})
+                tries = self._tries(body)
+                for n, request in enumerate(tries, 1):
+                    if method != "GET":
+                        await self._hold.wait()  # while the user talks to Friday
+                    async with self._http.stream(method, path, content=request or None,
+                                                 headers={"content-type": "application/json"}) as answer:
+                        if not started:
+                            await send({"type": "http.response.start", "status": answer.status_code, "headers": [
+                                (b"content-type", answer.headers.get("content-type", "application/json").encode("latin-1"))]})
+                            started = True
+                        elif answer.status_code != 200:
+                            raise httpx.HTTPError(f"asking again got {answer.status_code}")
+                        held, rest, thinks = b"", b"", None if len(tries) > 1 and answer.status_code == 200 else True
+                        async for piece in answer.aiter_bytes():
+                            if thinks is None:
+                                held += piece
+                                *lines, rest = (rest + piece).split(b"\n")  # the last may be half a line
+                                thinks = _thinks(lines)
+                                if thinks is None:
+                                    continue
+                                if not thinks and n < len(tries):
+                                    break
+                                piece, held = held, b""
+                                log.info("the box's reply %s, try %d", "thinks" if thinks else "came without a thought", n)
+                            await send({"type": "http.response.body", "body": piece, "more_body": True})
+                        if thinks is False and n < len(tries):
+                            continue  # leaving the stream stops it at Strata
+                        await send({"type": "http.response.body", "body": held})
+                        break
         except httpx.HTTPError as exc:
             log.warning("the model didn't answer the box: %r", exc)
             if started:

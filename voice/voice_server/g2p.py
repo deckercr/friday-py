@@ -18,6 +18,17 @@ PRONUNCIATIONS = Path(__file__).with_name("pronunciations.txt")
 _LONE_APOSTROPHE = re.compile(r"(?<![a-zA-Z])'|'(?![a-zA-Z])")
 
 
+# The library writes 26 as "twentysix", which no dictionary has.
+_TWO_PART = re.compile(
+    r"\b(twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)-?"
+    r"(one|two|three|four|five|six|seven|eight|nine|first|second|third|fourth|fifth|sixth|seventh|eighth|ninth)\b",
+    re.IGNORECASE)
+
+
+def split_numbers(text: str) -> str:
+    return _TWO_PART.sub(r"\1 \2", text)
+
+
 def strip_for_g2p(text: str, pause_chars: str) -> str:
     """The library's character filter, but apostrophes inside words survive;
     quote marks around words ('quoted', the kids' toys) still go."""
@@ -65,7 +76,7 @@ def install() -> None:
     pauses = "".join(pause_map)
 
     def text_normalize(text: str) -> str:
-        return strip_for_g2p(english.normalize(text.replace("’", "'")), pauses)
+        return strip_for_g2p(split_numbers(english.normalize(text.replace("’", "'"))), pauses)
 
     g2p.text_normalize = text_normalize
     for word, phones in load_pronunciations(PRONUNCIATIONS, set(Symbols.symbols)).items():

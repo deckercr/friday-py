@@ -329,3 +329,13 @@ def test_a_window_opened_after_the_answer_gets_its_lights(feed):
 
     assert wait_for(lambda: feed._mind and feed._mind["over"])
     assert (lights()["turn"], lights()["facts"], lights()["over"]) == (3, 2, True)
+
+
+def test_new_window_hears_that_her_voice_is_muted(feed):
+    feed.publish({"type": "voice", "muted": True})
+    time.sleep(0.2)
+    with open_client(feed) as client:
+        assert [recv_json(client)["type"] for _ in range(3)] == ["history", "state", "mic"]
+        assert recv_json(client) == {"type": "voice", "muted": True}
+        client.send(json.dumps({"type": "mute_voice", "on": False}))
+        assert wait_for(lambda: feed.commands == [{"type": "mute_voice", "on": False}])

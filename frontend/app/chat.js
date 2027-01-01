@@ -179,7 +179,8 @@ function startChat({ chat, input, send, light, speaker, codeTab, mind = null }, 
   }
 
   function onMessage(ev) {
-    if (["mic", "audio", "mic_status", "mic_level", "server", "server_saved", "server_found", "device_key", "qwen"].includes(ev.type)) return emit(ev.type, ev); // not chat: no bubbles, no scrolling
+    if (ev.type === "voice") light.querySelector(".hush").hidden = !ev.muted;
+    if (["voice", "mic", "audio", "mic_status", "mic_level", "server", "server_saved", "server_found", "device_key", "qwen"].includes(ev.type)) return emit(ev.type, ev); // not chat: no bubbles, no scrolling
     if (ev.type === "level" || ev.type === "mind") return apply(ev);  // no layout reads or scrolling
     const atBottom = chat.scrollHeight - chat.scrollTop - chat.clientHeight < 40;
     if (ev.type === "history") {
@@ -210,6 +211,7 @@ function startChat({ chat, input, send, light, speaker, codeTab, mind = null }, 
       if (ws === socket) ws = null;
       setEnabled(false);
       emit("connection", false);
+      light.querySelector(".hush").hidden = true;
       handlers.state({ state: "idle" });
       showNote();
       setTimeout(connect, 2000);

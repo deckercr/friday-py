@@ -110,7 +110,9 @@ QWEN = Skill(
     "words come from speech recognition, so read 'Quinn code' or 'Queen code' as Qwen Code. Never say something was "
     "asked, opened, finished, tested or fixed unless a tool said so this turn. To put a finished change up as a "
     "pull request: call propose_changes, tell the user what it holds, and ask; only after their yes call open_pull_request. "
-    "You can never merge one; the user does that on GitHub.",
+    "You can never merge one; the user does that on GitHub. In your box are the plan for reviewing your own code and its reports, by section. "
+    "You can't see them, Qwen Code can: when the user names the review plan, a section, or a second pass that disproves a section's "
+    "findings, pass that on in their words without asking which. 'Disapprove section one' means disprove its findings.",
 )
 _PROGRESS = re.compile(
     r"\bhow(?:'s|\s+is|\s+are)\s+(?:it|that|things|the\s+\w+)\b|\bis\s+(?:it|that)\s+(?:done|finished|ready|working|still)\b"
@@ -123,6 +125,16 @@ LIVE = Skill(
     WEATHER,
     "the weather. Call the weather tool this turn and answer only from what it returns, even if you were asked the same "
     "before: earlier answers are out of date. If it fails, say you couldn't check; never answer from memory.",
+    user_only=True,
+)
+
+PEOPLE = Skill(
+    "people",
+    re.compile(r"\A(?=.*(?:\?|\b(?:who|what|when|where|which|how|tell\s+me|do\s+you\s+(?:know|remember))\b))"
+               r"(?=.*\b(?:my|our|his|her|their)\s+(?:\w+\s+)?(?:son|daughter|kid|child|children|wife|husband|partner|mom|mother|dad|father"
+               r"|parent|brother|sister|sibling|friend|family|cousin|aunt|uncle|grand\w+|niece|nephew)(?:'?s)?\b)", _I | re.DOTALL),
+    "a question about people they know. Give a name or detail only if it is in what you remember or was said in this talk. "
+    "If it isn't there, call look_up_person; if that doesn't have it either, say you don't know it and ask. Never guess.",
     user_only=True,
 )
 
@@ -212,7 +224,7 @@ def is_check(transcript: str) -> bool:
     text = transcript or ""
     return bool(_IS_CHECK.search(text) or _ASKS.match(text))
 
-SKILLS = (NAME, IDENTITY, LEVELS, REMOVAL, ENROLMENT, LIVE, QWEN)
+SKILLS = (NAME, IDENTITY, LEVELS, REMOVAL, ENROLMENT, LIVE, PEOPLE, QWEN)
 
 
 def skills_for(transcript: str, last_reply: str | None, *, proposal_waits: bool = False,

@@ -183,6 +183,7 @@ class Player:
         self._reopening = False
         self._closed = False
         self._started = 0
+        self.silent = False  # her voice is muted: what is queued counts as said, unheard and at once
 
     # -- producer side (any thread except the audio callback) --
 
@@ -196,7 +197,8 @@ class Player:
         self._log_dry_spells()
         with self._lock:
             self._segments.append(_Segment(index, sample_rate))
-            need_open = self._stream is None and not self._reopening
+            self._pass_over()
+            need_open = self._stream is None and not self._reopening and not self.silent
         if need_open:
             self._reopen(sample_rate)
 
@@ -206,10 +208,25 @@ class Player:
             if not self._segments:
                 self._segments.append(_Segment(0, self._rate or SAMPLE_RATE))
             self._segments[-1].data += pcm
-            need_open = self._stream is None and not self._reopening
+            self._pass_over()
+            need_open = self._stream is None and not self._reopening and not self.silent
             rate = self._segments[0].rate
         if need_open:
             self._reopen(rate)
+
+    def _pass_over(self) -> None:
+        """While her voice is muted: what is queued counts as said. No output
+        device is needed for that. Called under the lock."""
+        if not self.silent or self._paused:
+            return
+        for seg in self._segments:
+            if seg.data and not seg.started:
+                seg.started = True
+                self._started += 1
+            seg.data.clear()
+        while len(self._segments) > 1:
+            self._segments.popleft()
+        self._playing = False
 
     def pause(self) -> None:
         with self._lock:
@@ -218,6 +235,7 @@ class Player:
     def resume(self) -> None:
         with self._lock:
             self._paused = False
+            self._pass_over()
 
     def drop(self) -> int:
         """Discard everything queued; returns how many sentences had started
@@ -345,9 +363,14 @@ class Player:
         out = bytearray()
         reopen_rate = None
         with self._lock:
-            if not self._paused:
+            if self.silent and not self._paused:
+                self._pass_over()
+            elif not self._paused:
                 while len(out) < want and self._segments:
                     seg = self._segments[0]
+                    if not seg.data and len(self._segments) > 1:
+                        self._segments.popleft()
+                        continue
                     if seg.rate != self._rate:
                         # Old-rate audio has fully drained; swap streams off
                         # this thread.
@@ -355,9 +378,6 @@ class Player:
                             reopen_rate = seg.rate
                         break
                     if not seg.data:
-                        if len(self._segments) > 1:
-                            self._segments.popleft()
-                            continue
                         break
                     take = seg.data[: want - len(out)]
                     del seg.data[: len(take)]

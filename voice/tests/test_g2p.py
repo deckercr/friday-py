@@ -1,6 +1,6 @@
 import pytest
 
-from voice_server.g2p import PRONUNCIATIONS, load_pronunciations, strip_for_g2p
+from voice_server.g2p import PRONUNCIATIONS, load_pronunciations, split_numbers, strip_for_g2p
 
 PAUSES = ",.!?…-"
 # ARPAbet as used by the CMU dictionary, with stress marks on vowels.
@@ -74,3 +74,9 @@ def test_shipped_list_says_mic_like_mike():
     entries = load_pronunciations(PRONUNCIATIONS, ARPABET)
     assert entries["mic"] == ["M", "AY1", "K"]
     assert entries["mics"] == ["M", "AY1", "K", "S"]
+
+
+def test_two_part_numbers_are_two_words():
+    assert split_numbers("December twentyeighth, thirty-two, two thousand twentysix") == \
+        "December twenty eighth, thirty two, two thousand twenty six"
+    assert split_numbers("twenty, sixty, eighteen") == "twenty, sixty, eighteen"

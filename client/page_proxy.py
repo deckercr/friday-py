@@ -115,9 +115,10 @@ class _Handler(BaseHTTPRequestHandler):
         if not self.path.startswith(("/app/", "/api/")):
             self._answer(404, "application/json", b'{"detail":"Not Found"}')
             return
-        if unquote(self.path.split("?")[0]).rstrip("/") == "/api/devices/new-key":
+        if "#" in self.path or unquote(self.path.split("?")[0]).rstrip("/") == "/api/devices/new-key":
             # Its answer is a key: the tray asks for that itself. Decoded first,
-            # as Mindforge does, or %6eew-key would slip past.
+            # as Mindforge does, or %6eew-key would slip past. Mindforge drops
+            # what follows a "#", which no browser sends: new-key#x would too.
             self._answer(403, "application/json", b'{"detail":"Only the tray app may do that"}')
             return
         body = None

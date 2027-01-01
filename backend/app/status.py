@@ -46,9 +46,17 @@ class SystemStatus:
                 "vram_used_mb": int(memory.used // _MIB),
                 "vram_total_mb": int(memory.total // _MIB),
                 "load_pct": int(load.gpu),
+                "temp_c": self._temperature(),
             }
         except Exception as exc:
             logger.debug("GPU status query failed: %s", exc)
+            return None
+
+    def _temperature(self) -> int | None:
+        try:
+            return int(self._nvml.nvmlDeviceGetTemperature(self._handle, self._nvml.NVML_TEMPERATURE_GPU))
+        except Exception as exc:  # the rest of the block still shows
+            logger.debug("GPU temperature query failed: %s", exc)
             return None
 
     def snapshot(self) -> dict:

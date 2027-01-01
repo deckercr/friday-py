@@ -18,6 +18,32 @@ _LETTERS_THEN_DIGIT = re.compile(r"(?<=[A-Za-z])(?=\d)")
 _NAME_ALLY = re.compile(r"\bAlly\b")
 
 
+# Her model's name blurs into "quenfer" without a break, and its size
+# ("-35B-A3B") is for reading, not for saying.
+_MODEL = re.compile(r"\bQwen[ -]?(\d+(?:\.\d+)?)(?:-\d+B)?(?:-A\d+B)?(?![\w-])", re.IGNORECASE)
+# The library drops hyphens: "4-35B" would be "fourthirty five B".
+_HYPHEN_BY_NUMBER = re.compile(r"(?<=\w)-(?=\d)|(?<=\d)-(?=\w)")
+# The library turns "10:26 PM" into "ten twentysix a.m. P M", so times are written out here.
+_TIME = re.compile(r"(?<![\d:.])([01]?\d|2[0-3]):([0-5]\d)(?![\d:])(?:\s*([ap])(?:m\b|\.m\b(?:\.(?=\s*(?-i:[^\sA-Z])))?))?", re.IGNORECASE)
+_ONES = ("zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen "
+         "sixteen seventeen eighteen nineteen").split()
+_TENS = {2: "twenty", 3: "thirty", 4: "forty", 5: "fifty"}
+
+
+def _words(n: int) -> str:
+    return _ONES[n] if n < 20 else _TENS[n // 10] + (f" {_ONES[n % 10]}" if n % 10 else "")
+
+
+def _say_time(match: re.Match) -> str:
+    hour, minute, half = int(match[1]), int(match[2]), match[3]
+    said = _words(hour)
+    if minute:
+        said += f" oh {_words(minute)}" if minute < 10 else f" {_words(minute)}"
+    elif not half:
+        said += " o'clock" if 1 <= hour <= 12 else " hundred"
+    return said + (f" {half.upper()} M" if half else "")
+
+
 def _unstretch(match: re.Match) -> str:
     word = match.group()
     if word.isupper():
@@ -30,6 +56,7 @@ def _unstretch(match: re.Match) -> str:
 
 
 def prepare(text: str) -> str:
-    text = _NAME_ALLY.sub("Allie", text)
+    text = _TIME.sub(_say_time, _NAME_ALLY.sub("Allie", text))
+    text = _HYPHEN_BY_NUMBER.sub(" ", _MODEL.sub(r"Qwen... \1", text))
     text = _LETTERS_THEN_DIGIT.sub(" ", _WORD.sub(_unstretch, text))
     return " ".join(text.split())

@@ -13,6 +13,7 @@ function startSettings({ root, tray }) {
   const svcErr = root.querySelector("#svc-error");
   const restartVoice = root.querySelector("#restart-voice");
   const mute = root.querySelector("#mute-switch");
+  const voiceOff = root.querySelector("#voice-switch");
   const restartAudio = root.querySelector("#restart-audio");
   const audioStatus = root.querySelector("#audio-status");
   const note = root.querySelector("#tray-note");
@@ -153,7 +154,7 @@ function startSettings({ root, tray }) {
 
   function trayState() {
     const on = !!tray && tray.connected();
-    mute.disabled = !on;
+    mute.disabled = voiceOff.disabled = !on;
     restartAudio.disabled = !on || audioBusy;
     micSelect.disabled = !on || audioBusy || !micSelect.options.length;
     speakersSelect.disabled = !on || audioBusy || !speakersSelect.options.length;
@@ -239,12 +240,17 @@ function startSettings({ root, tray }) {
     const on = mute.getAttribute("aria-checked") !== "true";
     if (tray && tray.send({ type: "mute", on })) setMuted(on);
   });
+  function setVoiceMuted(m) { voiceOff.setAttribute("aria-checked", m ? "true" : "false"); }
+  voiceOff.addEventListener("click", () => {
+    const on = voiceOff.getAttribute("aria-checked") !== "true";
+    if (tray && tray.send({ type: "mute_voice", on })) setVoiceMuted(on);
+  });
   restartAudio.addEventListener("click", () => {
     if (tray) tray.send({ type: "restart_audio" });
   });
   if (tray) {
     tray.on("connection", (up) => {
-      if (!up) { setMuted(false); micReport = null; paintMic(); }
+      if (!up) { setMuted(false); setVoiceMuted(false); micReport = null; paintMic(); }
       else tellTray();  // a new connection starts out "closed" in the tray
       trayState();
     });
@@ -255,6 +261,7 @@ function startSettings({ root, tray }) {
       micLevel.style.width = Math.round(v * 100) + "%";
     });
     tray.on("mic", (ev) => setMuted(!!ev.muted));
+    tray.on("voice", (ev) => setVoiceMuted(!!ev.muted));
     tray.on("audio", (ev) => {
       const words = { waiting: "Waiting…", restarting: "Restarting…", tuning: "Tuning the mic — stay quiet for a moment…", done: "Done", error: "Error" };
       audioBusy = ev.state === "waiting" || ev.state === "restarting" || ev.state === "tuning";

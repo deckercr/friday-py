@@ -20,6 +20,8 @@ def make_nvml(raises=None):
         nvmlDeviceGetHandleByIndex=lambda i: f"gpu{i}",
         nvmlDeviceGetMemoryInfo=memory_info,
         nvmlDeviceGetUtilizationRates=lambda h: SimpleNamespace(gpu=41),
+        nvmlDeviceGetTemperature=lambda h, sensor: 56,
+        NVML_TEMPERATURE_GPU=0,
     )
     return nvml, state
 
@@ -51,7 +53,7 @@ def test_snapshot_reports_gpu_ram_cpu():
     nvml, _ = make_nvml()
     status = SystemStatus(nvml=nvml, psutil_module=FakePsutil(), clock=FakeClock())
     assert status.snapshot() == {
-        "gpu": {"vram_used_mb": 17719, "vram_total_mb": 24576, "load_pct": 41},
+        "gpu": {"vram_used_mb": 17719, "vram_total_mb": 24576, "load_pct": 41, "temp_c": 56},
         "ram": {"used_mb": 20417, "total_mb": 48081},
         "cpu": {"load_pct": 28.0, "threads": 32},
     }
@@ -73,6 +75,13 @@ def test_status_when_nvml_query_raises():
     state["raises"] = None
     clock.now += 1.0
     assert status.snapshot()["gpu"]["vram_total_mb"] == 24576
+
+
+def test_no_temperature_leaves_the_rest_of_the_gpu_block():
+    nvml, _ = make_nvml()
+    del nvml.nvmlDeviceGetTemperature
+    gpu = SystemStatus(nvml=nvml, psutil_module=FakePsutil(), clock=FakeClock()).snapshot()["gpu"]
+    assert gpu["temp_c"] is None and gpu["load_pct"] == 41
 
 
 def test_snapshots_within_interval_are_cached():

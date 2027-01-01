@@ -15,6 +15,9 @@ body { background: #14161c; color: #dfe3ea; font: 13px system-ui, sans-serif; }
 .tiles { display: flex; gap: 8px; }
 .tile { flex: 1; min-width: 0; background: #1e222b; border-radius: 8px; padding: 7px 9px; }
 .tile .t { color: #9aa3b2; font-size: 11px; font-weight: 600; }
+.tile .temp { float: right; font-variant-numeric: tabular-nums; }
+.tile .temp.warm { color: #e5c07b; }
+.tile .temp.hot { color: #e06c75; }
 .tile .v { font-size: 15px; font-weight: 700; margin: 2px 0; font-variant-numeric: tabular-nums; }
 .tile .s { color: #9aa3b2; font-size: 11px; }
 .tile canvas { width: 100%; height: 44px; display: block; margin-top: 5px; background: #171a21; border-radius: 4px; }
@@ -77,6 +80,8 @@ body { background: #14161c; color: #dfe3ea; font: 13px system-ui, sans-serif; }
 .codecard pre code.hljs { background: #171a21; font: 12px ui-monospace, monospace; white-space: pre; }
 .bubble .toolnote { color: #8a93a3; font-size: 11px; margin-top: 4px; }
 .viewcode { display: block; margin-top: 6px; background: #2f4a7a; color: #fff; border: 0; border-radius: 6px; padding: 3px 10px; font: 11px system-ui, sans-serif; cursor: pointer; }
+.light .hush { color: #e5a07b; }
+.light .hush[hidden] { display: none; }
 .light.muted .dot { background: #5c7a99; }
 .light.nomic .dot { background: #e06c75; }
 .light.nomic .word { color: #e5a07b; }

@@ -503,3 +503,30 @@ def test_who_may_interrupt_her(freq, text, extra, answer):
         await me.probe(base64.b64encode(sound(freq, 4000, 14)).decode(), {"limit": 1500, "level": 4000, **extra})
     asyncio.run(go())
     assert sent == [answer]
+
+
+def test_an_ignored_voice_ends_the_household_carry():
+    import asyncio
+
+    async def go():
+        me = _session()
+        me._voices.join(sound(ME, 4000), "mic")
+        me._stream = _stream(sound(TV, 4000, 30))
+        assert not me._identity_carry.stranger
+        await me._end_stream("silence")
+        assert me._identity_carry.stranger
+    asyncio.run(go())
+
+
+def test_every_finished_voice_check_reaches_the_carry():
+    import asyncio
+    from app.voiceid import VoiceMatch
+
+    async def go(best, score):
+        me = _session()
+        match = VoiceMatch("scored", 2.0, "mic", best_person_id=best, best_score=score, scores={best: score}, embedding=[1.0] * 4)
+        task = asyncio.ensure_future(asyncio.sleep(0, match))
+        await task
+        me._note_voice(task)
+        return me._identity_carry.stranger
+    assert asyncio.run(go(2, 0.05))

@@ -255,3 +255,40 @@ def test_short_dry_spell_is_not_logged(capsys):
     stream.pull(RATE // 20)
     player.write(ramp(10).tobytes())
     assert "ran dry" not in capsys.readouterr().out
+
+
+def test_a_muted_voice_is_silent_done_at_once_and_counts_as_said():
+    player, streams = make_player()
+    player.silent = True
+    for index, rate in enumerate((RATE, 2 * RATE, 2 * RATE)):
+        player.start_sentence(index, rate)
+        player.write(ramp(rate).tobytes())
+    assert player.wait_done(1) and player.sentences_started() == 3 and player.level == 0.0
+    assert not streams  # nothing to hear needs no output device
+    player.silent = False
+    player.start_sentence(3, RATE)
+    player.write(ramp(RATE).tobytes())
+    assert streams[0].pull(10).any() and len(streams) == 1
+
+
+def test_a_muted_reply_needs_no_working_output_device_even_after_a_pause():
+    def no_device(*args, **kwargs):
+        raise OSError("no output device")
+    player = Player(open_stream=no_device)
+    player.silent = True
+    player.pause()
+    player.start_sentence(0, RATE)
+    player.write(ramp(RATE).tobytes())
+    player.resume()
+    assert player.wait_done(1) and player.sentences_started() == 1
+
+
+def test_muting_mid_sentence_stops_the_rest_of_it():
+    player, streams = make_player()
+    player.start_sentence(0, RATE)
+    player.write(ramp(RATE).tobytes())
+    assert streams[0].pull(10).any()
+    player.silent = True
+    player.write(ramp(RATE).tobytes())
+    assert not streams[0].pull(10).any()
+    assert player.wait_done(1) and player.sentences_started() == 1

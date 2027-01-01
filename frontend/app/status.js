@@ -1,6 +1,8 @@
 // Live status strip: polls the status endpoint and draws the last N samples per tile.
 const COLORS = { vram: "#c678dd", gpuLoad: "#e5c07b", ram: "#61afef", cpu: "#98c379" };
 
+const WARM_C = 80, HOT_C = 90; // the 3090 holds itself at 83 and must stay under 93
+
 function gb(mb) { return (mb / 1024).toFixed(1); }
 function pct(used, total) { return total ? (100 * used) / total : 0; }
 
@@ -12,6 +14,7 @@ function describe(data) {
     out.gpu = {
       v: gb(g.vram_used_mb) + " / " + gb(g.vram_total_mb) + " GB",
       s: "load " + Math.round(g.load_pct) + "%",
+      temp: g.temp_c,
       point: [pct(g.vram_used_mb, g.vram_total_mb), g.load_pct],
     };
   }
@@ -63,13 +66,22 @@ function startStatus(root, { url, intervalMs, samples }) {
     const el = root.querySelector('[data-tile="' + name + '"]');
     t.v = el.querySelector("[data-v]");
     t.s = el.querySelector("[data-s]");
+    t.temp = el.querySelector("[data-temp]");
     t.canvas = el.querySelector("canvas");
+  }
+
+  function showTemp(t, celsius) {
+    if (!t.temp) return;
+    const known = typeof celsius === "number";
+    t.temp.textContent = known ? celsius + " °C" : "";
+    t.temp.className = "temp" + (!known || celsius < WARM_C ? "" : celsius < HOT_C ? " warm" : " hot");
   }
 
   function show(name, info) {
     const t = tiles[name];
     t.v.textContent = info ? info.v : "—";
     t.s.textContent = info ? info.s : "—";
+    showTemp(t, info ? info.temp : null);
     if (info) {
       info.point.forEach((val, i) => {
         t.history[i].push(val);
@@ -90,6 +102,7 @@ function startStatus(root, { url, intervalMs, samples }) {
       for (const name of Object.keys(tiles)) {
         tiles[name].v.textContent = "—";
         tiles[name].s.textContent = "—";
+        showTemp(tiles[name], null);
       }
     }
     // Schedule the next poll only after this one finished, so polls never overlap.
