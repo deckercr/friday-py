@@ -222,6 +222,29 @@ def test_a_long_one_without_stops_starts_where_it_asks():
     assert search_text("so " * 90) == " ".join(["so"] * QUERY_WORDS)
 
 
+def bounded(words):
+    short = search_text(words)
+    assert len(short.split()) <= QUERY_WORDS and len(short) <= QUERY_CHARS
+    return short
+
+
+def test_an_asking_word_in_passing_does_not_hide_the_question():
+    plain = (BEFORE + AFTER).replace(".", "").replace(",", "")
+    assert "where do we keep the boat" in bounded(plain + "where do we keep the boat")
+    assert "where do we keep the boat" in bounded(plain + "where do we keep the boat you know how it is")
+
+
+def test_a_long_question_leaves_room_for_a_short_one():
+    short = bounded("so " * 60 + "where do we keep the boat? What is my dog called?")
+    assert "where do we keep the boat?" in short and "What is my dog called?" in short
+
+
+def test_a_short_question_does_not_hide_a_long_one():
+    long = "I was telling them how nice it was out there and what a day we had " + "and so on " * 12
+    short = bounded("How are you? " + long + "where do we keep the boat these days?")
+    assert short.startswith("How are you?") and "where do we keep the boat these days?" in short
+
+
 def test_one_endless_word_is_cut():
     assert len(search_text("x" * 4000)) <= QUERY_CHARS
     assert len(search_text("where is " + "x" * 4000)) <= QUERY_CHARS

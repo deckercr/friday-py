@@ -26,23 +26,46 @@ class RecallResult:
 
 
 def search_text(utterance: str) -> str:
-    """What to search the memories for. Of a long utterance only the sentences
+    """What to search the memories for. Of a long utterance only the parts
     that ask, and of the others what still fits: the whole of it takes too long
     to embed, and finds less."""
-    if len(utterance.split()) <= QUERY_WORDS and len(utterance) <= QUERY_CHARS:
+    if _fits(utterance):
         return utterance
     sentences = [" ".join(s.split()) for s in re.findall(r"[^.?!]+[.?!]*", utterance) if s.strip()]
-    asking = [0 if s.endswith("?") else 1 if _ASKS.search(s) else 2 for s in sentences]
-    kept, words, chars = [], 0, 0
-    for at in sorted(range(len(sentences)), key=lambda at: (asking[at], at)):
-        more, longer = len(sentences[at].split()), len(sentences[at]) + 1
-        if words + more <= QUERY_WORDS and chars + longer <= QUERY_CHARS:
-            kept.append(at)
-            words, chars = words + more, chars + longer
-        elif not kept:  # too long by itself: from where it asks
-            found = _ASKS.search(sentences[at])
-            return " ".join(sentences[at][found.start() if found else 0:].split()[:QUERY_WORDS])[:QUERY_CHARS]
-    return " ".join(sentences[at] for at in sorted(kept)) or utterance[:QUERY_CHARS]
+    parts = [part for at, sentence in enumerate(sentences) for part in _parts(at, sentence)]
+    kept, words, chars = [], QUERY_WORDS, QUERY_CHARS
+    for _, _, place, text, may_cut in sorted(parts):
+        if may_cut:
+            text = _cut(text, words, chars)
+        if text and len(text.split()) <= words and len(text) <= chars:
+            kept.append((place, text))
+            words, chars = words - len(text.split()), chars - len(text) - 1
+    return " ".join(text for _, text in sorted(kept)) or utterance[:QUERY_CHARS]
+
+
+def _parts(at: int, sentence: str) -> list[tuple[int, int, tuple[int, int], str, bool]]:
+    """A sentence as (rank, order within the rank, place, text, may be cut).
+    One too long to search for whole is taken apart where it asks. The last
+    place is most likely the question, an earlier "how" often only in passing."""
+    question = sentence.endswith("?")
+    if _fits(sentence):
+        return [(0 if question else 2 if _ASKS.search(sentence) else 4, at, (at, 0), sentence, False)]
+    starts = [found.start() for found in _ASKS.finditer(sentence)]
+    if not starts:
+        return [(1 if question else 5, at, (at, 0), sentence, True)]
+    share = max(QUERY_WORDS // len(starts), 10)
+    return [
+        (1 if question and end is None else 3, -start, (at, start), _cut(sentence[start:end], share, QUERY_CHARS), True)
+        for start, end in zip(starts, [*starts[1:], None])
+    ]
+
+
+def _fits(text: str) -> bool:
+    return len(text.split()) <= QUERY_WORDS and len(text) <= QUERY_CHARS
+
+
+def _cut(text: str, words: int, chars: int) -> str:
+    return " ".join(text.split()[:words])[:max(chars, 0)].rstrip()
 
 
 class Recall:
