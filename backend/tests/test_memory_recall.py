@@ -7,7 +7,7 @@ from pgvector.psycopg import register_vector
 from psycopg_pool import ConnectionPool
 
 from app.memory.embedder import EmbeddingUnavailable
-from app.memory.recall import Recall
+from app.memory.recall import QUERY_CHARS, QUERY_WORDS, Recall, search_text
 from app.memory.store import Store
 from app.memory.visibility import Visibility, visible_layers
 
@@ -188,3 +188,74 @@ def test_what_was_said_about_a_picture_is_never_brought_back(store, pool):
     assert store.search_exchanges(unit(0), (1,), None, 4, 0.5) == []
     _, first, _ = add_exchange(store, pool, 1, "my dog's name is Biscuit", "A great name", unit(0))
     assert [e.user_text for e in store.search_exchanges(unit(0), (1,), None, 4, 0.5)] == ["my dog's name is Biscuit"]
+
+
+BEFORE = ("Okay Friday, good job with that last one, you were right about it and I am really happy with how this is going. "
+          "It has been a long day here with a lot going on in this room. ")
+AFTER = ("If you don't know, that is fine, just tell me so and describe it the best way you can. "
+         "I might ask you something else later on when it is quieter in here. ")
+
+
+@pytest.mark.parametrize("words", ["", "What's my dog called?", "one two  three\nfour " * 10])
+def test_a_short_question_is_searched_for_as_it_is(words):
+    assert search_text(words) == words
+
+
+@pytest.mark.parametrize("words", [
+    "Where do we keep the boat? " + BEFORE + AFTER, BEFORE + "Where do we keep the boat? " + AFTER, BEFORE + AFTER + "Where do we keep the boat?",
+    BEFORE + "I was wondering where we keep the boat. " + AFTER, BEFORE + "Tell me where we keep the boat. " + AFTER,
+])
+def test_a_long_one_is_searched_for_by_what_it_asks(words):
+    short = search_text(words)
+    assert "keep the boat" in short and len(short.split()) <= QUERY_WORDS
+
+
+def test_what_else_fits_comes_along_in_its_order():
+    words = "My sister Nora called. " + BEFORE + "What does she teach? " + AFTER
+    assert search_text(words).startswith("My sister Nora called. ") and search_text(words).endswith("What does she teach?")
+
+
+def test_a_long_one_without_stops_starts_where_it_asks():
+    words = "so " * 60 + "where do we keep the boat " + "you know " * 40
+    short = search_text(words)
+    assert short.startswith("where do we keep the boat") and len(short.split()) == QUERY_WORDS
+    assert search_text("so " * 90) == " ".join(["so"] * QUERY_WORDS)
+
+
+def bounded(words):
+    short = search_text(words)
+    assert len(short.split()) <= QUERY_WORDS and len(short) <= QUERY_CHARS
+    return short
+
+
+def test_an_asking_word_in_passing_does_not_hide_the_question():
+    plain = (BEFORE + AFTER).replace(".", "").replace(",", "")
+    assert "where do we keep the boat" in bounded(plain + "where do we keep the boat")
+    assert "where do we keep the boat" in bounded(plain + "where do we keep the boat you know how it is")
+
+
+def test_a_long_question_leaves_room_for_a_short_one():
+    short = bounded("so " * 60 + "where do we keep the boat? What is my dog called?")
+    assert "where do we keep the boat?" in short and "What is my dog called?" in short
+
+
+def test_a_short_question_does_not_hide_a_long_one():
+    long = "I was telling them how nice it was out there and what a day we had " + "and so on " * 12
+    short = bounded("How are you? " + long + "where do we keep the boat these days?")
+    assert short.startswith("How are you?") and "where do we keep the boat these days?" in short
+
+
+def test_one_endless_word_is_cut():
+    assert len(search_text("x" * 4000)) <= QUERY_CHARS
+    assert len(search_text("where is " + "x" * 4000)) <= QUERY_CHARS
+
+
+def test_only_the_search_gets_the_short_text(store):
+    class Embedder:
+        def embed_query(self, text, timeout_s=0.25):
+            self.asked = text
+            return unit(0)
+
+    embedder, words = Embedder(), BEFORE + "Where do we keep the boat? " + AFTER
+    Recall(store, embedder).recall(Visibility((), True, False), words, None)
+    assert embedder.asked == search_text(words) != words
